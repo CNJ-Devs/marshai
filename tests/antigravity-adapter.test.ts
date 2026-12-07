@@ -49,17 +49,23 @@ describe("AntigravityAdapter", () => {
     ]);
   });
 
-  it("maps workspace-write and danger-full-access modes and builds resume/review specs", () => {
+  it("maps workspace-write and danger-full-access modes, forwards env, and builds resume/review specs", () => {
+    const profileWithEnv: ExecutorProfileConfig = {
+      ...profile,
+      env: { ANTIGRAVITY_HOME: "/tmp/agy-alt" },
+    };
+
     const rwSpec = adapter.buildRunSpec(
       { cwd: "/repo", prompt: "Edit", sandbox: "workspace-write" },
-      profile,
+      profileWithEnv,
       paths
     );
     expect(rwSpec.args.slice(0, 2)).toEqual(["--mode", "accept-edits"]);
+    expect(rwSpec.env.ANTIGRAVITY_HOME).toBe("/tmp/agy-alt");
 
     const autoSpec = adapter.buildRunSpec(
       { cwd: "/repo", prompt: "Auto", sandbox: "danger-full-access" },
-      profile,
+      profileWithEnv,
       paths
     );
     expect(autoSpec.args.slice(0, 2)).toEqual(["--mode", "auto"]);
@@ -84,6 +90,32 @@ describe("AntigravityAdapter", () => {
     );
     expect(reviewSpec.args.slice(0, 2)).toEqual(["--mode", "plan"]);
     expect(reviewSpec.args.at(-1)).toContain('commit "deadbeef"');
+  });
+
+  it("rejects unsupported worktree and ephemeral flags cleanly", () => {
+    expect(() =>
+      adapter.buildRunSpec(
+        { cwd: "/repo", prompt: "Run", worktree: true },
+        profile,
+        paths
+      )
+    ).toThrow(/does not support "worktree: true"/);
+
+    expect(() =>
+      adapter.buildRunSpec(
+        { cwd: "/repo", prompt: "Run", ephemeral: true },
+        profile,
+        paths
+      )
+    ).toThrow(/does not support "ephemeral: true"/);
+
+    expect(() =>
+      adapter.buildResumeSpec(
+        { cwd: "/repo", sessionId: "ses_1", prompt: "Resume", worktree: true },
+        profile,
+        paths
+      )
+    ).toThrow(/does not support "worktree: true"/);
   });
 
   it("parses agy JSON envelope with leading warnings and structured_output", () => {

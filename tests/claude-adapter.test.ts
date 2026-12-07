@@ -51,6 +51,32 @@ describe("ClaudeAdapter", () => {
     expect(spec.args).toContain("--effort");
   });
 
+  it("maps all sandbox modes and forwards profile env", () => {
+    const profileWithEnv: ExecutorProfileConfig = {
+      ...profile,
+      env: { CLAUDE_CONFIG_DIR: "/tmp/claude-alt" },
+    };
+
+    const rwSpec = adapter.buildRunSpec(
+      { cwd: "/repo", prompt: "Edit", sandbox: "workspace-write" },
+      profileWithEnv,
+      paths
+    );
+    expect(rwSpec.args[rwSpec.args.indexOf("--permission-mode") + 1]).toBe(
+      "acceptEdits"
+    );
+    expect(rwSpec.env.CLAUDE_CONFIG_DIR).toBe("/tmp/claude-alt");
+
+    const fullSpec = adapter.buildRunSpec(
+      { cwd: "/repo", prompt: "Auto", sandbox: "danger-full-access" },
+      profileWithEnv,
+      paths
+    );
+    expect(fullSpec.args[fullSpec.args.indexOf("--permission-mode") + 1]).toBe(
+      "bypassPermissions"
+    );
+  });
+
   it("builds claude resume and review specs", () => {
     const resumeSpec = adapter.buildResumeSpec(
       {

@@ -177,8 +177,8 @@ codex mcp add marshai -- "$(which node)" /ABS/PATH/TO/MarshAI/dist/index.js
 | Adapter | Status | Backing CLI | Notes |
 | :--- | :--- | :--- | :--- |
 | `codex` | Available (v0.2) | `codex` | `exec`, `resume`, `review`, `--worktree`, `--output-schema` ([`schemas/task-result.schema.json`](./schemas/task-result.schema.json)) |
-| `claude` | Available (v0.2) | `claude` | `-p`, `--resume`, `--worktree`, `--permission-mode`, `--json-schema` |
-| `antigravity` | Available (v0.2) | `agy` | `-p`, `--resume`, `--mode`, `--json-schema`, `--model` |
+| `claude` | Available (v0.2) | `claude` | `-p`, `--resume`, `--worktree`, `--no-session-persistence`, `--permission-mode`, `--json-schema`; `review` uses a read-only `plan` prompt; `skip_git_repo_check` is a no-op |
+| `antigravity` | Available (v0.2) | `agy` | `-p`, `--resume`, `--mode`, `--json-schema`, `--model`; `review` uses a read-only `plan` prompt; `worktree: true` and `ephemeral: true` are unsupported (rejected before spawn) |
 
 <details>
 <summary><strong>Example <code>~/.config/marshai/config.json</code> with Codex, Claude &amp; Antigravity profiles</strong></summary>
