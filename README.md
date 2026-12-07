@@ -255,6 +255,20 @@ marshai config disable <profile>         # Disable an executor profile
 
 ---
 
+## Security & Trust Model
+
+MarshAI is a local developer MCP server designed for **trusted local hosts**, not a sandboxed multi-tenant service.
+
+- **Trusted Host Assumption**: MarshAI spawns configured CLI binaries under your local OS user permissions. Attach it only to trusted Commander hosts (never expose it to untrusted MCP clients).
+- **Working Directory (`cwd`)**: MarshAI validates that `cwd` exists and is a directory (`assertValidCwd`), without enforcing a path allowlist.
+- **Sandbox & Permission Modes**:
+  - `read-only`: Maps to Codex `-s read-only` (sandbox policy for model-generated shell commands), Claude `--permission-mode plan`, and Antigravity `--mode plan`.
+  - `workspace-write`: Maps to Codex `-s workspace-write`, Claude `--permission-mode acceptEdits`, and Antigravity `--mode accept-edits`.
+  - `danger-full-access`: Maps to Codex `-s danger-full-access` (disables Codex command sandboxing), Claude `--permission-mode bypassPermissions` (bypasses permission prompts), and Antigravity `--mode auto`. Use only in trusted or externally isolated environments.
+- **Profile `env` and `extraArgs`**: Profiles in `~/.config/marshai/config.json` can supply arbitrary environment variables (`env`) and CLI arguments (`extraArgs`); treat `config.json` as trusted executable configuration.
+
+---
+
 ## Development
 
 ```bash

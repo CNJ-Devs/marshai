@@ -62,6 +62,7 @@ When starting a session or switching backends, call `marshai_list` (with `check_
 - Use read-write profiles (`codex`, `claude`, `antigravity`) for implementation tasks.
 - Use read-only profiles (`codex-readonly`, `claude-readonly`, `antigravity-readonly`) for codebase audits, dry-run analysis, or second opinions.
 - Override per call with `executor` or `model`, or change the global default via `marshai config set-default <profile>`.
+- Respect the [Security & Trust Model](https://github.com/CNJ-Devs/MarshAI#security--trust-model): prefer `read-only` or `workspace-write`, and never pass `sandbox: "danger-full-access"` unless the user explicitly asks for it in a trusted/isolated environment.
 
 ### 3. Write a Deterministic Task Specification
 Never forward raw conversational fragments. Always compile the agreed plan into the 5-section format in [references/task-spec.md](./references/task-spec.md):

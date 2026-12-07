@@ -182,3 +182,5 @@ ln -s /ABS/PATH/TO/MarshAI/skills/marshai ~/.agents/skills/marshai
   }
 }
 ```
+
+> **Trust Model**: Profiles can pass arbitrary `env` and `extraArgs`, and MarshAI runs executors in any valid `cwd` you supply. See [Security & Trust Model](https://github.com/CNJ-Devs/MarshAI#security--trust-model) (`README.md#security--trust-model`) before enabling `danger-full-access`.
