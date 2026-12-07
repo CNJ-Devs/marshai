@@ -138,7 +138,7 @@ ln -s /ABS/PATH/TO/MarshAI/skills/marshai ~/.agents/skills/marshai
 
 ---
 
-## 5. Customizing Multi-Executor Profiles (`~/.config/marshai/config.json`)
+## 5. Customizing Multi-Executor Profiles & Routing Policy (`~/.config/marshai/config.json`)
 
 ```json
 {
@@ -151,6 +151,9 @@ ln -s /ABS/PATH/TO/MarshAI/skills/marshai ~/.agents/skills/marshai
       "adapter": "codex",
       "enabled": true,
       "command": "codex",
+      "effort": "high",
+      "role": "Deterministic implementation & test runner",
+      "tags": ["implementation", "refactor", "tests", "worktree"],
       "sandbox": "workspace-write",
       "useOutputSchema": true,
       "skipGitRepoCheck": false
@@ -159,6 +162,9 @@ ln -s /ABS/PATH/TO/MarshAI/skills/marshai ~/.agents/skills/marshai
       "adapter": "claude",
       "enabled": true,
       "command": "claude",
+      "effort": "high",
+      "role": "Structured reasoning & codebase edits",
+      "tags": ["implementation", "architecture", "worktree"],
       "sandbox": "workspace-write",
       "useOutputSchema": true
     },
@@ -167,6 +173,9 @@ ln -s /ABS/PATH/TO/MarshAI/skills/marshai ~/.agents/skills/marshai
       "enabled": true,
       "command": "agy",
       "model": "gemini-4-neon-high",
+      "effort": "high",
+      "role": "Multimodal & fast repository execution",
+      "tags": ["implementation", "ui", "fast"],
       "sandbox": "workspace-write",
       "useOutputSchema": true
     },
@@ -179,6 +188,19 @@ ln -s /ABS/PATH/TO/MarshAI/skills/marshai ~/.agents/skills/marshai
         "CODEX_HOME": "/Users/you/.codex-secondary"
       }
     }
+  },
+  "policy": {
+    "allowSelfDelegation": true,
+    "strategy": "Route multi-file implementation to codex (high, worktree) and audits to antigravity-readonly; allow isolated self-delegation.",
+    "rules": [
+      {
+        "id": "deep-implementation",
+        "when": "Multi-file feature work or refactors",
+        "executor": "codex",
+        "effort": "high",
+        "worktree": true
+      }
+    ]
   }
 }
 ```

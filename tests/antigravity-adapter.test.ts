@@ -64,23 +64,26 @@ describe("AntigravityAdapter", () => {
     expect(rwSpec.env.ANTIGRAVITY_HOME).toBe("/tmp/agy-alt");
 
     const autoSpec = adapter.buildRunSpec(
-      { cwd: "/repo", prompt: "Auto", sandbox: "danger-full-access" },
+      { cwd: "/repo", prompt: "Auto", sandbox: "danger-full-access", effort: "max" },
       profileWithEnv,
       paths
     );
     expect(autoSpec.args.slice(0, 2)).toEqual(["--mode", "auto"]);
+    expect(autoSpec.args[autoSpec.args.indexOf("--effort") + 1]).toBe("max");
 
     const resumeSpec = adapter.buildResumeSpec(
       {
         cwd: "/repo",
         sessionId: "42a5a22e-d842-4736-ab23-1a66f8e0b353",
         prompt: "Continue",
+        effort: "medium",
       },
       profile,
       paths
     );
     expect(resumeSpec.args).toContain("--resume");
     expect(resumeSpec.args).toContain("42a5a22e-d842-4736-ab23-1a66f8e0b353");
+    expect(resumeSpec.args[resumeSpec.args.indexOf("--effort") + 1]).toBe("medium");
     expect(resumeSpec.args.slice(-2)).toEqual(["-p", "Continue"]);
 
     const reviewSpec = adapter.buildReviewSpec(

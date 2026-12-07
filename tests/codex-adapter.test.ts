@@ -83,6 +83,21 @@ describe("CodexAdapter", () => {
         paths
       )
     ).toThrow(/cannot combine "worktree: true" with "ephemeral: true"/);
+
+    const effortSpec = adapter.buildRunSpec(
+      { cwd: "/repo", prompt: "Fast", effort: "medium" },
+      profile,
+      paths
+    );
+    expect(effortSpec.args).toContain('model_reasoning_effort="medium"');
+
+    expect(() =>
+      adapter.buildRunSpec(
+        { cwd: "/repo", prompt: "Max", effort: "max" },
+        profile,
+        paths
+      )
+    ).toThrow(/does not support effort="max"/);
   });
 
   it("builds codex exec resume spec without -s or -C flags", () => {

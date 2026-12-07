@@ -30,6 +30,8 @@ export const TaskRecordSchema = z.object({
   kind: z.enum(["run", "resume", "review"]),
   executor: z.string().min(1),
   adapter: z.enum(["codex", "claude", "antigravity"]),
+  model: z.string().optional(),
+  effort: z.enum(["low", "medium", "high", "xhigh", "max"]).optional(),
   cwd: z.string().min(1),
   status: z.enum(["running", "completed", "failed", "cancelled", "timed_out"]),
   createdAt: z.string().min(1),

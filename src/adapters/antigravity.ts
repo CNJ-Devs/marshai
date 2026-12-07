@@ -125,6 +125,7 @@ export class AntigravityAdapter implements ExecutorAdapter {
     const sandbox = req.sandbox ?? profile.sandbox ?? "workspace-write";
     const useSchema = req.useOutputSchema ?? profile.useOutputSchema ?? true;
     const model = req.model ?? profile.model;
+    const effort = req.effort ?? profile.effort;
 
     const args: string[] = [
       "--mode",
@@ -138,6 +139,9 @@ export class AntigravityAdapter implements ExecutorAdapter {
     }
     if (model) {
       args.push("--model", model);
+    }
+    if (effort) {
+      args.push("--effort", effort);
     }
     if (profile.extraArgs?.length) {
       args.push(...profile.extraArgs);
@@ -165,6 +169,7 @@ export class AntigravityAdapter implements ExecutorAdapter {
 
     const useSchema = req.useOutputSchema ?? profile.useOutputSchema ?? true;
     const model = req.model ?? profile.model;
+    const effort = req.effort ?? profile.effort;
 
     const args: string[] = [
       "--resume",
@@ -178,6 +183,9 @@ export class AntigravityAdapter implements ExecutorAdapter {
     }
     if (model) {
       args.push("--model", model);
+    }
+    if (effort) {
+      args.push("--effort", effort);
     }
     if (profile.extraArgs?.length) {
       args.push(...profile.extraArgs);
@@ -199,6 +207,7 @@ export class AntigravityAdapter implements ExecutorAdapter {
   ): SpawnSpec {
     const useSchema = req.useOutputSchema ?? profile.useOutputSchema ?? true;
     const model = req.model ?? profile.model;
+    const effort = req.effort ?? profile.effort;
 
     const args: string[] = ["--mode", "plan", "--output-format", "json"];
 
@@ -207,6 +216,9 @@ export class AntigravityAdapter implements ExecutorAdapter {
     }
     if (model) {
       args.push("--model", model);
+    }
+    if (effort) {
+      args.push("--effort", effort);
     }
     if (profile.extraArgs?.length) {
       args.push(...profile.extraArgs);

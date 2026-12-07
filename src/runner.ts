@@ -14,6 +14,7 @@ import {
   type CorruptTaskEntry,
 } from "./store.js";
 import type {
+  EffortLevel,
   ExecutorAdapter,
   ExecutorProfileConfig,
   MarshaiConfig,
@@ -38,6 +39,7 @@ export interface RunTaskParams {
   prompt: string;
   executor?: string;
   model?: string;
+  effort?: EffortLevel;
   sandbox?: SandboxMode;
   worktree?: boolean;
   ephemeral?: boolean;
@@ -54,6 +56,7 @@ export interface ResumeTaskParams {
   cwd?: string;
   executor?: string;
   model?: string;
+  effort?: EffortLevel;
   worktree?: boolean;
   skipGitRepoCheck?: boolean;
   useOutputSchema?: boolean;
@@ -70,6 +73,7 @@ export interface ReviewTaskParams {
   title?: string;
   instructions?: string;
   model?: string;
+  effort?: EffortLevel;
   skipGitRepoCheck?: boolean;
   useOutputSchema?: boolean;
   waitMs?: number;
@@ -255,6 +259,7 @@ export class TaskRunner {
         cwd,
         prompt: params.prompt,
         model: params.model,
+        effort: params.effort,
         sandbox: params.sandbox,
         worktree: params.worktree,
         ephemeral: params.ephemeral,
@@ -271,6 +276,8 @@ export class TaskRunner {
       executor: executorName,
       adapter,
       profile,
+      model: params.model ?? profile.model,
+      effort: params.effort ?? profile.effort,
       sessionOwner: extractSessionOwner(profile),
       cwd,
       worktree: params.worktree,
@@ -326,6 +333,7 @@ export class TaskRunner {
         sessionId,
         prompt: params.prompt,
         model: params.model,
+        effort: params.effort,
         worktree: params.worktree,
         skipGitRepoCheck: params.skipGitRepoCheck,
         useOutputSchema: params.useOutputSchema,
@@ -340,6 +348,8 @@ export class TaskRunner {
       executor: executorName,
       adapter,
       profile,
+      model: params.model ?? profile.model,
+      effort: params.effort ?? profile.effort,
       sessionOwner: extractSessionOwner(profile),
       cwd,
       parentTaskId: parentTask?.taskId,
@@ -372,6 +382,7 @@ export class TaskRunner {
         title: params.title,
         instructions: params.instructions,
         model: params.model,
+        effort: params.effort,
         skipGitRepoCheck: params.skipGitRepoCheck,
         useOutputSchema: params.useOutputSchema,
       },
@@ -385,6 +396,8 @@ export class TaskRunner {
       executor: executorName,
       adapter,
       profile,
+      model: params.model ?? profile.model,
+      effort: params.effort ?? profile.effort,
       sessionOwner: extractSessionOwner(profile),
       cwd,
       spec,
@@ -471,6 +484,8 @@ export class TaskRunner {
     executor: string;
     adapter: ExecutorAdapter;
     profile: ExecutorProfileConfig;
+    model?: string;
+    effort?: EffortLevel;
     sessionOwner: SessionOwner;
     cwd: string;
     parentTaskId?: string;
@@ -491,6 +506,8 @@ export class TaskRunner {
       kind: input.kind,
       executor: input.executor,
       adapter: input.adapter.kind,
+      model: input.model,
+      effort: input.effort,
       cwd: input.cwd,
       status: "running",
       createdAt: nowIso,

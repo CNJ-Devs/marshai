@@ -1,7 +1,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { getAdapter } from "./adapters/index.js";
-import { getConfigPath, loadConfig } from "./config.js";
+import { EffortLevelSchema, getConfigPath, loadConfig } from "./config.js";
 import { TaskRunner } from "./runner.js";
 import type { TaskRecord } from "./types.js";
 
@@ -30,6 +30,8 @@ function formatTaskSummary(record: TaskRecord) {
     status: record.status,
     executor: record.executor,
     adapter: record.adapter,
+    model: record.model,
+    effort: record.effort,
     cwd: record.cwd,
     session_id: record.sessionId,
     parent_task_id: record.parentTaskId,
@@ -61,7 +63,7 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
 
   const server = new McpServer({
     name: "marshai",
-    version: "0.2.0",
+    version: "0.3.0",
   });
 
   server.registerTool(
@@ -69,12 +71,12 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
     {
       title: "List Executors",
       description:
-        "List configured MarshAI execution profiles, current default executor, and optional CLI health checks.",
+        "List configured MarshAI execution profiles (with roles, tags, model, effort), current routing policy, default executor, and optional auth-aware CLI health checks.",
       inputSchema: {
         check_health: z
           .boolean()
           .optional()
-          .describe("Run CLI --version health checks for configured profiles."),
+          .describe("Run auth-aware CLI health checks (ready / needs_auth / unavailable) for configured profiles."),
       },
     },
     async ({ check_health }) => {
@@ -96,6 +98,9 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
               command: profile.command,
               sandbox: profile.sandbox,
               model: profile.model,
+              effort: profile.effort,
+              role: profile.role,
+              tags: profile.tags,
               description: profile.description,
               ...(health ? { health } : {}),
             };
@@ -106,6 +111,7 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
           default_executor: cfg.defaultExecutor,
           default_wait_ms: cfg.defaultWaitMs,
           default_timeout_ms: cfg.defaultTimeoutMs,
+          policy: cfg.policy ?? null,
           executors: entries,
         });
       } catch (err) {
@@ -131,6 +137,9 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
           .optional()
           .describe("Profile name from config (defaults to config.defaultExecutor)."),
         model: z.string().optional().describe("Override model for this run."),
+        effort: EffortLevelSchema.optional().describe(
+          "Override reasoning/effort level (low, medium, high, xhigh, max)."
+        ),
         sandbox: z
           .enum(["read-only", "workspace-write", "danger-full-access"])
           .optional()
@@ -172,6 +181,7 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
           prompt: args.prompt,
           executor: args.executor,
           model: args.model,
+          effort: args.effort,
           sandbox: args.sandbox,
           worktree: args.worktree,
           ephemeral: args.ephemeral,
@@ -220,6 +230,9 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
             "Compatible executor profile override (must match the parent task's adapter, command, and session-isolation env such as CODEX_HOME)."
           ),
         model: z.string().optional().describe("Model override."),
+        effort: EffortLevelSchema.optional().describe(
+          "Reasoning/effort level override (low, medium, high, xhigh, max)."
+        ),
         worktree: z.boolean().optional().describe("Run resumed session in a managed Git worktree."),
         skip_git_repo_check: z.boolean().optional(),
         use_output_schema: z.boolean().optional(),
@@ -236,6 +249,7 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
           cwd: args.cwd,
           executor: args.executor,
           model: args.model,
+          effort: args.effort,
           worktree: args.worktree,
           skipGitRepoCheck: args.skip_git_repo_check,
           useOutputSchema: args.use_output_schema,
@@ -273,6 +287,9 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
         title: z.string().optional().describe("Optional title for the review summary."),
         instructions: z.string().optional().describe("Custom review focus instructions."),
         model: z.string().optional().describe("Model override."),
+        effort: EffortLevelSchema.optional().describe(
+          "Reasoning/effort level override (low, medium, high, xhigh, max)."
+        ),
         skip_git_repo_check: z.boolean().optional(),
         use_output_schema: z.boolean().optional(),
         wait_ms: z.number().int().min(0).optional(),
@@ -290,6 +307,7 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
           title: args.title,
           instructions: args.instructions,
           model: args.model,
+          effort: args.effort,
           skipGitRepoCheck: args.skip_git_repo_check,
           useOutputSchema: args.use_output_schema,
           waitMs: args.wait_ms,

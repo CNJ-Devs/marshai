@@ -4,11 +4,16 @@ export type AdapterKind = "codex" | "claude" | "antigravity";
 
 export type SandboxMode = "read-only" | "workspace-write" | "danger-full-access";
 
+export type EffortLevel = "low" | "medium" | "high" | "xhigh" | "max";
+
 export interface ExecutorProfileConfig {
   adapter: AdapterKind;
   enabled: boolean;
   command: string;
   model?: string;
+  effort?: EffortLevel;
+  role?: string;
+  tags?: string[];
   sandbox?: SandboxMode;
   useOutputSchema?: boolean;
   skipGitRepoCheck?: boolean;
@@ -17,12 +22,29 @@ export interface ExecutorProfileConfig {
   description?: string;
 }
 
+export interface RoutingRule {
+  id: string;
+  when: string;
+  executor: string;
+  model?: string;
+  effort?: EffortLevel;
+  worktree?: boolean;
+  notes?: string;
+}
+
+export interface RoutingPolicyConfig {
+  allowSelfDelegation: boolean;
+  strategy?: string;
+  rules: RoutingRule[];
+}
+
 export interface MarshaiConfig {
   version: 1;
   defaultExecutor: string;
   defaultWaitMs: number;
   defaultTimeoutMs: number;
   executors: Record<string, ExecutorProfileConfig>;
+  policy?: RoutingPolicyConfig;
 }
 
 export interface CommandRunResult {
@@ -59,6 +81,8 @@ export interface TaskRecord {
   kind: TaskKind;
   executor: string;
   adapter: AdapterKind;
+  model?: string;
+  effort?: EffortLevel;
   cwd: string;
   status: TaskStatus;
   createdAt: string;
@@ -98,6 +122,7 @@ export interface RunRequest {
   cwd: string;
   prompt: string;
   model?: string;
+  effort?: EffortLevel;
   sandbox?: SandboxMode;
   worktree?: boolean;
   ephemeral?: boolean;
@@ -110,6 +135,7 @@ export interface ResumeRequest {
   sessionId: string;
   prompt: string;
   model?: string;
+  effort?: EffortLevel;
   worktree?: boolean;
   skipGitRepoCheck?: boolean;
   useOutputSchema?: boolean;
@@ -123,6 +149,7 @@ export interface ReviewRequest {
   title?: string;
   instructions?: string;
   model?: string;
+  effort?: EffortLevel;
   skipGitRepoCheck?: boolean;
   useOutputSchema?: boolean;
 }

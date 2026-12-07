@@ -6,8 +6,10 @@ import {
   getDefaultConfig,
   initConfig,
   loadConfig,
+  removeRoutingRule,
   resolveExecutorProfile,
   saveConfig,
+  upsertRoutingRule,
 } from "../src/config.js";
 
 const tempDirs: string[] = [];
@@ -34,6 +36,9 @@ describe("config", () => {
     expect(cfg.executors.claude?.enabled).toBe(true);
     expect(cfg.executors.antigravity?.enabled).toBe(true);
     expect(cfg.executors.antigravity?.model).toBe("gemini-4-neon-high");
+    expect(cfg.executors.codex?.role).toBeTruthy();
+    expect(cfg.policy?.allowSelfDelegation).toBe(true);
+    expect(cfg.policy?.rules.length).toBeGreaterThan(0);
   });
 
   it("initializes config without overwriting unless force is true", () => {
@@ -72,5 +77,47 @@ describe("config", () => {
       /Unknown executor/
     );
     expect(() => resolveExecutorProfile(cfg, "claude")).toThrow(/disabled/);
+  });
+
+  it("loads legacy configs without policy and supports routing rule upsert/remove", () => {
+    const dir = makeTempDir();
+    const configPath = path.join(dir, "legacy.json");
+    const legacy = getDefaultConfig();
+    delete legacy.policy;
+    saveConfig(legacy, configPath);
+
+    const loaded = loadConfig(configPath);
+    expect(loaded.policy).toBeUndefined();
+
+    const withRule = upsertRoutingRule(loaded, {
+      id: "ui-polish",
+      when: "UI and styling adjustments",
+      executor: "antigravity",
+      effort: "medium",
+    });
+    expect(withRule.policy?.rules).toHaveLength(1);
+    expect(withRule.policy?.rules[0]?.effort).toBe("medium");
+
+    const updated = upsertRoutingRule(withRule, {
+      id: "ui-polish",
+      when: "UI and CSS polish",
+      executor: "antigravity",
+      effort: "low",
+    });
+    expect(updated.policy?.rules).toHaveLength(1);
+    expect(updated.policy?.rules[0]?.effort).toBe("low");
+
+    expect(() =>
+      upsertRoutingRule(updated, {
+        id: "bad",
+        when: "Unknown",
+        executor: "missing-profile",
+      })
+    ).toThrow(/unknown executor/i);
+
+    const removed = removeRoutingRule(updated, "ui-polish");
+    expect(removed.removed).toBe(true);
+    expect(removed.config.policy?.rules).toHaveLength(0);
+    expect(removeRoutingRule(removed.config, "ui-polish").removed).toBe(false);
   });
 });

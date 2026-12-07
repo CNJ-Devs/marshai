@@ -2,7 +2,12 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { z } from "zod";
-import type { ExecutorProfileConfig, MarshaiConfig } from "./types.js";
+import type {
+  ExecutorProfileConfig,
+  MarshaiConfig,
+  RoutingPolicyConfig,
+  RoutingRule,
+} from "./types.js";
 
 const AdapterKindSchema = z.enum(["codex", "claude", "antigravity"]);
 const SandboxModeSchema = z.enum([
@@ -10,12 +15,22 @@ const SandboxModeSchema = z.enum([
   "workspace-write",
   "danger-full-access",
 ]);
+export const EffortLevelSchema = z.enum([
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+]);
 
 export const ExecutorProfileConfigSchema = z.object({
   adapter: AdapterKindSchema,
   enabled: z.boolean(),
   command: z.string().min(1),
   model: z.string().min(1).optional(),
+  effort: EffortLevelSchema.optional(),
+  role: z.string().min(1).optional(),
+  tags: z.array(z.string().min(1)).optional(),
   sandbox: SandboxModeSchema.optional(),
   useOutputSchema: z.boolean().optional(),
   skipGitRepoCheck: z.boolean().optional(),
@@ -24,12 +39,29 @@ export const ExecutorProfileConfigSchema = z.object({
   description: z.string().optional(),
 });
 
+export const RoutingRuleSchema = z.object({
+  id: z.string().min(1),
+  when: z.string().min(1),
+  executor: z.string().min(1),
+  model: z.string().min(1).optional(),
+  effort: EffortLevelSchema.optional(),
+  worktree: z.boolean().optional(),
+  notes: z.string().optional(),
+});
+
+export const RoutingPolicyConfigSchema = z.object({
+  allowSelfDelegation: z.boolean(),
+  strategy: z.string().optional(),
+  rules: z.array(RoutingRuleSchema),
+});
+
 export const MarshaiConfigSchema = z.object({
   version: z.literal(1),
   defaultExecutor: z.string().min(1),
   defaultWaitMs: z.number().int().min(0),
   defaultTimeoutMs: z.number().int().min(1000),
   executors: z.record(z.string(), ExecutorProfileConfigSchema),
+  policy: RoutingPolicyConfigSchema.optional(),
 });
 
 /** Returns the MarshAI state and configuration root directory. */
@@ -40,6 +72,42 @@ export function getMarshaiHome(): string {
 /** Returns the path to the MarshAI config.json file. */
 export function getConfigPath(): string {
   return path.join(getMarshaiHome(), "config.json");
+}
+
+export function getDefaultPolicy(): RoutingPolicyConfig {
+  return {
+    allowSelfDelegation: true,
+    strategy:
+      "Match each task to the best ready specialist profile, model, and effort level. When the Commander's own backing engine is the right fit and allowSelfDelegation is true, still dispatch through marshai_run to spawn a fresh isolated execution session instead of editing directly in the planning session.",
+    rules: [
+      {
+        id: "deep-implementation",
+        when: "Multi-file feature implementation, refactors, or tricky bug fixes",
+        executor: "codex",
+        effort: "high",
+        worktree: true,
+        notes: "Use isolated git worktree when changes span multiple files.",
+      },
+      {
+        id: "quick-edit",
+        when: "Small targeted edits or low-risk follow-up fixes",
+        executor: "codex",
+        effort: "medium",
+      },
+      {
+        id: "exploration-and-audit",
+        when: "Read-only codebase exploration, diagnostics, or architecture second opinions",
+        executor: "antigravity-readonly",
+        effort: "high",
+      },
+      {
+        id: "independent-review",
+        when: "Independent diff review before committing or opening a PR",
+        executor: "codex-readonly",
+        effort: "high",
+      },
+    ],
+  };
 }
 
 /** Builds the default MarshAI configuration. */
@@ -54,6 +122,9 @@ export function getDefaultConfig(): MarshaiConfig {
         adapter: "codex",
         enabled: true,
         command: "codex",
+        effort: "high",
+        role: "Deterministic implementation & test runner",
+        tags: ["implementation", "refactor", "tests", "worktree"],
         sandbox: "workspace-write",
         useOutputSchema: true,
         skipGitRepoCheck: false,
@@ -64,6 +135,9 @@ export function getDefaultConfig(): MarshaiConfig {
         adapter: "codex",
         enabled: true,
         command: "codex",
+        effort: "high",
+        role: "Read-only reviewer & diagnostics",
+        tags: ["review", "audit", "readonly"],
         sandbox: "read-only",
         useOutputSchema: true,
         skipGitRepoCheck: false,
@@ -74,6 +148,9 @@ export function getDefaultConfig(): MarshaiConfig {
         adapter: "claude",
         enabled: true,
         command: "claude",
+        effort: "high",
+        role: "Structured reasoning & codebase edits",
+        tags: ["implementation", "architecture", "worktree"],
         sandbox: "workspace-write",
         useOutputSchema: true,
         description:
@@ -83,6 +160,9 @@ export function getDefaultConfig(): MarshaiConfig {
         adapter: "claude",
         enabled: true,
         command: "claude",
+        effort: "high",
+        role: "Read-only architecture & diff reviewer",
+        tags: ["review", "audit", "readonly"],
         sandbox: "read-only",
         useOutputSchema: true,
         description:
@@ -93,6 +173,9 @@ export function getDefaultConfig(): MarshaiConfig {
         enabled: true,
         command: "agy",
         model: "gemini-4-neon-high",
+        effort: "high",
+        role: "Multimodal & fast repository execution",
+        tags: ["implementation", "ui", "fast"],
         sandbox: "workspace-write",
         useOutputSchema: true,
         description:
@@ -103,12 +186,16 @@ export function getDefaultConfig(): MarshaiConfig {
         enabled: true,
         command: "agy",
         model: "gemini-4-neon-high",
+        effort: "high",
+        role: "Read-only large-context explorer & auditor",
+        tags: ["audit", "research", "readonly"],
         sandbox: "read-only",
         useOutputSchema: true,
         description:
           "Read-only Antigravity CLI profile for planning, audits, and reviews",
       },
     },
+    policy: getDefaultPolicy(),
   };
 }
 
@@ -183,4 +270,58 @@ export function resolveExecutorProfile(
     );
   }
   return { name: targetName, profile };
+}
+
+/** Inserts or updates a routing rule after validating its target executor exists. */
+export function upsertRoutingRule(
+  config: MarshaiConfig,
+  rule: RoutingRule
+): MarshaiConfig {
+  if (!config.executors[rule.executor]) {
+    const available = Object.keys(config.executors).join(", ");
+    throw new Error(
+      `Routing rule "${rule.id}" targets unknown executor "${rule.executor}". Configured: ${available || "none"}`
+    );
+  }
+  const validatedRule = RoutingRuleSchema.parse(rule);
+  const currentPolicy: RoutingPolicyConfig = config.policy ?? {
+    allowSelfDelegation: true,
+    rules: [],
+  };
+  const nextRules = [...currentPolicy.rules];
+  const idx = nextRules.findIndex((r) => r.id === validatedRule.id);
+  if (idx >= 0) {
+    nextRules[idx] = validatedRule;
+  } else {
+    nextRules.push(validatedRule);
+  }
+  return {
+    ...config,
+    policy: {
+      ...currentPolicy,
+      rules: nextRules,
+    },
+  };
+}
+
+/** Removes a routing rule by ID and reports whether a rule was removed. */
+export function removeRoutingRule(
+  config: MarshaiConfig,
+  id: string
+): { config: MarshaiConfig; removed: boolean } {
+  const currentPolicy = config.policy;
+  if (!currentPolicy) {
+    return { config, removed: false };
+  }
+  const nextRules = currentPolicy.rules.filter((r) => r.id !== id);
+  return {
+    config: {
+      ...config,
+      policy: {
+        ...currentPolicy,
+        rules: nextRules,
+      },
+    },
+    removed: nextRules.length !== currentPolicy.rules.length,
+  };
 }

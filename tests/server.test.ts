@@ -92,22 +92,31 @@ describe("MarshAI MCP Server", () => {
     const listRes = await client.callTool({ name: "marshai_list", arguments: {} });
     const listData = JSON.parse(
       (listRes.content[0] as { text: string }).text
-    ) as { default_executor: string };
+    ) as {
+      default_executor: string;
+      policy: { allowSelfDelegation: boolean; rules: Array<{ id: string }> } | null;
+      executors: Array<{ name: string; role?: string; tags?: string[] }>;
+    };
     expect(listData.default_executor).toBe("codex");
+    expect(listData.policy?.allowSelfDelegation).toBe(true);
+    expect(listData.policy?.rules.length).toBeGreaterThan(0);
+    expect(listData.executors[0]?.role).toBeTruthy();
 
     const runRes = await client.callTool({
       name: "marshai_run",
-      arguments: { cwd: repo, prompt: "Do task", wait_ms: 5000 },
+      arguments: { cwd: repo, prompt: "Do task", effort: "medium", wait_ms: 5000 },
     });
     const runData = JSON.parse(
       (runRes.content[0] as { text: string }).text
     ) as {
       task_id: string;
       status: string;
+      effort?: string;
       worktree_path: string | null;
       result: { summary: string };
     };
     expect(runData.status).toBe("completed");
+    expect(runData.effort).toBe("medium");
     expect(runData.worktree_path).toBeNull();
     expect(runData.result.summary).toBe("Initial ok");
 

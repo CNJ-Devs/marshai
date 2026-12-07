@@ -5,15 +5,18 @@ import { fileURLToPath } from "node:url";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { getAdapter } from "./adapters/index.js";
 import {
+  EffortLevelSchema,
   getConfigPath,
   initConfig,
   loadConfig,
+  removeRoutingRule,
   saveConfig,
+  upsertRoutingRule,
 } from "./config.js";
 import { TaskRunner } from "./runner.js";
 import { createMarshaiServer } from "./server.js";
 
-const VERSION = "0.2.0";
+const VERSION = "0.3.0";
 
 function getEntrypointPath(): string {
   return path.resolve(fileURLToPath(import.meta.url));
@@ -43,6 +46,11 @@ Usage:
   marshai config set-default <profile>      Set defaultExecutor profile
   marshai config enable <profile>           Enable an executor profile
   marshai config disable <profile>          Disable an executor profile
+  marshai policy [show]                     Print active routing policy
+  marshai policy set-strategy <text>        Update routing policy strategy
+  marshai policy self-delegation <on|off>   Toggle isolated self-delegation
+  marshai policy set-rule <id> ...          Add/update a routing rule
+  marshai policy remove-rule <id>           Remove a routing rule
   marshai --help | -h                       Show this help
   marshai --version | -v                    Show version
 `);
@@ -182,6 +190,105 @@ function cmdConfig(args: string[]): void {
   process.exitCode = 1;
 }
 
+function cmdPolicy(args: string[]): void {
+  const sub = args[0];
+  const configPath = getConfigPath();
+  const cfg = loadConfig(configPath);
+
+  if (!sub || sub === "show") {
+    console.log(JSON.stringify(cfg.policy ?? null, null, 2));
+    return;
+  }
+
+  if (sub === "set-strategy") {
+    const strategy = args.slice(1).join(" ").trim();
+    if (!strategy) {
+      console.error("Usage: marshai policy set-strategy <strategy text>");
+      process.exitCode = 1;
+      return;
+    }
+    cfg.policy = {
+      allowSelfDelegation: cfg.policy?.allowSelfDelegation ?? true,
+      rules: cfg.policy?.rules ?? [],
+      strategy,
+    };
+    saveConfig(cfg, configPath);
+    console.log(`Updated policy strategy in ${configPath}`);
+    return;
+  }
+
+  if (sub === "self-delegation") {
+    const val = args[1]?.toLowerCase();
+    if (val !== "on" && val !== "off" && val !== "true" && val !== "false") {
+      console.error("Usage: marshai policy self-delegation <on|off>");
+      process.exitCode = 1;
+      return;
+    }
+    const allow = val === "on" || val === "true";
+    cfg.policy = {
+      allowSelfDelegation: allow,
+      strategy: cfg.policy?.strategy,
+      rules: cfg.policy?.rules ?? [],
+    };
+    saveConfig(cfg, configPath);
+    console.log(`Updated allowSelfDelegation=${allow} in ${configPath}`);
+    return;
+  }
+
+  if (sub === "set-rule") {
+    const id = args[1];
+    const when = parseFlagValue(args.slice(2), "--when");
+    const executor = parseFlagValue(args.slice(2), "--executor");
+    const model = parseFlagValue(args.slice(2), "--model");
+    const rawEffort = parseFlagValue(args.slice(2), "--effort");
+    const notes = parseFlagValue(args.slice(2), "--notes");
+    const worktree = args.includes("--worktree") ? true : undefined;
+
+    if (!id || id.startsWith("--") || !when || !executor) {
+      console.error(
+        "Usage: marshai policy set-rule <id> --when <text> --executor <profile> [--model <m>] [--effort <level>] [--worktree] [--notes <n>]"
+      );
+      process.exitCode = 1;
+      return;
+    }
+
+    const effort = rawEffort ? EffortLevelSchema.parse(rawEffort) : undefined;
+    const updated = upsertRoutingRule(cfg, {
+      id,
+      when,
+      executor,
+      model,
+      effort,
+      worktree,
+      notes,
+    });
+    saveConfig(updated, configPath);
+    console.log(`Saved routing rule "${id}" -> "${executor}" in ${configPath}`);
+    return;
+  }
+
+  if (sub === "remove-rule") {
+    const id = args[1];
+    if (!id) {
+      console.error("Usage: marshai policy remove-rule <id>");
+      process.exitCode = 1;
+      return;
+    }
+    const { config: updated, removed } = removeRoutingRule(cfg, id);
+    if (!removed) {
+      console.error(`Routing rule "${id}" not found.`);
+      process.exitCode = 1;
+      return;
+    }
+    saveConfig(updated, configPath);
+    console.log(`Removed routing rule "${id}" from ${configPath}`);
+    return;
+  }
+
+  console.error(`Unknown policy subcommand: ${sub}`);
+  process.exitCode = 1;
+}
+
 async function cmdServe(): Promise<void> {
   const runner = new TaskRunner();
   const server = createMarshaiServer({ runner });
@@ -232,6 +339,11 @@ async function main(): Promise<void> {
 
   if (command === "config") {
     cmdConfig(rest);
+    return;
+  }
+
+  if (command === "policy") {
+    cmdPolicy(rest);
     return;
   }
 

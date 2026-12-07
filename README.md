@@ -38,9 +38,10 @@
 
 ### Key Capabilities
 - **Ecosystem-Neutral Distribution**: Packaged as a standard **stdio MCP server** plus a portable [`SKILL.md`](./skills/marshai/SKILL.md) instead of tying into a single vendor's plugin format.
+- **Policy-Driven Roster & Isolated Self-Delegation**: Configure multiple specialist executors with `role`, `tags`, `model`, and `effort` alongside persistent routing `policy` rules — and even dispatch to an isolated worker session of the Commander's own backing CLI without polluting planning context.
 - **Timeout-Safe Async Execution**: Calls wait up to `wait_ms` (default `30000`ms). Long jobs seamlessly promote to background execution and return `status: "running"` with a `task_id` for `marshai_status` polling.
 - **One-Call Rework & Review**: Captures `session_id` per task so `marshai_resume(task_id, prompt)` continues directly in the executor's original context, and `marshai_review` runs automated diff audits.
-- **Swappable Profiles & Account Isolation**: Switch adapters, models, sandboxes, `extraArgs`, or `env` (such as separate `CODEX_HOME` directories or local gateways) in `~/.config/marshai/config.json`.
+- **Swappable Profiles & Account Isolation**: Switch adapters, models, effort levels, sandboxes, `extraArgs`, or `env` (such as separate `CODEX_HOME` directories or local gateways) in `~/.config/marshai/config.json`.
 
 ---
 
@@ -147,9 +148,9 @@ codex mcp add marshai -- "$(which node)" /ABS/PATH/TO/MarshAI/dist/index.js
         ├── marshai_list / marshai_run / marshai_status
         ├── marshai_resume / marshai_review / marshai_cancel
         └── Swappable Adapter Layer (config.json)
-              ├── [v0.2] codex        codex exec / resume / review
-              ├── [v0.2] claude       claude -p / --resume / --json-schema
-              └── [v0.2] antigravity  agy -p / --resume / --json-schema
+              ├── codex        codex exec / resume / review
+              ├── claude       claude -p / --resume / --json-schema
+              └── antigravity  agy -p / --resume / --json-schema
 ```
 
 1. **Spec**: Commander investigates the repo and compiles Goal, Target Files, Constraints, Verification Commands, and Escalation Rules.
@@ -163,12 +164,29 @@ codex mcp add marshai -- "$(which node)" /ABS/PATH/TO/MarshAI/dist/index.js
 
 | Tool | Purpose |
 | :--- | :--- |
-| `marshai_list` | List configured executor profiles, default executor, and optional auth-aware CLI health checks (`ready`, `needs_auth`, `unavailable`) |
-| `marshai_run` | Dispatch a deterministic task spec (`cwd`, `prompt`, `executor`, `worktree`, `sandbox`, `wait_ms`); returns `worktree_path` when reported |
+| `marshai_list` | List configured executor profiles (`role`, `tags`, `model`, `effort`), persistent routing `policy`, default executor, and optional auth-aware CLI health checks (`ready`, `needs_auth`, `unavailable`) |
+| `marshai_run` | Dispatch a deterministic task spec (`cwd`, `prompt`, `executor`, `model`, `effort`, `worktree`, `sandbox`, `wait_ms`); returns `worktree_path` when reported |
 | `marshai_status` | Check a `task_id`'s status, structured result, and log tail (or list recent tasks) |
 | `marshai_resume` | Resume a prior session by `task_id` (or `session_id`) with rework instructions (`executor` overrides must match the parent adapter and session-isolation env) |
-| `marshai_review` | Run an independent executor code review (`--uncommitted`, `--base`, or `--commit`) |
+| `marshai_review` | Run an independent executor code review (`--uncommitted`, `--base`, or `--commit`, optional `model` / `effort`) |
 | `marshai_cancel` | Terminate a running background task (`SIGTERM` → `SIGKILL`) |
+
+---
+
+## Routing Policy & Self-Delegation
+
+MarshAI lets you persist your team/personal orchestration preferences in `~/.config/marshai/config.json` under `policy` and inspect them via `marshai_list`:
+
+- **`policy.strategy` & `policy.rules`**: Declare which executor profile, `model`, `effort` (`low` | `medium` | `high` | `xhigh` | `max`), and `worktree` setting fits each task kind (for example, `deep-implementation` → `codex` `high` with `worktree: true`; `exploration-and-audit` → `antigravity-readonly`).
+- **`policy.allowSelfDelegation`**: When `true`, a Commander can also dispatch to a fresh, isolated session of its *own* backing CLI (e.g. Antigravity Commander spawning `agy -p`, or Codex Commander spawning `codex exec`) rather than mutating code inside its planning conversation.
+
+Manage rules directly from the CLI:
+
+```bash
+node dist/index.js policy show
+node dist/index.js policy set-rule ui-polish --when "UI & CSS refinements" --executor antigravity --effort medium
+node dist/index.js policy self-delegation on
+```
 
 ---
 
@@ -176,9 +194,9 @@ codex mcp add marshai -- "$(which node)" /ABS/PATH/TO/MarshAI/dist/index.js
 
 | Adapter | Status | Backing CLI | Notes |
 | :--- | :--- | :--- | :--- |
-| `codex` | Available (v0.2) | `codex` | `exec`, `resume`, `review`, `--worktree`, `--output-schema` ([`schemas/task-result.schema.json`](./schemas/task-result.schema.json)) |
-| `claude` | Available (v0.2) | `claude` | `-p`, `--resume`, `--worktree`, `--no-session-persistence`, `--permission-mode`, `--json-schema`; `review` uses a read-only `plan` prompt; `skip_git_repo_check` is a no-op |
-| `antigravity` | Available (v0.2) | `agy` | `-p`, `--resume`, `--mode`, `--json-schema`, `--model`; `review` uses a read-only `plan` prompt; `worktree: true` and `ephemeral: true` are unsupported (rejected before spawn) |
+| `codex` | Available (v0.3) | `codex` | `exec`, `resume`, `review`, `--worktree`, `--output-schema`, `effort` (`low`–`xhigh`) ([`schemas/task-result.schema.json`](./schemas/task-result.schema.json)) |
+| `claude` | Available (v0.3) | `claude` | `-p`, `--resume`, `--worktree`, `--no-session-persistence`, `--permission-mode`, `--effort` (`low`–`max`), `--json-schema`; `review` uses a read-only `plan` prompt; `skip_git_repo_check` is a no-op |
+| `antigravity` | Available (v0.3) | `agy` | `-p`, `--resume`, `--mode`, `--effort` (`low`–`max`), `--json-schema`, `--model`; `review` uses a read-only `plan` prompt; `worktree: true` and `ephemeral: true` are unsupported (rejected before spawn) |
 
 <details>
 <summary><strong>Example <code>~/.config/marshai/config.json</code> with Codex, Claude &amp; Antigravity profiles</strong></summary>
@@ -242,6 +260,11 @@ marshai config show                      # Print active configuration
 marshai config set-default <profile>     # Switch defaultExecutor profile
 marshai config enable <profile>          # Enable an executor profile
 marshai config disable <profile>         # Disable an executor profile
+marshai policy [show]                    # Print active routing policy
+marshai policy set-strategy <text>       # Update routing policy strategy
+marshai policy self-delegation <on|off>  # Toggle isolated self-delegation
+marshai policy set-rule <id> ...         # Add or update a routing rule
+marshai policy remove-rule <id>          # Remove a routing rule
 ```
 
 ---

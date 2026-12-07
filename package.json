@@ -1,6 +1,6 @@
 {
   "name": "@cnj-devs/marshai",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Command swappable CLI coding agents (Codex, Claude Code, Antigravity) through one MCP server and companion Agent Skill",
   "license": "MIT",
   "type": "module",

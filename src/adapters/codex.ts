@@ -4,6 +4,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type {
   AdapterHealth,
+  EffortLevel,
   ExecutorAdapter,
   ExecutorProfileConfig,
   ParsedStdoutEvent,
@@ -29,6 +30,7 @@ const DEFAULT_SCHEMA_PATH = fileURLToPath(
 function buildCommonFlags(
   options: {
     model?: string;
+    effort?: EffortLevel;
     worktree?: boolean;
     ephemeral?: boolean;
     skipGitRepoCheck?: boolean;
@@ -46,6 +48,15 @@ function buildCommonFlags(
   const model = options.model ?? profile.model;
   if (model) {
     args.push("-m", model);
+  }
+  const effort = options.effort ?? profile.effort;
+  if (effort === "max") {
+    throw new Error(
+      'The "codex" adapter does not support effort="max". Supported values: low, medium, high, xhigh.'
+    );
+  }
+  if (effort) {
+    args.push("-c", `model_reasoning_effort="${effort}"`);
   }
   if (options.worktree) {
     args.push("--worktree");
@@ -179,6 +190,7 @@ export class CodexAdapter implements ExecutorAdapter {
     const common = buildCommonFlags(
       {
         model: req.model,
+        effort: req.effort,
         worktree: req.worktree,
         ephemeral: req.ephemeral,
         skipGitRepoCheck: req.skipGitRepoCheck,
@@ -206,6 +218,7 @@ export class CodexAdapter implements ExecutorAdapter {
     const common = buildCommonFlags(
       {
         model: req.model,
+        effort: req.effort,
         worktree: req.worktree,
         skipGitRepoCheck: req.skipGitRepoCheck,
         useOutputSchema: req.useOutputSchema,
@@ -232,6 +245,7 @@ export class CodexAdapter implements ExecutorAdapter {
     const common = buildCommonFlags(
       {
         model: req.model,
+        effort: req.effort,
         skipGitRepoCheck: req.skipGitRepoCheck,
         useOutputSchema: req.useOutputSchema,
       },

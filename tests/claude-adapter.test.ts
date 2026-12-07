@@ -68,13 +68,14 @@ describe("ClaudeAdapter", () => {
     expect(rwSpec.env.CLAUDE_CONFIG_DIR).toBe("/tmp/claude-alt");
 
     const fullSpec = adapter.buildRunSpec(
-      { cwd: "/repo", prompt: "Auto", sandbox: "danger-full-access" },
+      { cwd: "/repo", prompt: "Auto", sandbox: "danger-full-access", effort: "max" },
       profileWithEnv,
       paths
     );
     expect(fullSpec.args[fullSpec.args.indexOf("--permission-mode") + 1]).toBe(
       "bypassPermissions"
     );
+    expect(fullSpec.args[fullSpec.args.indexOf("--effort") + 1]).toBe("max");
   });
 
   it("builds claude resume and review specs", () => {

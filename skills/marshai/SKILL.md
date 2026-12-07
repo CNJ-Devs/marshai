@@ -57,11 +57,12 @@ If they are **not** available, follow these 4 steps:
   - Receives a complete, self-contained specification.
   - Edits files, runs lint/typecheck/tests, and returns a structured result JSON.
 
-### 2. Inspect & Select Executors
-When starting a session or switching backends, call `marshai_list` (with `check_health: true` if troubleshooting).
-- Use read-write profiles (`codex`, `claude`, `antigravity`) for implementation tasks.
-- Use read-only profiles (`codex-readonly`, `claude-readonly`, `antigravity-readonly`) for codebase audits, dry-run analysis, or second opinions.
-- Override per call with `executor` or `model`, or change the global default via `marshai config set-default <profile>`.
+### 2. Inspect Roster, Routing Policy & Select Executor
+When starting a session or routing a new task, call `marshai_list` (with `check_health: true` when you need live `ready` / `needs_auth` / `unavailable` status).
+- **Policy-Driven Dispatch**: Read the returned `policy` (`strategy`, `rules`, `allowSelfDelegation`) and executor `role` / `tags` / `model` / `effort` metadata. Match the task type and complexity to the appropriate `executor`, `model`, `effort` (`low` | `medium` | `high` | `xhigh` | `max`), and `worktree` setting — skipping profiles whose health is `needs_auth` or `unavailable` in favor of `ready` ones.
+- **Isolated Self-Delegation**: If `policy.allowSelfDelegation` is `true` and your own backing CLI (e.g. `antigravity` when running in Antigravity, or `codex` when running in Codex) is the best fit for the task, **still dispatch through `marshai_run`** so the work happens in a fresh, isolated execution session without polluting your planning/audit context.
+- **Read-Only vs Read-Write**: Use `*-readonly` profiles (`codex-readonly`, `claude-readonly`, `antigravity-readonly`) for codebase audits, dry-run analysis, or second opinions, and read-write profiles for implementation tasks.
+- **Overrides & Persistence**: Override `executor`, `model`, or `effort` per call, or update persistent defaults/rules via `marshai config set-default <profile>` and `marshai policy ...`.
 - Respect the [Security & Trust Model](https://github.com/CNJ-Devs/MarshAI#security--trust-model): prefer `read-only` or `workspace-write`, and never pass `sandbox: "danger-full-access"` unless the user explicitly asks for it in a trusted/isolated environment.
 
 ### 3. Write a Deterministic Task Specification
