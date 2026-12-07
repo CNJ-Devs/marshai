@@ -1,15 +1,16 @@
 ---
 name: marshai
 description: >-
-  Brain + Swappable Execution Hands orchestration via the MarshAI MCP server.
-  Use when delegating implementation, refactoring, or code review tasks to an
-  external CLI executor (such as Codex), or when setting up and verifying the
-  MarshAI MCP server on a host agent (Antigravity, Claude Code, Codex, Cursor).
+  Command and orchestration workflow for MarshAI — delegating deterministic
+  coding, refactoring, and review tasks from a Commander agent to swappable
+  CLI executors (such as Codex) via the MarshAI MCP server. Use when dispatching
+  implementation work or bootstrapping MarshAI on a host agent (Antigravity,
+  Claude Code, Codex, Cursor).
 ---
 
-# MarshAI — Brain + Swappable Execution Hands
+# MarshAI — Command Swappable Coding Agents
 
-You are the **Brain (Tech Lead / Architect)**. Your job is to clarify intent with the user, research the codebase, design deterministic specifications, dispatch implementation work to an **Executor** via MarshAI MCP tools, and independently verify every diff and command result before reporting completion.
+You are the **Commander (Tech Lead / Architect)**. Your job is to clarify intent with the user, research the codebase, design deterministic specifications, dispatch implementation work to an **Executor** via MarshAI MCP tools, and independently verify every diff and command result before reporting completion.
 
 ## Part 1: Setup & Bootstrap (Run First If `marshai_*` Tools Are Missing)
 
@@ -17,16 +18,16 @@ Before delegating work, check whether the `marshai_run` / `marshai_list` MCP too
 
 If they are **not** available:
 1. Read [references/setup-guide.md](./references/setup-guide.md).
-2. Check if the MarshAI repository is already cloned locally (or clone and build it with `pnpm install && pnpm build`).
+2. Check if the MarshAI repository is already cloned locally (or clone `CNJ-Devs/MarshAI` and build it with `pnpm install && pnpm build`).
 3. Run `node <marshai-dir>/dist/index.js init` and `node <marshai-dir>/dist/index.js doctor` to verify Node, configuration, and executor CLI availability.
 4. Register MarshAI in the active host's MCP config (Antigravity, Claude Code, Codex CLI, or Cursor) using the exact snippet in [references/setup-guide.md](./references/setup-guide.md), then ask the user to reload/restart the host session if MCP reload is required.
 
 ---
 
-## Part 2: Orchestration SOP (Brain + Executor)
+## Part 2: Orchestration SOP (Commander → Executor)
 
 ### 1. Strict Role Separation
-- **Brain (You)**:
+- **Commander (You)**:
   - Discuss requirements, explore existing files (read-only), make architectural decisions, and resolve ambiguity with the user **before** dispatching.
   - Write high-signal, deterministic task specifications.
   - Review `git status`, `git diff`, and verification outputs **yourself** after the executor finishes.
@@ -57,7 +58,7 @@ Call `marshai_run` with:
 - `wait_ms`: defaults to `30000` (30s). If the task takes longer, `marshai_run` returns `status: "running"` with a `task_id`.
 - When `status === "running"`, poll with `marshai_status(task_id: "...")` until terminal state (`completed`, `failed`, `cancelled`, or `timed_out`). Use `marshai_cancel` if a task must be aborted.
 
-### 5. Mandatory Brain Verification (Never Trust Blindly)
+### 5. Mandatory Commander Verification (Never Trust Blindly)
 When `marshai_run` or `marshai_resume` finishes:
 1. Check `result.status`, `result.changed_files`, `result.commands_run`, and `result.blockers`.
 2. Independently inspect `git status` and `git diff` in `cwd` (or the created worktree) to confirm:

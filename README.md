@@ -1,62 +1,95 @@
-# MarshAI
+<div align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./assets/logo-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="./assets/logo-light.svg" />
+    <img alt="MarshAI" src="./assets/logo-light.svg" width="260" />
+  </picture>
 
-**Brain + Swappable Execution Hands** — a lightweight, ecosystem-neutral MCP server and companion Agent Skill for delegating deterministic coding tasks from any conversational "Brain" agent (Antigravity, Claude Code, Cursor, etc.) to swappable CLI "Executor" backends.
+  <p>
+    <strong>Command swappable CLI coding agents through one MCP server and companion Agent Skill.</strong>
+  </p>
 
-> **MarshAI** = *Marshal* (commander & serializer) + *AI*: the Brain discusses, plans, and audits diffs; the Executor writes code, runs tests, and returns structured results.
+  <p>
+    <img alt="Node >= 20" src="https://img.shields.io/badge/node-%3E%3D20-339933?style=flat-square&logo=nodedotjs&logoColor=white" />
+    <img alt="MCP" src="https://img.shields.io/badge/MCP-stdio-4F46E5?style=flat-square" />
+    <img alt="Agent Skill" src="https://img.shields.io/badge/Agent_Skill-SKILL.md-0D9488?style=flat-square" />
+    <a href="./LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-64748B?style=flat-square" /></a>
+  </p>
+
+  <p>
+    <a href="#quick-start">Quick Start</a> ·
+    <a href="#architecture--workflow">Architecture</a> ·
+    <a href="#mcp-tools">MCP Tools</a> ·
+    <a href="#adapters--profiles">Adapters & Profiles</a> ·
+    <a href="./skills/marshai/SKILL.md">Skill SOP</a>
+  </p>
+</div>
 
 ---
 
-## Architecture
+**MarshAI** (*Marshal* + *AI*) separates high-level engineering judgment from heavy code execution. Keep architectural discussion, planning, and diff auditing inside your conversational **Commander** agent (Antigravity, Claude Code, Cursor, etc.), while delegating deterministic implementation, test runs, and independent reviews to swappable CLI **Executors** — starting with **Codex CLI** (`codex exec`).
 
-```text
-  Human ──▶ Brain Agent (Antigravity / Claude Code / Cursor)
-               │  1. Clarify requirements & inspect codebase
-               │  2. Compile deterministic task spec
-               ▼
-         MarshAI MCP Server (stdio)
-         ├── marshai_list / marshai_run / marshai_status
-         ├── marshai_resume / marshai_review / marshai_cancel
-         └── Adapter Layer (swappable via config.json)
-               ├── [v1] codex       (codex exec / resume / review)
-               ├── [v2] claude      (planned stub)
-               └── [v2] antigravity (planned stub)
-```
+> [!TIP]
+> **Fastest way to install — copy and paste this prompt directly to your AI coding agent:**
+>
+> ```text
+> Install MarshAI from https://github.com/CNJ-Devs/MarshAI (or my local clone if present). Read README.md and skills/marshai/SKILL.md + skills/marshai/references/setup-guide.md first, build the project, run init and doctor, register the MarshAI stdio MCP server for this host, and verify connectivity before reporting back.
+> ```
 
-### Key Design Choices
-- **Ecosystem-Neutral Distribution**: Distributed as a standard stdio MCP server + a portable `SKILL.md` (`skills/marshai/`) instead of locking into one vendor's plugin format. Install the Skill on any agent and it knows how to install, configure, and operate MarshAI.
-- **Timeout-Safe Async Execution**: `marshai_run`, `marshai_resume`, and `marshai_review` wait up to `wait_ms` (default `30000`ms). Longer tasks seamlessly promote to background execution, returning `status: "running"` with a `task_id` for `marshai_status` polling.
-- **Strict Structured Delivery**: By default, tasks enforce `schemas/task-result.schema.json` (`status`, `summary`, `changed_files`, `commands_run`, `blockers`, `next_steps`) while also capturing raw logs and `session_id` for one-call `marshai_resume` follow-ups.
-- **Profile & Account Isolation**: Switch models, sandboxes (`read-only`, `workspace-write`), `extraArgs`, or `env` (such as `CODEX_HOME`) cleanly in `~/.config/marshai/config.json`.
+---
+
+## Why MarshAI?
+
+| Concern | Commander Agent (Antigravity / Claude / Cursor) | Swappable Executor via MarshAI (Codex CLI, …) |
+| :--- | :--- | :--- |
+| **Strength** | Clarifying intent, exploring architecture, weighing trade-offs | Deterministic edits, running tests, fixing build errors |
+| **Context** | Holds product context, design decisions, and review checklist | Receives a compiled 5-part spec without chat noise |
+| **Delivery** | Audits `git status`, `git diff`, and test claims independently | Returns strict structured JSON (`status`, `changed_files`, `commands_run`) |
+
+### Key Capabilities
+- **Ecosystem-Neutral Distribution**: Packaged as a standard **stdio MCP server** plus a portable [`SKILL.md`](./skills/marshai/SKILL.md) instead of tying into a single vendor's plugin format.
+- **Timeout-Safe Async Execution**: Calls wait up to `wait_ms` (default `30000`ms). Long jobs seamlessly promote to background execution and return `status: "running"` with a `task_id` for `marshai_status` polling.
+- **One-Call Rework & Review**: Captures `session_id` per task so `marshai_resume(task_id, prompt)` continues directly in the executor's original context, and `marshai_review` runs automated diff audits.
+- **Swappable Profiles & Account Isolation**: Switch adapters, models, sandboxes, `extraArgs`, or `env` (such as separate `CODEX_HOME` directories or local gateways) in `~/.config/marshai/config.json`.
 
 ---
 
 ## Quick Start
 
-### 1. Install & Build
+Prerequisites: **Node.js >= 20**, **`pnpm`**, and at least one authenticated executor CLI (e.g. `codex`).
 
-Requires **Node.js >= 20** and `pnpm`.
+### Option A: Skill-First (Recommended)
+
+Install the companion skill with the [Agent Skills CLI](https://github.com/vercel-labs/skills) so any supported agent knows how to bootstrap the MCP server and follow the Commander → Executor SOP:
+
+```bash
+npx skills add CNJ-Devs/MarshAI -g
+```
+
+Or symlink the skill from a local clone:
+
+```bash
+ln -s /ABS/PATH/TO/MarshAI/skills/marshai ~/.agents/skills/marshai
+```
+
+Once the skill is installed, ask your agent to set up MarshAI — it reads [`skills/marshai/SKILL.md`](./skills/marshai/SKILL.md) and [`skills/marshai/references/setup-guide.md`](./skills/marshai/references/setup-guide.md) to handle building, `init`, `doctor`, and MCP registration.
+
+### Option B: Manual Installation
 
 ```bash
 git clone git@github.com:CNJ-Devs/MarshAI.git
 cd MarshAI
 pnpm install
 pnpm build
-```
 
-### 2. Initialize & Check Health
-
-```bash
 node dist/index.js init
 node dist/index.js doctor
 ```
 
-`init` creates `~/.config/marshai/config.json` and prints a ready-to-paste `mcpServers` config snippet.
+Then register the stdio MCP server in your host agent (replace `/ABS/PATH/TO/MarshAI` with your clone path):
 
-### 3. Connect to Your Host Agent
-
-See [`skills/marshai/references/setup-guide.md`](./skills/marshai/references/setup-guide.md) for exact configs for **Antigravity**, **Claude Code**, **Codex CLI**, and **Cursor**.
-
-Example for Antigravity (`~/.gemini/config/mcp_config.json`):
+<details>
+<summary><strong>Antigravity</strong> (<code>~/.gemini/config/mcp_config.json</code>)</summary>
 
 ```json
 {
@@ -69,11 +102,64 @@ Example for Antigravity (`~/.gemini/config/mcp_config.json`):
 }
 ```
 
-Optionally symlink the companion skill:
+</details>
+
+<details>
+<summary><strong>Claude Code</strong></summary>
 
 ```bash
-ln -s /ABS/PATH/TO/MarshAI/skills/marshai ~/.agents/skills/marshai
+claude mcp add marshai -- node /ABS/PATH/TO/MarshAI/dist/index.js
 ```
+
+</details>
+
+<details>
+<summary><strong>Codex CLI</strong></summary>
+
+```bash
+codex mcp add marshai -- node /ABS/PATH/TO/MarshAI/dist/index.js
+```
+
+</details>
+
+<details>
+<summary><strong>Cursor</strong> (<code>~/.cursor/mcp.json</code> or <code>.cursor/mcp.json</code>)</summary>
+
+```json
+{
+  "mcpServers": {
+    "marshai": {
+      "command": "node",
+      "args": ["/ABS/PATH/TO/MarshAI/dist/index.js"]
+    }
+  }
+}
+```
+
+</details>
+
+---
+
+## Architecture & Workflow
+
+```text
+  User ──▶ Commander Agent (Antigravity / Claude Code / Cursor)
+              │  1. Clarify requirements & inspect codebase
+              │  2. Compile deterministic 5-part task spec
+              ▼
+        MarshAI MCP Server (stdio)
+        ├── marshai_list / marshai_run / marshai_status
+        ├── marshai_resume / marshai_review / marshai_cancel
+        └── Swappable Adapter Layer (config.json)
+              ├── [v1] codex        codex exec / resume / review
+              ├── [v2] claude       planned stub
+              └── [v2] antigravity  planned stub
+```
+
+1. **Spec**: Commander investigates the repo and compiles Goal, Target Files, Constraints, Verification Commands, and Escalation Rules.
+2. **Dispatch**: Calls `marshai_run` (with `worktree: true` for isolated or parallel work); long jobs return `task_id` cleanly.
+3. **Audit**: Commander independently inspects `git status` and `git diff` against the spec instead of trusting output blindly.
+4. **Iterate / Review**: Calls `marshai_resume` with `task_id` for targeted fixes, and `marshai_review` for a second-pass diff check.
 
 ---
 
@@ -82,31 +168,83 @@ ln -s /ABS/PATH/TO/MarshAI/skills/marshai ~/.agents/skills/marshai
 | Tool | Purpose |
 | :--- | :--- |
 | `marshai_list` | List configured executor profiles, default executor, and optional CLI health checks |
-| `marshai_run` | Dispatch a deterministic task spec to an executor (`worktree`, `sandbox`, `model`, `wait_ms`) |
-| `marshai_status` | Inspect a task's status, structured result, and log tail (or list recent tasks) |
-| `marshai_resume` | Resume a prior session by `task_id` (or `session_id`) with rework/follow-up instructions |
+| `marshai_run` | Dispatch a deterministic task spec (`cwd`, `prompt`, `executor`, `worktree`, `sandbox`, `wait_ms`) |
+| `marshai_status` | Check a `task_id`'s status, structured result, and log tail (or list recent tasks) |
+| `marshai_resume` | Resume a prior session by `task_id` (or `session_id`) with rework instructions |
 | `marshai_review` | Run an independent executor code review (`--uncommitted`, `--base`, or `--commit`) |
-| `marshai_cancel` | Terminate a running background task cleanly (`SIGTERM` → `SIGKILL`) |
+| `marshai_cancel` | Terminate a running background task (`SIGTERM` → `SIGKILL`) |
+
+---
+
+## Adapters & Profiles
+
+| Adapter | Status | Backing CLI | Notes |
+| :--- | :--- | :--- | :--- |
+| `codex` | Available (v1) | `codex` | `exec`, `resume`, `review`, `--worktree`, `--output-schema` ([`schemas/task-result.schema.json`](./schemas/task-result.schema.json)) |
+| `claude` | Stub (v2) | `claude` | Planned adapter (`healthcheck` wired) |
+| `antigravity` | Stub (v2) | `agy` | Planned adapter (`healthcheck` wired) |
+
+<details>
+<summary><strong>Example <code>~/.config/marshai/config.json</code> with custom Codex profiles &amp; <code>CODEX_HOME</code></strong></summary>
+
+```json
+{
+  "version": 1,
+  "defaultExecutor": "codex",
+  "defaultWaitMs": 30000,
+  "defaultTimeoutMs": 600000,
+  "executors": {
+    "codex": {
+      "adapter": "codex",
+      "enabled": true,
+      "command": "codex",
+      "sandbox": "workspace-write",
+      "useOutputSchema": true,
+      "skipGitRepoCheck": false
+    },
+    "codex-readonly": {
+      "adapter": "codex",
+      "enabled": true,
+      "command": "codex",
+      "sandbox": "read-only",
+      "useOutputSchema": true
+    },
+    "codex-alt-home": {
+      "adapter": "codex",
+      "enabled": true,
+      "command": "codex",
+      "sandbox": "workspace-write",
+      "env": {
+        "CODEX_HOME": "/Users/you/.codex-secondary"
+      }
+    }
+  }
+}
+```
+
+</details>
 
 ---
 
 ## CLI Subcommands
 
+Run via `node dist/index.js <command>` (or `marshai <command>` after `pnpm link --global`):
+
 ```bash
 marshai [serve]                # Start stdio MCP server (default)
 marshai init [--force]         # Create ~/.config/marshai/config.json
 marshai doctor                 # Check runtime, config, and executor CLIs
-marshai config show            # Print current configuration
+marshai config show            # Print active configuration
 marshai config set-default <p> # Switch defaultExecutor profile
 ```
 
 ---
 
-## Extending with New Executors
+## Extending with New Adapters
 
-1. Implement `ExecutorAdapter` (`src/types.ts`) in `src/adapters/<name>.ts`.
-2. Register it in `src/adapters/index.ts`.
-3. Add `"<name>"` to `AdapterKindSchema` in `src/config.ts` and `AdapterKind` in `src/types.ts`.
+1. Implement `ExecutorAdapter` ([`src/types.ts`](./src/types.ts)) in `src/adapters/<name>.ts`.
+2. Register it in [`src/adapters/index.ts`](./src/adapters/index.ts).
+3. Add `"<name>"` to `AdapterKind` ([`src/types.ts`](./src/types.ts)) and `AdapterKindSchema` ([`src/config.ts`](./src/config.ts)).
 4. Add a profile entry in `~/.config/marshai/config.json`.
 
 ---

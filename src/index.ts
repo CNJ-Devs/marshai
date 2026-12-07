@@ -20,7 +20,7 @@ function getEntrypointPath(): string {
 }
 
 function printHelp(): void {
-  console.log(`marshai v${VERSION} — Brain + Swappable Execution Hands MCP Server
+  console.log(`marshai v${VERSION} — Command swappable CLI coding agents through one MCP server
 
 Usage:
   marshai [serve]                  Start stdio MCP server (default)

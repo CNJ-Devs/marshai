@@ -1,13 +1,14 @@
 {
   "name": "@cnj-devs/marshai",
   "version": "0.1.0",
-  "description": "Brain + Swappable Execution Hands: MCP server & companion skill for delegating coding tasks to Codex, Claude, and other CLI executors",
+  "description": "Command swappable CLI coding agents (Codex, Claude Code, Antigravity) through one MCP server and companion Agent Skill",
   "license": "MIT",
   "type": "module",
   "bin": {
     "marshai": "./dist/index.js"
   },
   "files": [
+    "assets",
     "dist",
     "schemas",
     "skills",

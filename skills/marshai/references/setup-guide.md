@@ -71,12 +71,17 @@ codex mcp add marshai -- node /ABS/PATH/TO/MarshAI/dist/index.js
 
 ---
 
-## 3. Install the Companion Skill (Optional Global Install)
+## 3. Install the Companion Skill (Skill-First Workflow)
 
-Copy or symlink `skills/marshai` into your host's global skills directory so any conversation knows how to bootstrap and orchestrate MarshAI:
+Install the portable `marshai` skill globally via the [Agent Skills CLI](https://github.com/vercel-labs/skills) so any supported coding agent knows how to bootstrap and operate MarshAI:
 
 ```bash
-# Shared / Antigravity / Agents convention
+npx skills add CNJ-Devs/MarshAI -g
+```
+
+Or symlink `skills/marshai` directly from your local clone:
+
+```bash
 ln -s /ABS/PATH/TO/MarshAI/skills/marshai ~/.agents/skills/marshai
 ```
 
