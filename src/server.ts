@@ -5,6 +5,11 @@ import { z } from "zod";
 import { getAdapter } from "./adapters/index.js";
 import { EffortLevelSchema, getConfigPath, loadConfig } from "./config.js";
 import { type ProgressCallback, TaskRunner } from "./runner.js";
+import {
+  inspectServerRuntime,
+  MARSHAI_VERSION,
+  type ServerRuntimeInfo,
+} from "./runtime.js";
 import { readLogTail } from "./store.js";
 import type { TaskRecord } from "./types.js";
 
@@ -33,6 +38,7 @@ export interface MarshaiServerOptions {
   marshaiHome?: string;
   configPath?: string;
   runner?: TaskRunner;
+  runtimeInfoFn?: () => ServerRuntimeInfo;
 }
 
 function jsonTextResult(payload: unknown, isError = false) {
@@ -85,9 +91,19 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
       configPath: options.configPath,
     });
 
+  const getRuntimeInfo = options.runtimeInfoFn ?? (() => inspectServerRuntime());
+
+  const formatOutcomePayload = (record: TaskRecord) => {
+    const runtime = getRuntimeInfo();
+    const summary = formatTaskSummary(record);
+    return runtime.stale && runtime.warning
+      ? { ...summary, server_warning: runtime.warning }
+      : summary;
+  };
+
   const server = new McpServer({
     name: "marshai",
-    version: "0.3.0",
+    version: MARSHAI_VERSION,
   });
 
   server.registerTool(
@@ -131,11 +147,13 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
           })
         );
         const session = runner.getSessionContext();
+        const serverRuntime = getRuntimeInfo();
         return jsonTextResult({
           config_path: configPath,
           default_executor: cfg.defaultExecutor,
           default_wait_ms: cfg.defaultWaitMs,
           default_timeout_ms: cfg.defaultTimeoutMs,
+          server: serverRuntime,
           session: {
             role: session.role,
             depth: session.depth,
@@ -223,7 +241,7 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
           onProgress: createProgressReporter(extra),
         });
         return jsonTextResult(
-          formatTaskSummary(record),
+          formatOutcomePayload(record),
           record.status === "failed" || record.status === "timed_out"
         );
       } catch (err) {
@@ -290,7 +308,7 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
           onProgress: createProgressReporter(extra),
         });
         return jsonTextResult(
-          formatTaskSummary(record),
+          formatOutcomePayload(record),
           record.status === "failed" || record.status === "timed_out"
         );
       } catch (err) {
@@ -348,7 +366,7 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
           onProgress: createProgressReporter(extra),
         });
         return jsonTextResult(
-          formatTaskSummary(record),
+          formatOutcomePayload(record),
           record.status === "failed" || record.status === "timed_out"
         );
       } catch (err) {

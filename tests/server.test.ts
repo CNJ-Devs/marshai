@@ -94,11 +94,15 @@ describe("MarshAI MCP Server", () => {
       (listRes.content[0] as { text: string }).text
     ) as {
       default_executor: string;
+      server: { version: string; entrypoint: string; package_root: string; stale: boolean };
       session: { role: string; depth: number; max_depth: number; task_id: string | null };
       policy: { allowSelfDelegation: boolean; rules: Array<{ id: string }> } | null;
       executors: Array<{ name: string; role?: string; tags?: string[] }>;
     };
     expect(listData.default_executor).toBe("codex");
+    expect(listData.server.stale).toBe(false);
+    expect(listData.server.entrypoint).toBeTruthy();
+    expect(listData.server.package_root).toBeTruthy();
     expect(listData.session).toEqual({
       role: "commander",
       depth: 0,
@@ -314,6 +318,89 @@ describe("MarshAI MCP Server", () => {
       (explicitTailRes.content[0] as { text: string }).text
     ) as { log_tail?: string };
     expect(explicitTailData.log_tail).toContain("working line");
+
+    await client.close();
+    await server.close();
+  });
+
+  it("warns without blocking when server process is stale and still runs with materialized schema", async () => {
+    const home = makeTempDir("marshai-home-");
+    const repo = makeTempDir("marshai-repo-");
+    const configPath = path.join(home, "config.json");
+    saveConfig(getDefaultConfig(), configPath);
+
+    let capturedSchemaArg: string | undefined;
+    const fakeSpawn: SpawnFn = (_cmd, args) => {
+      capturedSchemaArg = args[args.indexOf("--output-schema") + 1];
+      const outputPath = args[args.indexOf("-o") + 1];
+      const child = new FakeChildProcess();
+      child.stdin.resume();
+      child.stdin.on("end", () => {
+        fs.writeFileSync(
+          outputPath,
+          JSON.stringify({
+            status: "completed",
+            summary: "Ran despite stale server path",
+            changed_files: [],
+            commands_run: [],
+            blockers: [],
+            next_steps: [],
+          }),
+          "utf8"
+        );
+        child.stdout.end();
+        child.stderr.end();
+        child.emit("close", 0);
+      });
+      return child as unknown as ChildProcess;
+    };
+
+    const runner = new TaskRunner({ marshaiHome: home, configPath, spawnFn: fakeSpawn });
+    const server = createMarshaiServer({
+      marshaiHome: home,
+      configPath,
+      runner,
+      runtimeInfoFn: () => ({
+        version: "0.3.0",
+        entrypoint: "/moved/scratch/MarshAI/dist/index.js",
+        package_root: "/moved/scratch/MarshAI",
+        stale: true,
+        reason: "entrypoint_missing",
+        warning: "Running MarshAI MCP server entrypoint no longer exists on disk.",
+      }),
+    });
+    const client = new Client({ name: "test-client", version: "1.0.0" });
+
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await Promise.all([
+      server.connect(serverTransport),
+      client.connect(clientTransport),
+    ]);
+
+    const listRes = await client.callTool({ name: "marshai_list", arguments: {} });
+    const listData = JSON.parse((listRes.content[0] as { text: string }).text) as {
+      server: { stale: boolean; reason?: string; warning?: string };
+    };
+    expect(listData.server.stale).toBe(true);
+    expect(listData.server.reason).toBe("entrypoint_missing");
+    expect(listData.server.warning).toContain("no longer exists on disk");
+
+    const runRes = await client.callTool({
+      name: "marshai_run",
+      arguments: { cwd: repo, prompt: "Still run with schema", wait_ms: 5000 },
+    });
+    const runData = JSON.parse((runRes.content[0] as { text: string }).text) as {
+      status: string;
+      server_warning?: string;
+      result?: { summary: string };
+    };
+    expect(runRes.isError).not.toBe(true);
+    expect(runData.status).toBe("completed");
+    expect(runData.result?.summary).toBe("Ran despite stale server path");
+    expect(runData.server_warning).toContain("no longer exists on disk");
+    expect(capturedSchemaArg).toBeTruthy();
+    expect(capturedSchemaArg?.startsWith(path.join(home, "schemas"))).toBe(true);
+    expect(fs.existsSync(capturedSchemaArg as string)).toBe(true);
 
     await client.close();
     await server.close();

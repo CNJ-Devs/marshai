@@ -14,10 +14,11 @@ import {
   upsertRoutingRule,
 } from "./config.js";
 import { TaskRunner } from "./runner.js";
+import { MARSHAI_VERSION } from "./runtime.js";
 import { createMarshaiServer } from "./server.js";
 import { waitForTasks } from "./wait.js";
 
-const VERSION = "0.3.0";
+const VERSION = MARSHAI_VERSION;
 
 function getEntrypointPath(): string {
   return path.resolve(fileURLToPath(import.meta.url));

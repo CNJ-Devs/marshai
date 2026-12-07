@@ -1,3 +1,4 @@
+import { ensureRuntimeSchemaFile } from "../schema.js";
 import type {
   AdapterHealth,
   ExecutorAdapter,
@@ -20,7 +21,6 @@ import {
 } from "./healthcheck.js";
 import {
   buildGitReviewPrompt,
-  getTaskResultSchemaPath,
   parseJsonEnvelopeOutput,
 } from "./parse.js";
 
@@ -46,12 +46,16 @@ function buildEnv(profile: ExecutorProfileConfig): NodeJS.ProcessEnv {
 export class AntigravityAdapter implements ExecutorAdapter {
   readonly kind = "antigravity" as const;
   readonly supported = true;
-  private readonly schemaPath: string;
+  private readonly customSchemaPath?: string;
   private readonly spawnFn?: SpawnFn;
 
-  constructor(schemaPath = getTaskResultSchemaPath(), spawnFn?: SpawnFn) {
-    this.schemaPath = schemaPath;
+  constructor(schemaPath?: string, spawnFn?: SpawnFn) {
+    this.customSchemaPath = schemaPath;
     this.spawnFn = spawnFn;
+  }
+
+  private resolveSchemaPath(paths: TaskPaths): string {
+    return this.customSchemaPath ?? paths.schemaPath ?? ensureRuntimeSchemaFile();
   }
 
   async healthcheck(profile: ExecutorProfileConfig): Promise<AdapterHealth> {
@@ -109,7 +113,7 @@ export class AntigravityAdapter implements ExecutorAdapter {
   buildRunSpec(
     req: RunRequest,
     profile: ExecutorProfileConfig,
-    _paths: TaskPaths
+    paths: TaskPaths
   ): SpawnSpec {
     if (req.worktree) {
       throw new Error(
@@ -135,7 +139,7 @@ export class AntigravityAdapter implements ExecutorAdapter {
     ];
 
     if (useSchema) {
-      args.push("--json-schema", this.schemaPath);
+      args.push("--json-schema", this.resolveSchemaPath(paths));
     }
     if (model) {
       args.push("--model", model);
@@ -159,7 +163,7 @@ export class AntigravityAdapter implements ExecutorAdapter {
   buildResumeSpec(
     req: ResumeRequest,
     profile: ExecutorProfileConfig,
-    _paths: TaskPaths
+    paths: TaskPaths
   ): SpawnSpec {
     if (req.worktree) {
       throw new Error(
@@ -179,7 +183,7 @@ export class AntigravityAdapter implements ExecutorAdapter {
     ];
 
     if (useSchema) {
-      args.push("--json-schema", this.schemaPath);
+      args.push("--json-schema", this.resolveSchemaPath(paths));
     }
     if (model) {
       args.push("--model", model);
@@ -203,7 +207,7 @@ export class AntigravityAdapter implements ExecutorAdapter {
   buildReviewSpec(
     req: ReviewRequest,
     profile: ExecutorProfileConfig,
-    _paths: TaskPaths
+    paths: TaskPaths
   ): SpawnSpec {
     const useSchema = req.useOutputSchema ?? profile.useOutputSchema ?? true;
     const model = req.model ?? profile.model;
@@ -212,7 +216,7 @@ export class AntigravityAdapter implements ExecutorAdapter {
     const args: string[] = ["--mode", "plan", "--output-format", "json"];
 
     if (useSchema) {
-      args.push("--json-schema", this.schemaPath);
+      args.push("--json-schema", this.resolveSchemaPath(paths));
     }
     if (model) {
       args.push("--model", model);

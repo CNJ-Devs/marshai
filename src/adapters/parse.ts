@@ -1,24 +1,24 @@
 import fs from "node:fs";
-import { fileURLToPath } from "node:url";
+import {
+  ensureRuntimeSchemaFile,
+  TASK_RESULT_SCHEMA_MINIFIED,
+} from "../schema.js";
 import type {
   ParsedFinalOutput,
   ReviewRequest,
   StructuredTaskResult,
 } from "../types.js";
 
-const DEFAULT_SCHEMA_PATH = fileURLToPath(
-  new URL("../../schemas/task-result.schema.json", import.meta.url)
-);
-
-/** Returns the default path to MarshAI's structured task result JSON schema. */
+/** Returns the runtime materialized path to MarshAI's structured task result JSON schema. */
 export function getTaskResultSchemaPath(): string {
-  return DEFAULT_SCHEMA_PATH;
+  return ensureRuntimeSchemaFile();
 }
 
-/** Loads and minifies the task-result JSON schema for CLI flags expecting inline JSON. */
-export function loadTaskResultSchemaText(
-  schemaPath = DEFAULT_SCHEMA_PATH
-): string {
+/** Loads and minifies the task-result JSON schema (returns embedded schema when no custom path is given). */
+export function loadTaskResultSchemaText(schemaPath?: string): string {
+  if (!schemaPath) {
+    return TASK_RESULT_SCHEMA_MINIFIED;
+  }
   const raw = fs.readFileSync(schemaPath, "utf8");
   return JSON.stringify(JSON.parse(raw));
 }

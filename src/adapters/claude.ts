@@ -20,7 +20,6 @@ import {
 } from "./healthcheck.js";
 import {
   buildGitReviewPrompt,
-  getTaskResultSchemaPath,
   loadTaskResultSchemaText,
   parseJsonEnvelopeOutput,
 } from "./parse.js";
@@ -47,18 +46,18 @@ function buildEnv(profile: ExecutorProfileConfig): NodeJS.ProcessEnv {
 export class ClaudeAdapter implements ExecutorAdapter {
   readonly kind = "claude" as const;
   readonly supported = true;
-  private readonly schemaPath: string;
+  private readonly customSchemaPath?: string;
   private readonly spawnFn?: SpawnFn;
   private cachedSchemaText?: string;
 
-  constructor(schemaPath = getTaskResultSchemaPath(), spawnFn?: SpawnFn) {
-    this.schemaPath = schemaPath;
+  constructor(schemaPath?: string, spawnFn?: SpawnFn) {
+    this.customSchemaPath = schemaPath;
     this.spawnFn = spawnFn;
   }
 
   private getSchemaText(): string {
     if (!this.cachedSchemaText) {
-      this.cachedSchemaText = loadTaskResultSchemaText(this.schemaPath);
+      this.cachedSchemaText = loadTaskResultSchemaText(this.customSchemaPath);
     }
     return this.cachedSchemaText;
   }

@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { ensureRuntimeSchemaFile } from "../schema.js";
 import type {
   AdapterHealth,
   EffortLevel,
@@ -22,10 +22,6 @@ import {
   isTransientProbeError,
   runCliProbe,
 } from "./healthcheck.js";
-
-const DEFAULT_SCHEMA_PATH = fileURLToPath(
-  new URL("../../schemas/task-result.schema.json", import.meta.url)
-);
 
 function buildCommonFlags(
   options: {
@@ -123,12 +119,16 @@ function readFirstLine(filePath: string): string | null {
 export class CodexAdapter implements ExecutorAdapter {
   readonly kind = "codex" as const;
   readonly supported = true;
-  private readonly schemaPath: string;
+  private readonly customSchemaPath?: string;
   private readonly spawnFn?: SpawnFn;
 
-  constructor(schemaPath = DEFAULT_SCHEMA_PATH, spawnFn?: SpawnFn) {
-    this.schemaPath = schemaPath;
+  constructor(schemaPath?: string, spawnFn?: SpawnFn) {
+    this.customSchemaPath = schemaPath;
     this.spawnFn = spawnFn;
+  }
+
+  private resolveSchemaPath(paths: TaskPaths): string {
+    return this.customSchemaPath ?? paths.schemaPath ?? ensureRuntimeSchemaFile();
   }
 
   async healthcheck(profile: ExecutorProfileConfig): Promise<AdapterHealth> {
@@ -187,6 +187,9 @@ export class CodexAdapter implements ExecutorAdapter {
     }
 
     const sandbox = req.sandbox ?? profile.sandbox ?? "workspace-write";
+    const useOutputSchema =
+      req.useOutputSchema ?? profile.useOutputSchema ?? true;
+    const schemaPath = useOutputSchema ? this.resolveSchemaPath(paths) : "";
     const common = buildCommonFlags(
       {
         model: req.model,
@@ -194,11 +197,11 @@ export class CodexAdapter implements ExecutorAdapter {
         worktree: req.worktree,
         ephemeral: req.ephemeral,
         skipGitRepoCheck: req.skipGitRepoCheck,
-        useOutputSchema: req.useOutputSchema,
+        useOutputSchema,
       },
       profile,
       paths.outputPath,
-      this.schemaPath
+      schemaPath
     );
     return {
       command: profile.command,
@@ -215,17 +218,20 @@ export class CodexAdapter implements ExecutorAdapter {
     paths: TaskPaths
   ): SpawnSpec {
     // `codex exec resume` does not accept `-s` or `-C`; working dir comes from spawn cwd.
+    const useOutputSchema =
+      req.useOutputSchema ?? profile.useOutputSchema ?? true;
+    const schemaPath = useOutputSchema ? this.resolveSchemaPath(paths) : "";
     const common = buildCommonFlags(
       {
         model: req.model,
         effort: req.effort,
         worktree: req.worktree,
         skipGitRepoCheck: req.skipGitRepoCheck,
-        useOutputSchema: req.useOutputSchema,
+        useOutputSchema,
       },
       profile,
       paths.outputPath,
-      this.schemaPath
+      schemaPath
     );
     return {
       command: profile.command,
@@ -242,16 +248,19 @@ export class CodexAdapter implements ExecutorAdapter {
     paths: TaskPaths
   ): SpawnSpec {
     // `codex exec review` does not accept `-s` or `-C`.
+    const useOutputSchema =
+      req.useOutputSchema ?? profile.useOutputSchema ?? true;
+    const schemaPath = useOutputSchema ? this.resolveSchemaPath(paths) : "";
     const common = buildCommonFlags(
       {
         model: req.model,
         effort: req.effort,
         skipGitRepoCheck: req.skipGitRepoCheck,
-        useOutputSchema: req.useOutputSchema,
+        useOutputSchema,
       },
       profile,
       paths.outputPath,
-      this.schemaPath
+      schemaPath
     );
     const args: string[] = ["exec", "review", ...common];
 

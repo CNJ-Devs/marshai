@@ -4,6 +4,7 @@ import path from "node:path";
 import { getAdapter } from "./adapters/index.js";
 import { isStructuredTaskResult } from "./adapters/parse.js";
 import { getMarshaiHome, loadConfig, resolveExecutorProfile } from "./config.js";
+import { ensureRuntimeSchemaFile } from "./schema.js";
 import {
   createTaskDir,
   createTaskId,
@@ -378,8 +379,16 @@ export class TaskRunner {
       params.executor
     );
     const adapter = this.getAdapterFn(profile.adapter);
+    const useOutputSchema =
+      params.useOutputSchema ?? profile.useOutputSchema ?? true;
+    const schemaPath = useOutputSchema
+      ? ensureRuntimeSchemaFile(this.home())
+      : undefined;
     const taskId = createTaskId();
-    const paths = createTaskDir(taskId, this.home());
+    const paths = {
+      ...createTaskDir(taskId, this.home()),
+      schemaPath,
+    };
     const spec = adapter.buildRunSpec(
       {
         cwd,
@@ -459,8 +468,16 @@ export class TaskRunner {
     }
 
     const adapter = this.getAdapterFn(profile.adapter);
+    const useOutputSchema =
+      params.useOutputSchema ?? profile.useOutputSchema ?? true;
+    const schemaPath = useOutputSchema
+      ? ensureRuntimeSchemaFile(home)
+      : undefined;
     const taskId = createTaskId();
-    const paths = createTaskDir(taskId, home);
+    const paths = {
+      ...createTaskDir(taskId, home),
+      schemaPath,
+    };
     const spec = adapter.buildResumeSpec(
       {
         cwd,
@@ -513,8 +530,16 @@ export class TaskRunner {
       params.executor
     );
     const adapter = this.getAdapterFn(profile.adapter);
+    const useOutputSchema =
+      params.useOutputSchema ?? profile.useOutputSchema ?? true;
+    const schemaPath = useOutputSchema
+      ? ensureRuntimeSchemaFile(this.home())
+      : undefined;
     const taskId = createTaskId();
-    const paths = createTaskDir(taskId, this.home());
+    const paths = {
+      ...createTaskDir(taskId, this.home()),
+      schemaPath,
+    };
     const spec = adapter.buildReviewSpec(
       {
         cwd,

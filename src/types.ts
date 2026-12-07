@@ -108,6 +108,7 @@ export interface TaskPaths {
   metaPath: string;
   logPath: string;
   outputPath: string;
+  schemaPath?: string;
 }
 
 export interface SpawnSpec {
