@@ -10,7 +10,7 @@
   </p>
 
   <p>
-    <img alt="Node >= 20" src="https://img.shields.io/badge/node-%3E%3D20-339933?style=flat-square&logo=nodedotjs&logoColor=white" />
+    <img alt="Node 20+" src="https://img.shields.io/badge/node-20%2B-339933?style=flat-square&amp;logo=nodedotjs&amp;logoColor=white" />
     <img alt="MCP" src="https://img.shields.io/badge/MCP-stdio-4F46E5?style=flat-square" />
     <img alt="Agent Skill" src="https://img.shields.io/badge/Agent_Skill-SKILL.md-0D9488?style=flat-square" />
     <a href="./LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-64748B?style=flat-square" /></a>
