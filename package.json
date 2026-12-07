@@ -1,0 +1,36 @@
+{
+  "name": "@cnj-devs/marshai",
+  "version": "0.1.0",
+  "description": "Brain + Swappable Execution Hands: MCP server & companion skill for delegating coding tasks to Codex, Claude, and other CLI executors",
+  "license": "MIT",
+  "type": "module",
+  "bin": {
+    "marshai": "./dist/index.js"
+  },
+  "files": [
+    "dist",
+    "schemas",
+    "skills",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "build": "tsc && chmod +x dist/index.js",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "dev": "tsx src/index.ts"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.0",
+    "zod": "^3.24.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "tsx": "^4.19.0",
+    "typescript": "^5.8.0",
+    "vitest": "^3.1.0"
+  }
+}

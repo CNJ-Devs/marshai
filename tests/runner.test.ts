@@ -1,0 +1,204 @@
+import { EventEmitter } from "node:events";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { PassThrough } from "node:stream";
+import type { ChildProcess } from "node:child_process";
+import { afterEach, describe, expect, it } from "vitest";
+import { getDefaultConfig, saveConfig } from "../src/config.js";
+import { TaskRunner } from "../src/runner.js";
+import { loadTask } from "../src/store.js";
+import type { SpawnFn } from "../src/types.js";
+
+const tempDirs: string[] = [];
+
+function makeTempDir(prefix = "marshai-runner-"): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+class FakeChildProcess extends EventEmitter {
+  stdin = new PassThrough();
+  stdout = new PassThrough();
+  stderr = new PassThrough();
+  killedSignals: Array<NodeJS.Signals | number | undefined> = [];
+
+  kill(signal?: NodeJS.Signals | number): boolean {
+    this.killedSignals.push(signal);
+    queueMicrotask(() => {
+      this.stdout.end();
+      this.stderr.end();
+      this.emit("close", null);
+    });
+    return true;
+  }
+}
+
+afterEach(() => {
+  for (const dir of tempDirs.splice(0)) {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+describe("TaskRunner", () => {
+  it("runs synchronously when finished within waitMs and parses structured output", async () => {
+    const home = makeTempDir("marshai-home-");
+    const repo = makeTempDir("marshai-repo-");
+    const configPath = path.join(home, "config.json");
+    saveConfig(getDefaultConfig(), configPath);
+
+    let capturedStdin = "";
+    const fakeSpawn: SpawnFn = (_cmd, args) => {
+      const child = new FakeChildProcess();
+      const outIdx = args.indexOf("-o");
+      const outputPath = args[outIdx + 1];
+
+      child.stdin.on("data", (chunk: Buffer) => {
+        capturedStdin += chunk.toString("utf8");
+      });
+      child.stdin.on("end", () => {
+        child.stdout.write('{"type":"thread.started","thread_id":"ses_abc"}\n');
+        child.stdout.write(
+          '{"type":"turn.completed","usage":{"input_tokens":50,"output_tokens":10}}\n'
+        );
+        fs.writeFileSync(
+          outputPath,
+          JSON.stringify({
+            status: "completed",
+            summary: "Implemented feature",
+            changed_files: ["src/a.ts"],
+            commands_run: [{ command: "pnpm test", passed: true, notes: "all passed" }],
+            blockers: [],
+            next_steps: [],
+          }),
+          "utf8"
+        );
+        child.stdout.end();
+        child.stderr.end();
+        child.emit("close", 0);
+      });
+      return child as unknown as ChildProcess;
+    };
+
+    const runner = new TaskRunner({
+      marshaiHome: home,
+      configPath,
+      spawnFn: fakeSpawn,
+    });
+
+    const record = await runner.run({
+      cwd: repo,
+      prompt: "Build feature A",
+      waitMs: 5000,
+    });
+
+    expect(capturedStdin).toBe("Build feature A");
+    expect(record.status).toBe("completed");
+    expect(record.sessionId).toBe("ses_abc");
+    expect(record.tokensUsed).toBe(60);
+    expect(record.result?.summary).toBe("Implemented feature");
+    expect(record.result?.changed_files).toEqual(["src/a.ts"]);
+  });
+
+  it("falls back to rawLastMessage when output file is plain text", async () => {
+    const home = makeTempDir("marshai-home-");
+    const repo = makeTempDir("marshai-repo-");
+    const configPath = path.join(home, "config.json");
+    saveConfig(getDefaultConfig(), configPath);
+
+    const fakeSpawn: SpawnFn = (_cmd, args) => {
+      const child = new FakeChildProcess();
+      const outputPath = args[args.indexOf("-o") + 1];
+      child.stdin.resume();
+      child.stdin.on("end", () => {
+        fs.writeFileSync(outputPath, "Plain text response", "utf8");
+        child.stdout.end();
+        child.stderr.end();
+        child.emit("close", 0);
+      });
+      return child as unknown as ChildProcess;
+    };
+
+    const runner = new TaskRunner({ marshaiHome: home, configPath, spawnFn: fakeSpawn });
+    const record = await runner.run({ cwd: repo, prompt: "Say hi", waitMs: 5000 });
+
+    expect(record.status).toBe("completed");
+    expect(record.result).toBeUndefined();
+    expect(record.rawLastMessage).toBe("Plain text response");
+  });
+
+  it("promotes long-running tasks to background after waitMs and supports cancel", async () => {
+    const home = makeTempDir("marshai-home-");
+    const repo = makeTempDir("marshai-repo-");
+    const configPath = path.join(home, "config.json");
+    saveConfig(getDefaultConfig(), configPath);
+
+    let spawnedChild!: FakeChildProcess;
+    const fakeSpawn: SpawnFn = () => {
+      spawnedChild = new FakeChildProcess();
+      return spawnedChild as unknown as ChildProcess;
+    };
+
+    const runner = new TaskRunner({ marshaiHome: home, configPath, spawnFn: fakeSpawn });
+    const initial = await runner.run({
+      cwd: repo,
+      prompt: "Long job",
+      waitMs: 25,
+    });
+
+    expect(initial.status).toBe("running");
+
+    const statusBeforeCancel = runner.getStatus(initial.taskId);
+    expect("task" in statusBeforeCancel && statusBeforeCancel.isActive).toBe(true);
+
+    const cancelled = await runner.cancel(initial.taskId);
+    expect(cancelled.signalSent).toBe(true);
+    expect(cancelled.task.status).toBe("cancelled");
+    expect(spawnedChild.killedSignals).toContain("SIGTERM");
+  });
+
+  it("resolves parent task sessionId, executor, and cwd on resume", async () => {
+    const home = makeTempDir("marshai-home-");
+    const repo = makeTempDir("marshai-repo-");
+    const configPath = path.join(home, "config.json");
+    saveConfig(getDefaultConfig(), configPath);
+
+    const calls: Array<{ args: readonly string[] }> = [];
+    const fakeSpawn: SpawnFn = (_cmd, args) => {
+      calls.push({ args });
+      const child = new FakeChildProcess();
+      const outputPath = args[args.indexOf("-o") + 1];
+      child.stdin.resume();
+      child.stdin.on("end", () => {
+        child.stdout.write('{"thread_id":"ses_parent_1"}\n');
+        fs.writeFileSync(outputPath, "done", "utf8");
+        child.stdout.end();
+        child.stderr.end();
+        child.emit("close", 0);
+      });
+      return child as unknown as ChildProcess;
+    };
+
+    const runner = new TaskRunner({ marshaiHome: home, configPath, spawnFn: fakeSpawn });
+    const first = await runner.run({
+      cwd: repo,
+      executor: "codex-readonly",
+      prompt: "Inspect repo",
+      waitMs: 5000,
+    });
+
+    const resumed = await runner.resume({
+      taskId: first.taskId,
+      prompt: "Check one more file",
+      waitMs: 5000,
+    });
+
+    expect(resumed.parentTaskId).toBe(first.taskId);
+    expect(resumed.executor).toBe("codex-readonly");
+    expect(resumed.sessionId).toBe("ses_parent_1");
+    expect(calls[1].args.slice(0, 2)).toEqual(["exec", "resume"]);
+    expect(calls[1].args).toContain("ses_parent_1");
+    expect(loadTask(resumed.taskId, home)?.parentTaskId).toBe(first.taskId);
+  });
+});

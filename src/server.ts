@@ -1,0 +1,384 @@
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { z } from "zod";
+import { getAdapter } from "./adapters/index.js";
+import { getConfigPath, loadConfig } from "./config.js";
+import { TaskRunner } from "./runner.js";
+import type { TaskRecord } from "./types.js";
+
+export interface MarshaiServerOptions {
+  marshaiHome?: string;
+  configPath?: string;
+  runner?: TaskRunner;
+}
+
+function jsonTextResult(payload: unknown, isError = false) {
+  return {
+    content: [
+      {
+        type: "text" as const,
+        text: JSON.stringify(payload, null, 2),
+      },
+    ],
+    ...(isError ? { isError: true } : {}),
+  };
+}
+
+function formatTaskSummary(record: TaskRecord) {
+  return {
+    task_id: record.taskId,
+    kind: record.kind,
+    status: record.status,
+    executor: record.executor,
+    adapter: record.adapter,
+    cwd: record.cwd,
+    session_id: record.sessionId,
+    parent_task_id: record.parentTaskId,
+    worktree: record.worktree,
+    duration_ms: record.durationMs,
+    exit_code: record.exitCode,
+    tokens_used: record.tokensUsed,
+    result: record.result,
+    raw_last_message: record.rawLastMessage,
+    error: record.error,
+    log_path: record.logPath,
+    ...(record.status === "running"
+      ? {
+          hint: "Task is still running in the background. Poll with marshai_status using task_id.",
+        }
+      : {}),
+  };
+}
+
+/** Creates and configures the MarshAI MCP server instance. */
+export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServer {
+  const runner =
+    options.runner ??
+    new TaskRunner({
+      marshaiHome: options.marshaiHome,
+      configPath: options.configPath,
+    });
+
+  const server = new McpServer({
+    name: "marshai",
+    version: "0.1.0",
+  });
+
+  server.registerTool(
+    "marshai_list",
+    {
+      title: "List Executors",
+      description:
+        "List configured MarshAI execution profiles, current default executor, and optional CLI health checks.",
+      inputSchema: {
+        check_health: z
+          .boolean()
+          .optional()
+          .describe("Run CLI --version health checks for configured profiles."),
+      },
+    },
+    async ({ check_health }) => {
+      try {
+        const configPath = options.configPath ?? getConfigPath();
+        const cfg = loadConfig(configPath);
+        const entries = await Promise.all(
+          Object.entries(cfg.executors).map(async ([name, profile]) => {
+            const adapter = getAdapter(profile.adapter);
+            const health = check_health
+              ? await adapter.healthcheck(profile)
+              : undefined;
+            return {
+              name,
+              is_default: name === cfg.defaultExecutor,
+              adapter: profile.adapter,
+              adapter_supported: adapter.supported,
+              enabled: profile.enabled,
+              command: profile.command,
+              sandbox: profile.sandbox,
+              model: profile.model,
+              description: profile.description,
+              ...(health ? { health } : {}),
+            };
+          })
+        );
+        return jsonTextResult({
+          config_path: configPath,
+          default_executor: cfg.defaultExecutor,
+          default_wait_ms: cfg.defaultWaitMs,
+          default_timeout_ms: cfg.defaultTimeoutMs,
+          executors: entries,
+        });
+      } catch (err) {
+        return jsonTextResult(
+          { error: err instanceof Error ? err.message : String(err) },
+          true
+        );
+      }
+    }
+  );
+
+  server.registerTool(
+    "marshai_run",
+    {
+      title: "Dispatch Task to Executor",
+      description:
+        "Dispatch a deterministic coding or analysis task specification to the active or chosen executor CLI (e.g. codex). Waits up to wait_ms, then returns status='running' with task_id for background polling.",
+      inputSchema: {
+        cwd: z.string().min(1).describe("Absolute path to the target repository or directory."),
+        prompt: z.string().min(1).describe("Deterministic task specification for the executor."),
+        executor: z
+          .string()
+          .optional()
+          .describe("Profile name from config (defaults to config.defaultExecutor)."),
+        model: z.string().optional().describe("Override model for this run."),
+        sandbox: z
+          .enum(["read-only", "workspace-write", "danger-full-access"])
+          .optional()
+          .describe("Override sandbox mode for this run."),
+        worktree: z
+          .boolean()
+          .optional()
+          .describe("Run inside an isolated Git worktree when supported by the executor."),
+        ephemeral: z
+          .boolean()
+          .optional()
+          .describe("Run without persisting executor session history."),
+        skip_git_repo_check: z
+          .boolean()
+          .optional()
+          .describe("Allow execution outside a Git repository."),
+        use_output_schema: z
+          .boolean()
+          .optional()
+          .describe("Enforce MarshAI structured JSON task-result output schema."),
+        wait_ms: z
+          .number()
+          .int()
+          .min(0)
+          .optional()
+          .describe("Max milliseconds to wait synchronously before returning running status."),
+        timeout_ms: z
+          .number()
+          .int()
+          .min(1000)
+          .optional()
+          .describe("Hard execution timeout in milliseconds."),
+      },
+    },
+    async (args) => {
+      try {
+        const record = await runner.run({
+          cwd: args.cwd,
+          prompt: args.prompt,
+          executor: args.executor,
+          model: args.model,
+          sandbox: args.sandbox,
+          worktree: args.worktree,
+          ephemeral: args.ephemeral,
+          skipGitRepoCheck: args.skip_git_repo_check,
+          useOutputSchema: args.use_output_schema,
+          waitMs: args.wait_ms,
+          timeoutMs: args.timeout_ms,
+        });
+        return jsonTextResult(
+          formatTaskSummary(record),
+          record.status === "failed" || record.status === "timed_out"
+        );
+      } catch (err) {
+        return jsonTextResult(
+          { error: err instanceof Error ? err.message : String(err) },
+          true
+        );
+      }
+    }
+  );
+
+  server.registerTool(
+    "marshai_resume",
+    {
+      title: "Resume Executor Session",
+      description:
+        "Continue or send follow-up fix instructions to an existing executor session by MarshAI task_id or executor session_id.",
+      inputSchema: {
+        prompt: z.string().min(1).describe("Follow-up instruction or review feedback."),
+        task_id: z
+          .string()
+          .optional()
+          .describe("Previous MarshAI task_id (automatically resolves session_id, executor, and cwd)."),
+        session_id: z
+          .string()
+          .optional()
+          .describe("Explicit executor session_id when not providing task_id."),
+        cwd: z
+          .string()
+          .optional()
+          .describe("Working directory override (required if only session_id is passed)."),
+        executor: z
+          .string()
+          .optional()
+          .describe("Executor profile override."),
+        model: z.string().optional().describe("Model override."),
+        worktree: z.boolean().optional().describe("Run resumed session in a managed Git worktree."),
+        skip_git_repo_check: z.boolean().optional(),
+        use_output_schema: z.boolean().optional(),
+        wait_ms: z.number().int().min(0).optional(),
+        timeout_ms: z.number().int().min(1000).optional(),
+      },
+    },
+    async (args) => {
+      try {
+        const record = await runner.resume({
+          prompt: args.prompt,
+          taskId: args.task_id,
+          sessionId: args.session_id,
+          cwd: args.cwd,
+          executor: args.executor,
+          model: args.model,
+          worktree: args.worktree,
+          skipGitRepoCheck: args.skip_git_repo_check,
+          useOutputSchema: args.use_output_schema,
+          waitMs: args.wait_ms,
+          timeoutMs: args.timeout_ms,
+        });
+        return jsonTextResult(
+          formatTaskSummary(record),
+          record.status === "failed" || record.status === "timed_out"
+        );
+      } catch (err) {
+        return jsonTextResult(
+          { error: err instanceof Error ? err.message : String(err) },
+          true
+        );
+      }
+    }
+  );
+
+  server.registerTool(
+    "marshai_review",
+    {
+      title: "Run Executor Code Review",
+      description:
+        "Run an independent non-interactive code review via the configured executor against uncommitted changes, a base branch, or a specific commit.",
+      inputSchema: {
+        cwd: z.string().min(1).describe("Absolute path to the target Git repository."),
+        executor: z.string().optional().describe("Executor profile override."),
+        base: z.string().optional().describe("Base branch to diff against."),
+        commit: z.string().optional().describe("Specific commit SHA to review."),
+        uncommitted: z
+          .boolean()
+          .optional()
+          .describe("Review staged, unstaged, and untracked changes (default when no base/commit given)."),
+        title: z.string().optional().describe("Optional title for the review summary."),
+        instructions: z.string().optional().describe("Custom review focus instructions."),
+        model: z.string().optional().describe("Model override."),
+        skip_git_repo_check: z.boolean().optional(),
+        use_output_schema: z.boolean().optional(),
+        wait_ms: z.number().int().min(0).optional(),
+        timeout_ms: z.number().int().min(1000).optional(),
+      },
+    },
+    async (args) => {
+      try {
+        const record = await runner.review({
+          cwd: args.cwd,
+          executor: args.executor,
+          base: args.base,
+          commit: args.commit,
+          uncommitted: args.uncommitted,
+          title: args.title,
+          instructions: args.instructions,
+          model: args.model,
+          skipGitRepoCheck: args.skip_git_repo_check,
+          useOutputSchema: args.use_output_schema,
+          waitMs: args.wait_ms,
+          timeoutMs: args.timeout_ms,
+        });
+        return jsonTextResult(
+          formatTaskSummary(record),
+          record.status === "failed" || record.status === "timed_out"
+        );
+      } catch (err) {
+        return jsonTextResult(
+          { error: err instanceof Error ? err.message : String(err) },
+          true
+        );
+      }
+    }
+  );
+
+  server.registerTool(
+    "marshai_status",
+    {
+      title: "Inspect Task Status",
+      description:
+        "Check status, structured result, and log tail for a specific task_id, or list recent MarshAI tasks.",
+      inputSchema: {
+        task_id: z
+          .string()
+          .optional()
+          .describe("Specific task_id to inspect. Omit to list recent tasks."),
+        tail_lines: z
+          .number()
+          .int()
+          .min(0)
+          .max(500)
+          .optional()
+          .describe("Number of log lines to include when inspecting a task (default 40)."),
+        limit: z
+          .number()
+          .int()
+          .min(1)
+          .max(100)
+          .optional()
+          .describe("Maximum number of recent tasks to list when task_id is omitted."),
+      },
+    },
+    async ({ task_id, tail_lines, limit }) => {
+      try {
+        const status = runner.getStatus(task_id, tail_lines ?? 40, limit ?? 20);
+        if ("task" in status) {
+          return jsonTextResult({
+            ...formatTaskSummary(status.task),
+            is_active: status.isActive,
+            log_tail: status.logTail,
+          });
+        }
+        return jsonTextResult({
+          tasks: status.tasks.map((task) => formatTaskSummary(task)),
+        });
+      } catch (err) {
+        return jsonTextResult(
+          { error: err instanceof Error ? err.message : String(err) },
+          true
+        );
+      }
+    }
+  );
+
+  server.registerTool(
+    "marshai_cancel",
+    {
+      title: "Cancel Running Task",
+      description: "Terminate a background MarshAI task by task_id.",
+      inputSchema: {
+        task_id: z.string().min(1).describe("The running task_id to cancel."),
+      },
+    },
+    async ({ task_id }) => {
+      try {
+        const outcome = await runner.cancel(task_id);
+        return jsonTextResult({
+          signal_sent: outcome.signalSent,
+          message: outcome.message,
+          task: formatTaskSummary(outcome.task),
+        });
+      } catch (err) {
+        return jsonTextResult(
+          { error: err instanceof Error ? err.message : String(err) },
+          true
+        );
+      }
+    }
+  );
+
+  return server;
+}
