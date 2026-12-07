@@ -94,10 +94,17 @@ describe("MarshAI MCP Server", () => {
       (listRes.content[0] as { text: string }).text
     ) as {
       default_executor: string;
+      session: { role: string; depth: number; max_depth: number; task_id: string | null };
       policy: { allowSelfDelegation: boolean; rules: Array<{ id: string }> } | null;
       executors: Array<{ name: string; role?: string; tags?: string[] }>;
     };
     expect(listData.default_executor).toBe("codex");
+    expect(listData.session).toEqual({
+      role: "commander",
+      depth: 0,
+      max_depth: 1,
+      task_id: null,
+    });
     expect(listData.policy?.allowSelfDelegation).toBe(true);
     expect(listData.policy?.rules.length).toBeGreaterThan(0);
     expect(listData.executors[0]?.role).toBeTruthy();
@@ -143,6 +150,72 @@ describe("MarshAI MCP Server", () => {
       (resumeRes.content[0] as { text: string }).text
     ) as { result: { summary: string } };
     expect(resumeData.result.summary).toBe("Resumed ok");
+
+    await client.close();
+    await server.close();
+  });
+
+  it("reports executor session context and blocks nested marshai_run/review calls", async () => {
+    const home = makeTempDir("marshai-home-");
+    const repo = makeTempDir("marshai-repo-");
+    const configPath = path.join(home, "config.json");
+    saveConfig(getDefaultConfig(), configPath);
+
+    let spawnCount = 0;
+    const fakeSpawn: SpawnFn = () => {
+      spawnCount += 1;
+      return new FakeChildProcess() as unknown as ChildProcess;
+    };
+
+    const runner = new TaskRunner({
+      marshaiHome: home,
+      configPath,
+      spawnFn: fakeSpawn,
+      env: {
+        MARSHAI_ROLE: "executor",
+        MARSHAI_DEPTH: "1",
+        MARSHAI_TASK_ID: "tsk_parent",
+      },
+    });
+    const server = createMarshaiServer({ marshaiHome: home, configPath, runner });
+    const client = new Client({ name: "test-client", version: "1.0.0" });
+
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await Promise.all([
+      server.connect(serverTransport),
+      client.connect(clientTransport),
+    ]);
+
+    const listRes = await client.callTool({ name: "marshai_list", arguments: {} });
+    const listData = JSON.parse((listRes.content[0] as { text: string }).text) as {
+      session: { role: string; depth: number; max_depth: number; task_id: string | null };
+    };
+    expect(listData.session).toEqual({
+      role: "executor",
+      depth: 1,
+      max_depth: 1,
+      task_id: "tsk_parent",
+    });
+
+    const runRes = await client.callTool({
+      name: "marshai_run",
+      arguments: { cwd: repo, prompt: "Should be blocked" },
+    });
+    expect(runRes.isError).toBe(true);
+    expect((runRes.content[0] as { text: string }).text).toMatch(
+      /Nested MarshAI delegation is blocked/
+    );
+
+    const reviewRes = await client.callTool({
+      name: "marshai_review",
+      arguments: { cwd: repo },
+    });
+    expect(reviewRes.isError).toBe(true);
+    expect((reviewRes.content[0] as { text: string }).text).toMatch(
+      /Nested MarshAI delegation is blocked/
+    );
+
+    expect(spawnCount).toBe(0);
 
     await client.close();
     await server.close();

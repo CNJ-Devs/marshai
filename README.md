@@ -179,6 +179,7 @@ MarshAI lets you persist your team/personal orchestration preferences in `~/.con
 
 - **`policy.strategy` & `policy.rules`**: Declare which executor profile, `model`, `effort` (`low` | `medium` | `high` | `xhigh` | `max`), and `worktree` setting fits each task kind (for example, `deep-implementation` → `codex` `high` with `worktree: true`; `exploration-and-audit` → `antigravity-readonly`).
 - **`policy.allowSelfDelegation`**: When `true`, a Commander can also dispatch to a fresh, isolated session of its *own* backing CLI (e.g. Antigravity Commander spawning `agy -p`, or Codex Commander spawning `codex exec`) rather than mutating code inside its planning conversation.
+- **Worker Identity & Recursion Guard**: Every dispatched task injects `MARSHAI_ROLE=executor`, `MARSHAI_TASK_ID`, `MARSHAI_DEPTH`, and a `[MarshAI Executor Context: ...]` prompt header, and `marshai_list` surfaces the caller's `session` (`role`, `depth`, `max_depth`, `task_id`). Nested `marshai_run` / `marshai_resume` / `marshai_review` calls are blocked at `MARSHAI_MAX_DEPTH` (default `1`) to prevent self-delegation loops.
 
 Manage rules directly from the CLI:
 
@@ -289,6 +290,7 @@ MarshAI is a local developer MCP server designed for **trusted local hosts**, no
   - `workspace-write`: Maps to Codex `-s workspace-write`, Claude `--permission-mode acceptEdits`, and Antigravity `--mode accept-edits`.
   - `danger-full-access`: Maps to Codex `-s danger-full-access` (disables Codex command sandboxing), Claude `--permission-mode bypassPermissions` (bypasses permission prompts), and Antigravity `--mode auto`. Use only in trusted or externally isolated environments.
 - **Profile `env` and `extraArgs`**: Profiles in `~/.config/marshai/config.json` can supply arbitrary environment variables (`env`) and CLI arguments (`extraArgs`); treat `config.json` as trusted executable configuration.
+- **Recursion Guard**: MarshAI stamps spawned executor processes with `MARSHAI_ROLE=executor`, `MARSHAI_TASK_ID`, and `MARSHAI_DEPTH` (overriding profile `env` on those keys) and blocks nested delegation when `MARSHAI_DEPTH >= MARSHAI_MAX_DEPTH` (default `1`).
 
 ---
 

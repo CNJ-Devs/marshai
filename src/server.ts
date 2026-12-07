@@ -106,11 +106,18 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
             };
           })
         );
+        const session = runner.getSessionContext();
         return jsonTextResult({
           config_path: configPath,
           default_executor: cfg.defaultExecutor,
           default_wait_ms: cfg.defaultWaitMs,
           default_timeout_ms: cfg.defaultTimeoutMs,
+          session: {
+            role: session.role,
+            depth: session.depth,
+            max_depth: session.maxDepth,
+            task_id: session.taskId,
+          },
           policy: cfg.policy ?? null,
           executors: entries,
         });

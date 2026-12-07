@@ -32,6 +32,72 @@ export interface RunnerOptions {
   configPath?: string;
   spawnFn?: SpawnFn;
   getAdapterFn?: typeof getAdapter;
+  env?: NodeJS.ProcessEnv;
+}
+
+export const MARSHAI_ROLE_ENV = "MARSHAI_ROLE";
+export const MARSHAI_TASK_ID_ENV = "MARSHAI_TASK_ID";
+export const MARSHAI_DEPTH_ENV = "MARSHAI_DEPTH";
+export const MARSHAI_MAX_DEPTH_ENV = "MARSHAI_MAX_DEPTH";
+
+export interface MarshaiSessionContext {
+  role: "commander" | "executor";
+  depth: number;
+  maxDepth: number;
+  taskId: string | null;
+}
+
+function parseNonNegativeInt(raw: string | undefined): number | undefined {
+  if (!raw) {
+    return undefined;
+  }
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    return undefined;
+  }
+  return Number.parseInt(trimmed, 10);
+}
+
+/** Inspects MarshAI role/depth environment variables to detect whether this process is a Commander or Executor worker. */
+export function getSessionContext(
+  env: NodeJS.ProcessEnv = process.env
+): MarshaiSessionContext {
+  const isExecutorRole =
+    env[MARSHAI_ROLE_ENV]?.trim().toLowerCase() === "executor";
+  const parsedDepth = parseNonNegativeInt(env[MARSHAI_DEPTH_ENV]);
+  const depth = parsedDepth ?? (isExecutorRole ? 1 : 0);
+  const role: "commander" | "executor" =
+    isExecutorRole || depth > 0 ? "executor" : "commander";
+  const maxDepth = parseNonNegativeInt(env[MARSHAI_MAX_DEPTH_ENV]) ?? 1;
+  const taskId = env[MARSHAI_TASK_ID_ENV]?.trim() || null;
+
+  return {
+    role,
+    depth,
+    maxDepth,
+    taskId,
+  };
+}
+
+/** Rejects nested MarshAI delegation when the current process is already running at or beyond max depth. */
+export function assertDelegationAllowed(
+  env: NodeJS.ProcessEnv = process.env
+): MarshaiSessionContext {
+  const ctx = getSessionContext(env);
+  if (ctx.depth >= ctx.maxDepth) {
+    throw new Error(
+      `Nested MarshAI delegation is blocked: this process is already running inside a MarshAI ${ctx.role} session (MARSHAI_ROLE=${ctx.role}, MARSHAI_DEPTH=${ctx.depth}, max_depth=${ctx.maxDepth}${ctx.taskId ? `, task_id=${ctx.taskId}` : ""}). Execute the task directly in cwd instead of calling marshai_run, marshai_resume, or marshai_review.`
+    );
+  }
+  return ctx;
+}
+
+/** Prepends an explicit worker-identity header so dispatched sessions recognize they are Executors, not the Commander. */
+export function wrapExecutorPrompt(
+  prompt: string,
+  context: { taskId: string; executor: string; depth: number }
+): string {
+  return `[MarshAI Executor Context: role=executor, task_id=${context.taskId}, executor=${context.executor}, depth=${context.depth}. You are an execution worker dispatched by a Commander, not the Commander. Execute this task directly in cwd and do NOT delegate back through marshai_* tools.]\n\n${prompt}`;
 }
 
 export interface RunTaskParams {
@@ -227,6 +293,7 @@ export class TaskRunner {
   private readonly configPath?: string;
   private readonly spawnFn: SpawnFn;
   private readonly getAdapterFn: typeof getAdapter;
+  private readonly envOverride?: NodeJS.ProcessEnv;
   private readonly active = new Map<string, ActiveExecution>();
 
   constructor(options: RunnerOptions = {}) {
@@ -234,6 +301,15 @@ export class TaskRunner {
     this.configPath = options.configPath;
     this.spawnFn = options.spawnFn ?? spawn;
     this.getAdapterFn = options.getAdapterFn ?? getAdapter;
+    this.envOverride = options.env;
+  }
+
+  private currentEnv(): NodeJS.ProcessEnv {
+    return this.envOverride ?? process.env;
+  }
+
+  getSessionContext(): MarshaiSessionContext {
+    return getSessionContext(this.currentEnv());
   }
 
   private home(): string {
@@ -245,6 +321,8 @@ export class TaskRunner {
   }
 
   async run(params: RunTaskParams): Promise<TaskRecord> {
+    const session = assertDelegationAllowed(this.currentEnv());
+    const nextDepth = session.depth + 1;
     const cfg = this.loadCfg();
     const cwd = assertValidCwd(params.cwd);
     const { name: executorName, profile } = resolveExecutorProfile(
@@ -257,7 +335,11 @@ export class TaskRunner {
     const spec = adapter.buildRunSpec(
       {
         cwd,
-        prompt: params.prompt,
+        prompt: wrapExecutorPrompt(params.prompt, {
+          taskId,
+          executor: executorName,
+          depth: nextDepth,
+        }),
         model: params.model,
         effort: params.effort,
         sandbox: params.sandbox,
@@ -281,6 +363,7 @@ export class TaskRunner {
       sessionOwner: extractSessionOwner(profile),
       cwd,
       worktree: params.worktree,
+      depth: nextDepth,
       spec,
       logPath: paths.logPath,
       outputPath: paths.outputPath,
@@ -290,6 +373,8 @@ export class TaskRunner {
   }
 
   async resume(params: ResumeTaskParams): Promise<TaskRecord> {
+    const session = assertDelegationAllowed(this.currentEnv());
+    const nextDepth = session.depth + 1;
     const cfg = this.loadCfg();
     const home = this.home();
 
@@ -331,7 +416,11 @@ export class TaskRunner {
       {
         cwd,
         sessionId,
-        prompt: params.prompt,
+        prompt: wrapExecutorPrompt(params.prompt, {
+          taskId,
+          executor: executorName,
+          depth: nextDepth,
+        }),
         model: params.model,
         effort: params.effort,
         worktree: params.worktree,
@@ -355,6 +444,7 @@ export class TaskRunner {
       parentTaskId: parentTask?.taskId,
       initialSessionId: sessionId,
       worktree: params.worktree,
+      depth: nextDepth,
       spec,
       logPath: paths.logPath,
       outputPath: paths.outputPath,
@@ -364,6 +454,8 @@ export class TaskRunner {
   }
 
   async review(params: ReviewTaskParams): Promise<TaskRecord> {
+    const session = assertDelegationAllowed(this.currentEnv());
+    const nextDepth = session.depth + 1;
     const cfg = this.loadCfg();
     const cwd = assertValidCwd(params.cwd);
     const { name: executorName, profile } = resolveExecutorProfile(
@@ -380,7 +472,13 @@ export class TaskRunner {
         commit: params.commit,
         uncommitted: params.uncommitted,
         title: params.title,
-        instructions: params.instructions,
+        instructions: params.instructions
+          ? wrapExecutorPrompt(params.instructions, {
+              taskId,
+              executor: executorName,
+              depth: nextDepth,
+            })
+          : undefined,
         model: params.model,
         effort: params.effort,
         skipGitRepoCheck: params.skipGitRepoCheck,
@@ -400,6 +498,7 @@ export class TaskRunner {
       effort: params.effort ?? profile.effort,
       sessionOwner: extractSessionOwner(profile),
       cwd,
+      depth: nextDepth,
       spec,
       logPath: paths.logPath,
       outputPath: paths.outputPath,
@@ -491,6 +590,7 @@ export class TaskRunner {
     parentTaskId?: string;
     initialSessionId?: string;
     worktree?: boolean;
+    depth: number;
     spec: SpawnSpec;
     logPath: string;
     outputPath: string;
@@ -523,9 +623,15 @@ export class TaskRunner {
     saveTask(record, home);
 
     const logStream = fs.createWriteStream(input.logPath, { flags: "a" });
+    const childEnv: NodeJS.ProcessEnv = {
+      ...input.spec.env,
+      [MARSHAI_ROLE_ENV]: "executor",
+      [MARSHAI_TASK_ID_ENV]: input.taskId,
+      [MARSHAI_DEPTH_ENV]: String(input.depth),
+    };
     const child = this.spawnFn(input.spec.command, input.spec.args, {
       cwd: input.spec.cwd,
-      env: input.spec.env,
+      env: childEnv,
       stdio: ["pipe", "pipe", "pipe"],
     });
 

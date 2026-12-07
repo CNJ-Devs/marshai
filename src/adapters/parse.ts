@@ -184,10 +184,16 @@ export function buildGitReviewPrompt(req: ReviewRequest): string {
       "Review all uncommitted changes (staged, unstaged, and untracked files via git status and git diff).";
   }
 
-  const parts = [
+  const parts: string[] = [];
+  if (!req.instructions?.includes("[MarshAI Executor Context:")) {
+    parts.push(
+      "[MarshAI Executor Context: role=executor. You are a read-only review worker dispatched by a Commander, not the Commander. Do NOT delegate back through marshai_* tools.]"
+    );
+  }
+  parts.push(
     "Perform an independent read-only code review without modifying any files.",
-    targetClause,
-  ];
+    targetClause
+  );
   if (req.title) {
     parts.push(`Review title: ${req.title}`);
   }

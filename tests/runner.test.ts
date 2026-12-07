@@ -49,7 +49,9 @@ describe("TaskRunner", () => {
     saveConfig(getDefaultConfig(), configPath);
 
     let capturedStdin = "";
-    const fakeSpawn: SpawnFn = (_cmd, args) => {
+    let capturedEnv: NodeJS.ProcessEnv | undefined;
+    const fakeSpawn: SpawnFn = (_cmd, args, opts) => {
+      capturedEnv = opts.env;
       const child = new FakeChildProcess();
       const outIdx = args.indexOf("-o");
       const outputPath = args[outIdx + 1];
@@ -93,7 +95,12 @@ describe("TaskRunner", () => {
       waitMs: 5000,
     });
 
-    expect(capturedStdin).toBe("Build feature A");
+    expect(capturedStdin).toContain("[MarshAI Executor Context: role=executor");
+    expect(capturedStdin).toContain(`task_id=${record.taskId}`);
+    expect(capturedStdin).toContain("Build feature A");
+    expect(capturedEnv?.MARSHAI_ROLE).toBe("executor");
+    expect(capturedEnv?.MARSHAI_TASK_ID).toBe(record.taskId);
+    expect(capturedEnv?.MARSHAI_DEPTH).toBe("1");
     expect(record.status).toBe("completed");
     expect(record.sessionId).toBe("ses_abc");
     expect(record.tokensUsed).toBe(60);
@@ -411,5 +418,104 @@ describe("TaskRunner", () => {
     expect(loadTask(withWorktree.taskId, home)?.worktreePath).toBe(
       path.resolve(worktreeDir)
     );
+  });
+
+  it("blocks nested run, resume, and review when already inside an executor session", async () => {
+    const home = makeTempDir("marshai-home-");
+    const repo = makeTempDir("marshai-repo-");
+    const configPath = path.join(home, "config.json");
+    saveConfig(getDefaultConfig(), configPath);
+
+    let spawnCount = 0;
+    const fakeSpawn: SpawnFn = () => {
+      spawnCount += 1;
+      return new FakeChildProcess() as unknown as ChildProcess;
+    };
+
+    const executorRunner = new TaskRunner({
+      marshaiHome: home,
+      configPath,
+      spawnFn: fakeSpawn,
+      env: { MARSHAI_ROLE: "executor", MARSHAI_TASK_ID: "tsk_outer" },
+    });
+
+    expect(executorRunner.getSessionContext()).toEqual({
+      role: "executor",
+      depth: 1,
+      maxDepth: 1,
+      taskId: "tsk_outer",
+    });
+
+    await expect(
+      executorRunner.run({ cwd: repo, prompt: "Nested run" })
+    ).rejects.toThrow(/Nested MarshAI delegation is blocked/);
+    await expect(
+      executorRunner.resume({ sessionId: "ses_1", cwd: repo, prompt: "Nested resume" })
+    ).rejects.toThrow(/Nested MarshAI delegation is blocked/);
+    await expect(
+      executorRunner.review({ cwd: repo })
+    ).rejects.toThrow(/Nested MarshAI delegation is blocked/);
+
+    expect(spawnCount).toBe(0);
+    expect(fs.existsSync(path.join(home, "tasks"))).toBe(false);
+
+    const depthOnlyRunner = new TaskRunner({
+      marshaiHome: home,
+      configPath,
+      spawnFn: fakeSpawn,
+      env: { MARSHAI_DEPTH: "1" },
+    });
+    await expect(
+      depthOnlyRunner.run({ cwd: repo, prompt: "Nested depth 1" })
+    ).rejects.toThrow(/Nested MarshAI delegation is blocked/);
+    expect(spawnCount).toBe(0);
+  });
+
+  it("honors MARSHAI_MAX_DEPTH to allow controlled sub-delegation and block beyond limit", async () => {
+    const home = makeTempDir("marshai-home-");
+    const repo = makeTempDir("marshai-repo-");
+    const configPath = path.join(home, "config.json");
+    saveConfig(getDefaultConfig(), configPath);
+
+    let capturedEnv: NodeJS.ProcessEnv | undefined;
+    const fakeSpawn: SpawnFn = (_cmd, args, opts) => {
+      capturedEnv = opts.env;
+      const child = new FakeChildProcess();
+      const outputPath = args[args.indexOf("-o") + 1];
+      child.stdin.resume();
+      child.stdin.on("end", () => {
+        fs.writeFileSync(outputPath, "ok", "utf8");
+        child.stdout.end();
+        child.stderr.end();
+        child.emit("close", 0);
+      });
+      return child as unknown as ChildProcess;
+    };
+
+    const depth1Allowed = new TaskRunner({
+      marshaiHome: home,
+      configPath,
+      spawnFn: fakeSpawn,
+      env: { MARSHAI_ROLE: "executor", MARSHAI_DEPTH: "1", MARSHAI_MAX_DEPTH: "2" },
+    });
+
+    const record = await depth1Allowed.run({
+      cwd: repo,
+      prompt: "Sub-task",
+      waitMs: 5000,
+    });
+    expect(record.status).toBe("completed");
+    expect(capturedEnv?.MARSHAI_ROLE).toBe("executor");
+    expect(capturedEnv?.MARSHAI_DEPTH).toBe("2");
+
+    const depth2Blocked = new TaskRunner({
+      marshaiHome: home,
+      configPath,
+      spawnFn: fakeSpawn,
+      env: { MARSHAI_ROLE: "executor", MARSHAI_DEPTH: "2", MARSHAI_MAX_DEPTH: "2" },
+    });
+    await expect(
+      depth2Blocked.run({ cwd: repo, prompt: "Too deep" })
+    ).rejects.toThrow(/Nested MarshAI delegation is blocked/);
   });
 });
