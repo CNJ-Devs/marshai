@@ -101,8 +101,14 @@ describe("MarshAI MCP Server", () => {
     });
     const runData = JSON.parse(
       (runRes.content[0] as { text: string }).text
-    ) as { task_id: string; status: string; result: { summary: string } };
+    ) as {
+      task_id: string;
+      status: string;
+      worktree_path: string | null;
+      result: { summary: string };
+    };
     expect(runData.status).toBe("completed");
+    expect(runData.worktree_path).toBeNull();
     expect(runData.result.summary).toBe("Initial ok");
 
     const statusRes = await client.callTool({
@@ -111,9 +117,10 @@ describe("MarshAI MCP Server", () => {
     });
     const statusData = JSON.parse(
       (statusRes.content[0] as { text: string }).text
-    ) as { task_id: string; session_id: string };
+    ) as { task_id: string; session_id: string; worktree_path: string | null };
     expect(statusData.task_id).toBe(runData.task_id);
     expect(statusData.session_id).toBe("ses_mcp_1");
+    expect(statusData.worktree_path).toBeNull();
 
     const resumeRes = await client.callTool({
       name: "marshai_resume",

@@ -7,10 +7,17 @@ import type {
   ReviewRequest,
   RunRequest,
   SandboxMode,
+  SpawnFn,
   SpawnSpec,
   TaskPaths,
 } from "../types.js";
-import { checkCliVersion } from "./healthcheck.js";
+import {
+  checkCliVersion,
+  firstNonEmptyLine,
+  isAuthFailureText,
+  isTransientProbeError,
+  runCliProbe,
+} from "./healthcheck.js";
 import {
   buildGitReviewPrompt,
   getTaskResultSchemaPath,
@@ -40,13 +47,63 @@ export class AntigravityAdapter implements ExecutorAdapter {
   readonly kind = "antigravity" as const;
   readonly supported = true;
   private readonly schemaPath: string;
+  private readonly spawnFn?: SpawnFn;
 
-  constructor(schemaPath = getTaskResultSchemaPath()) {
+  constructor(schemaPath = getTaskResultSchemaPath(), spawnFn?: SpawnFn) {
     this.schemaPath = schemaPath;
+    this.spawnFn = spawnFn;
   }
 
-  healthcheck(profile: ExecutorProfileConfig): Promise<AdapterHealth> {
-    return checkCliVersion(profile);
+  async healthcheck(profile: ExecutorProfileConfig): Promise<AdapterHealth> {
+    const ver = await checkCliVersion(profile, ["--version"], this.spawnFn);
+    if (ver.status === "unavailable") {
+      return ver;
+    }
+
+    const probe = await runCliProbe(
+      profile.command,
+      ["usage", "--json"],
+      buildEnv(profile),
+      5000,
+      this.spawnFn
+    );
+    const combined = `${probe.stdout}\n${probe.stderr}`.trim();
+    const line = firstNonEmptyLine(combined);
+
+    if (probe.exitCode === 0 && !isAuthFailureText(combined)) {
+      return {
+        status: "ready",
+        available: true,
+        version: ver.version,
+        message: "Authenticated",
+      };
+    }
+
+    if (isAuthFailureText(combined)) {
+      return {
+        status: "needs_auth",
+        available: false,
+        version: ver.version,
+        message: line || "Not authenticated; sign in via Antigravity",
+      };
+    }
+
+    if (isTransientProbeError(combined, probe.timedOut)) {
+      return {
+        status: "ready",
+        available: true,
+        version: ver.version,
+        message:
+          "CLI installed; auth probe inconclusive (offline or rate-limited)",
+      };
+    }
+
+    return {
+      status: "needs_auth",
+      available: false,
+      version: ver.version,
+      message: line || "Antigravity CLI needs authentication",
+    };
   }
 
   buildRunSpec(

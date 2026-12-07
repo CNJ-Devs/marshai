@@ -41,6 +41,7 @@ export const TaskRecordSchema = z.object({
   sessionOwner: SessionOwnerSchema.optional(),
   parentTaskId: z.string().optional(),
   worktree: z.boolean().optional(),
+  worktreePath: z.string().nullable().optional(),
   logPath: z.string().min(1),
   outputPath: z.string().min(1),
   result: StructuredTaskResultSchema.optional(),

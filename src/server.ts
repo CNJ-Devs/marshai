@@ -34,6 +34,7 @@ function formatTaskSummary(record: TaskRecord) {
     session_id: record.sessionId,
     parent_task_id: record.parentTaskId,
     worktree: record.worktree,
+    worktree_path: record.worktreePath ?? null,
     duration_ms: record.durationMs,
     exit_code: record.exitCode,
     tokens_used: record.tokensUsed,

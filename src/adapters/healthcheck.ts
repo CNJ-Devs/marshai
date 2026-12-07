@@ -1,17 +1,28 @@
 import { spawn } from "node:child_process";
-import type { AdapterHealth, ExecutorProfileConfig } from "../types.js";
+import type { AdapterHealth, ExecutorProfileConfig, SpawnFn } from "../types.js";
 
-/** Runs a quick CLI version probe with a 5-second timeout. */
-export function checkCliVersion(
-  profile: ExecutorProfileConfig,
-  args: string[] = ["--version"]
-): Promise<AdapterHealth> {
+export interface CliProbeResult {
+  exitCode: number | null;
+  stdout: string;
+  stderr: string;
+  timedOut: boolean;
+  spawnError?: string;
+}
+
+/** Runs a short read-only CLI probe with a bounded timeout. */
+export function runCliProbe(
+  command: string,
+  args: string[],
+  env: NodeJS.ProcessEnv,
+  timeoutMs = 5000,
+  spawnFn: SpawnFn = spawn
+): Promise<CliProbeResult> {
   return new Promise((resolve) => {
     let stdout = "";
     let stderr = "";
     let settled = false;
 
-    const finish = (result: AdapterHealth) => {
+    const finish = (result: CliProbeResult) => {
       if (settled) {
         return;
       }
@@ -20,47 +31,133 @@ export function checkCliVersion(
       resolve(result);
     };
 
-    const child = spawn(profile.command, args, {
-      env: { ...process.env, ...profile.env },
+    const child = spawnFn(command, args, {
+      env,
       stdio: ["ignore", "pipe", "pipe"],
     });
 
     const timer = setTimeout(() => {
       child.kill("SIGTERM");
       finish({
-        available: false,
-        message: `Timed out checking "${profile.command} ${args.join(" ")}"`,
+        exitCode: null,
+        stdout,
+        stderr,
+        timedOut: true,
       });
-    }, 5000);
+    }, timeoutMs);
 
-    child.stdout?.on("data", (chunk: Buffer) => {
-      stdout += chunk.toString("utf8");
+    child.stdout?.on("data", (chunk: Buffer | string) => {
+      stdout += chunk.toString();
     });
 
-    child.stderr?.on("data", (chunk: Buffer) => {
-      stderr += chunk.toString("utf8");
+    child.stderr?.on("data", (chunk: Buffer | string) => {
+      stderr += chunk.toString();
     });
 
     child.on("error", (err) => {
       finish({
-        available: false,
-        message: err.message,
+        exitCode: null,
+        stdout,
+        stderr,
+        timedOut: false,
+        spawnError: err.message,
       });
     });
 
     child.on("close", (code) => {
-      const output = (stdout || stderr).trim().split(/\r?\n/)[0] || "";
-      if (code === 0) {
-        finish({
-          available: true,
-          version: output || undefined,
-        });
-      } else {
-        finish({
-          available: false,
-          message: output || `Exited with code ${code ?? "unknown"}`,
-        });
-      }
+      finish({
+        exitCode: code,
+        stdout,
+        stderr,
+        timedOut: false,
+      });
     });
   });
+}
+
+/** Returns true for transient rate-limit, network, or timeout errors during an auth probe. */
+export function isTransientProbeError(text: string, timedOut: boolean): boolean {
+  if (timedOut) {
+    return true;
+  }
+  const lower = text.toLowerCase();
+  return (
+    lower.includes("429") ||
+    lower.includes("rate limit") ||
+    lower.includes("too many requests") ||
+    lower.includes("dial tcp") ||
+    lower.includes("no such host") ||
+    lower.includes("enotfound") ||
+    lower.includes("econnrefused") ||
+    lower.includes("etimedout") ||
+    lower.includes("network")
+  );
+}
+
+/** Returns true when CLI output explicitly indicates missing or invalid authentication. */
+export function isAuthFailureText(text: string): boolean {
+  const lower = text.toLowerCase();
+  return (
+    lower.includes("not logged in") ||
+    lower.includes("unauthenticated") ||
+    lower.includes("unauthorized") ||
+    lower.includes("login required") ||
+    lower.includes("please run /login") ||
+    lower.includes("invalid api key") ||
+    lower.includes("401")
+  );
+}
+
+/** Returns the first non-empty line of a string for concise status messages. */
+export function firstNonEmptyLine(text: string): string | undefined {
+  for (const line of text.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (trimmed) {
+      return trimmed;
+    }
+  }
+  return undefined;
+}
+
+/** Runs a quick CLI version probe with a 5-second timeout. */
+export async function checkCliVersion(
+  profile: ExecutorProfileConfig,
+  args: string[] = ["--version"],
+  spawnFn: SpawnFn = spawn
+): Promise<AdapterHealth> {
+  const probe = await runCliProbe(
+    profile.command,
+    args,
+    { ...process.env, ...profile.env },
+    5000,
+    spawnFn
+  );
+
+  if (probe.timedOut) {
+    return {
+      status: "unavailable",
+      available: false,
+      message: `Timed out checking "${profile.command} ${args.join(" ")}"`,
+    };
+  }
+  if (probe.spawnError) {
+    return {
+      status: "unavailable",
+      available: false,
+      message: probe.spawnError,
+    };
+  }
+  const firstLine = firstNonEmptyLine(probe.stdout || probe.stderr);
+  if (probe.exitCode === 0) {
+    return {
+      status: "ready",
+      available: true,
+      version: firstLine,
+    };
+  }
+  return {
+    status: "unavailable",
+    available: false,
+    message: firstLine || `Exited with code ${probe.exitCode ?? "unknown"}`,
+  };
 }

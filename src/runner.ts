@@ -270,6 +270,7 @@ export class TaskRunner {
       kind: "run",
       executor: executorName,
       adapter,
+      profile,
       sessionOwner: extractSessionOwner(profile),
       cwd,
       worktree: params.worktree,
@@ -338,6 +339,7 @@ export class TaskRunner {
       kind: "resume",
       executor: executorName,
       adapter,
+      profile,
       sessionOwner: extractSessionOwner(profile),
       cwd,
       parentTaskId: parentTask?.taskId,
@@ -382,6 +384,7 @@ export class TaskRunner {
       kind: "review",
       executor: executorName,
       adapter,
+      profile,
       sessionOwner: extractSessionOwner(profile),
       cwd,
       spec,
@@ -467,6 +470,7 @@ export class TaskRunner {
     kind: TaskKind;
     executor: string;
     adapter: ExecutorAdapter;
+    profile: ExecutorProfileConfig;
     sessionOwner: SessionOwner;
     cwd: string;
     parentTaskId?: string;
@@ -495,6 +499,7 @@ export class TaskRunner {
       sessionOwner: input.sessionOwner,
       parentTaskId: input.parentTaskId,
       worktree: input.worktree,
+      worktreePath: input.worktree ? undefined : null,
       logPath: input.logPath,
       outputPath: input.outputPath,
     };
@@ -509,6 +514,7 @@ export class TaskRunner {
 
     const MAX_CAPTURE_BYTES = 2 * 1024 * 1024;
     let stdoutBuffer = "";
+    let stderrBuffer = "";
     let fullStdout = "";
     let fullStderr = "";
     let lastStderrLine = "";
@@ -521,11 +527,11 @@ export class TaskRunner {
       return current + chunkText.slice(0, remaining);
     };
 
-    const handleStdoutLine = (line: string) => {
-      if (!input.adapter.parseStdoutLine) {
-        return;
-      }
-      const parsed = input.adapter.parseStdoutLine(line);
+    const applyParsedEvent = (parsed: {
+      sessionId?: string;
+      tokensUsed?: number;
+      worktreePath?: string;
+    }) => {
       let dirty = false;
       if (parsed.sessionId && parsed.sessionId !== record.sessionId) {
         record.sessionId = parsed.sessionId;
@@ -535,10 +541,32 @@ export class TaskRunner {
         record.tokensUsed = parsed.tokensUsed;
         dirty = true;
       }
+      if (
+        input.worktree &&
+        parsed.worktreePath &&
+        parsed.worktreePath !== record.worktreePath
+      ) {
+        record.worktreePath = parsed.worktreePath;
+        dirty = true;
+      }
       if (dirty) {
         record.updatedAt = new Date().toISOString();
         saveTask(record, home);
       }
+    };
+
+    const handleStdoutLine = (line: string) => {
+      if (!input.adapter.parseStdoutLine) {
+        return;
+      }
+      applyParsedEvent(input.adapter.parseStdoutLine(line));
+    };
+
+    const handleStderrLine = (line: string) => {
+      if (!input.adapter.parseStderrLine) {
+        return;
+      }
+      applyParsedEvent(input.adapter.parseStderrLine(line));
     };
 
     child.stdout?.on("data", (chunk: Buffer | string) => {
@@ -557,6 +585,12 @@ export class TaskRunner {
       const text = chunk.toString();
       logStream.write(text);
       fullStderr = appendCaptured(fullStderr, text);
+      stderrBuffer += text;
+      const errLines = stderrBuffer.split(/\r?\n/);
+      stderrBuffer = errLines.pop() ?? "";
+      for (const line of errLines) {
+        handleStderrLine(line);
+      }
       const trimmed = text.trim();
       if (trimmed) {
         const lines = trimmed.split(/\r?\n/);
@@ -594,6 +628,10 @@ export class TaskRunner {
           handleStdoutLine(stdoutBuffer);
           stdoutBuffer = "";
         }
+        if (stderrBuffer.trim()) {
+          handleStderrLine(stderrBuffer);
+          stderrBuffer = "";
+        }
 
         const completedAtMs = Date.now();
         const completedIso = new Date(completedAtMs).toISOString();
@@ -610,6 +648,20 @@ export class TaskRunner {
         }
         if (parsedFinal.tokensUsed !== undefined) {
           record.tokensUsed = parsedFinal.tokensUsed;
+        }
+        if (input.worktree && parsedFinal.worktreePath && !record.worktreePath) {
+          record.worktreePath = parsedFinal.worktreePath;
+        }
+        if (
+          input.worktree &&
+          !record.worktreePath &&
+          input.adapter.resolveWorktreePath
+        ) {
+          record.worktreePath = input.adapter.resolveWorktreePath({
+            cwd: input.cwd,
+            sessionId: record.sessionId,
+            profile: input.profile,
+          });
         }
 
         let status: TaskRecord["status"];
@@ -641,6 +693,7 @@ export class TaskRunner {
           completedAt: completedIso,
           durationMs: completedAtMs - startedAtMs,
           exitCode,
+          worktreePath: record.worktreePath ?? null,
           result: parsedFinal.result,
           rawLastMessage: parsedFinal.result
             ? undefined

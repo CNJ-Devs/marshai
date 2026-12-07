@@ -70,6 +70,7 @@ export interface TaskRecord {
   sessionOwner?: SessionOwner;
   parentTaskId?: string;
   worktree?: boolean;
+  worktreePath?: string | null;
   logPath: string;
   outputPath: string;
   result?: StructuredTaskResult;
@@ -126,7 +127,10 @@ export interface ReviewRequest {
   useOutputSchema?: boolean;
 }
 
+export type AdapterHealthStatus = "ready" | "needs_auth" | "unavailable";
+
 export interface AdapterHealth {
+  status: AdapterHealthStatus;
   available: boolean;
   version?: string;
   message?: string;
@@ -135,11 +139,13 @@ export interface AdapterHealth {
 export interface ParsedStdoutEvent {
   sessionId?: string;
   tokensUsed?: number;
+  worktreePath?: string;
 }
 
 export interface ParsedFinalOutput {
   sessionId?: string;
   tokensUsed?: number;
+  worktreePath?: string;
   result?: StructuredTaskResult;
   rawLastMessage?: string;
   error?: string;
@@ -165,11 +171,17 @@ export interface ExecutorAdapter {
     paths: TaskPaths
   ): SpawnSpec;
   parseStdoutLine?(line: string): ParsedStdoutEvent;
+  parseStderrLine?(line: string): ParsedStdoutEvent;
   parseFinalOutput?(input: {
     stdout: string;
     stderr: string;
     outputPath: string;
   }): ParsedFinalOutput;
+  resolveWorktreePath?(input: {
+    cwd: string;
+    sessionId?: string;
+    profile: ExecutorProfileConfig;
+  }): string | undefined;
 }
 
 export type SpawnFn = (

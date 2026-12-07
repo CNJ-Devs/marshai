@@ -154,7 +154,7 @@ codex mcp add marshai -- "$(which node)" /ABS/PATH/TO/MarshAI/dist/index.js
 
 1. **Spec**: Commander investigates the repo and compiles Goal, Target Files, Constraints, Verification Commands, and Escalation Rules.
 2. **Dispatch**: Calls `marshai_run` (with `worktree: true` for isolated or parallel work); long jobs return `task_id` cleanly.
-3. **Audit**: Commander independently inspects `git status` and `git diff` against the spec instead of trusting output blindly.
+3. **Audit**: Commander independently inspects `git status` and `git diff` in `worktree_path` when non-null (or `cwd` otherwise). Note: if an executor CLI does not report a worktree path, `worktree_path` is `null`.
 4. **Iterate / Review**: Calls `marshai_resume` with `task_id` for targeted fixes, and `marshai_review` for a second-pass diff check.
 
 ---
@@ -163,8 +163,8 @@ codex mcp add marshai -- "$(which node)" /ABS/PATH/TO/MarshAI/dist/index.js
 
 | Tool | Purpose |
 | :--- | :--- |
-| `marshai_list` | List configured executor profiles, default executor, and optional CLI health checks |
-| `marshai_run` | Dispatch a deterministic task spec (`cwd`, `prompt`, `executor`, `worktree`, `sandbox`, `wait_ms`) |
+| `marshai_list` | List configured executor profiles, default executor, and optional auth-aware CLI health checks (`ready`, `needs_auth`, `unavailable`) |
+| `marshai_run` | Dispatch a deterministic task spec (`cwd`, `prompt`, `executor`, `worktree`, `sandbox`, `wait_ms`); returns `worktree_path` when reported |
 | `marshai_status` | Check a `task_id`'s status, structured result, and log tail (or list recent tasks) |
 | `marshai_resume` | Resume a prior session by `task_id` (or `session_id`) with rework instructions (`executor` overrides must match the parent adapter and session-isolation env) |
 | `marshai_review` | Run an independent executor code review (`--uncommitted`, `--base`, or `--commit`) |
@@ -237,7 +237,7 @@ Run via `node dist/index.js <command>` (or `marshai <command>` after `pnpm link 
 ```bash
 marshai [serve]                          # Start stdio MCP server (default)
 marshai init [--force] [--executor <p>]  # Create ~/.config/marshai/config.json
-marshai doctor                           # Check runtime, config, and executor CLIs
+marshai doctor                           # Check runtime, config, and executor CLI auth/install status (`ready` / `needs_auth` / `unavailable`)
 marshai config show                      # Print active configuration
 marshai config set-default <profile>     # Switch defaultExecutor profile
 marshai config enable <profile>          # Enable an executor profile

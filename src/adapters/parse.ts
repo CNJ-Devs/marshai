@@ -142,6 +142,17 @@ export function parseJsonEnvelopeOutput(stdout: string): ParsedFinalOutput {
     }
   }
 
+  const rawWorktree =
+    envelope.worktree_path ??
+    envelope.worktreePath ??
+    (envelope.worktree && typeof envelope.worktree === "object"
+      ? (envelope.worktree as Record<string, unknown>).path
+      : undefined);
+  const worktreePath =
+    typeof rawWorktree === "string" && rawWorktree.length > 0
+      ? rawWorktree
+      : undefined;
+
   let error: string | undefined;
   if (envelope.is_error === true || envelope.status === "ERROR") {
     if (typeof envelope.error === "string" && envelope.error.trim()) {
@@ -154,6 +165,7 @@ export function parseJsonEnvelopeOutput(stdout: string): ParsedFinalOutput {
   return {
     sessionId,
     tokensUsed,
+    worktreePath,
     result,
     rawLastMessage: result ? undefined : rawLastMessage,
     error,

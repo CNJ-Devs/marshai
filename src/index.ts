@@ -99,9 +99,10 @@ async function cmdDoctor(): Promise<void> {
     const health = await adapter.healthcheck(profile);
     const state = profile.enabled ? "enabled" : "disabled";
     const supportTag = adapter.supported ? "supported" : "stub(v2)";
-    const healthTag = health.available
-      ? `ok (${health.version ?? "available"})`
-      : `unavailable (${health.message ?? "not found"})`;
+    const detailParts = [health.version, health.message].filter(Boolean);
+    const healthTag = `${health.status}${
+      detailParts.length > 0 ? ` (${detailParts.join(" — ")})` : ""
+    }`;
     console.log(
       `  - ${name}: adapter=${profile.adapter} [${supportTag}], ${state}, cmd="${profile.command}", health=${healthTag}`
     );

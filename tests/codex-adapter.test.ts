@@ -1,6 +1,23 @@
-import { describe, expect, it } from "vitest";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
 import { CodexAdapter } from "../src/adapters/codex.js";
 import type { ExecutorProfileConfig, TaskPaths } from "../src/types.js";
+
+const tempDirs: string[] = [];
+
+function makeTempDir(): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "marshai-codex-test-"));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  for (const dir of tempDirs.splice(0)) {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 const profile: ExecutorProfileConfig = {
   adapter: "codex",
@@ -27,7 +44,6 @@ describe("CodexAdapter", () => {
         cwd: "/repo",
         prompt: "Implement feature X",
         worktree: true,
-        ephemeral: true,
         skipGitRepoCheck: true,
       },
       profile,
@@ -45,7 +61,6 @@ describe("CodexAdapter", () => {
       "--output-schema",
       "/abs/schemas/task-result.schema.json",
       "--worktree",
-      "--ephemeral",
       "--skip-git-repo-check",
       "-c",
       'model_reasoning_effort="high"',
@@ -53,6 +68,21 @@ describe("CodexAdapter", () => {
       "workspace-write",
       "-",
     ]);
+
+    const ephSpec = adapter.buildRunSpec(
+      { cwd: "/repo", prompt: "Dry", ephemeral: true },
+      profile,
+      paths
+    );
+    expect(ephSpec.args).toContain("--ephemeral");
+
+    expect(() =>
+      adapter.buildRunSpec(
+        { cwd: "/repo", prompt: "Bad", worktree: true, ephemeral: true },
+        profile,
+        paths
+      )
+    ).toThrow(/cannot combine "worktree: true" with "ephemeral: true"/);
   });
 
   it("builds codex exec resume spec without -s or -C flags", () => {
@@ -120,17 +150,56 @@ describe("CodexAdapter", () => {
     expect(commitSpec.args).toContain("abc1234");
   });
 
-  it("parses sessionId and token usage from JSONL lines safely", () => {
+  it("parses sessionId, token usage, and worktreePath from JSONL lines safely", () => {
     expect(
       adapter.parseStdoutLine('{"type":"thread.started","thread_id":"thr_123"}')
-    ).toEqual({ sessionId: "thr_123", tokensUsed: undefined });
+    ).toEqual({ sessionId: "thr_123", tokensUsed: undefined, worktreePath: undefined });
 
     expect(
       adapter.parseStdoutLine(
-        '{"type":"turn.completed","session_id":"ses_9","usage":{"input_tokens":100,"output_tokens":25}}'
+        '{"type":"turn.completed","session_id":"ses_9","worktree_path":"/tmp/wt-9","usage":{"input_tokens":100,"output_tokens":25}}'
       )
-    ).toEqual({ sessionId: "ses_9", tokensUsed: 125 });
+    ).toEqual({ sessionId: "ses_9", tokensUsed: 125, worktreePath: "/tmp/wt-9" });
 
     expect(adapter.parseStdoutLine("not json")).toEqual({});
+  });
+
+  it("resolves Codex worktree path from session_meta under CODEX_HOME/sessions", () => {
+    const codexHome = makeTempDir();
+    const sessionDir = path.join(codexHome, "sessions", "2026", "12", "08");
+    fs.mkdirSync(sessionDir, { recursive: true });
+    const sessionId = "01a2522f-d59a-7122-b674-d6d7c52f35c5";
+    const worktreeDir = path.join(codexHome, "worktrees", "a952", "repo");
+
+    fs.writeFileSync(
+      path.join(sessionDir, `rollout-2026-12-08T04-26-36-${sessionId}.jsonl`),
+      JSON.stringify({
+        type: "session_meta",
+        payload: { id: sessionId, cwd: worktreeDir },
+      }) + "\n",
+      "utf8"
+    );
+
+    const profileWithHome: ExecutorProfileConfig = {
+      ...profile,
+      env: { CODEX_HOME: codexHome },
+    };
+
+    expect(
+      adapter.resolveWorktreePath({
+        cwd: "/repo",
+        sessionId,
+        profile: profileWithHome,
+      })
+    ).toBe(path.resolve(worktreeDir));
+
+    // When session cwd matches original cwd, no isolated worktree was created.
+    expect(
+      adapter.resolveWorktreePath({
+        cwd: worktreeDir,
+        sessionId,
+        profile: profileWithHome,
+      })
+    ).toBeUndefined();
   });
 });

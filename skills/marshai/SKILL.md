@@ -83,7 +83,7 @@ Call `marshai_run` with:
 ### 5. Mandatory Commander Verification (Never Trust Blindly)
 When `marshai_run` or `marshai_resume` finishes:
 1. Check `result.status`, `result.changed_files`, `result.commands_run`, and `result.blockers`.
-2. Independently inspect `git status` and `git diff` in `cwd` (or the created worktree) to confirm:
+2. Independently inspect `git status` and `git diff` in `worktree_path` when non-null (or `cwd` otherwise) to confirm:
    - Only intended files were modified.
    - Code style, edge cases, and requirements actually match what was requested.
    - Any tests or checks claimed by the executor pass when needed.

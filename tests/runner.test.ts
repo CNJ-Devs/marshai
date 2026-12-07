@@ -353,4 +353,63 @@ describe("TaskRunner", () => {
       expect(listed.corrupt.map((c) => c.taskId)).toEqual([corruptId]);
     }
   });
+
+  it("captures and persists worktreePath when worktree is true, and sets null when not requested", async () => {
+    const home = makeTempDir("marshai-home-");
+    const repo = makeTempDir("marshai-repo-");
+    const codexHome = makeTempDir("marshai-codex-home-");
+    const worktreeDir = path.join(codexHome, "worktrees", "abc1", "repo");
+    const sessionId = "ses_wt_42";
+
+    const sessionDir = path.join(codexHome, "sessions", "2026", "12", "08");
+    fs.mkdirSync(sessionDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(sessionDir, `rollout-${sessionId}.jsonl`),
+      JSON.stringify({
+        type: "session_meta",
+        payload: { id: sessionId, cwd: worktreeDir },
+      }) + "\n",
+      "utf8"
+    );
+
+    const cfg = getDefaultConfig();
+    cfg.executors.codex.env = { CODEX_HOME: codexHome };
+    const configPath = path.join(home, "config.json");
+    saveConfig(cfg, configPath);
+
+    const fakeSpawn: SpawnFn = (_cmd, args) => {
+      const child = new FakeChildProcess();
+      const outputPath = args[args.indexOf("-o") + 1];
+      child.stdin.resume();
+      child.stdin.on("end", () => {
+        child.stdout.write(`{"type":"thread.started","thread_id":"${sessionId}"}\n`);
+        fs.writeFileSync(outputPath, "ok", "utf8");
+        child.stdout.end();
+        child.stderr.end();
+        child.emit("close", 0);
+      });
+      return child as unknown as ChildProcess;
+    };
+
+    const runner = new TaskRunner({ marshaiHome: home, configPath, spawnFn: fakeSpawn });
+
+    const withoutWorktree = await runner.run({
+      cwd: repo,
+      prompt: "No worktree",
+      waitMs: 5000,
+    });
+    expect(withoutWorktree.worktreePath).toBeNull();
+    expect(loadTask(withoutWorktree.taskId, home)?.worktreePath).toBeNull();
+
+    const withWorktree = await runner.run({
+      cwd: repo,
+      prompt: "With worktree",
+      worktree: true,
+      waitMs: 5000,
+    });
+    expect(withWorktree.worktreePath).toBe(path.resolve(worktreeDir));
+    expect(loadTask(withWorktree.taskId, home)?.worktreePath).toBe(
+      path.resolve(worktreeDir)
+    );
+  });
 });
