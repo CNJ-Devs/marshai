@@ -9,20 +9,10 @@
     <strong>Command swappable CLI coding agents through one MCP server and companion Agent Skill.</strong>
   </p>
 
-  <p>
-    <img alt="Node 20+" src="https://img.shields.io/badge/node-20%2B-339933?style=flat-square&amp;logo=nodedotjs&amp;logoColor=white" />
-    <img alt="MCP" src="https://img.shields.io/badge/MCP-stdio-4F46E5?style=flat-square" />
-    <img alt="Agent Skill" src="https://img.shields.io/badge/Agent_Skill-SKILL.md-0D9488?style=flat-square" />
-    <a href="./LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-64748B?style=flat-square" /></a>
-  </p>
+![Node 20+](https://img.shields.io/badge/node-20%2B-111111?logo=nodedotjs&logoColor=white) ![TypeScript](https://img.shields.io/badge/TypeScript-111111?logo=typescript&logoColor=white) ![MCP](https://img.shields.io/badge/MCP-stdio-4338CA) ![Agent Skill](https://img.shields.io/badge/Agent_Skill-SKILL.md-111111) [![License](https://img.shields.io/badge/license-MIT-111111)](LICENSE)
 
-  <p>
-    <a href="#quick-start">Quick Start</a> ·
-    <a href="#architecture--workflow">Architecture</a> ·
-    <a href="#mcp-tools">MCP Tools</a> ·
-    <a href="#adapters--profiles">Adapters & Profiles</a> ·
-    <a href="./skills/marshai/SKILL.md">Skill SOP</a>
-  </p>
+**[Quick Start](#quick-start)** &nbsp;·&nbsp; **[Architecture](#architecture--workflow)** &nbsp;·&nbsp; **[MCP Tools](#mcp-tools)** &nbsp;·&nbsp; **[Adapters & Profiles](#adapters--profiles)** &nbsp;·&nbsp; **[Skill SOP](./skills/marshai/SKILL.md)**
+
 </div>
 
 ---
