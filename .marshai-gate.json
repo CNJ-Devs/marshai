@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "alwaysRequireReview": false,
+  "protectedPaths": [
+    "src/gate.ts",
+    "src/audit.ts",
+    "src/schema.ts"
+  ],
+  "antiBypassPatterns": [],
+  "blastRadius": {
+    "maxFiles": 5,
+    "maxChangedLines": 120
+  }
+}

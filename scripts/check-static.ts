@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { getDefaultConfig } from "../src/config.js";
+import { RepoGateConfigSchema } from "../src/gate.js";
 import { MARSHAI_VERSION } from "../src/runtime.js";
 import { TASK_RESULT_SCHEMA } from "../src/schema.js";
 
@@ -157,6 +158,7 @@ function main(): void {
           path.join(REPO_ROOT, "src", "schema.ts"),
           path.join(REPO_ROOT, "src", "runtime.ts"),
           path.join(REPO_ROOT, "src", "audit.ts"),
+          path.join(REPO_ROOT, "src", "gate.ts"),
           ...listTsFiles(path.join(REPO_ROOT, "src", "adapters")),
         ];
         for (const absPath of guardedFiles) {
@@ -210,6 +212,14 @@ function main(): void {
             "dist/index.js must have executable permission bits set"
           );
         }
+      },
+    },
+    {
+      name: "repo-gate-config-valid",
+      fn: () => {
+        const gatePath = path.join(REPO_ROOT, ".marshai-gate.json");
+        assert.ok(fs.existsSync(gatePath), ".marshai-gate.json must exist at repo root");
+        RepoGateConfigSchema.parse(JSON.parse(fs.readFileSync(gatePath, "utf8")));
       },
     },
   ];

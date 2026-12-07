@@ -4,6 +4,7 @@ import path from "node:path";
 import { getAdapter } from "./adapters/index.js";
 import { isStructuredTaskResult } from "./adapters/parse.js";
 import { getMarshaiHome, loadConfig, resolveExecutorProfile } from "./config.js";
+import { evaluateReviewGate } from "./gate.js";
 import { ensureRuntimeSchemaFile } from "./schema.js";
 import {
   createTaskDir,
@@ -965,6 +966,20 @@ export class TaskRunner {
             : parsedFinal.rawLastMessage,
           error: errorMsg,
         };
+
+        if (input.kind === "run" || input.kind === "resume") {
+          try {
+            const gateOutcome = evaluateReviewGate({
+              record,
+              repoDir: record.worktreePath ?? input.cwd,
+            });
+            record.reviewGate = gateOutcome.reviewGate;
+            record.gateWeakening = gateOutcome.gateWeakening;
+          } catch {
+            // Never fail task finalization on unexpected git inspection errors.
+          }
+        }
+
         saveTask(record, home);
 
         logStream.end(() => {

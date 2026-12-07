@@ -76,6 +76,19 @@ export interface SessionOwner {
   env: Record<string, string>;
 }
 
+export interface GateWeakeningReport {
+  detected: boolean;
+  human_approval_required: boolean;
+  violations: string[];
+}
+
+export interface ReviewGateDecision {
+  required: boolean;
+  human_approval_required: boolean;
+  reasons: string[];
+  recommended_action?: string;
+}
+
 export interface TaskRecord {
   taskId: string;
   kind: TaskKind;
@@ -101,6 +114,8 @@ export interface TaskRecord {
   rawLastMessage?: string;
   error?: string;
   tokensUsed?: number;
+  reviewGate?: ReviewGateDecision;
+  gateWeakening?: GateWeakeningReport;
 }
 
 export interface TaskPaths {

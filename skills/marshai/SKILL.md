@@ -47,15 +47,17 @@ If they are **not** available, follow these 4 steps:
 
 ## Part 2: Orchestration SOP (Commander → Executor)
 
-### 1. Strict Role Separation
-- **Commander (You)**:
-  - Discuss requirements, explore existing files (read-only), make architectural decisions, and resolve ambiguity with the user **before** dispatching.
-  - Write high-signal, deterministic task specifications.
-  - Review `git status`, `git diff`, and verification outputs **yourself** after the executor finishes.
-  - Avoid editing code directly when delegating a task to MarshAI unless the user asks you to make a trivial fix yourself.
+### 1. Three-Way Separation of Powers & Anti-Bypass Rule
+MarshAI enforces strict separation so no single agent acts as both player and referee:
+- **Commander (You — Architect & Adjudicator, still "half an athlete")**:
+  - Discuss requirements, explore existing files (read-only), design the architecture, and compile deterministic 5-section task specifications **before** dispatching.
+  - Because the Commander shares delivery pressure and design blind spots with the implementation, **never rely on gut feel or subjective "small/low-risk" judgment alone**. Adjudicate solely from deterministic gate receipts (such as `pnpm verify`) and fresh-context read-only review findings.
+  - **Anti-Bypass Mandate**: Neither Commander nor Executor may disable `use_output_schema`, pass `--no-verify`, add `@ts-ignore` / `eslint-disable` / `.skip(`, or relax test assertions/gate configs to turn checks green. Fix root causes instead.
 - **Executor (`codex` / `claude` / `antigravity` / custom profile)**:
   - Receives a complete, self-contained specification.
   - Edits files, runs lint/typecheck/tests, and returns a structured result JSON.
+- **Independent Reviewer (`marshai_review` / `*-readonly`)**:
+  - Runs in a fresh, read-only session (preferring a cross-model/profile executor than the implementer) when triggered by `review_gate.required` or before finalizing important work.
 
 ### 2. Inspect Roster, Routing Policy & Select Executor
 When starting a session or routing a new task, call `marshai_list` (with `check_health: true` when you need live `ready` / `needs_auth` / `unavailable` status).
@@ -88,14 +90,15 @@ When `status === "running"`, **never tight-poll `marshai_status` with `wait_ms: 
    - Call `marshai_status(task_id: "...", wait_ms: 120000)` to wait up to 2 minutes in a single call instead of repeated polling turns. MarshAI emits MCP `notifications/progress` heartbeats (0 LLM tokens) during the wait.
 - Use `marshai_cancel` if a task must be aborted.
 
-### 5. Mandatory Commander Verification (Never Trust Blindly)
-When `marshai_run` or `marshai_resume` finishes:
-1. Check `result.status`, `result.changed_files`, `result.commands_run`, and `result.blockers`.
-2. Independently inspect `git status` and `git diff` in `worktree_path` when non-null (or `cwd` otherwise) to confirm:
-   - Only intended files were modified.
-   - Code style, edge cases, and requirements actually match what was requested.
-   - Any tests or checks claimed by the executor pass when needed.
+### 5. Mandatory Commander Verification, `review_gate` & Monotonic Ratchet
+When `marshai_run`, `marshai_resume`, or `marshai wait` finishes:
+1. Check `result.status`, `result.changed_files`, `result.commands_run`, `result.blockers`, and `touched_gate_or_test_files`.
+2. **Enforce `review_gate`**: Inspect `review_gate: { required, human_approval_required, reasons }`:
+   - If `review_gate.human_approval_required` or `gate_weakening.detected` is `true` (e.g., deleted tests, reduced assertions, added `.skip(`, removed `protectedPaths`, or relaxed thresholds), **STOP immediately** and escalate to the user for explicit approval — never approve or bundle gate relaxations inside feature work.
+   - If `review_gate.required` is `true` (triggered deterministically by protected paths, new files, anti-bypass diff patterns, blast radius, or rework/partial execution signals), you **MUST** run `marshai_review` before finalizing.
+3. Independently inspect `git status`, `git diff`, and deterministic verification receipts (e.g., `pnpm verify`) in `worktree_path` when non-null (or `cwd` otherwise).
 
-### 6. Iterate via `marshai_resume` & Cross-Check via `marshai_review`
-- **Rework / Follow-up**: If your diff audit finds missing edge cases, failing checks, or style issues, call `marshai_resume` with `task_id` (MarshAI automatically resolves the underlying `session_id`, `executor`, and `cwd`) and clear, targeted fix instructions.
-- **Independent Review**: Before finalizing a feature or PR, optionally call `marshai_review(cwd, uncommitted: true)` (or `base: "main"`, even using a *different* executor than the author) for an automated second-pass diff review.
+### 6. Iterate via `marshai_resume`, Cross-Check via `marshai_review` & Passive `gate_proposals`
+- **Rework / Follow-up**: If your audit or `marshai_review` finds missing edge cases, failing checks, or style issues, call `marshai_resume` with `task_id` (MarshAI automatically resolves `session_id`, `executor`, and `cwd`) and targeted fix instructions. Note that `marshai_resume` automatically flags `review_gate.required: true`.
+- **Independent Review**: Call `marshai_review(cwd, uncommitted: true)` (or `base: "main"`), preferring a *different* ready `*-readonly` executor/model than the author whenever available.
+- **Passive Gate Evolution (`gate_proposals`)**: `marshai_review` outputs `gate_proposals` (derived from `GATE_PROPOSAL:` entries in `next_steps`) when new files/interfaces or rework issues expose blind spots in tests or gates. Pure tightening proposals (additive `protectedPaths`, stricter thresholds, or new regression tests) can be applied in dedicated hardening commits; any relaxation remains blocked by the Monotonic Ratchet without explicit human sign-off.

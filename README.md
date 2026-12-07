@@ -293,6 +293,7 @@ MarshAI is a local developer MCP server designed for **trusted local hosts**, no
 - **Profile `env` and `extraArgs`**: Profiles in `~/.config/marshai/config.json` can supply arbitrary environment variables (`env`) and CLI arguments (`extraArgs`); treat `config.json` as trusted executable configuration.
 - **Recursion Guard**: MarshAI stamps spawned executor processes with `MARSHAI_ROLE=executor`, `MARSHAI_TASK_ID`, and `MARSHAI_DEPTH` (overriding profile `env` on those keys) and blocks nested delegation when `MARSHAI_DEPTH >= MARSHAI_MAX_DEPTH` (default `1`).
 - **Test / Gate Tamper Audit**: When an executor's `changed_files` touches tests, workflows, gate scripts, or schema contracts, `marshai_run`, `marshai_resume`, `marshai_review`, and `marshai_status` surface `touched_gate_or_test_files` alongside an `audit_warning` so Commanders verify diffs did not weaken checks.
+- **Deterministic `review_gate` & Monotonic Ratchet**: After `run` / `resume`, MarshAI inspects `git diff` plus optional repo [`.marshai-gate.json`](./.marshai-gate.json) to emit `review_gate: { required, human_approval_required, reasons }` (covering protected paths, new files, anti-bypass patterns like `use_output_schema: false` / `--no-verify` / `.skip(`, blast radius, and execution signals) and flags any `gate_weakening` relaxations for mandatory human approval. Read-only `marshai_review` also surfaces passive `gate_proposals` when diffs expose coverage blind spots.
 
 ---
 

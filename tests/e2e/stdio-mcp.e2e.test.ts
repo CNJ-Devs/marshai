@@ -188,6 +188,11 @@ describe("MarshAI built-artifact stdio MCP & CLI E2E", () => {
         session_id: string;
         touched_gate_or_test_files?: string[];
         audit_warning?: string;
+        review_gate?: {
+          required: boolean;
+          human_approval_required: boolean;
+          reasons: string[];
+        };
         result?: { summary: string; next_steps: string[] };
       }>(runRes);
       expect(runData.status).toBe("completed");
@@ -199,6 +204,11 @@ describe("MarshAI built-artifact stdio MCP & CLI E2E", () => {
       expect(runData.result?.next_steps).toContain(`MARSHAI_TASK_ID=${runData.task_id}`);
       expect(runData.touched_gate_or_test_files).toEqual(["tests/example.test.ts"]);
       expect(runData.audit_warning).toContain("tests/example.test.ts");
+      expect(runData.review_gate?.required).toBe(true);
+      expect(runData.review_gate?.human_approval_required).toBe(false);
+      expect(
+        runData.review_gate?.reasons.some((r) => r.startsWith("protected_paths:"))
+      ).toBe(true);
 
       const statusRes = await conn.client.callTool({
         name: "marshai_status",
@@ -219,11 +229,18 @@ describe("MarshAI built-artifact stdio MCP & CLI E2E", () => {
         status: string;
         session_id: string;
         parent_task_id: string;
+        review_gate?: { required: boolean; reasons: string[] };
         result?: { summary: string };
       }>(resumeRes);
       expect(resumeData.status).toBe("completed");
       expect(resumeData.parent_task_id).toBe(runData.task_id);
       expect(resumeData.session_id).toBe(runData.session_id);
+      expect(resumeData.review_gate?.required).toBe(true);
+      expect(
+        resumeData.review_gate?.reasons.some((r) =>
+          r.includes("marshai_resume")
+        )
+      ).toBe(true);
       expect(resumeData.result?.summary).toContain("fake-codex(resume)");
 
       const reviewRes = await conn.client.callTool({
@@ -232,9 +249,13 @@ describe("MarshAI built-artifact stdio MCP & CLI E2E", () => {
       });
       const reviewData = parseToolJson<{
         status: string;
+        gate_proposals?: string[];
         result?: { summary: string };
       }>(reviewRes);
       expect(reviewData.status).toBe("completed");
+      expect(reviewData.gate_proposals).toContain(
+        "Add scripts/deploy.sh to protectedPaths"
+      );
       expect(reviewData.result?.summary).toContain("fake-codex(review)");
     } finally {
       await conn.close();

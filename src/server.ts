@@ -5,6 +5,7 @@ import { z } from "zod";
 import { getAdapter } from "./adapters/index.js";
 import { detectTouchedGateOrTestFiles } from "./audit.js";
 import { EffortLevelSchema, getConfigPath, loadConfig } from "./config.js";
+import { extractGateProposals } from "./gate.js";
 import { type ProgressCallback, TaskRunner } from "./runner.js";
 import {
   inspectServerRuntime,
@@ -56,6 +57,10 @@ function jsonTextResult(payload: unknown, isError = false) {
 
 function formatTaskSummary(record: TaskRecord) {
   const touched = detectTouchedGateOrTestFiles(record.result?.changed_files);
+  const gateProposals =
+    record.kind === "review" && record.status === "completed"
+      ? extractGateProposals(record.result)
+      : undefined;
   return {
     task_id: record.taskId,
     kind: record.kind,
@@ -76,6 +81,11 @@ function formatTaskSummary(record: TaskRecord) {
     raw_last_message: record.rawLastMessage,
     error: record.error,
     log_path: record.logPath,
+    ...(record.reviewGate ? { review_gate: record.reviewGate } : {}),
+    ...(record.gateWeakening?.detected
+      ? { gate_weakening: record.gateWeakening }
+      : {}),
+    ...(gateProposals !== undefined ? { gate_proposals: gateProposals } : {}),
     ...(touched.length > 0
       ? {
           touched_gate_or_test_files: touched,

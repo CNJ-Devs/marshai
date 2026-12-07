@@ -1,12 +1,17 @@
 import fs from "node:fs";
 import { getMarshaiHome } from "./config.js";
+import { extractGateProposals } from "./gate.js";
 import {
   CorruptTaskMetadataError,
   getTaskPaths,
   loadTask,
   readLogTail,
 } from "./store.js";
-import type { TaskRecord } from "./types.js";
+import type {
+  GateWeakeningReport,
+  ReviewGateDecision,
+  TaskRecord,
+} from "./types.js";
 
 export type WaitMode = "all" | "any";
 
@@ -29,6 +34,9 @@ export interface CompactTaskOutcome {
   result?: TaskRecord["result"];
   raw_last_message?: string;
   error?: string;
+  review_gate?: ReviewGateDecision;
+  gate_weakening?: GateWeakeningReport;
+  gate_proposals?: string[];
   log_path: string;
   log_tail?: string;
 }
@@ -67,6 +75,11 @@ export function formatCompactTaskOutcome(
     effectiveTailLines = 20;
   }
 
+  const gateProposals =
+    record.kind === "review" && record.status === "completed"
+      ? extractGateProposals(record.result)
+      : undefined;
+
   const outcome: CompactTaskOutcome = {
     task_id: record.taskId,
     kind: record.kind,
@@ -86,6 +99,11 @@ export function formatCompactTaskOutcome(
     result: record.result,
     raw_last_message: record.rawLastMessage,
     error: record.error,
+    ...(record.reviewGate ? { review_gate: record.reviewGate } : {}),
+    ...(record.gateWeakening?.detected
+      ? { gate_weakening: record.gateWeakening }
+      : {}),
+    ...(gateProposals !== undefined ? { gate_proposals: gateProposals } : {}),
     log_path: record.logPath,
   };
 

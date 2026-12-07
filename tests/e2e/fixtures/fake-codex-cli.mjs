@@ -120,6 +120,9 @@ const finish = () => {
         `MARSHAI_ROLE=${process.env.MARSHAI_ROLE ?? ""}`,
         `MARSHAI_DEPTH=${process.env.MARSHAI_DEPTH ?? ""}`,
         `MARSHAI_TASK_ID=${process.env.MARSHAI_TASK_ID ?? ""}`,
+        ...(kind === "review"
+          ? ["GATE_PROPOSAL: Add scripts/deploy.sh to protectedPaths"]
+          : []),
       ],
     };
     fs.writeFileSync(outputPath, JSON.stringify(payload), "utf8");

@@ -25,6 +25,19 @@ const SessionOwnerSchema = z.object({
   env: z.record(z.string(), z.string()),
 });
 
+const GateWeakeningReportSchema = z.object({
+  detected: z.boolean(),
+  human_approval_required: z.boolean(),
+  violations: z.array(z.string()),
+});
+
+const ReviewGateDecisionSchema = z.object({
+  required: z.boolean(),
+  human_approval_required: z.boolean(),
+  reasons: z.array(z.string()),
+  recommended_action: z.string().optional(),
+});
+
 export const TaskRecordSchema = z.object({
   taskId: z.string().min(1),
   kind: z.enum(["run", "resume", "review"]),
@@ -50,6 +63,8 @@ export const TaskRecordSchema = z.object({
   rawLastMessage: z.string().optional(),
   error: z.string().optional(),
   tokensUsed: z.number().optional(),
+  reviewGate: ReviewGateDecisionSchema.optional(),
+  gateWeakening: GateWeakeningReportSchema.optional(),
 });
 
 export interface CorruptTaskEntry {

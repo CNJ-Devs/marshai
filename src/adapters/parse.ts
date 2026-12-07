@@ -201,6 +201,9 @@ export function buildGitReviewPrompt(req: ReviewRequest): string {
     parts.push(`Additional review focus:\n${req.instructions}`);
   }
   parts.push(
+    "Perform a passive Gate Gap Audit: check whether newly added files, entrypoints, workflows, or rework failures expose blind spots in tests or review gates; emit any concrete tightening suggestions in next_steps prefixed with 'GATE_PROPOSAL: ' (emit none if existing gates cover the change) without modifying any files."
+  );
+  parts.push(
     "Report concrete bugs, regressions, edge-case gaps, and missing verification in summary/blockers/next_steps."
   );
   return parts.join("\n\n");
