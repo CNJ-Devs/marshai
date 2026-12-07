@@ -1,0 +1,130 @@
+import { describe, expect, it } from "vitest";
+import { ClaudeAdapter } from "../src/adapters/claude.js";
+import type { ExecutorProfileConfig, TaskPaths } from "../src/types.js";
+
+const profile: ExecutorProfileConfig = {
+  adapter: "claude",
+  enabled: true,
+  command: "claude",
+  sandbox: "workspace-write",
+  useOutputSchema: true,
+  extraArgs: ["--effort", "high"],
+};
+
+const paths: TaskPaths = {
+  taskDir: "/tmp/marshai/tasks/t1",
+  metaPath: "/tmp/marshai/tasks/t1/meta.json",
+  logPath: "/tmp/marshai/tasks/t1/output.log",
+  outputPath: "/tmp/marshai/tasks/t1/last-message.txt",
+};
+
+describe("ClaudeAdapter", () => {
+  const adapter = new ClaudeAdapter();
+
+  it("builds claude -p spec with permission-mode, json-schema, worktree, and stdin", () => {
+    const spec = adapter.buildRunSpec(
+      {
+        cwd: "/repo",
+        prompt: "Implement feature B",
+        sandbox: "read-only",
+        worktree: true,
+        ephemeral: true,
+        model: "sonnet",
+      },
+      profile,
+      paths
+    );
+
+    expect(spec.command).toBe("claude");
+    expect(spec.cwd).toBe("/repo");
+    expect(spec.stdin).toBe("Implement feature B");
+    expect(spec.args).toContain("-p");
+    expect(spec.args).toContain("--output-format");
+    expect(spec.args).toContain("json");
+    expect(spec.args).toContain("--permission-mode");
+    expect(spec.args).toContain("plan");
+    expect(spec.args).toContain("--json-schema");
+    expect(spec.args).toContain("--model");
+    expect(spec.args).toContain("sonnet");
+    expect(spec.args).toContain("--worktree");
+    expect(spec.args).toContain("--no-session-persistence");
+    expect(spec.args).toContain("--effort");
+  });
+
+  it("builds claude resume and review specs", () => {
+    const resumeSpec = adapter.buildResumeSpec(
+      {
+        cwd: "/repo",
+        sessionId: "ses_claude_42",
+        prompt: "Fix edge case",
+      },
+      profile,
+      paths
+    );
+    expect(resumeSpec.args).toContain("--resume");
+    expect(resumeSpec.args).toContain("ses_claude_42");
+    expect(resumeSpec.stdin).toBe("Fix edge case");
+
+    const reviewSpec = adapter.buildReviewSpec(
+      {
+        cwd: "/repo",
+        base: "main",
+        instructions: "Check error handling",
+      },
+      profile,
+      paths
+    );
+    expect(reviewSpec.args).toContain("--permission-mode");
+    expect(reviewSpec.args).toContain("plan");
+    expect(reviewSpec.stdin).toContain('base branch "main"');
+    expect(reviewSpec.stdin).toContain("Check error handling");
+  });
+
+  it("parses Claude JSON envelope stdout with structured_output and usage", () => {
+    const stdout = JSON.stringify({
+      type: "result",
+      session_id: "dcf26960-2489-4fa7-b0bd-411eac57e6d8",
+      is_error: false,
+      result: "Done",
+      structured_output: {
+        status: "completed",
+        summary: "CLAUDE_OK",
+        changed_files: ["src/a.ts"],
+        commands_run: [{ command: "pnpm test", passed: true, notes: "ok" }],
+        blockers: [],
+        next_steps: [],
+      },
+      usage: {
+        input_tokens: 120,
+        output_tokens: 30,
+        cache_read_input_tokens: 50,
+      },
+    });
+
+    const parsed = adapter.parseFinalOutput({
+      stdout,
+      stderr: "",
+      outputPath: paths.outputPath,
+    });
+
+    expect(parsed.sessionId).toBe("dcf26960-2489-4fa7-b0bd-411eac57e6d8");
+    expect(parsed.tokensUsed).toBe(200);
+    expect(parsed.result?.summary).toBe("CLAUDE_OK");
+    expect(parsed.error).toBeUndefined();
+  });
+
+  it("captures auth or runtime errors from Claude JSON envelope", () => {
+    const stdout = JSON.stringify({
+      session_id: "1bc169a9-d090-4c24-b521-4545d0a70860",
+      is_error: true,
+      result: "Not logged in · Please run /login",
+    });
+    const parsed = adapter.parseFinalOutput({
+      stdout,
+      stderr: "",
+      outputPath: paths.outputPath,
+    });
+    expect(parsed.sessionId).toBe("1bc169a9-d090-4c24-b521-4545d0a70860");
+    expect(parsed.error).toBe("Not logged in · Please run /login");
+  });
+});

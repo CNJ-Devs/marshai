@@ -2,50 +2,156 @@ import type {
   AdapterHealth,
   ExecutorAdapter,
   ExecutorProfileConfig,
+  ParsedFinalOutput,
   ResumeRequest,
   ReviewRequest,
   RunRequest,
+  SandboxMode,
   SpawnSpec,
   TaskPaths,
 } from "../types.js";
 import { checkCliVersion } from "./healthcheck.js";
+import {
+  buildGitReviewPrompt,
+  getTaskResultSchemaPath,
+  parseJsonEnvelopeOutput,
+} from "./parse.js";
 
-function unimplementedError(operation: string): Error {
-  return new Error(
-    `The "antigravity" adapter does not yet implement "${operation}". It is a planned v2 extension point — implement src/adapters/antigravity.ts to enable it.`
-  );
+function mapSandboxToAgyMode(sandbox: SandboxMode): string {
+  switch (sandbox) {
+    case "read-only":
+      return "plan";
+    case "workspace-write":
+      return "accept-edits";
+    case "danger-full-access":
+      return "auto";
+  }
 }
 
-/** Planned v2 adapter stub for Antigravity CLI (`agy`). */
+function buildEnv(profile: ExecutorProfileConfig): NodeJS.ProcessEnv {
+  return {
+    ...process.env,
+    ...profile.env,
+  };
+}
+
+/** Adapter for Antigravity CLI (`agy -p`). */
 export class AntigravityAdapter implements ExecutorAdapter {
   readonly kind = "antigravity" as const;
-  readonly supported = false;
+  readonly supported = true;
+  private readonly schemaPath: string;
+
+  constructor(schemaPath = getTaskResultSchemaPath()) {
+    this.schemaPath = schemaPath;
+  }
 
   healthcheck(profile: ExecutorProfileConfig): Promise<AdapterHealth> {
     return checkCliVersion(profile);
   }
 
   buildRunSpec(
-    _req: RunRequest,
-    _profile: ExecutorProfileConfig,
+    req: RunRequest,
+    profile: ExecutorProfileConfig,
     _paths: TaskPaths
   ): SpawnSpec {
-    throw unimplementedError("run");
+    const sandbox = req.sandbox ?? profile.sandbox ?? "workspace-write";
+    const useSchema = req.useOutputSchema ?? profile.useOutputSchema ?? true;
+    const model = req.model ?? profile.model;
+
+    const args: string[] = [
+      "--mode",
+      mapSandboxToAgyMode(sandbox),
+      "--output-format",
+      "json",
+    ];
+
+    if (useSchema) {
+      args.push("--json-schema", this.schemaPath);
+    }
+    if (model) {
+      args.push("--model", model);
+    }
+    if (profile.extraArgs?.length) {
+      args.push(...profile.extraArgs);
+    }
+    args.push("-p", req.prompt);
+
+    return {
+      command: profile.command,
+      args,
+      cwd: req.cwd,
+      env: buildEnv(profile),
+    };
   }
 
   buildResumeSpec(
-    _req: ResumeRequest,
-    _profile: ExecutorProfileConfig,
+    req: ResumeRequest,
+    profile: ExecutorProfileConfig,
     _paths: TaskPaths
   ): SpawnSpec {
-    throw unimplementedError("resume");
+    const useSchema = req.useOutputSchema ?? profile.useOutputSchema ?? true;
+    const model = req.model ?? profile.model;
+
+    const args: string[] = [
+      "--resume",
+      req.sessionId,
+      "--output-format",
+      "json",
+    ];
+
+    if (useSchema) {
+      args.push("--json-schema", this.schemaPath);
+    }
+    if (model) {
+      args.push("--model", model);
+    }
+    if (profile.extraArgs?.length) {
+      args.push(...profile.extraArgs);
+    }
+    args.push("-p", req.prompt);
+
+    return {
+      command: profile.command,
+      args,
+      cwd: req.cwd,
+      env: buildEnv(profile),
+    };
   }
 
   buildReviewSpec(
-    _req: ReviewRequest,
-    _profile: ExecutorProfileConfig,
+    req: ReviewRequest,
+    profile: ExecutorProfileConfig,
     _paths: TaskPaths
   ): SpawnSpec {
-    throw unimplementedError("review");
+    const useSchema = req.useOutputSchema ?? profile.useOutputSchema ?? true;
+    const model = req.model ?? profile.model;
+
+    const args: string[] = ["--mode", "plan", "--output-format", "json"];
+
+    if (useSchema) {
+      args.push("--json-schema", this.schemaPath);
+    }
+    if (model) {
+      args.push("--model", model);
+    }
+    if (profile.extraArgs?.length) {
+      args.push(...profile.extraArgs);
+    }
+    args.push("-p", buildGitReviewPrompt(req));
+
+    return {
+      command: profile.command,
+      args,
+      cwd: req.cwd,
+      env: buildEnv(profile),
+    };
+  }
+
+  parseFinalOutput(input: {
+    stdout: string;
+    stderr: string;
+    outputPath: string;
+  }): ParsedFinalOutput {
+    return parseJsonEnvelopeOutput(input.stdout);
   }
 }

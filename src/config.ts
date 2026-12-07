@@ -72,15 +72,41 @@ export function getDefaultConfig(): MarshaiConfig {
       },
       claude: {
         adapter: "claude",
-        enabled: false,
+        enabled: true,
         command: "claude",
-        description: "Planned v2 adapter for Claude Code CLI",
+        sandbox: "workspace-write",
+        useOutputSchema: true,
+        description:
+          "Claude Code CLI executor (acceptEdits, structured JSON result)",
+      },
+      "claude-readonly": {
+        adapter: "claude",
+        enabled: true,
+        command: "claude",
+        sandbox: "read-only",
+        useOutputSchema: true,
+        description:
+          "Read-only Claude Code CLI profile for planning, audits, and reviews",
       },
       antigravity: {
         adapter: "antigravity",
-        enabled: false,
+        enabled: true,
         command: "agy",
-        description: "Planned v2 adapter for Antigravity CLI",
+        model: "gemini-4-neon-high",
+        sandbox: "workspace-write",
+        useOutputSchema: true,
+        description:
+          "Antigravity CLI executor (accept-edits, structured JSON result)",
+      },
+      "antigravity-readonly": {
+        adapter: "antigravity",
+        enabled: true,
+        command: "agy",
+        model: "gemini-4-neon-high",
+        sandbox: "read-only",
+        useOutputSchema: true,
+        description:
+          "Read-only Antigravity CLI profile for planning, audits, and reviews",
       },
     },
   };
@@ -109,16 +135,27 @@ export function saveConfig(
 /** Initializes the default config file if missing or when force is true. */
 export function initConfig(
   force = false,
-  configPath = getConfigPath()
+  configPath = getConfigPath(),
+  defaultExecutor?: string
 ): { configPath: string; created: boolean; config: MarshaiConfig } {
   if (fs.existsSync(configPath) && !force) {
+    const existing = loadConfig(configPath);
+    if (defaultExecutor) {
+      resolveExecutorProfile(existing, defaultExecutor);
+      existing.defaultExecutor = defaultExecutor;
+      saveConfig(existing, configPath);
+    }
     return {
       configPath,
       created: false,
-      config: loadConfig(configPath),
+      config: existing,
     };
   }
   const config = getDefaultConfig();
+  if (defaultExecutor) {
+    resolveExecutorProfile(config, defaultExecutor);
+    config.defaultExecutor = defaultExecutor;
+  }
   saveConfig(config, configPath);
   return {
     configPath,

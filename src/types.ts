@@ -131,6 +131,14 @@ export interface ParsedStdoutEvent {
   tokensUsed?: number;
 }
 
+export interface ParsedFinalOutput {
+  sessionId?: string;
+  tokensUsed?: number;
+  result?: StructuredTaskResult;
+  rawLastMessage?: string;
+  error?: string;
+}
+
 export interface ExecutorAdapter {
   kind: AdapterKind;
   supported: boolean;
@@ -151,6 +159,11 @@ export interface ExecutorAdapter {
     paths: TaskPaths
   ): SpawnSpec;
   parseStdoutLine?(line: string): ParsedStdoutEvent;
+  parseFinalOutput?(input: {
+    stdout: string;
+    stderr: string;
+    outputPath: string;
+  }): ParsedFinalOutput;
 }
 
 export type SpawnFn = (

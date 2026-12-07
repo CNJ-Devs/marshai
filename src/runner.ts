@@ -2,6 +2,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { getAdapter } from "./adapters/index.js";
+import { isStructuredTaskResult } from "./adapters/parse.js";
 import { getMarshaiHome, loadConfig, resolveExecutorProfile } from "./config.js";
 import {
   createTaskDir,
@@ -14,10 +15,10 @@ import {
 import type {
   ExecutorAdapter,
   MarshaiConfig,
+  ParsedFinalOutput,
   SandboxMode,
   SpawnFn,
   SpawnSpec,
-  StructuredTaskResult,
   TaskKind,
   TaskRecord,
 } from "./types.js";
@@ -93,23 +94,7 @@ function assertValidCwd(cwd: string): string {
   return resolved;
 }
 
-function isStructuredTaskResult(value: unknown): value is StructuredTaskResult {
-  if (!value || typeof value !== "object") {
-    return false;
-  }
-  const obj = value as Record<string, unknown>;
-  return (
-    typeof obj.status === "string" &&
-    typeof obj.summary === "string" &&
-    Array.isArray(obj.changed_files) &&
-    Array.isArray(obj.commands_run)
-  );
-}
-
-function parseOutputFile(outputPath: string): {
-  result?: StructuredTaskResult;
-  rawLastMessage?: string;
-} {
+function parseOutputFile(outputPath: string): ParsedFinalOutput {
   if (!fs.existsSync(outputPath)) {
     return {};
   }
@@ -448,8 +433,19 @@ export class TaskRunner {
       stdio: ["pipe", "pipe", "pipe"],
     });
 
+    const MAX_CAPTURE_BYTES = 2 * 1024 * 1024;
     let stdoutBuffer = "";
+    let fullStdout = "";
+    let fullStderr = "";
     let lastStderrLine = "";
+
+    const appendCaptured = (current: string, chunkText: string): string => {
+      if (current.length >= MAX_CAPTURE_BYTES) {
+        return current;
+      }
+      const remaining = MAX_CAPTURE_BYTES - current.length;
+      return current + chunkText.slice(0, remaining);
+    };
 
     const handleStdoutLine = (line: string) => {
       if (!input.adapter.parseStdoutLine) {
@@ -474,6 +470,7 @@ export class TaskRunner {
     child.stdout?.on("data", (chunk: Buffer | string) => {
       const text = chunk.toString();
       logStream.write(text);
+      fullStdout = appendCaptured(fullStdout, text);
       stdoutBuffer += text;
       const lines = stdoutBuffer.split(/\r?\n/);
       stdoutBuffer = lines.pop() ?? "";
@@ -485,6 +482,7 @@ export class TaskRunner {
     child.stderr?.on("data", (chunk: Buffer | string) => {
       const text = chunk.toString();
       logStream.write(text);
+      fullStderr = appendCaptured(fullStderr, text);
       const trimmed = text.trim();
       if (trimmed) {
         const lines = trimmed.split(/\r?\n/);
@@ -525,7 +523,20 @@ export class TaskRunner {
 
         const completedAtMs = Date.now();
         const completedIso = new Date(completedAtMs).toISOString();
-        const { result, rawLastMessage } = parseOutputFile(input.outputPath);
+        const parsedFinal = input.adapter.parseFinalOutput
+          ? input.adapter.parseFinalOutput({
+              stdout: fullStdout,
+              stderr: fullStderr,
+              outputPath: input.outputPath,
+            })
+          : parseOutputFile(input.outputPath);
+
+        if (parsedFinal.sessionId && !record.sessionId) {
+          record.sessionId = parsedFinal.sessionId;
+        }
+        if (parsedFinal.tokensUsed !== undefined) {
+          record.tokensUsed = parsedFinal.tokensUsed;
+        }
 
         let status: TaskRecord["status"];
         let errorMsg: string | undefined;
@@ -544,7 +555,9 @@ export class TaskRunner {
         } else {
           status = "failed";
           errorMsg =
-            lastStderrLine || `Executor exited with code ${exitCode ?? "null"}.`;
+            parsedFinal.error ||
+            lastStderrLine ||
+            `Executor exited with code ${exitCode ?? "null"}.`;
         }
 
         record = {
@@ -554,8 +567,10 @@ export class TaskRunner {
           completedAt: completedIso,
           durationMs: completedAtMs - startedAtMs,
           exitCode,
-          result,
-          rawLastMessage: result ? undefined : rawLastMessage,
+          result: parsedFinal.result,
+          rawLastMessage: parsedFinal.result
+            ? undefined
+            : parsedFinal.rawLastMessage,
           error: errorMsg,
         };
         saveTask(record, home);

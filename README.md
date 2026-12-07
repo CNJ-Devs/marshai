@@ -17,13 +17,13 @@
 
 ---
 
-**MarshAI** (*Marshal* + *AI*) separates high-level engineering judgment from heavy code execution. Keep architectural discussion, planning, and diff auditing inside your conversational **Commander** agent (Antigravity, Claude Code, Cursor, etc.), while delegating deterministic implementation, test runs, and independent reviews to swappable CLI **Executors** — starting with **Codex CLI** (`codex exec`).
+**MarshAI** (*Marshal* + *AI*) turns any coding agent into a **Commander** that plans, writes deterministic specs, and audits diffs while delegating implementation, tests, and reviews to swappable CLI **Executors** (**Codex CLI**, **Claude Code**, **Antigravity CLI**) — symmetric in both directions.
 
 > [!TIP]
 > **Fastest way to install — copy and paste this prompt directly to your AI coding agent:**
 >
 > ```text
-> Install MarshAI from https://github.com/CNJ-Devs/MarshAI (or my local clone if present). Read README.md and skills/marshai/SKILL.md + skills/marshai/references/setup-guide.md first, build the project, run init and doctor, register the MarshAI stdio MCP server for this host, and verify connectivity before reporting back.
+> Install MarshAI from https://github.com/CNJ-Devs/MarshAI (or my local clone if present). Read README.md and skills/marshai/SKILL.md + skills/marshai/references/setup-guide.md first. Build the project, run init and doctor to probe available executor CLIs, ask me which executor(s) to set as default (help install/auth any missing CLI if needed), register the MarshAI stdio MCP server for this host, install the companion skill, and verify connectivity before reporting back.
 > ```
 
 ---
@@ -81,6 +81,12 @@ Then register the stdio MCP server in your host agent (replace `/ABS/PATH/TO/Mar
 <details>
 <summary><strong>Antigravity</strong> (<code>~/.gemini/config/mcp_config.json</code>)</summary>
 
+```bash
+agy mcp add marshai "$(which node)" /ABS/PATH/TO/MarshAI/dist/index.js
+```
+
+Or edit `~/.gemini/config/mcp_config.json`:
+
 ```json
 {
   "mcpServers": {
@@ -98,7 +104,7 @@ Then register the stdio MCP server in your host agent (replace `/ABS/PATH/TO/Mar
 <summary><strong>Claude Code</strong></summary>
 
 ```bash
-claude mcp add marshai -- node /ABS/PATH/TO/MarshAI/dist/index.js
+claude mcp add marshai -- "$(which node)" /ABS/PATH/TO/MarshAI/dist/index.js
 ```
 
 </details>
@@ -107,7 +113,7 @@ claude mcp add marshai -- node /ABS/PATH/TO/MarshAI/dist/index.js
 <summary><strong>Codex CLI</strong></summary>
 
 ```bash
-codex mcp add marshai -- node /ABS/PATH/TO/MarshAI/dist/index.js
+codex mcp add marshai -- "$(which node)" /ABS/PATH/TO/MarshAI/dist/index.js
 ```
 
 </details>
@@ -141,9 +147,9 @@ codex mcp add marshai -- node /ABS/PATH/TO/MarshAI/dist/index.js
         ├── marshai_list / marshai_run / marshai_status
         ├── marshai_resume / marshai_review / marshai_cancel
         └── Swappable Adapter Layer (config.json)
-              ├── [v1] codex        codex exec / resume / review
-              ├── [v2] claude       planned stub
-              └── [v2] antigravity  planned stub
+              ├── [v0.2] codex        codex exec / resume / review
+              ├── [v0.2] claude       claude -p / --resume / --json-schema
+              └── [v0.2] antigravity  agy -p / --resume / --json-schema
 ```
 
 1. **Spec**: Commander investigates the repo and compiles Goal, Target Files, Constraints, Verification Commands, and Escalation Rules.
@@ -170,12 +176,12 @@ codex mcp add marshai -- node /ABS/PATH/TO/MarshAI/dist/index.js
 
 | Adapter | Status | Backing CLI | Notes |
 | :--- | :--- | :--- | :--- |
-| `codex` | Available (v1) | `codex` | `exec`, `resume`, `review`, `--worktree`, `--output-schema` ([`schemas/task-result.schema.json`](./schemas/task-result.schema.json)) |
-| `claude` | Stub (v2) | `claude` | Planned adapter (`healthcheck` wired) |
-| `antigravity` | Stub (v2) | `agy` | Planned adapter (`healthcheck` wired) |
+| `codex` | Available (v0.2) | `codex` | `exec`, `resume`, `review`, `--worktree`, `--output-schema` ([`schemas/task-result.schema.json`](./schemas/task-result.schema.json)) |
+| `claude` | Available (v0.2) | `claude` | `-p`, `--resume`, `--worktree`, `--permission-mode`, `--json-schema` |
+| `antigravity` | Available (v0.2) | `agy` | `-p`, `--resume`, `--mode`, `--json-schema`, `--model` |
 
 <details>
-<summary><strong>Example <code>~/.config/marshai/config.json</code> with custom Codex profiles &amp; <code>CODEX_HOME</code></strong></summary>
+<summary><strong>Example <code>~/.config/marshai/config.json</code> with Codex, Claude &amp; Antigravity profiles</strong></summary>
 
 ```json
 {
@@ -192,11 +198,19 @@ codex mcp add marshai -- node /ABS/PATH/TO/MarshAI/dist/index.js
       "useOutputSchema": true,
       "skipGitRepoCheck": false
     },
-    "codex-readonly": {
-      "adapter": "codex",
+    "claude": {
+      "adapter": "claude",
       "enabled": true,
-      "command": "codex",
-      "sandbox": "read-only",
+      "command": "claude",
+      "sandbox": "workspace-write",
+      "useOutputSchema": true
+    },
+    "antigravity": {
+      "adapter": "antigravity",
+      "enabled": true,
+      "command": "agy",
+      "model": "gemini-4-neon-high",
+      "sandbox": "workspace-write",
       "useOutputSchema": true
     },
     "codex-alt-home": {
@@ -221,11 +235,13 @@ codex mcp add marshai -- node /ABS/PATH/TO/MarshAI/dist/index.js
 Run via `node dist/index.js <command>` (or `marshai <command>` after `pnpm link --global`):
 
 ```bash
-marshai [serve]                # Start stdio MCP server (default)
-marshai init [--force]         # Create ~/.config/marshai/config.json
-marshai doctor                 # Check runtime, config, and executor CLIs
-marshai config show            # Print active configuration
-marshai config set-default <p> # Switch defaultExecutor profile
+marshai [serve]                          # Start stdio MCP server (default)
+marshai init [--force] [--executor <p>]  # Create ~/.config/marshai/config.json
+marshai doctor                           # Check runtime, config, and executor CLIs
+marshai config show                      # Print active configuration
+marshai config set-default <profile>     # Switch defaultExecutor profile
+marshai config enable <profile>          # Enable an executor profile
+marshai config disable <profile>         # Disable an executor profile
 ```
 
 ---

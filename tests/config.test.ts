@@ -31,15 +31,18 @@ describe("config", () => {
     expect(cfg.defaultExecutor).toBe("codex");
     expect(cfg.executors.codex?.enabled).toBe(true);
     expect(cfg.executors["codex-readonly"]?.sandbox).toBe("read-only");
-    expect(cfg.executors.claude?.enabled).toBe(false);
+    expect(cfg.executors.claude?.enabled).toBe(true);
+    expect(cfg.executors.antigravity?.enabled).toBe(true);
+    expect(cfg.executors.antigravity?.model).toBe("gemini-4-neon-high");
   });
 
   it("initializes config without overwriting unless force is true", () => {
     const dir = makeTempDir();
     const configPath = path.join(dir, "config.json");
 
-    const first = initConfig(false, configPath);
+    const first = initConfig(false, configPath, "antigravity");
     expect(first.created).toBe(true);
+    expect(first.config.defaultExecutor).toBe("antigravity");
     expect(fs.existsSync(configPath)).toBe(true);
 
     const modified = getDefaultConfig();
@@ -57,9 +60,13 @@ describe("config", () => {
 
   it("resolves enabled profiles and rejects unknown or disabled profiles", () => {
     const cfg = getDefaultConfig();
+    cfg.executors.claude.enabled = false;
     expect(resolveExecutorProfile(cfg).name).toBe("codex");
     expect(resolveExecutorProfile(cfg, "codex-readonly").profile.sandbox).toBe(
       "read-only"
+    );
+    expect(resolveExecutorProfile(cfg, "antigravity").profile.adapter).toBe(
+      "antigravity"
     );
     expect(() => resolveExecutorProfile(cfg, "nonexistent")).toThrow(
       /Unknown executor/

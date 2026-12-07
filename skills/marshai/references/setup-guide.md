@@ -1,13 +1,15 @@
 # MarshAI Setup & Host Registration Guide
 
-MarshAI is packaged as a standard **stdio MCP Server** plus a **portable Agent Skill** so it works across Antigravity, Claude Code, Codex CLI, Cursor, and any other MCP-compatible host.
+MarshAI is packaged as a standard **stdio MCP Server** plus a **portable Agent Skill** so **any** MCP-compatible agent can act as Commander and delegate to **any** supported CLI Executor (`codex`, `claude`, `antigravity`).
+
+---
 
 ## 1. Build MarshAI Locally
 
 Prerequisites:
 - Node.js `>= 20`
 - `pnpm` (or `npm`)
-- At least one supported executor CLI installed and authenticated (e.g. `codex` CLI)
+- At least one executor CLI installed and authenticated (see Section 3 below)
 
 ```bash
 git clone git@github.com:CNJ-Devs/MarshAI.git
@@ -16,22 +18,38 @@ pnpm install
 pnpm build
 ```
 
-Initialize configuration and verify environment health:
+Initialize configuration and probe available executor CLIs:
 
 ```bash
 node dist/index.js init
 node dist/index.js doctor
 ```
 
+Optionally pick the default executor right at initialization or switch anytime:
+
+```bash
+node dist/index.js init --executor antigravity
+# or later:
+node dist/index.js config set-default claude
+```
+
 > By default, `marshai init` writes `~/.config/marshai/config.json` (override root via `MARSHAI_HOME`).
 
 ---
 
-## 2. Register MarshAI MCP in Your Host Agent
+## 2. Register MarshAI MCP in Your Commander Host
 
-Replace `/ABS/PATH/TO/MarshAI/dist/index.js` with your actual absolute path.
+Pick the section matching the **Commander host** you are setting up. Replace `/ABS/PATH/TO/MarshAI/dist/index.js` with your actual path.
 
-### Antigravity (`~/.gemini/config/mcp_config.json`)
+> **Tip for `nvm` / GUI users**: If `node` is managed by `nvm` and not in `/usr/local/bin` or `/opt/homebrew/bin`, pass the absolute path to `node` (e.g. `$(which node)`) so GUI-launched hosts can spawn MarshAI reliably.
+
+### Antigravity
+
+```bash
+agy mcp add marshai "$(which node)" /ABS/PATH/TO/MarshAI/dist/index.js
+```
+
+Or edit `~/.gemini/config/mcp_config.json`:
 
 ```json
 {
@@ -44,16 +62,16 @@ Replace `/ABS/PATH/TO/MarshAI/dist/index.js` with your actual absolute path.
 }
 ```
 
-### Claude Code
-
-```bash
-claude mcp add marshai -- node /ABS/PATH/TO/MarshAI/dist/index.js
-```
-
 ### Codex CLI
 
 ```bash
-codex mcp add marshai -- node /ABS/PATH/TO/MarshAI/dist/index.js
+codex mcp add marshai -- "$(which node)" /ABS/PATH/TO/MarshAI/dist/index.js
+```
+
+### Claude Code
+
+```bash
+claude mcp add marshai -- "$(which node)" /ABS/PATH/TO/MarshAI/dist/index.js
 ```
 
 ### Cursor (`.cursor/mcp.json` or `~/.cursor/mcp.json`)
@@ -71,15 +89,48 @@ codex mcp add marshai -- node /ABS/PATH/TO/MarshAI/dist/index.js
 
 ---
 
-## 3. Install the Companion Skill (Skill-First Workflow)
+## 3. Executor CLI Install & Auth (Help User Provision Missing Executors)
 
-Install the portable `marshai` skill globally via the [Agent Skills CLI](https://github.com/vercel-labs/skills) so any supported coding agent knows how to bootstrap and operate MarshAI:
+If `node dist/index.js doctor` shows that a desired executor CLI is missing or unauthenticated, use the corresponding setup steps below:
+
+### Codex CLI (`codex`)
+- **Install**:
+  ```bash
+  npm install -g @openai/codex
+  ```
+- **Authenticate**:
+  ```bash
+  codex login
+  ```
+- **Verify**: `codex --version` and a quick `codex exec --ephemeral --skip-git-repo-check -s read-only "Reply OK"`.
+- **Cockpit Tools / Local Gateway Note**: Profiles using the default `codex` command inherit `~/.codex/config.toml` and `~/.codex/auth.json`. To point a profile at an isolated instance, set `env.CODEX_HOME` on that profile.
+
+### Claude Code CLI (`claude`)
+- **Install**:
+  ```bash
+  curl -fsSL https://claude.ai/install.sh | bash
+  # or via npm: npm install -g @anthropic-ai/claude-code
+  ```
+- **Authenticate**: Launch `claude` interactively and run `/login` (or `claude auth`, or provide `ANTHROPIC_API_KEY`).
+- **Verify**: `claude --version` and `printf 'Reply OK' | claude -p --permission-mode plan --output-format json --no-session-persistence`.
+
+### Antigravity CLI (`agy`)
+- **Install**: Install the Antigravity app/CLI and make sure `agy` is linked into `PATH` (typically via Antigravity IDE's **Install 'agy' command in PATH** or `~/.gemini/antigravity/bin`).
+- **Authenticate**: Sign in via the Antigravity desktop app or `agy` login flow.
+- **Model requirement**: `agy -p` requires `--model <id>` (see `agy models`). MarshAI's default `antigravity` and `antigravity-readonly` profiles pre-set `model: "gemini-4-neon-high"`.
+- **Verify**: `agy --version` and `agy models`.
+
+---
+
+## 4. Install the Companion Skill
+
+Install globally via the [Agent Skills CLI](https://github.com/vercel-labs/skills):
 
 ```bash
 npx skills add CNJ-Devs/MarshAI -g
 ```
 
-Or symlink `skills/marshai` directly from your local clone:
+Or symlink `skills/marshai` from your local clone:
 
 ```bash
 ln -s /ABS/PATH/TO/MarshAI/skills/marshai ~/.agents/skills/marshai
@@ -87,9 +138,7 @@ ln -s /ABS/PATH/TO/MarshAI/skills/marshai ~/.agents/skills/marshai
 
 ---
 
-## 4. Customizing Executor Profiles & Local Gateways
-
-Edit `~/.config/marshai/config.json` to add profiles (for example, isolated `CODEX_HOME`, different models, or Cockpit Tools / local proxy gateways):
+## 5. Customizing Multi-Executor Profiles (`~/.config/marshai/config.json`)
 
 ```json
 {
@@ -106,13 +155,20 @@ Edit `~/.config/marshai/config.json` to add profiles (for example, isolated `COD
       "useOutputSchema": true,
       "skipGitRepoCheck": false
     },
-    "codex-fast": {
-      "adapter": "codex",
+    "claude": {
+      "adapter": "claude",
       "enabled": true,
-      "command": "codex",
+      "command": "claude",
       "sandbox": "workspace-write",
-      "useOutputSchema": true,
-      "extraArgs": ["-c", "model_reasoning_effort=\"medium\""]
+      "useOutputSchema": true
+    },
+    "antigravity": {
+      "adapter": "antigravity",
+      "enabled": true,
+      "command": "agy",
+      "model": "gemini-4-neon-high",
+      "sandbox": "workspace-write",
+      "useOutputSchema": true
     },
     "codex-alt-home": {
       "adapter": "codex",
@@ -126,6 +182,3 @@ Edit `~/.config/marshai/config.json` to add profiles (for example, isolated `COD
   }
 }
 ```
-
-### Notes for Cockpit Tools Users
-If you manage multiple GPT/Codex accounts via Cockpit Tools' local gateway (`http://localhost:<port>/v1`), any profile using the default `codex` command automatically inherits `~/.codex/config.toml` and `~/.codex/auth.json`. To point a separate MarshAI profile at another Codex instance directory, set `env.CODEX_HOME` on that profile.

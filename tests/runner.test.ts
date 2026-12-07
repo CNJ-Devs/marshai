@@ -201,4 +201,50 @@ describe("TaskRunner", () => {
     expect(calls[1].args).toContain("ses_parent_1");
     expect(loadTask(resumed.taskId, home)?.parentTaskId).toBe(first.taskId);
   });
+
+  it("uses adapter.parseFinalOutput for stdout-envelope executors like antigravity", async () => {
+    const home = makeTempDir("marshai-home-");
+    const repo = makeTempDir("marshai-repo-");
+    const configPath = path.join(home, "config.json");
+    saveConfig(getDefaultConfig(), configPath);
+
+    const fakeSpawn: SpawnFn = () => {
+      const child = new FakeChildProcess();
+      queueMicrotask(() => {
+        child.stdout.write(
+          JSON.stringify({
+            conversation_id: "agy_conv_77",
+            status: "SUCCESS",
+            structured_output: {
+              status: "completed",
+              summary: "Parsed from stdout envelope",
+              changed_files: [],
+              commands_run: [],
+              blockers: [],
+              next_steps: [],
+            },
+            usage: { total_tokens: 432 },
+          }) + "\n"
+        );
+        child.stdout.end();
+        child.stderr.end();
+        child.emit("close", 0);
+      });
+      return child as unknown as ChildProcess;
+    };
+
+    const runner = new TaskRunner({ marshaiHome: home, configPath, spawnFn: fakeSpawn });
+    const record = await runner.run({
+      cwd: repo,
+      executor: "antigravity-readonly",
+      prompt: "Inspect repo",
+      waitMs: 5000,
+    });
+
+    expect(record.status).toBe("completed");
+    expect(record.adapter).toBe("antigravity");
+    expect(record.sessionId).toBe("agy_conv_77");
+    expect(record.tokensUsed).toBe(432);
+    expect(record.result?.summary).toBe("Parsed from stdout envelope");
+  });
 });

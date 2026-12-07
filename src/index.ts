@@ -13,29 +13,45 @@ import {
 import { TaskRunner } from "./runner.js";
 import { createMarshaiServer } from "./server.js";
 
-const VERSION = "0.1.0";
+const VERSION = "0.2.0";
 
 function getEntrypointPath(): string {
   return path.resolve(fileURLToPath(import.meta.url));
+}
+
+function parseFlagValue(args: string[], flag: string): string | undefined {
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (arg === flag) {
+      return args[i + 1];
+    }
+    if (arg?.startsWith(`${flag}=`)) {
+      return arg.slice(flag.length + 1);
+    }
+  }
+  return undefined;
 }
 
 function printHelp(): void {
   console.log(`marshai v${VERSION} — Command swappable CLI coding agents through one MCP server
 
 Usage:
-  marshai [serve]                  Start stdio MCP server (default)
-  marshai init [--force]           Create default config at ~/.config/marshai/config.json
-  marshai doctor                   Check runtime, config, and executor CLI availability
-  marshai config show              Print active configuration
-  marshai config set-default <p>   Set defaultExecutor profile
-  marshai --help | -h              Show this help
-  marshai --version | -v           Show version
+  marshai [serve]                           Start stdio MCP server (default)
+  marshai init [--force] [--executor <p>]   Create ~/.config/marshai/config.json
+  marshai doctor                            Check runtime, config, and executor CLIs
+  marshai config show                       Print active configuration
+  marshai config set-default <profile>      Set defaultExecutor profile
+  marshai config enable <profile>           Enable an executor profile
+  marshai config disable <profile>          Disable an executor profile
+  marshai --help | -h                       Show this help
+  marshai --version | -v                    Show version
 `);
 }
 
 function cmdInit(args: string[]): void {
   const force = args.includes("--force");
-  const { configPath, created } = initConfig(force);
+  const executor = parseFlagValue(args, "--executor");
+  const { configPath, created, config } = initConfig(force, getConfigPath(), executor);
   const entryPath = getEntrypointPath();
 
   console.log(
@@ -43,17 +59,25 @@ function cmdInit(args: string[]): void {
       ? `Created MarshAI config at: ${configPath}`
       : `Config already exists at: ${configPath} (pass --force to overwrite)`
   );
+  console.log(`Default executor: ${config.defaultExecutor}`);
 
   const snippet = {
     mcpServers: {
       marshai: {
-        command: "node",
+        command: process.execPath,
         args: [entryPath],
       },
     },
   };
 
-  console.log("\nAdd this to your MCP client config (e.g. ~/.gemini/config/mcp_config.json):");
+  console.log("\nNext steps:");
+  console.log("  1. Inspect available executor CLIs: node " + entryPath + " doctor");
+  console.log(
+    "  2. Switch default executor anytime: node " +
+      entryPath +
+      " config set-default <profile>"
+  );
+  console.log("\nRegister this stdio MCP server in your host (or via host CLI):");
   console.log(JSON.stringify(snippet, null, 2));
 }
 
@@ -119,6 +143,37 @@ function cmdConfig(args: string[]): void {
     cfg.defaultExecutor = target;
     saveConfig(cfg, configPath);
     console.log(`Default executor updated to "${target}" in ${configPath}`);
+    return;
+  }
+
+  if (sub === "enable" || sub === "disable") {
+    const target = args[1];
+    if (!target) {
+      console.error(`Usage: marshai config ${sub} <profile>`);
+      process.exitCode = 1;
+      return;
+    }
+    const cfg = loadConfig(configPath);
+    const profile = cfg.executors[target];
+    if (!profile) {
+      console.error(
+        `Unknown profile "${target}". Available: ${Object.keys(cfg.executors).join(", ")}`
+      );
+      process.exitCode = 1;
+      return;
+    }
+    if (sub === "disable" && cfg.defaultExecutor === target) {
+      console.error(
+        `Cannot disable "${target}" because it is the defaultExecutor. Run 'marshai config set-default <other>' first.`
+      );
+      process.exitCode = 1;
+      return;
+    }
+    profile.enabled = sub === "enable";
+    saveConfig(cfg, configPath);
+    console.log(
+      `Profile "${target}" ${profile.enabled ? "enabled" : "disabled"} in ${configPath}`
+    );
     return;
   }
 

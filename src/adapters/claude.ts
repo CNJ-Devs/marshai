@@ -2,50 +2,182 @@ import type {
   AdapterHealth,
   ExecutorAdapter,
   ExecutorProfileConfig,
+  ParsedFinalOutput,
   ResumeRequest,
   ReviewRequest,
   RunRequest,
+  SandboxMode,
   SpawnSpec,
   TaskPaths,
 } from "../types.js";
 import { checkCliVersion } from "./healthcheck.js";
+import {
+  buildGitReviewPrompt,
+  getTaskResultSchemaPath,
+  loadTaskResultSchemaText,
+  parseJsonEnvelopeOutput,
+} from "./parse.js";
 
-function unimplementedError(operation: string): Error {
-  return new Error(
-    `The "claude" adapter does not yet implement "${operation}". It is a planned v2 extension point — implement src/adapters/claude.ts to enable it.`
-  );
+function mapSandboxToPermissionMode(sandbox: SandboxMode): string {
+  switch (sandbox) {
+    case "read-only":
+      return "plan";
+    case "workspace-write":
+      return "acceptEdits";
+    case "danger-full-access":
+      return "bypassPermissions";
+  }
 }
 
-/** Planned v2 adapter stub for Claude Code CLI (`claude -p`). */
+function buildEnv(profile: ExecutorProfileConfig): NodeJS.ProcessEnv {
+  return {
+    ...process.env,
+    ...profile.env,
+  };
+}
+
+/** Adapter for Claude Code CLI (`claude -p`). */
 export class ClaudeAdapter implements ExecutorAdapter {
   readonly kind = "claude" as const;
-  readonly supported = false;
+  readonly supported = true;
+  private readonly schemaPath: string;
+  private cachedSchemaText?: string;
+
+  constructor(schemaPath = getTaskResultSchemaPath()) {
+    this.schemaPath = schemaPath;
+  }
+
+  private getSchemaText(): string {
+    if (!this.cachedSchemaText) {
+      this.cachedSchemaText = loadTaskResultSchemaText(this.schemaPath);
+    }
+    return this.cachedSchemaText;
+  }
 
   healthcheck(profile: ExecutorProfileConfig): Promise<AdapterHealth> {
     return checkCliVersion(profile);
   }
 
   buildRunSpec(
-    _req: RunRequest,
-    _profile: ExecutorProfileConfig,
+    req: RunRequest,
+    profile: ExecutorProfileConfig,
     _paths: TaskPaths
   ): SpawnSpec {
-    throw unimplementedError("run");
+    const sandbox = req.sandbox ?? profile.sandbox ?? "workspace-write";
+    const useSchema = req.useOutputSchema ?? profile.useOutputSchema ?? true;
+    const model = req.model ?? profile.model;
+
+    const args: string[] = [
+      "-p",
+      "--output-format",
+      "json",
+      "--permission-mode",
+      mapSandboxToPermissionMode(sandbox),
+    ];
+
+    if (useSchema) {
+      args.push("--json-schema", this.getSchemaText());
+    }
+    if (model) {
+      args.push("--model", model);
+    }
+    if (req.worktree) {
+      args.push("--worktree");
+    }
+    if (req.ephemeral) {
+      args.push("--no-session-persistence");
+    }
+    if (profile.extraArgs?.length) {
+      args.push(...profile.extraArgs);
+    }
+
+    return {
+      command: profile.command,
+      args,
+      cwd: req.cwd,
+      env: buildEnv(profile),
+      stdin: req.prompt,
+    };
   }
 
   buildResumeSpec(
-    _req: ResumeRequest,
-    _profile: ExecutorProfileConfig,
+    req: ResumeRequest,
+    profile: ExecutorProfileConfig,
     _paths: TaskPaths
   ): SpawnSpec {
-    throw unimplementedError("resume");
+    const useSchema = req.useOutputSchema ?? profile.useOutputSchema ?? true;
+    const model = req.model ?? profile.model;
+
+    const args: string[] = [
+      "-p",
+      "--resume",
+      req.sessionId,
+      "--output-format",
+      "json",
+    ];
+
+    if (useSchema) {
+      args.push("--json-schema", this.getSchemaText());
+    }
+    if (model) {
+      args.push("--model", model);
+    }
+    if (req.worktree) {
+      args.push("--worktree");
+    }
+    if (profile.extraArgs?.length) {
+      args.push(...profile.extraArgs);
+    }
+
+    return {
+      command: profile.command,
+      args,
+      cwd: req.cwd,
+      env: buildEnv(profile),
+      stdin: req.prompt,
+    };
   }
 
   buildReviewSpec(
-    _req: ReviewRequest,
-    _profile: ExecutorProfileConfig,
+    req: ReviewRequest,
+    profile: ExecutorProfileConfig,
     _paths: TaskPaths
   ): SpawnSpec {
-    throw unimplementedError("review");
+    const useSchema = req.useOutputSchema ?? profile.useOutputSchema ?? true;
+    const model = req.model ?? profile.model;
+
+    const args: string[] = [
+      "-p",
+      "--output-format",
+      "json",
+      "--permission-mode",
+      "plan",
+    ];
+
+    if (useSchema) {
+      args.push("--json-schema", this.getSchemaText());
+    }
+    if (model) {
+      args.push("--model", model);
+    }
+    if (profile.extraArgs?.length) {
+      args.push(...profile.extraArgs);
+    }
+
+    return {
+      command: profile.command,
+      args,
+      cwd: req.cwd,
+      env: buildEnv(profile),
+      stdin: buildGitReviewPrompt(req),
+    };
+  }
+
+  parseFinalOutput(input: {
+    stdout: string;
+    stderr: string;
+    outputPath: string;
+  }): ParsedFinalOutput {
+    return parseJsonEnvelopeOutput(input.stdout);
   }
 }
