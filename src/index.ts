@@ -15,6 +15,7 @@ import {
 } from "./config.js";
 import { TaskRunner } from "./runner.js";
 import { createMarshaiServer } from "./server.js";
+import { waitForTasks } from "./wait.js";
 
 const VERSION = "0.3.0";
 
@@ -42,6 +43,7 @@ Usage:
   marshai [serve]                           Start stdio MCP server (default)
   marshai init [--force] [--executor <p>]   Create ~/.config/marshai/config.json
   marshai doctor                            Check runtime, config, and executor CLIs
+  marshai wait <task_id...> [--any]         Wait without polling until task(s) finish
   marshai config show                       Print active configuration
   marshai config set-default <profile>      Set defaultExecutor profile
   marshai config enable <profile>           Enable an executor profile
@@ -309,6 +311,103 @@ async function cmdServe(): Promise<void> {
   await server.connect(transport);
 }
 
+async function cmdWait(args: string[]): Promise<void> {
+  if (args.includes("--help") || args.includes("-h")) {
+    console.log(`Usage:
+  marshai wait <task_id...> [--any] [--timeout-ms <ms>] [--tail-lines <n>]
+
+Options:
+  --any              Return as soon as any task_id reaches a terminal status (default: wait for all)
+  --timeout-ms <ms>  Maximum milliseconds to wait before exiting with code 124 (default: 600000)
+  --tail-lines <n>   Log tail lines to include (default: omitted on structured completion, 20 otherwise)`);
+    return;
+  }
+
+  let any = false;
+  let timeoutMs = 600_000;
+  let tailLines: number | undefined;
+  const taskIds: string[] = [];
+
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (!arg) {
+      continue;
+    }
+    if (arg === "--any") {
+      any = true;
+      continue;
+    }
+    if (arg === "--timeout-ms" || arg.startsWith("--timeout-ms=")) {
+      const raw =
+        arg === "--timeout-ms" ? args[++i] : arg.slice("--timeout-ms=".length);
+      const parsed = raw !== undefined ? Number(raw) : Number.NaN;
+      if (!Number.isInteger(parsed) || parsed < 0) {
+        console.error("Invalid --timeout-ms value; expected non-negative integer.");
+        process.exitCode = 1;
+        return;
+      }
+      timeoutMs = parsed;
+      continue;
+    }
+    if (arg === "--tail-lines" || arg.startsWith("--tail-lines=")) {
+      const raw =
+        arg === "--tail-lines" ? args[++i] : arg.slice("--tail-lines=".length);
+      const parsed = raw !== undefined ? Number(raw) : Number.NaN;
+      if (!Number.isInteger(parsed) || parsed < 0) {
+        console.error("Invalid --tail-lines value; expected non-negative integer.");
+        process.exitCode = 1;
+        return;
+      }
+      tailLines = parsed;
+      continue;
+    }
+    if (arg.startsWith("-")) {
+      console.error(`Unknown wait option: ${arg}`);
+      process.exitCode = 1;
+      return;
+    }
+    taskIds.push(arg);
+  }
+
+  if (taskIds.length === 0) {
+    console.error(
+      "Usage: marshai wait <task_id...> [--any] [--timeout-ms <ms>] [--tail-lines <n>]"
+    );
+    process.exitCode = 1;
+    return;
+  }
+
+  const res = await waitForTasks({
+    taskIds,
+    mode: any ? "any" : "all",
+    timeoutMs,
+    tailLines,
+  });
+
+  if (res.tasks.length === 1) {
+    const single = res.timedOut
+      ? { ...res.tasks[0], wait_timed_out: true }
+      : res.tasks[0];
+    console.log(JSON.stringify(single, null, 2));
+  } else {
+    console.log(
+      JSON.stringify(
+        {
+          timed_out: res.timedOut,
+          mode: res.mode,
+          tasks: res.tasks,
+        },
+        null,
+        2
+      )
+    );
+  }
+
+  if (res.timedOut) {
+    process.exitCode = 124;
+  }
+}
+
 async function main(): Promise<void> {
   const [, , command, ...rest] = process.argv;
 
@@ -334,6 +433,11 @@ async function main(): Promise<void> {
 
   if (command === "doctor") {
     await cmdDoctor();
+    return;
+  }
+
+  if (command === "wait") {
+    await cmdWait(rest);
     return;
   }
 

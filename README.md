@@ -39,7 +39,7 @@
 ### Key Capabilities
 - **Ecosystem-Neutral Distribution**: Packaged as a standard **stdio MCP server** plus a portable [`SKILL.md`](./skills/marshai/SKILL.md) instead of tying into a single vendor's plugin format.
 - **Policy-Driven Roster & Isolated Self-Delegation**: Configure multiple specialist executors with `role`, `tags`, `model`, and `effort` alongside persistent routing `policy` rules — and even dispatch to an isolated worker session of the Commander's own backing CLI without polluting planning context.
-- **Timeout-Safe Async Execution**: Calls wait up to `wait_ms` (default `30000`ms). Long jobs seamlessly promote to background execution and return `status: "running"` with a `task_id` for `marshai_status` polling.
+- **Zero-Polling Background Wake-Up & Progress Heartbeats**: Calls wait up to `wait_ms` (default `30000`ms) while streaming zero-token MCP `notifications/progress` heartbeats. Longer jobs return `status: "running"` with a `task_id` — either await one or many tasks with zero LLM polling via `marshai wait <task_id...> [--any]` in a background shell, or block cleanly with `marshai_status(task_id, wait_ms)`. Clean structured completions omit redundant log tails to save context tokens.
 - **One-Call Rework & Review**: Captures `session_id` per task so `marshai_resume(task_id, prompt)` continues directly in the executor's original context, and `marshai_review` runs automated diff audits.
 - **Swappable Profiles & Account Isolation**: Switch adapters, models, effort levels, sandboxes, `extraArgs`, or `env` (such as separate `CODEX_HOME` directories or local gateways) in `~/.config/marshai/config.json`.
 
@@ -166,7 +166,7 @@ codex mcp add marshai -- "$(which node)" /ABS/PATH/TO/MarshAI/dist/index.js
 | :--- | :--- |
 | `marshai_list` | List configured executor profiles (`role`, `tags`, `model`, `effort`), persistent routing `policy`, default executor, and optional auth-aware CLI health checks (`ready`, `needs_auth`, `unavailable`) |
 | `marshai_run` | Dispatch a deterministic task spec (`cwd`, `prompt`, `executor`, `model`, `effort`, `worktree`, `sandbox`, `wait_ms`); returns `worktree_path` when reported |
-| `marshai_status` | Check a `task_id`'s status, structured result, and log tail (or list recent tasks) |
+| `marshai_status` | Check a `task_id`'s status, structured result, and log tail — optionally waiting up to `wait_ms` for completion — or list recent tasks (omits redundant `log_tail` on clean structured completions unless `tail_lines` is set) |
 | `marshai_resume` | Resume a prior session by `task_id` (or `session_id`) with rework instructions (`executor` overrides must match the parent adapter and session-isolation env) |
 | `marshai_review` | Run an independent executor code review (`--uncommitted`, `--base`, or `--commit`, optional `model` / `effort`) |
 | `marshai_cancel` | Terminate a running background task (`SIGTERM` → `SIGKILL`) |
@@ -257,6 +257,7 @@ Run via `node dist/index.js <command>` (or `marshai <command>` after `pnpm link 
 marshai [serve]                          # Start stdio MCP server (default)
 marshai init [--force] [--executor <p>]  # Create ~/.config/marshai/config.json
 marshai doctor                           # Check runtime, config, and executor CLI auth/install status (`ready` / `needs_auth` / `unavailable`)
+marshai wait <task_id...> [--any]        # Wait without polling via fs.watch and print compact JSON on completion
 marshai config show                      # Print active configuration
 marshai config set-default <profile>     # Switch defaultExecutor profile
 marshai config enable <profile>          # Enable an executor profile

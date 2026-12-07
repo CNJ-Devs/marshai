@@ -220,4 +220,102 @@ describe("MarshAI MCP Server", () => {
     await client.close();
     await server.close();
   });
+
+  it("supports marshai_status wait_ms with progress notifications and compact log_tail", async () => {
+    const home = makeTempDir("marshai-home-");
+    const repo = makeTempDir("marshai-repo-");
+    const configPath = path.join(home, "config.json");
+    saveConfig(getDefaultConfig(), configPath);
+
+    const fakeSpawn: SpawnFn = (_cmd, args) => {
+      const child = new FakeChildProcess();
+      const outputPath = args[args.indexOf("-o") + 1];
+      child.stdin.resume();
+      child.stdin.on("end", () => {
+        child.stdout.write("working line\n");
+        setTimeout(() => {
+          fs.writeFileSync(
+            outputPath,
+            JSON.stringify({
+              status: "completed",
+              summary: "Finished after background wait",
+              changed_files: ["src/a.ts"],
+              commands_run: [],
+              blockers: [],
+              next_steps: [],
+            }),
+            "utf8"
+          );
+          child.stdout.end();
+          child.stderr.end();
+          child.emit("close", 0);
+        }, 60);
+      });
+      return child as unknown as ChildProcess;
+    };
+
+    const runner = new TaskRunner({
+      marshaiHome: home,
+      configPath,
+      spawnFn: fakeSpawn,
+      progressIntervalMs: 15,
+    });
+    const server = createMarshaiServer({ marshaiHome: home, configPath, runner });
+    const client = new Client({ name: "test-client", version: "1.0.0" });
+
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await Promise.all([
+      server.connect(serverTransport),
+      client.connect(clientTransport),
+    ]);
+
+    const runRes = await client.callTool({
+      name: "marshai_run",
+      arguments: { cwd: repo, prompt: "Slow task", wait_ms: 0 },
+    });
+    const runData = JSON.parse((runRes.content[0] as { text: string }).text) as {
+      task_id: string;
+      status: string;
+      hint?: string;
+    };
+    expect(runData.status).toBe("running");
+    expect(runData.hint).toContain("marshai wait");
+
+    const progressEvents: Array<{ progress: number; message?: string }> = [];
+    const statusRes = await client.callTool(
+      {
+        name: "marshai_status",
+        arguments: { task_id: runData.task_id, wait_ms: 5000 },
+      },
+      undefined,
+      {
+        onprogress: (p) => {
+          progressEvents.push({ progress: p.progress, message: p.message });
+        },
+      }
+    );
+
+    const statusData = JSON.parse((statusRes.content[0] as { text: string }).text) as {
+      status: string;
+      result?: { summary: string };
+      log_tail?: string;
+    };
+    expect(statusData.status).toBe("completed");
+    expect(statusData.result?.summary).toBe("Finished after background wait");
+    expect(statusData.log_tail).toBeUndefined();
+    expect(progressEvents.length).toBeGreaterThanOrEqual(1);
+    expect(progressEvents[0]?.message).toContain(runData.task_id);
+
+    const explicitTailRes = await client.callTool({
+      name: "marshai_status",
+      arguments: { task_id: runData.task_id, tail_lines: 5 },
+    });
+    const explicitTailData = JSON.parse(
+      (explicitTailRes.content[0] as { text: string }).text
+    ) as { log_tail?: string };
+    expect(explicitTailData.log_tail).toContain("working line");
+
+    await client.close();
+    await server.close();
+  });
 });

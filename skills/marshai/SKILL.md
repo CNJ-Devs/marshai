@@ -74,13 +74,19 @@ Never forward raw conversational fragments. Always compile the agreed plan into 
 4. **Verification Commands** (exact test/typecheck/lint commands to run)
 5. **Escalation Rule** (stop and report `status: "blocked"` or `"partial"` instead of guessing when an assumption fails)
 
-### 4. Dispatch & Handle Long-Running Tasks
+### 4. Dispatch & Handle Long-Running Tasks (Token-Economical Waiting)
 Call `marshai_run` with:
 - `cwd`: absolute path to the repository root
 - `prompt`: the compiled task spec
 - `worktree: true`: when running parallel tasks or risky refactors on supported executors (`codex`, `claude`) so the main working tree stays clean
-- `wait_ms`: defaults to `30000` (30s). If the task takes longer, `marshai_run` returns `status: "running"` with a `task_id`.
-- When `status === "running"`, poll with `marshai_status(task_id: "...")` until terminal state (`completed`, `failed`, `cancelled`, or `timed_out`). Use `marshai_cancel` if a task must be aborted.
+- `wait_ms`: defaults to `30000` (30s); pass `wait_ms: 0` when dispatching multiple parallel tasks right away. If a task takes longer, `marshai_run` returns `status: "running"` with a `task_id`.
+
+When `status === "running"`, **never tight-poll `marshai_status` with `wait_ms: 0` or run `sleep` loops**:
+1. **Zero-polling background wake-up (preferred on hosts with reactive background shell tasks, e.g. Antigravity / Claude Code)**:
+   - Run `node <marshai-dir>/dist/index.js wait <task_id...>` (or `marshai wait <task_id...>`; pass `--any` to wake up as soon as the first parallel task completes) as a **background shell command**, then **end your turn** (0 polling turns burned while waiting). When the worker finishes, the host wakes you automatically with a compact JSON summary (clean completions omit verbose `log_tail` by default).
+2. **Long-wait fallback (hosts without background shell wake-ups)**:
+   - Call `marshai_status(task_id: "...", wait_ms: 120000)` to wait up to 2 minutes in a single call instead of repeated polling turns. MarshAI emits MCP `notifications/progress` heartbeats (0 LLM tokens) during the wait.
+- Use `marshai_cancel` if a task must be aborted.
 
 ### 5. Mandatory Commander Verification (Never Trust Blindly)
 When `marshai_run` or `marshai_resume` finishes:

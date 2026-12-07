@@ -13,6 +13,7 @@ import {
   saveTask,
   type CorruptTaskEntry,
 } from "./store.js";
+import { isTerminalStatus, waitForTasks } from "./wait.js";
 import type {
   EffortLevel,
   ExecutorAdapter,
@@ -27,12 +28,23 @@ import type {
   TaskRecord,
 } from "./types.js";
 
+export interface TaskProgressEvent {
+  taskId: string;
+  executor: string;
+  progress: number;
+  elapsedMs: number;
+  message: string;
+}
+
+export type ProgressCallback = (event: TaskProgressEvent) => void;
+
 export interface RunnerOptions {
   marshaiHome?: string;
   configPath?: string;
   spawnFn?: SpawnFn;
   getAdapterFn?: typeof getAdapter;
   env?: NodeJS.ProcessEnv;
+  progressIntervalMs?: number;
 }
 
 export const MARSHAI_ROLE_ENV = "MARSHAI_ROLE";
@@ -100,6 +112,37 @@ export function wrapExecutorPrompt(
   return `[MarshAI Executor Context: role=executor, task_id=${context.taskId}, executor=${context.executor}, depth=${context.depth}. You are an execution worker dispatched by a Commander, not the Commander. Execute this task directly in cwd and do NOT delegate back through marshai_* tools.]\n\n${prompt}`;
 }
 
+function startProgressHeartbeat(
+  taskId: string,
+  executor: string,
+  startedAtMs: number,
+  intervalMs: number,
+  onProgress?: ProgressCallback
+): () => void {
+  if (!onProgress) {
+    return () => undefined;
+  }
+  let progress = 1;
+  const emit = (isStart = false) => {
+    const elapsedMs = Math.max(0, Date.now() - startedAtMs);
+    const elapsedSec = Math.round(elapsedMs / 1000);
+    onProgress({
+      taskId,
+      executor,
+      progress,
+      elapsedMs,
+      message: isStart
+        ? `MarshAI task ${taskId} started on ${executor}`
+        : `MarshAI task ${taskId} still running on ${executor} (${elapsedSec}s elapsed)`,
+    });
+    progress += 1;
+  };
+  emit(true);
+  const timer = setInterval(() => emit(false), Math.max(10, intervalMs));
+  timer.unref();
+  return () => clearInterval(timer);
+}
+
 export interface RunTaskParams {
   cwd: string;
   prompt: string;
@@ -113,6 +156,7 @@ export interface RunTaskParams {
   useOutputSchema?: boolean;
   waitMs?: number;
   timeoutMs?: number;
+  onProgress?: ProgressCallback;
 }
 
 export interface ResumeTaskParams {
@@ -128,6 +172,7 @@ export interface ResumeTaskParams {
   useOutputSchema?: boolean;
   waitMs?: number;
   timeoutMs?: number;
+  onProgress?: ProgressCallback;
 }
 
 export interface ReviewTaskParams {
@@ -144,6 +189,7 @@ export interface ReviewTaskParams {
   useOutputSchema?: boolean;
   waitMs?: number;
   timeoutMs?: number;
+  onProgress?: ProgressCallback;
 }
 
 interface ActiveExecution {
@@ -294,6 +340,7 @@ export class TaskRunner {
   private readonly spawnFn: SpawnFn;
   private readonly getAdapterFn: typeof getAdapter;
   private readonly envOverride?: NodeJS.ProcessEnv;
+  private readonly progressIntervalMs: number;
   private readonly active = new Map<string, ActiveExecution>();
 
   constructor(options: RunnerOptions = {}) {
@@ -302,6 +349,7 @@ export class TaskRunner {
     this.spawnFn = options.spawnFn ?? spawn;
     this.getAdapterFn = options.getAdapterFn ?? getAdapter;
     this.envOverride = options.env;
+    this.progressIntervalMs = options.progressIntervalMs ?? 5000;
   }
 
   private currentEnv(): NodeJS.ProcessEnv {
@@ -369,6 +417,7 @@ export class TaskRunner {
       outputPath: paths.outputPath,
       waitMs: params.waitMs ?? cfg.defaultWaitMs,
       timeoutMs: params.timeoutMs ?? cfg.defaultTimeoutMs,
+      onProgress: params.onProgress,
     });
   }
 
@@ -450,6 +499,7 @@ export class TaskRunner {
       outputPath: paths.outputPath,
       waitMs: params.waitMs ?? cfg.defaultWaitMs,
       timeoutMs: params.timeoutMs ?? cfg.defaultTimeoutMs,
+      onProgress: params.onProgress,
     });
   }
 
@@ -504,7 +554,73 @@ export class TaskRunner {
       outputPath: paths.outputPath,
       waitMs: params.waitMs ?? cfg.defaultWaitMs,
       timeoutMs: params.timeoutMs ?? cfg.defaultTimeoutMs,
+      onProgress: params.onProgress,
     });
+  }
+
+  async waitForTask(
+    taskId: string,
+    waitMs: number,
+    onProgress?: ProgressCallback
+  ): Promise<{ task: TaskRecord; isActive: boolean }> {
+    const home = this.home();
+    const activeEntry = this.active.get(taskId);
+    if (activeEntry) {
+      const current = loadTask(taskId, home);
+      if (waitMs <= 0) {
+        if (!current) {
+          throw new Error(`Task not found: ${taskId}`);
+        }
+        return { task: current, isActive: true };
+      }
+      const startedAtMs = current ? Date.parse(current.createdAt) || Date.now() : Date.now();
+      const stopHeartbeat = startProgressHeartbeat(
+        taskId,
+        current?.executor ?? "executor",
+        startedAtMs,
+        this.progressIntervalMs,
+        onProgress
+      );
+      try {
+        const task = await waitWithRace(
+          activeEntry.completion,
+          waitMs,
+          () => loadTask(taskId, home) as TaskRecord
+        );
+        return { task, isActive: this.active.has(taskId) };
+      } finally {
+        stopHeartbeat();
+      }
+    }
+
+    const existing = loadTask(taskId, home);
+    if (!existing) {
+      throw new Error(`Task not found: ${taskId}`);
+    }
+    if (isTerminalStatus(existing.status) || waitMs <= 0) {
+      return { task: existing, isActive: false };
+    }
+
+    const startedAtMs = Date.parse(existing.createdAt) || Date.now();
+    const stopHeartbeat = startProgressHeartbeat(
+      taskId,
+      existing.executor,
+      startedAtMs,
+      this.progressIntervalMs,
+      onProgress
+    );
+    try {
+      await waitForTasks({
+        taskIds: [taskId],
+        mode: "all",
+        timeoutMs: waitMs,
+        marshaiHome: home,
+        tailLines: 0,
+      });
+    } finally {
+      stopHeartbeat();
+    }
+    return { task: loadTask(taskId, home) ?? existing, isActive: false };
   }
 
   getStatus(
@@ -577,7 +693,7 @@ export class TaskRunner {
     await Promise.all(ids.map((id) => this.cancel(id).catch(() => undefined)));
   }
 
-  private executeSpec(input: {
+  private async executeSpec(input: {
     taskId: string;
     kind: TaskKind;
     executor: string;
@@ -596,6 +712,7 @@ export class TaskRunner {
     outputPath: string;
     waitMs: number;
     timeoutMs: number;
+    onProgress?: ProgressCallback;
   }): Promise<TaskRecord> {
     const home = this.home();
     const startedAtMs = Date.now();
@@ -861,6 +978,21 @@ export class TaskRunner {
     };
     this.active.set(input.taskId, execution);
 
-    return waitWithRace(completion, input.waitMs, () => record);
+    const stopHeartbeat =
+      input.waitMs > 0
+        ? startProgressHeartbeat(
+            input.taskId,
+            input.executor,
+            startedAtMs,
+            this.progressIntervalMs,
+            input.onProgress
+          )
+        : () => undefined;
+
+    try {
+      return await waitWithRace(completion, input.waitMs, () => record);
+    } finally {
+      stopHeartbeat();
+    }
   }
 }

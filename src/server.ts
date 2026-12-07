@@ -1,9 +1,33 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import type { RequestHandlerExtra } from "@modelcontextprotocol/sdk/shared/protocol.js";
+import type { ServerNotification, ServerRequest } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import { getAdapter } from "./adapters/index.js";
 import { EffortLevelSchema, getConfigPath, loadConfig } from "./config.js";
-import { TaskRunner } from "./runner.js";
+import { type ProgressCallback, TaskRunner } from "./runner.js";
+import { readLogTail } from "./store.js";
 import type { TaskRecord } from "./types.js";
+
+type ToolExtra = RequestHandlerExtra<ServerRequest, ServerNotification>;
+
+function createProgressReporter(extra?: ToolExtra): ProgressCallback | undefined {
+  const progressToken = extra?._meta?.progressToken;
+  if (progressToken === undefined) {
+    return undefined;
+  }
+  return (event) => {
+    void extra
+      ?.sendNotification({
+        method: "notifications/progress",
+        params: {
+          progressToken,
+          progress: event.progress,
+          message: event.message,
+        },
+      })
+      .catch(() => undefined);
+  };
+}
 
 export interface MarshaiServerOptions {
   marshaiHome?: string;
@@ -46,7 +70,7 @@ function formatTaskSummary(record: TaskRecord) {
     log_path: record.logPath,
     ...(record.status === "running"
       ? {
-          hint: "Task is still running in the background. Poll with marshai_status using task_id.",
+          hint: "Task is still running in the background. For zero-polling wakeup in hosts with background shell tasks, run 'marshai wait <task_id>' in the background; otherwise call marshai_status with task_id and wait_ms (e.g. 120000).",
         }
       : {}),
   };
@@ -181,7 +205,7 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
           .describe("Hard execution timeout in milliseconds."),
       },
     },
-    async (args) => {
+    async (args, extra) => {
       try {
         const record = await runner.run({
           cwd: args.cwd,
@@ -196,6 +220,7 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
           useOutputSchema: args.use_output_schema,
           waitMs: args.wait_ms,
           timeoutMs: args.timeout_ms,
+          onProgress: createProgressReporter(extra),
         });
         return jsonTextResult(
           formatTaskSummary(record),
@@ -247,7 +272,7 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
         timeout_ms: z.number().int().min(1000).optional(),
       },
     },
-    async (args) => {
+    async (args, extra) => {
       try {
         const record = await runner.resume({
           prompt: args.prompt,
@@ -262,6 +287,7 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
           useOutputSchema: args.use_output_schema,
           waitMs: args.wait_ms,
           timeoutMs: args.timeout_ms,
+          onProgress: createProgressReporter(extra),
         });
         return jsonTextResult(
           formatTaskSummary(record),
@@ -303,7 +329,7 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
         timeout_ms: z.number().int().min(1000).optional(),
       },
     },
-    async (args) => {
+    async (args, extra) => {
       try {
         const record = await runner.review({
           cwd: args.cwd,
@@ -319,6 +345,7 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
           useOutputSchema: args.use_output_schema,
           waitMs: args.wait_ms,
           timeoutMs: args.timeout_ms,
+          onProgress: createProgressReporter(extra),
         });
         return jsonTextResult(
           formatTaskSummary(record),
@@ -338,19 +365,30 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
     {
       title: "Inspect Task Status",
       description:
-        "Check status, structured result, and log tail for a specific task_id, or list recent MarshAI tasks.",
+        "Check status, structured result, and log tail for a specific task_id (optionally waiting up to wait_ms milliseconds for completion), or list recent MarshAI tasks.",
       inputSchema: {
         task_id: z
           .string()
           .optional()
           .describe("Specific task_id to inspect. Omit to list recent tasks."),
+        wait_ms: z
+          .number()
+          .int()
+          .min(0)
+          .max(600000)
+          .optional()
+          .describe(
+            "Wait up to wait_ms milliseconds for a running task_id to complete before returning (avoids tight polling loops; default 0)."
+          ),
         tail_lines: z
           .number()
           .int()
           .min(0)
           .max(500)
           .optional()
-          .describe("Number of log lines to include when inspecting a task (default 40)."),
+          .describe(
+            "Number of log lines to include when inspecting a task (omitted on clean structured completion unless explicitly specified)."
+          ),
         limit: z
           .number()
           .int()
@@ -360,15 +398,50 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
           .describe("Maximum number of recent tasks to list when task_id is omitted."),
       },
     },
-    async ({ task_id, tail_lines, limit }) => {
+    async ({ task_id, wait_ms, tail_lines, limit }, extra) => {
       try {
-        const status = runner.getStatus(task_id, tail_lines ?? 40, limit ?? 20);
-        if ("task" in status) {
+        if (task_id) {
+          let task: TaskRecord;
+          let isActive: boolean;
+
+          if (wait_ms && wait_ms > 0) {
+            const waited = await runner.waitForTask(
+              task_id,
+              wait_ms,
+              createProgressReporter(extra)
+            );
+            task = waited.task;
+            isActive = waited.isActive;
+          } else {
+            const status = runner.getStatus(task_id, 0, limit ?? 20);
+            if (!("task" in status)) {
+              throw new Error(`Unexpected status payload for task "${task_id}".`);
+            }
+            task = status.task;
+            isActive = status.isActive;
+          }
+
+          const effectiveTailLines =
+            tail_lines !== undefined
+              ? tail_lines
+              : task.status === "completed" && task.result
+                ? 0
+                : 40;
+          const logTail =
+            effectiveTailLines > 0
+              ? readLogTail(task.logPath, effectiveTailLines)
+              : "";
+
           return jsonTextResult({
-            ...formatTaskSummary(status.task),
-            is_active: status.isActive,
-            log_tail: status.logTail,
+            ...formatTaskSummary(task),
+            is_active: isActive,
+            ...(effectiveTailLines > 0 ? { log_tail: logTail } : {}),
           });
+        }
+
+        const status = runner.getStatus(undefined, 0, limit ?? 20);
+        if ("task" in status) {
+          throw new Error("Expected task list payload.");
         }
         return jsonTextResult({
           tasks: status.tasks.map((task) => formatTaskSummary(task)),
