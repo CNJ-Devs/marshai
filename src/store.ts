@@ -1,8 +1,76 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { z } from "zod";
 import { getMarshaiHome } from "./config.js";
 import type { TaskPaths, TaskRecord } from "./types.js";
+
+const CommandRunResultSchema = z.object({
+  command: z.string(),
+  passed: z.boolean(),
+  notes: z.string(),
+});
+
+const StructuredTaskResultSchema = z.object({
+  status: z.enum(["completed", "partial", "blocked", "failed"]),
+  summary: z.string(),
+  changed_files: z.array(z.string()),
+  commands_run: z.array(CommandRunResultSchema),
+  blockers: z.array(z.string()),
+  next_steps: z.array(z.string()),
+});
+
+const SessionOwnerSchema = z.object({
+  command: z.string().min(1),
+  env: z.record(z.string(), z.string()),
+});
+
+export const TaskRecordSchema = z.object({
+  taskId: z.string().min(1),
+  kind: z.enum(["run", "resume", "review"]),
+  executor: z.string().min(1),
+  adapter: z.enum(["codex", "claude", "antigravity"]),
+  cwd: z.string().min(1),
+  status: z.enum(["running", "completed", "failed", "cancelled", "timed_out"]),
+  createdAt: z.string().min(1),
+  updatedAt: z.string().min(1),
+  completedAt: z.string().optional(),
+  durationMs: z.number().optional(),
+  exitCode: z.number().int().nullable().optional(),
+  sessionId: z.string().optional(),
+  sessionOwner: SessionOwnerSchema.optional(),
+  parentTaskId: z.string().optional(),
+  worktree: z.boolean().optional(),
+  logPath: z.string().min(1),
+  outputPath: z.string().min(1),
+  result: StructuredTaskResultSchema.optional(),
+  rawLastMessage: z.string().optional(),
+  error: z.string().optional(),
+  tokensUsed: z.number().optional(),
+});
+
+export interface CorruptTaskEntry {
+  taskId: string;
+  metaPath: string;
+  error: string;
+}
+
+/** Raised when a persisted task's meta.json fails JSON parsing or schema validation. */
+export class CorruptTaskMetadataError extends Error {
+  readonly taskId: string;
+  readonly metaPath: string;
+  readonly causeMessage: string;
+
+  constructor(taskId: string, metaPath: string, causeMessage: string) {
+    super(
+      `Task metadata for "${taskId}" is corrupt (${metaPath}): ${causeMessage}`
+    );
+    this.name = "CorruptTaskMetadataError";
+    this.taskId = taskId;
+    this.metaPath = metaPath;
+    this.causeMessage = causeMessage;
+  }
+}
 
 /** Returns the directory where task metadata and logs are stored. */
 export function getTasksRoot(marshaiHome = getMarshaiHome()): string {
@@ -54,7 +122,7 @@ export function saveTask(
   fs.renameSync(tmpPath, paths.metaPath);
 }
 
-/** Loads a single task record by ID, or returns null if not found. */
+/** Loads and validates a single task record by ID, or returns null if absent. */
 export function loadTask(
   taskId: string,
   marshaiHome = getMarshaiHome()
@@ -64,31 +132,77 @@ export function loadTask(
     return null;
   }
   const raw = fs.readFileSync(metaPath, "utf8");
-  return JSON.parse(raw) as TaskRecord;
+  let parsedJson: unknown;
+  try {
+    parsedJson = JSON.parse(raw);
+  } catch (err) {
+    throw new CorruptTaskMetadataError(
+      taskId,
+      metaPath,
+      err instanceof Error ? err.message : "Invalid JSON"
+    );
+  }
+
+  const validated = TaskRecordSchema.safeParse(parsedJson);
+  if (!validated.success) {
+    const summary = validated.error.issues
+      .map((issue) => `${issue.path.join(".") || "root"}: ${issue.message}`)
+      .join("; ");
+    throw new CorruptTaskMetadataError(taskId, metaPath, summary);
+  }
+
+  return validated.data;
 }
 
-/** Lists recent tasks ordered from newest to oldest. */
-export function listTasks(
+/** Lists valid recent tasks and reports any skipped corrupt task entries. */
+export function listTasksDetailed(
   limit = 20,
   marshaiHome = getMarshaiHome()
-): TaskRecord[] {
+): { tasks: TaskRecord[]; corrupt: CorruptTaskEntry[] } {
   const root = getTasksRoot(marshaiHome);
   if (!fs.existsSync(root)) {
-    return [];
+    return { tasks: [], corrupt: [] };
   }
   const entries = fs.readdirSync(root, { withFileTypes: true });
   const records: TaskRecord[] = [];
+  const corrupt: CorruptTaskEntry[] = [];
+
   for (const entry of entries) {
     if (!entry.isDirectory()) {
       continue;
     }
-    const record = loadTask(entry.name, marshaiHome);
-    if (record) {
-      records.push(record);
+    try {
+      const record = loadTask(entry.name, marshaiHome);
+      if (record) {
+        records.push(record);
+      }
+    } catch (err) {
+      if (err instanceof CorruptTaskMetadataError) {
+        console.error(`[marshai] skipping corrupt task: ${err.message}`);
+        corrupt.push({
+          taskId: err.taskId,
+          metaPath: err.metaPath,
+          error: err.causeMessage,
+        });
+      } else {
+        throw err;
+      }
     }
   }
+
   records.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-  return records.slice(0, Math.max(0, limit));
+  return {
+    tasks: records.slice(0, Math.max(0, limit)),
+    corrupt,
+  };
+}
+
+/** Lists recent valid tasks ordered from newest to oldest. */
+export function listTasks(
+  limit = 20,
+  marshaiHome = getMarshaiHome()
+): TaskRecord[] {
+  return listTasksDetailed(limit, marshaiHome).tasks;
 }
 
 /** Reads the last N lines of a task log file safely. */

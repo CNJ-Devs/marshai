@@ -215,7 +215,9 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
         executor: z
           .string()
           .optional()
-          .describe("Executor profile override."),
+          .describe(
+            "Compatible executor profile override (must match the parent task's adapter, command, and session-isolation env such as CODEX_HOME)."
+          ),
         model: z.string().optional().describe("Model override."),
         worktree: z.boolean().optional().describe("Run resumed session in a managed Git worktree."),
         skip_git_repo_check: z.boolean().optional(),
@@ -344,6 +346,9 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
         }
         return jsonTextResult({
           tasks: status.tasks.map((task) => formatTaskSummary(task)),
+          ...(status.corrupt.length > 0
+            ? { skipped_corrupt_tasks: status.corrupt }
+            : {}),
         });
       } catch (err) {
         return jsonTextResult(

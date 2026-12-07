@@ -166,7 +166,7 @@ codex mcp add marshai -- "$(which node)" /ABS/PATH/TO/MarshAI/dist/index.js
 | `marshai_list` | List configured executor profiles, default executor, and optional CLI health checks |
 | `marshai_run` | Dispatch a deterministic task spec (`cwd`, `prompt`, `executor`, `worktree`, `sandbox`, `wait_ms`) |
 | `marshai_status` | Check a `task_id`'s status, structured result, and log tail (or list recent tasks) |
-| `marshai_resume` | Resume a prior session by `task_id` (or `session_id`) with rework instructions |
+| `marshai_resume` | Resume a prior session by `task_id` (or `session_id`) with rework instructions (`executor` overrides must match the parent adapter and session-isolation env) |
 | `marshai_review` | Run an independent executor code review (`--uncommitted`, `--base`, or `--commit`) |
 | `marshai_cancel` | Terminate a running background task (`SIGTERM` → `SIGKILL`) |
 

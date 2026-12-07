@@ -49,6 +49,11 @@ export type TaskStatus =
   | "cancelled"
   | "timed_out";
 
+export interface SessionOwner {
+  command: string;
+  env: Record<string, string>;
+}
+
 export interface TaskRecord {
   taskId: string;
   kind: TaskKind;
@@ -62,6 +67,7 @@ export interface TaskRecord {
   durationMs?: number;
   exitCode?: number | null;
   sessionId?: string;
+  sessionOwner?: SessionOwner;
   parentTaskId?: string;
   worktree?: boolean;
   logPath: string;

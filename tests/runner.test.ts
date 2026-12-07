@@ -7,7 +7,7 @@ import type { ChildProcess } from "node:child_process";
 import { afterEach, describe, expect, it } from "vitest";
 import { getDefaultConfig, saveConfig } from "../src/config.js";
 import { TaskRunner } from "../src/runner.js";
-import { loadTask } from "../src/store.js";
+import { CorruptTaskMetadataError, createTaskDir, loadTask } from "../src/store.js";
 import type { SpawnFn } from "../src/types.js";
 
 const tempDirs: string[] = [];
@@ -246,5 +246,111 @@ describe("TaskRunner", () => {
     expect(record.sessionId).toBe("agy_conv_77");
     expect(record.tokensUsed).toBe(432);
     expect(record.result?.summary).toBe("Parsed from stdout envelope");
+  });
+
+  it("allows compatible executor override on resume and rejects incompatible overrides before spawn", async () => {
+    const home = makeTempDir("marshai-home-");
+    const repo = makeTempDir("marshai-repo-");
+    const configPath = path.join(home, "config.json");
+    const cfg = getDefaultConfig();
+    cfg.executors["codex-alt-home"] = {
+      adapter: "codex",
+      enabled: true,
+      command: "codex",
+      sandbox: "workspace-write",
+      env: { CODEX_HOME: "/tmp/other-codex-home" },
+    };
+    cfg.executors["codex-custom-bin"] = {
+      adapter: "codex",
+      enabled: true,
+      command: "/usr/local/bin/codex-alt",
+      sandbox: "workspace-write",
+    };
+    saveConfig(cfg, configPath);
+
+    let spawnCount = 0;
+    const fakeSpawn: SpawnFn = (_cmd, args) => {
+      spawnCount += 1;
+      const child = new FakeChildProcess();
+      const outputPath = args[args.indexOf("-o") + 1];
+      child.stdin.resume();
+      child.stdin.on("end", () => {
+        child.stdout.write('{"thread_id":"ses_owner_1"}\n');
+        fs.writeFileSync(outputPath, "ok", "utf8");
+        child.stdout.end();
+        child.stderr.end();
+        child.emit("close", 0);
+      });
+      return child as unknown as ChildProcess;
+    };
+
+    const runner = new TaskRunner({ marshaiHome: home, configPath, spawnFn: fakeSpawn });
+    const initial = await runner.run({
+      cwd: repo,
+      executor: "codex",
+      prompt: "Start work",
+      waitMs: 5000,
+    });
+    expect(spawnCount).toBe(1);
+
+    // Compatible override (same adapter, same command, same session env): codex -> codex-readonly
+    const compatible = await runner.resume({
+      taskId: initial.taskId,
+      executor: "codex-readonly",
+      prompt: "Read-only follow up",
+      waitMs: 5000,
+    });
+    expect(compatible.executor).toBe("codex-readonly");
+    expect(spawnCount).toBe(2);
+
+    // Incompatible adapter: codex -> antigravity
+    await expect(
+      runner.resume({
+        taskId: initial.taskId,
+        executor: "antigravity",
+        prompt: "Wrong adapter",
+      })
+    ).rejects.toThrow(/Resume requires the same adapter/);
+    expect(spawnCount).toBe(2);
+
+    // Incompatible session-isolation env: codex -> codex-alt-home
+    await expect(
+      runner.resume({
+        taskId: initial.taskId,
+        executor: "codex-alt-home",
+        prompt: "Wrong CODEX_HOME",
+      })
+    ).rejects.toThrow(/session-isolation env mismatch \(CODEX_HOME\)/);
+    expect(spawnCount).toBe(2);
+
+    // Incompatible command binary
+    await expect(
+      runner.resume({
+        taskId: initial.taskId,
+        executor: "codex-custom-bin",
+        prompt: "Wrong binary",
+      })
+    ).rejects.toThrow(/command "codex".*command "\/usr\/local\/bin\/codex-alt"/);
+    expect(spawnCount).toBe(2);
+  });
+
+  it("surfaces CorruptTaskMetadataError on direct status/resume while keeping list healthy", () => {
+    const home = makeTempDir("marshai-home-");
+    const configPath = path.join(home, "config.json");
+    saveConfig(getDefaultConfig(), configPath);
+
+    const corruptId = "tsk_broken";
+    const paths = createTaskDir(corruptId, home);
+    fs.writeFileSync(paths.metaPath, "{invalid json", "utf8");
+
+    const runner = new TaskRunner({ marshaiHome: home, configPath });
+    expect(() => runner.getStatus(corruptId)).toThrow(CorruptTaskMetadataError);
+
+    const listed = runner.getStatus();
+    expect("tasks" in listed).toBe(true);
+    if ("tasks" in listed) {
+      expect(listed.tasks).toEqual([]);
+      expect(listed.corrupt.map((c) => c.taskId)).toEqual([corruptId]);
+    }
   });
 });

@@ -3,9 +3,11 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  CorruptTaskMetadataError,
   createTaskDir,
   createTaskId,
   listTasks,
+  listTasksDetailed,
   loadTask,
   readLogTail,
   saveTask,
@@ -71,5 +73,64 @@ describe("store", () => {
     fs.writeFileSync(logPath, "line1\nline2\nline3\nline4\n", "utf8");
     expect(readLogTail(logPath, 2)).toBe("line3\nline4");
     expect(readLogTail(path.join(home, "none.log"), 5)).toBe("");
+  });
+
+  it("throws CorruptTaskMetadataError on invalid JSON or missing required fields and skips corrupt tasks when listing", () => {
+    const home = makeTempDir();
+
+    const validId = "tsk_valid";
+    const validPaths = createTaskDir(validId, home);
+    saveTask(
+      {
+        taskId: validId,
+        kind: "run",
+        executor: "codex",
+        adapter: "codex",
+        cwd: "/tmp/repo",
+        status: "completed",
+        createdAt: "2026-12-07T01:00:00.000Z",
+        updatedAt: "2026-12-07T01:00:10.000Z",
+        logPath: validPaths.logPath,
+        outputPath: validPaths.outputPath,
+      },
+      home
+    );
+
+    const badJsonId = "tsk_bad_json";
+    const badJsonPaths = createTaskDir(badJsonId, home);
+    fs.writeFileSync(badJsonPaths.metaPath, "{ truncated", "utf8");
+
+    const missingFieldId = "tsk_missing_status";
+    const missingFieldPaths = createTaskDir(missingFieldId, home);
+    fs.writeFileSync(
+      missingFieldPaths.metaPath,
+      JSON.stringify({
+        taskId: missingFieldId,
+        kind: "run",
+        executor: "codex",
+        adapter: "codex",
+        cwd: "/tmp/repo",
+        createdAt: "2026-12-07T01:00:00.000Z",
+        updatedAt: "2026-12-07T01:00:10.000Z",
+        logPath: missingFieldPaths.logPath,
+        outputPath: missingFieldPaths.outputPath,
+      }),
+      "utf8"
+    );
+
+    expect(() => loadTask(badJsonId, home)).toThrow(CorruptTaskMetadataError);
+    expect(() => loadTask(missingFieldId, home)).toThrow(
+      CorruptTaskMetadataError
+    );
+
+    const listed = listTasks(10, home);
+    expect(listed.map((t) => t.taskId)).toEqual([validId]);
+
+    const detailed = listTasksDetailed(10, home);
+    expect(detailed.tasks.map((t) => t.taskId)).toEqual([validId]);
+    expect(detailed.corrupt.map((c) => c.taskId).sort()).toEqual([
+      badJsonId,
+      missingFieldId,
+    ]);
   });
 });

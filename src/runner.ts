@@ -7,16 +7,19 @@ import { getMarshaiHome, loadConfig, resolveExecutorProfile } from "./config.js"
 import {
   createTaskDir,
   createTaskId,
-  listTasks,
+  listTasksDetailed,
   loadTask,
   readLogTail,
   saveTask,
+  type CorruptTaskEntry,
 } from "./store.js";
 import type {
   ExecutorAdapter,
+  ExecutorProfileConfig,
   MarshaiConfig,
   ParsedFinalOutput,
   SandboxMode,
+  SessionOwner,
   SpawnFn,
   SpawnSpec,
   TaskKind,
@@ -80,6 +83,68 @@ interface ActiveExecution {
   timeoutTimer: NodeJS.Timeout;
   killTimer?: NodeJS.Timeout;
   completion: Promise<TaskRecord>;
+}
+
+const SESSION_ISOLATION_ENV_KEYS = [
+  "CODEX_HOME",
+  "CLAUDE_CONFIG_DIR",
+  "ANTIGRAVITY_HOME",
+  "XDG_CONFIG_HOME",
+  "HOME",
+] as const;
+
+function extractSessionOwner(profile: ExecutorProfileConfig): SessionOwner {
+  const env: Record<string, string> = {};
+  for (const key of SESSION_ISOLATION_ENV_KEYS) {
+    const val = profile.env?.[key];
+    if (typeof val === "string" && val.length > 0) {
+      env[key] = val;
+    }
+  }
+  return {
+    command: profile.command,
+    env,
+  };
+}
+
+function assertResumeProfileCompatible(
+  parentTask: TaskRecord,
+  targetName: string,
+  targetProfile: ExecutorProfileConfig,
+  config: MarshaiConfig
+): void {
+  if (targetProfile.adapter !== parentTask.adapter) {
+    throw new Error(
+      `Cannot resume task "${parentTask.taskId}" (adapter "${parentTask.adapter}") using executor "${targetName}" (adapter "${targetProfile.adapter}"). Resume requires the same adapter.`
+    );
+  }
+
+  const parentProfileFromConfig = config.executors[parentTask.executor];
+  const parentOwner: SessionOwner | undefined =
+    parentTask.sessionOwner ??
+    (parentProfileFromConfig
+      ? extractSessionOwner(parentProfileFromConfig)
+      : undefined);
+
+  if (!parentOwner) {
+    return;
+  }
+
+  const targetOwner = extractSessionOwner(targetProfile);
+  if (parentOwner.command !== targetOwner.command) {
+    throw new Error(
+      `Cannot resume task "${parentTask.taskId}" (command "${parentOwner.command}") using executor "${targetName}" (command "${targetOwner.command}").`
+    );
+  }
+
+  const mismatchedKeys = SESSION_ISOLATION_ENV_KEYS.filter(
+    (key) => (parentOwner.env[key] ?? "") !== (targetOwner.env[key] ?? "")
+  );
+  if (mismatchedKeys.length > 0) {
+    throw new Error(
+      `Cannot resume task "${parentTask.taskId}" using executor "${targetName}": session-isolation env mismatch (${mismatchedKeys.join(", ")}).`
+    );
+  }
 }
 
 function assertValidCwd(cwd: string): string {
@@ -205,6 +270,7 @@ export class TaskRunner {
       kind: "run",
       executor: executorName,
       adapter,
+      sessionOwner: extractSessionOwner(profile),
       cwd,
       worktree: params.worktree,
       spec,
@@ -246,6 +312,10 @@ export class TaskRunner {
       cfg,
       params.executor ?? parentTask?.executor
     );
+    if (parentTask) {
+      assertResumeProfileCompatible(parentTask, executorName, profile, cfg);
+    }
+
     const adapter = this.getAdapterFn(profile.adapter);
     const taskId = createTaskId();
     const paths = createTaskDir(taskId, home);
@@ -268,6 +338,7 @@ export class TaskRunner {
       kind: "resume",
       executor: executorName,
       adapter,
+      sessionOwner: extractSessionOwner(profile),
       cwd,
       parentTaskId: parentTask?.taskId,
       initialSessionId: sessionId,
@@ -311,6 +382,7 @@ export class TaskRunner {
       kind: "review",
       executor: executorName,
       adapter,
+      sessionOwner: extractSessionOwner(profile),
       cwd,
       spec,
       logPath: paths.logPath,
@@ -326,10 +398,10 @@ export class TaskRunner {
     limit = 20
   ):
     | { task: TaskRecord; logTail: string; isActive: boolean }
-    | { tasks: TaskRecord[] } {
+    | { tasks: TaskRecord[]; corrupt: CorruptTaskEntry[] } {
     const home = this.home();
     if (!taskId) {
-      return { tasks: listTasks(limit, home) };
+      return listTasksDetailed(limit, home);
     }
     const task = loadTask(taskId, home);
     if (!task) {
@@ -395,6 +467,7 @@ export class TaskRunner {
     kind: TaskKind;
     executor: string;
     adapter: ExecutorAdapter;
+    sessionOwner: SessionOwner;
     cwd: string;
     parentTaskId?: string;
     initialSessionId?: string;
@@ -419,6 +492,7 @@ export class TaskRunner {
       createdAt: nowIso,
       updatedAt: nowIso,
       sessionId: input.initialSessionId,
+      sessionOwner: input.sessionOwner,
       parentTaskId: input.parentTaskId,
       worktree: input.worktree,
       logPath: input.logPath,
