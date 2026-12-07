@@ -3,6 +3,7 @@ import type { RequestHandlerExtra } from "@modelcontextprotocol/sdk/shared/proto
 import type { ServerNotification, ServerRequest } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import { getAdapter } from "./adapters/index.js";
+import { detectTouchedGateOrTestFiles } from "./audit.js";
 import { EffortLevelSchema, getConfigPath, loadConfig } from "./config.js";
 import { type ProgressCallback, TaskRunner } from "./runner.js";
 import {
@@ -54,6 +55,7 @@ function jsonTextResult(payload: unknown, isError = false) {
 }
 
 function formatTaskSummary(record: TaskRecord) {
+  const touched = detectTouchedGateOrTestFiles(record.result?.changed_files);
   return {
     task_id: record.taskId,
     kind: record.kind,
@@ -74,6 +76,12 @@ function formatTaskSummary(record: TaskRecord) {
     raw_last_message: record.rawLastMessage,
     error: record.error,
     log_path: record.logPath,
+    ...(touched.length > 0
+      ? {
+          touched_gate_or_test_files: touched,
+          audit_warning: `Executor modified ${touched.length} test/gate/contract file(s) (${touched.join(", ")}). Audit diffs carefully to ensure assertions or gates were not weakened.`,
+        }
+      : {}),
     ...(record.status === "running"
       ? {
           hint: "Task is still running in the background. For zero-polling wakeup in hosts with background shell tasks, run 'marshai wait <task_id>' in the background; otherwise call marshai_status with task_id and wait_ms (e.g. 120000).",

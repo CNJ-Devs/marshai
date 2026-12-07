@@ -292,15 +292,26 @@ MarshAI is a local developer MCP server designed for **trusted local hosts**, no
   - `danger-full-access`: Maps to Codex `-s danger-full-access` (disables Codex command sandboxing), Claude `--permission-mode bypassPermissions` (bypasses permission prompts), and Antigravity `--mode auto`. Use only in trusted or externally isolated environments.
 - **Profile `env` and `extraArgs`**: Profiles in `~/.config/marshai/config.json` can supply arbitrary environment variables (`env`) and CLI arguments (`extraArgs`); treat `config.json` as trusted executable configuration.
 - **Recursion Guard**: MarshAI stamps spawned executor processes with `MARSHAI_ROLE=executor`, `MARSHAI_TASK_ID`, and `MARSHAI_DEPTH` (overriding profile `env` on those keys) and blocks nested delegation when `MARSHAI_DEPTH >= MARSHAI_MAX_DEPTH` (default `1`).
+- **Test / Gate Tamper Audit**: When an executor's `changed_files` touches tests, workflows, gate scripts, or schema contracts, `marshai_run`, `marshai_resume`, `marshai_review`, and `marshai_status` surface `touched_gate_or_test_files` alongside an `audit_warning` so Commanders verify diffs did not weaken checks.
 
 ---
 
 ## Development
 
+Run the full 4-layer verification gate (static contract checks, typecheck, build, dist integrity, unit/compatibility tests, and built-artifact `stdio` MCP E2E with a git-bound receipt):
+
 ```bash
+pnpm verify
+```
+
+Or run individual checks:
+
+```bash
+pnpm check:static
 pnpm typecheck
 pnpm build
 pnpm test
+pnpm test:e2e
 ```
 
 ## License

@@ -1,0 +1,487 @@
+import { execFile } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { afterEach, describe, expect, it } from "vitest";
+
+const execFileAsync = promisify(execFile);
+
+const REPO_ROOT = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  "..",
+  ".."
+);
+const DIST_ENTRY = path.join(REPO_ROOT, "dist", "index.js");
+const FAKE_CODEX_SCRIPT = path.join(
+  REPO_ROOT,
+  "tests",
+  "e2e",
+  "fixtures",
+  "fake-codex-cli.mjs"
+);
+
+const tempDirs: string[] = [];
+
+function makeTempDir(prefix = "marshai-e2e-"): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function createFakeBinDir(): string {
+  fs.chmodSync(FAKE_CODEX_SCRIPT, 0o755);
+  const binDir = makeTempDir("marshai-e2e-bin-");
+  const codexBin = path.join(binDir, "codex");
+  fs.writeFileSync(
+    codexBin,
+    `#!/bin/sh\nexec "${process.execPath}" "${FAKE_CODEX_SCRIPT}" "$@"\n`,
+    "utf8"
+  );
+  fs.chmodSync(codexBin, 0o755);
+  return binDir;
+}
+
+function buildIsolatedEnv(
+  marshaiHome: string,
+  codexHome: string,
+  binDir: string,
+  extra: Record<string, string> = {}
+): Record<string, string> {
+  const nodeDir = path.dirname(process.execPath);
+  const basePath = process.env.PATH ?? "/usr/bin:/bin";
+  const result: Record<string, string> = {};
+  for (const [key, val] of Object.entries(process.env)) {
+    if (typeof val === "string") {
+      result[key] = val;
+    }
+  }
+  return {
+    ...result,
+    PATH: `${binDir}:${nodeDir}:${basePath}`,
+    MARSHAI_HOME: marshaiHome,
+    CODEX_HOME: codexHome,
+    ...extra,
+  };
+}
+
+function writeCodexOnlyConfig(marshaiHome: string): void {
+  fs.mkdirSync(marshaiHome, { recursive: true });
+  fs.writeFileSync(
+    path.join(marshaiHome, "config.json"),
+    JSON.stringify(
+      {
+        version: 1,
+        defaultExecutor: "codex",
+        defaultWaitMs: 30000,
+        defaultTimeoutMs: 600000,
+        executors: {
+          codex: {
+            adapter: "codex",
+            enabled: true,
+            command: "codex",
+            sandbox: "workspace-write",
+            useOutputSchema: true,
+          },
+          "codex-readonly": {
+            adapter: "codex",
+            enabled: true,
+            command: "codex",
+            sandbox: "read-only",
+            useOutputSchema: true,
+          },
+        },
+      },
+      null,
+      2
+    ),
+    "utf8"
+  );
+}
+
+async function connectStdioClient(
+  entrypoint: string,
+  env: Record<string, string>
+): Promise<{ client: Client; close: () => Promise<void> }> {
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [entrypoint],
+    env,
+    stderr: "pipe",
+  });
+  const client = new Client({ name: "marshai-e2e-client", version: "1.0.0" });
+  await client.connect(transport);
+  return {
+    client,
+    close: async () => {
+      await client.close();
+      await transport.close();
+    },
+  };
+}
+
+function parseToolJson<T>(res: Awaited<ReturnType<Client["callTool"]>>): T {
+  const content = res.content as Array<{ type: string; text?: string }>;
+  const text = content[0]?.text;
+  if (!text) {
+    throw new Error(`Expected JSON text content in MCP tool result, got: ${JSON.stringify(res)}`);
+  }
+  return JSON.parse(text) as T;
+}
+
+afterEach(() => {
+  for (const dir of tempDirs.splice(0)) {
+    const nmLink = path.join(dir, "node_modules");
+    if (fs.existsSync(nmLink)) {
+      try {
+        if (fs.lstatSync(nmLink).isSymbolicLink()) {
+          fs.unlinkSync(nmLink);
+        }
+      } catch {
+        // Ignore cleanup errors on already-removed links.
+      }
+    }
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+describe("MarshAI built-artifact stdio MCP & CLI E2E", () => {
+  it("runs the full MCP main path (list -> run -> status -> resume -> review) with schema enforcement and audit warning", async () => {
+    const marshaiHome = makeTempDir("marshai-e2e-home-");
+    const codexHome = makeTempDir("marshai-e2e-codex-");
+    const targetRepo = makeTempDir("marshai-e2e-repo-");
+    const binDir = createFakeBinDir();
+    writeCodexOnlyConfig(marshaiHome);
+
+    const conn = await connectStdioClient(
+      DIST_ENTRY,
+      buildIsolatedEnv(marshaiHome, codexHome, binDir)
+    );
+    try {
+      const listRes = await conn.client.callTool({
+        name: "marshai_list",
+        arguments: { check_health: true },
+      });
+      const listData = parseToolJson<{
+        server: { stale: boolean; version: string };
+        session: { role: string; depth: number };
+        executors: Array<{ name: string; health?: { status: string } }>;
+      }>(listRes);
+      expect(listData.server.stale).toBe(false);
+      expect(listData.session.role).toBe("commander");
+      expect(listData.executors[0]?.health?.status).toBe("ready");
+
+      const runRes = await conn.client.callTool({
+        name: "marshai_run",
+        arguments: {
+          cwd: targetRepo,
+          prompt: "TOUCH_TEST_FILE implement main path",
+        },
+      });
+      expect(runRes.isError).not.toBe(true);
+      const runData = parseToolJson<{
+        task_id: string;
+        status: string;
+        session_id: string;
+        touched_gate_or_test_files?: string[];
+        audit_warning?: string;
+        result?: { summary: string; next_steps: string[] };
+      }>(runRes);
+      expect(runData.status).toBe("completed");
+      expect(runData.result?.summary).toContain("role=executor");
+      expect(runData.result?.summary).toContain("depth=1");
+      expect(runData.result?.summary).toContain("schema=true");
+      expect(runData.result?.next_steps).toContain("MARSHAI_ROLE=executor");
+      expect(runData.result?.next_steps).toContain("MARSHAI_DEPTH=1");
+      expect(runData.result?.next_steps).toContain(`MARSHAI_TASK_ID=${runData.task_id}`);
+      expect(runData.touched_gate_or_test_files).toEqual(["tests/example.test.ts"]);
+      expect(runData.audit_warning).toContain("tests/example.test.ts");
+
+      const statusRes = await conn.client.callTool({
+        name: "marshai_status",
+        arguments: { task_id: runData.task_id },
+      });
+      const statusData = parseToolJson<{ status: string; log_tail?: string }>(statusRes);
+      expect(statusData.status).toBe("completed");
+      expect(statusData.log_tail).toBeUndefined();
+
+      const resumeRes = await conn.client.callTool({
+        name: "marshai_resume",
+        arguments: {
+          task_id: runData.task_id,
+          prompt: "follow up change",
+        },
+      });
+      const resumeData = parseToolJson<{
+        status: string;
+        session_id: string;
+        parent_task_id: string;
+        result?: { summary: string };
+      }>(resumeRes);
+      expect(resumeData.status).toBe("completed");
+      expect(resumeData.parent_task_id).toBe(runData.task_id);
+      expect(resumeData.session_id).toBe(runData.session_id);
+      expect(resumeData.result?.summary).toContain("fake-codex(resume)");
+
+      const reviewRes = await conn.client.callTool({
+        name: "marshai_review",
+        arguments: { cwd: targetRepo, uncommitted: true },
+      });
+      const reviewData = parseToolJson<{
+        status: string;
+        result?: { summary: string };
+      }>(reviewRes);
+      expect(reviewData.status).toBe("completed");
+      expect(reviewData.result?.summary).toContain("fake-codex(review)");
+    } finally {
+      await conn.close();
+    }
+  });
+
+  it("handles async wait via 'marshai wait' CLI and cancellation via marshai_cancel", async () => {
+    const marshaiHome = makeTempDir("marshai-e2e-wait-home-");
+    const codexHome = makeTempDir("marshai-e2e-wait-codex-");
+    const targetRepo = makeTempDir("marshai-e2e-wait-repo-");
+    const binDir = createFakeBinDir();
+    writeCodexOnlyConfig(marshaiHome);
+
+    const env = buildIsolatedEnv(marshaiHome, codexHome, binDir);
+    const conn = await connectStdioClient(DIST_ENTRY, env);
+    try {
+      const asyncRun = parseToolJson<{ task_id: string; status: string }>(
+        await conn.client.callTool({
+          name: "marshai_run",
+          arguments: {
+            cwd: targetRepo,
+            prompt: "SLEEP_MS=250 async wait job",
+            wait_ms: 0,
+          },
+        })
+      );
+      expect(asyncRun.status).toBe("running");
+
+      const { stdout } = await execFileAsync(
+        process.execPath,
+        [DIST_ENTRY, "wait", asyncRun.task_id, "--timeout-ms", "10000"],
+        { env }
+      );
+      const waitOutcome = JSON.parse(stdout) as {
+        task_id: string;
+        status: string;
+        log_tail?: string;
+        result?: { summary: string };
+      };
+      expect(waitOutcome.task_id).toBe(asyncRun.task_id);
+      expect(waitOutcome.status).toBe("completed");
+      expect(waitOutcome.result?.summary).toContain("fake-codex(run)");
+      expect(waitOutcome.log_tail).toBeUndefined();
+
+      const cancelRun = parseToolJson<{ task_id: string; status: string }>(
+        await conn.client.callTool({
+          name: "marshai_run",
+          arguments: {
+            cwd: targetRepo,
+            prompt: "SLEEP_MS=5000 cancel job",
+            wait_ms: 0,
+          },
+        })
+      );
+      expect(cancelRun.status).toBe("running");
+
+      const cancelRes = parseToolJson<{
+        signal_sent: boolean;
+        task: { status: string };
+      }>(
+        await conn.client.callTool({
+          name: "marshai_cancel",
+          arguments: { task_id: cancelRun.task_id },
+        })
+      );
+      expect(cancelRes.signal_sent).toBe(true);
+      expect(cancelRes.task.status).toBe("cancelled");
+    } finally {
+      await conn.close();
+    }
+  });
+
+  it("blocks nested delegation inside real MARSHAI_ROLE=executor MCP server processes", async () => {
+    const marshaiHome = makeTempDir("marshai-e2e-exec-home-");
+    const codexHome = makeTempDir("marshai-e2e-exec-codex-");
+    const targetRepo = makeTempDir("marshai-e2e-exec-repo-");
+    const binDir = createFakeBinDir();
+    writeCodexOnlyConfig(marshaiHome);
+
+    const conn = await connectStdioClient(
+      DIST_ENTRY,
+      buildIsolatedEnv(marshaiHome, codexHome, binDir, {
+        MARSHAI_ROLE: "executor",
+        MARSHAI_DEPTH: "1",
+        MARSHAI_TASK_ID: "tsk_parent_e2e",
+      })
+    );
+    try {
+      const listData = parseToolJson<{
+        session: { role: string; depth: number; max_depth: number; task_id: string | null };
+      }>(await conn.client.callTool({ name: "marshai_list", arguments: {} }));
+      expect(listData.session).toEqual({
+        role: "executor",
+        depth: 1,
+        max_depth: 1,
+        task_id: "tsk_parent_e2e",
+      });
+
+      const runRes = await conn.client.callTool({
+        name: "marshai_run",
+        arguments: { cwd: targetRepo, prompt: "Should be rejected" },
+      });
+      expect(runRes.isError).toBe(true);
+      const errData = parseToolJson<{ error: string }>(runRes);
+      expect(errData.error).toMatch(/Nested MarshAI delegation is blocked/);
+    } finally {
+      await conn.close();
+    }
+  });
+
+  it("records resolved worktree_path when worktree=true", async () => {
+    const marshaiHome = makeTempDir("marshai-e2e-wt-home-");
+    const codexHome = makeTempDir("marshai-e2e-wt-codex-");
+    const targetRepo = makeTempDir("marshai-e2e-wt-repo-");
+    const binDir = createFakeBinDir();
+    writeCodexOnlyConfig(marshaiHome);
+
+    const conn = await connectStdioClient(
+      DIST_ENTRY,
+      buildIsolatedEnv(marshaiHome, codexHome, binDir)
+    );
+    try {
+      const runData = parseToolJson<{
+        status: string;
+        worktree: boolean;
+        worktree_path: string | null;
+      }>(
+        await conn.client.callTool({
+          name: "marshai_run",
+          arguments: {
+            cwd: targetRepo,
+            prompt: "Run in isolated worktree",
+            worktree: true,
+          },
+        })
+      );
+      expect(runData.status).toBe("completed");
+      expect(runData.worktree).toBe(true);
+      expect(runData.worktree_path).toBe(
+        path.resolve(
+          path.join(codexHome, "worktrees", "wt-e2e", path.basename(targetRepo))
+        )
+      );
+    } finally {
+      await conn.close();
+    }
+  });
+
+  it("survives installation move/deletion while MCP server process is running (#12 regression)", async () => {
+    const tmpInstall = makeTempDir("marshai-e2e-moved-install-");
+    fs.cpSync(path.join(REPO_ROOT, "dist"), path.join(tmpInstall, "dist"), {
+      recursive: true,
+    });
+    fs.copyFileSync(
+      path.join(REPO_ROOT, "package.json"),
+      path.join(tmpInstall, "package.json")
+    );
+    fs.symlinkSync(
+      path.join(REPO_ROOT, "node_modules"),
+      path.join(tmpInstall, "node_modules")
+    );
+
+    const marshaiHome = makeTempDir("marshai-e2e-moved-home-");
+    const codexHome = makeTempDir("marshai-e2e-moved-codex-");
+    const targetRepo = makeTempDir("marshai-e2e-moved-repo-");
+    const binDir = createFakeBinDir();
+    writeCodexOnlyConfig(marshaiHome);
+
+    const movedEntry = path.join(tmpInstall, "dist", "index.js");
+    const conn = await connectStdioClient(
+      movedEntry,
+      buildIsolatedEnv(marshaiHome, codexHome, binDir)
+    );
+    try {
+      fs.unlinkSync(path.join(tmpInstall, "node_modules"));
+      fs.rmSync(tmpInstall, { recursive: true, force: true });
+
+      const listData = parseToolJson<{
+        server: { stale: boolean; reason?: string; warning?: string };
+      }>(await conn.client.callTool({ name: "marshai_list", arguments: {} }));
+      expect(listData.server.stale).toBe(true);
+      expect(listData.server.reason).toBe("entrypoint_missing");
+      expect(listData.server.warning).toContain("no longer exists on disk");
+
+      const runRes = await conn.client.callTool({
+        name: "marshai_run",
+        arguments: {
+          cwd: targetRepo,
+          prompt: "Still enforce output schema after install moved",
+        },
+      });
+      expect(runRes.isError).not.toBe(true);
+      const runData = parseToolJson<{
+        status: string;
+        server_warning?: string;
+        result?: { summary: string };
+      }>(runRes);
+      expect(runData.status).toBe("completed");
+      expect(runData.result?.summary).toContain("schema=true");
+      expect(runData.server_warning).toContain("no longer exists on disk");
+    } finally {
+      await conn.close();
+    }
+  });
+
+  it("runs classic CLI init and doctor against fresh and legacy v0.1 configs", async () => {
+    const marshaiHome = makeTempDir("marshai-e2e-cli-home-");
+    const codexHome = makeTempDir("marshai-e2e-cli-codex-");
+    const binDir = createFakeBinDir();
+    const env = buildIsolatedEnv(marshaiHome, codexHome, binDir);
+
+    const initOut = await execFileAsync(process.execPath, [DIST_ENTRY, "init"], { env });
+    expect(initOut.stdout).toContain("Created MarshAI config at:");
+
+    const doctorOut = await execFileAsync(
+      process.execPath,
+      [DIST_ENTRY, "doctor"],
+      { env }
+    );
+    expect(doctorOut.stdout).toContain("codex: adapter=codex [supported], enabled");
+    expect(doctorOut.stdout).toContain("health=ready (codex-cli 0.99.0-fake");
+
+    const legacyHome = makeTempDir("marshai-e2e-legacy-cli-");
+    fs.writeFileSync(
+      path.join(legacyHome, "config.json"),
+      JSON.stringify({
+        version: 1,
+        defaultExecutor: "codex",
+        defaultWaitMs: 30000,
+        defaultTimeoutMs: 600000,
+        executors: {
+          codex: {
+            adapter: "codex",
+            enabled: true,
+            command: "codex",
+            sandbox: "workspace-write",
+          },
+        },
+      }),
+      "utf8"
+    );
+    const legacyDoctor = await execFileAsync(
+      process.execPath,
+      [DIST_ENTRY, "doctor"],
+      { env: buildIsolatedEnv(legacyHome, codexHome, binDir) }
+    );
+    expect(legacyDoctor.stdout).toContain("Default executor: codex");
+    expect(legacyDoctor.stdout).toContain("health=ready");
+  });
+});

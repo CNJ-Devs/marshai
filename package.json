@@ -21,7 +21,10 @@
   "scripts": {
     "build": "tsc && chmod +x dist/index.js",
     "typecheck": "tsc --noEmit",
+    "check:static": "tsx scripts/check-static.ts",
     "test": "vitest run",
+    "test:e2e": "vitest run --config vitest.e2e.config.ts",
+    "verify": "tsx scripts/verify.ts",
     "dev": "tsx src/index.ts"
   },
   "dependencies": {
