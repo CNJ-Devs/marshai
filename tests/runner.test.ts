@@ -7,7 +7,7 @@ import { execFileSync, type ChildProcess } from "node:child_process";
 import { afterEach, describe, expect, it } from "vitest";
 import { getDefaultConfig, saveConfig } from "../src/config.js";
 import { TaskRunner } from "../src/runner.js";
-import { CorruptTaskMetadataError, createTaskDir, loadTask } from "../src/store.js";
+import { CorruptTaskMetadataError, createTaskDir, loadTask, saveTask } from "../src/store.js";
 import type { SpawnFn } from "../src/types.js";
 
 const tempDirs: string[] = [];
@@ -41,6 +41,37 @@ class FakeChildProcess extends EventEmitter {
     });
     return true;
   }
+}
+
+function gitCmd(dir: string, ...args: string[]): string {
+  return execFileSync("git", args, { cwd: dir, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+}
+
+function initRepo(repo: string): void {
+  gitCmd(repo, "init");
+  gitCmd(repo, "-c", "user.name=Test", "-c", "user.email=test@example.com",
+    "commit", "--allow-empty", "-m", "init");
+}
+
+function setupWorktreeRunner(onSpawn?: (cwd: string) => void, exitCode = 0) {
+  const home = makeTempDir("marshai-home-");
+  const repo = makeTempDir("marshai-repo-");
+  const configPath = path.join(home, "config.json");
+  saveConfig(getDefaultConfig(), configPath);
+  const spawnFn: SpawnFn = (_cmd, _args, opts) => {
+    const child = new FakeChildProcess();
+    onSpawn?.(String(opts.cwd));
+    child.stdin.resume();
+    child.stdin.on("end", () => {
+      // An executor-reported path must never redirect gate evaluation or resume.
+      child.stdout.end(JSON.stringify({ thread_id: "ses_wt", worktree_path: repo }));
+      child.stderr.end();
+      child.emit("close", exitCode);
+    });
+    return child as unknown as ChildProcess;
+  };
+  const runner = new TaskRunner({ marshaiHome: home, configPath, spawnFn, env: isolatedRunnerEnv(home) });
+  return { home, repo, runner };
 }
 
 afterEach(() => {
@@ -369,63 +400,40 @@ describe("TaskRunner", () => {
     }
   });
 
-  it("captures and persists worktreePath when worktree is true, and sets null when not requested", async () => {
-    const home = makeTempDir("marshai-home-");
-    const repo = makeTempDir("marshai-repo-");
-    const codexHome = makeTempDir("marshai-codex-home-");
-    const worktreeDir = path.join(codexHome, "worktrees", "abc1", "repo");
-    const sessionId = "ses_wt_42";
-
-    const sessionDir = path.join(codexHome, "sessions", "2026", "12", "08");
-    fs.mkdirSync(sessionDir, { recursive: true });
-    fs.writeFileSync(
-      path.join(sessionDir, `rollout-${sessionId}.jsonl`),
-      JSON.stringify({
-        type: "session_meta",
-        payload: { id: sessionId, cwd: worktreeDir },
-      }) + "\n",
-      "utf8"
-    );
-
-    const cfg = getDefaultConfig();
-    cfg.executors.codex.env = { CODEX_HOME: codexHome };
-    const configPath = path.join(home, "config.json");
-    saveConfig(cfg, configPath);
-
-    const fakeSpawn: SpawnFn = (_cmd, args) => {
-      const child = new FakeChildProcess();
-      const outputPath = args[args.indexOf("-o") + 1];
-      child.stdin.resume();
-      child.stdin.on("end", () => {
-        child.stdout.write(`{"type":"thread.started","thread_id":"${sessionId}"}\n`);
-        fs.writeFileSync(outputPath, "ok", "utf8");
-        child.stdout.end();
-        child.stderr.end();
-        child.emit("close", 0);
-      });
-      return child as unknown as ChildProcess;
-    };
-
-    const runner = new TaskRunner({ marshaiHome: home, configPath, spawnFn: fakeSpawn });
-
-    const withoutWorktree = await runner.run({
-      cwd: repo,
-      prompt: "No worktree",
-      waitMs: 5000,
+  it("isolates executor writes, persists the managed path and inherits it on resume", async () => {
+    const spawned: string[] = [];
+    const { repo, home, runner } = setupWorktreeRunner((cwd) => {
+      spawned.push(cwd);
+      if (spawned.length > 1) {
+        fs.appendFileSync(path.join(cwd, "changes.txt"), "work\n");
+      }
     });
-    expect(withoutWorktree.worktreePath).toBeNull();
-    expect(loadTask(withoutWorktree.taskId, home)?.worktreePath).toBeNull();
+    initRepo(repo);
+    const request = { cwd: repo, prompt: "Edit", waitMs: 5000 };
+    const direct = await runner.run(request);
+    expect(loadTask(direct.taskId, home)?.worktreePath).toBeNull();
 
-    const withWorktree = await runner.run({
-      cwd: repo,
-      prompt: "With worktree",
-      worktree: true,
-      waitMs: 5000,
+    const run = await runner.run({ ...request, worktree: true });
+    const expected = path.join(fs.realpathSync(home), "worktrees", run.taskId);
+    expect(loadTask(run.taskId, home)).toMatchObject({
+      cwd: repo, status: "completed", worktreePath: expected, worktreePathVerified: true,
     });
-    expect(withWorktree.worktreePath).toBe(path.resolve(worktreeDir));
-    expect(loadTask(withWorktree.taskId, home)?.worktreePath).toBe(
-      path.resolve(worktreeDir)
-    );
+    const resumed = await runner.resume({ taskId: run.taskId, prompt: "Continue", waitMs: 5000 });
+    expect(resumed).toMatchObject({ worktree: true, worktreePath: expected, worktreePathVerified: true });
+    expect(spawned).toEqual([repo, expected, expected]);
+    expect(fs.readFileSync(path.join(expected, "changes.txt"), "utf8")).toBe("work\nwork\n");
+    expect(gitCmd(repo, "status", "--porcelain")).toBe("");
+  });
+
+  it("retains the worktree when the executor fails", async () => {
+    const { repo, runner } = setupWorktreeRunner((cwd) => {
+      fs.writeFileSync(path.join(cwd, "partial.txt"), "partial");
+    }, 1);
+    initRepo(repo);
+    const run = await runner.run({ cwd: repo, prompt: "Edit", worktree: true, waitMs: 5000 });
+    expect(run.status).toBe("failed");
+    expect(fs.readFileSync(path.join(run.worktreePath!, "partial.txt"), "utf8")).toBe("partial");
+    expect(gitCmd(repo, "status", "--porcelain")).toBe("");
   });
 
   it("blocks nested run, resume, and review when already inside an executor session", async () => {
@@ -527,36 +535,16 @@ describe("TaskRunner", () => {
     ).rejects.toThrow(/Nested MarshAI delegation is blocked/);
   });
 
-  it("captures resume gate baseline from the diverged session worktree rather than caller checkout", async () => {
-    const home = makeTempDir("marshai-home-");
-    const callerRepo = makeTempDir("marshai-caller-");
-    const codexHome = makeTempDir("marshai-codex-home-");
-
-    const gitCmd = (dir: string, ...args: string[]) =>
-      execFileSync("git", args, {
-        cwd: dir,
-        encoding: "utf8",
-        stdio: ["ignore", "pipe", "pipe"],
-      });
-
-    gitCmd(callerRepo, "init");
-    fs.mkdirSync(path.join(callerRepo, "src"), { recursive: true });
-    fs.writeFileSync(path.join(callerRepo, "src/base.ts"), "export const base = 1;\n");
-    gitCmd(callerRepo, "add", ".");
-    gitCmd(
-      callerRepo,
-      "-c",
-      "user.name=Test",
-      "-c",
-      "user.email=test@example.com",
-      "commit",
-      "-m",
-      "initial"
-    );
-
-    const wtDir = path.join(makeTempDir("marshai-resume-wt-"), "wt");
-    gitCmd(callerRepo, "worktree", "add", "-b", "wt-diverge", wtDir);
-
+  it("evaluates resume against the diverged managed worktree baseline", async () => {
+    let deleteWtTestOnClose = false;
+    const { repo: callerRepo, runner } = setupWorktreeRunner((cwd) => {
+      if (deleteWtTestOnClose) fs.unlinkSync(path.join(cwd, "tests/wt-only.test.ts"));
+    });
+    initRepo(callerRepo);
+    const runRec = await runner.run({
+      cwd: callerRepo, prompt: "Start", worktree: true, waitMs: 5000,
+    });
+    const wtDir = runRec.worktreePath!;
     // Diverge caller branch with caller-only test
     fs.mkdirSync(path.join(callerRepo, "tests"), { recursive: true });
     fs.writeFileSync(
@@ -593,72 +581,10 @@ describe("TaskRunner", () => {
       "worktree only test"
     );
 
-    const sessionId = "ses_resume_diverge";
-    const sessionDir = path.join(codexHome, "sessions", "2026", "12", "08");
-    fs.mkdirSync(sessionDir, { recursive: true });
-    fs.writeFileSync(
-      path.join(sessionDir, `rollout-${sessionId}.jsonl`),
-      JSON.stringify({
-        type: "session_meta",
-        payload: { id: sessionId, cwd: wtDir },
-      }) + "\n",
-      "utf8"
-    );
-
-    const cfg = getDefaultConfig();
-    cfg.executors.codex.env = { CODEX_HOME: codexHome };
-    const configPath = path.join(home, "config.json");
-    saveConfig(cfg, configPath);
-
-    let deleteWtTestOnClose = false;
-    const fakeSpawn: SpawnFn = (_cmd, args) => {
-      const child = new FakeChildProcess();
-      const outputPath = args[args.indexOf("-o") + 1];
-      child.stdin.resume();
-      child.stdin.on("end", () => {
-        if (deleteWtTestOnClose) {
-          fs.unlinkSync(path.join(wtDir, "tests/wt-only.test.ts"));
-        }
-        child.stdout.write(`{"type":"thread.started","thread_id":"${sessionId}"}\n`);
-        fs.writeFileSync(
-          outputPath,
-          JSON.stringify({
-            status: "completed",
-            summary: "ok",
-            changed_files: [],
-            commands_run: [],
-            blockers: [],
-            next_steps: [],
-          }),
-          "utf8"
-        );
-        child.stdout.end();
-        child.stderr.end();
-        child.emit("close", 0);
-      });
-      return child as unknown as ChildProcess;
-    };
-
-    const runner = new TaskRunner({
-      marshaiHome: home,
-      configPath,
-      spawnFn: fakeSpawn,
-      env: isolatedRunnerEnv(home),
-    });
-    const runRec = await runner.run({
-      cwd: callerRepo,
-      prompt: "Initial worktree run",
-      worktree: true,
-      waitMs: 5000,
-    });
-    expect(runRec.worktreePath).toBe(path.resolve(wtDir));
-    expect(runRec.worktreePathVerified).toBe(true);
-
     const safeResume = await runner.resume({
       taskId: runRec.taskId,
       cwd: callerRepo,
       prompt: "Continue in worktree",
-      worktree: true,
       waitMs: 5000,
     });
     expect(safeResume.gateWeakening?.detected).toBe(false);
@@ -668,7 +594,6 @@ describe("TaskRunner", () => {
       taskId: runRec.taskId,
       cwd: callerRepo,
       prompt: "Delete worktree test",
-      worktree: true,
       waitMs: 5000,
     });
     expect(weakenedResume.gateWeakening?.detected).toBe(true);
@@ -680,373 +605,30 @@ describe("TaskRunner", () => {
     ).toBe(true);
   });
 
-  it("fails closed as worktree_unavailable when resuming by sessionId on a diverged worktree without pre-spawn worktree resolution", async () => {
-    const home = makeTempDir("marshai-home-");
-    const callerRepo = makeTempDir("marshai-caller-");
-
-    const gitCmd = (dir: string, ...args: string[]) =>
-      execFileSync("git", args, {
-        cwd: dir,
-        encoding: "utf8",
-        stdio: ["ignore", "pipe", "pipe"],
-      });
-
-    gitCmd(callerRepo, "init");
-    fs.mkdirSync(path.join(callerRepo, "src"), { recursive: true });
-    fs.writeFileSync(path.join(callerRepo, "src/base.ts"), "export const base = 1;\n");
-    gitCmd(callerRepo, "add", ".");
-    gitCmd(
-      callerRepo,
-      "-c",
-      "user.name=Test",
-      "-c",
-      "user.email=test@example.com",
-      "commit",
-      "-m",
-      "initial"
-    );
-
-    const wtDir = path.join(makeTempDir("marshai-claude-wt-"), "wt");
-    gitCmd(callerRepo, "worktree", "add", "-b", "wt-claude-diverge", wtDir);
-
-    const configPath = path.join(home, "config.json");
-    saveConfig(getDefaultConfig(), configPath);
-
-    const fakeSpawn: SpawnFn = () => {
-      const child = new FakeChildProcess();
-      child.stdin.resume();
-      child.stdin.on("end", () => {
-        child.stdout.write(
-          JSON.stringify({
-            session_id: "claude_ses_1",
-            worktree_path: wtDir,
-            structured_output: {
-              status: "completed",
-              summary: "ok",
-              changed_files: [],
-              commands_run: [],
-              blockers: [],
-              next_steps: [],
-            },
-          }) + "\n"
-        );
-        child.stdout.end();
-        child.stderr.end();
-        child.emit("close", 0);
-      });
-      return child as unknown as ChildProcess;
-    };
-
-    const runner = new TaskRunner({
-      marshaiHome: home,
-      configPath,
-      spawnFn: fakeSpawn,
-      env: isolatedRunnerEnv(home),
-    });
-
-    const resumed = await runner.resume({
-      sessionId: "claude_ses_1",
-      executor: "claude",
-      cwd: callerRepo,
-      prompt: "Resume external session worktree",
-      worktree: true,
-      waitMs: 5000,
-    });
-
-    expect(resumed.reviewGate?.required).toBe(true);
-    expect(resumed.reviewGate?.policy_source).toBe("error:worktree_unavailable");
-    expect(resumed.worktreePathVerified).toBe(false);
-    expect(
-      resumed.reviewGate?.reasons.some((r) => r.includes("worktree_unavailable:"))
-    ).toBe(true);
+  it("rejects worktree execution outside Git and isolated resume without a recorded parent", async () => {
+    let spawns = 0;
+    const { repo, runner } = setupWorktreeRunner(() => { spawns++; });
+    const request = { cwd: repo, worktree: true, prompt: "Edit" };
+    await expect(runner.run(request)).rejects.toThrow(/not inside a Git/);
+    await expect(runner.resume({ ...request, sessionId: "external" })).rejects.toThrow(/requires a parent task/);
+    expect(spawns).toBe(0);
   });
 
-  it("does not reuse an unverified parent worktreePath on resume", async () => {
-    const home = makeTempDir("marshai-home-");
-    const callerRepo = makeTempDir("marshai-caller-");
-
-    const gitCmd = (dir: string, ...args: string[]) =>
-      execFileSync("git", args, {
-        cwd: dir,
-        encoding: "utf8",
-        stdio: ["ignore", "pipe", "pipe"],
-      });
-
-    gitCmd(callerRepo, "init");
-    fs.mkdirSync(path.join(callerRepo, "src"), { recursive: true });
-    fs.writeFileSync(path.join(callerRepo, "src/base.ts"), "export const base = 1;\n");
-    gitCmd(callerRepo, "add", ".");
-    gitCmd(
-      callerRepo,
-      "-c",
-      "user.name=Test",
-      "-c",
-      "user.email=test@example.com",
-      "commit",
-      "-m",
-      "initial"
-    );
-
-    const preExistingWt = path.join(makeTempDir("marshai-stale-wt-"), "wt");
-    gitCmd(callerRepo, "worktree", "add", "-b", "wt-stale", preExistingWt);
-
-    const configPath = path.join(home, "config.json");
-    saveConfig(getDefaultConfig(), configPath);
-
-    const fakeSpawn: SpawnFn = () => {
-      const child = new FakeChildProcess();
-      child.stdin.resume();
-      child.stdin.on("end", () => {
-        child.stdout.write(
-          JSON.stringify({
-            session_id: "claude_ses_stale",
-            worktree_path: preExistingWt,
-            structured_output: {
-              status: "completed",
-              summary: "ok",
-              changed_files: [],
-              commands_run: [],
-              blockers: [],
-              next_steps: [],
-            },
-          }) + "\n"
-        );
-        child.stdout.end();
-        child.stderr.end();
-        child.emit("close", 0);
-      });
-      return child as unknown as ChildProcess;
-    };
-
-    const runner = new TaskRunner({
-      marshaiHome: home,
-      configPath,
-      spawnFn: fakeSpawn,
-      env: isolatedRunnerEnv(home),
-    });
-
-    const initial = await runner.run({
-      cwd: callerRepo,
-      executor: "claude",
-      prompt: "Attempt worktree run pointing to pre-existing sibling",
-      worktree: true,
-      waitMs: 5000,
-    });
-    expect(initial.reviewGate?.policy_source).toBe("error:worktree_unavailable");
-    expect(initial.worktreePathVerified).toBe(false);
-
-    const resumed = await runner.resume({
-      taskId: initial.taskId,
-      cwd: callerRepo,
-      prompt: "Resume after unverified parent worktree",
-      worktree: true,
-      waitMs: 5000,
-    });
-    expect(resumed.reviewGate?.policy_source).toBe("error:worktree_unavailable");
-    expect(resumed.worktreePathVerified).toBe(false);
-  });
-
-  it("preserves non-Git caller identity when resuming a session-bound Git worktree", async () => {
-    const home = makeTempDir("marshai-home-");
-    const nonGitCaller = makeTempDir("marshai-nongit-caller-");
-    const codexHome = makeTempDir("marshai-codex-home-");
-    const wtRepo = path.join(makeTempDir("marshai-wt-repo-"), "wt");
-
-    const gitCmd = (dir: string, ...args: string[]) =>
-      execFileSync("git", args, {
-        cwd: dir,
-        encoding: "utf8",
-        stdio: ["ignore", "pipe", "pipe"],
-      });
-
-    fs.mkdirSync(path.join(wtRepo, "tests"), { recursive: true });
-    gitCmd(wtRepo, "init");
-    fs.writeFileSync(
-      path.join(wtRepo, "tests/wt.test.ts"),
-      "expect(1).toBe(1);\n"
-    );
-    gitCmd(wtRepo, "add", "tests/wt.test.ts");
-    gitCmd(
-      wtRepo,
-      "-c",
-      "user.name=Test",
-      "-c",
-      "user.email=test@example.com",
-      "commit",
-      "-m",
-      "initial wt test"
-    );
-
-    const sessionId = "ses_nongit_caller_wt";
-    const sessionDir = path.join(codexHome, "sessions", "2026", "12", "08");
-    fs.mkdirSync(sessionDir, { recursive: true });
-    fs.writeFileSync(
-      path.join(sessionDir, `rollout-${sessionId}.jsonl`),
-      JSON.stringify({
-        type: "session_meta",
-        payload: { id: sessionId, cwd: wtRepo },
-      }) + "\n",
-      "utf8"
-    );
-
-    const cfg = getDefaultConfig();
-    cfg.executors.codex.env = { CODEX_HOME: codexHome };
-    const configPath = path.join(home, "config.json");
-    saveConfig(cfg, configPath);
-
-    let weakenOnClose = false;
-    const fakeSpawn: SpawnFn = (_cmd, args) => {
-      const child = new FakeChildProcess();
-      const outputPath = args[args.indexOf("-o") + 1];
-      child.stdin.resume();
-      child.stdin.on("end", () => {
-        if (weakenOnClose) {
-          fs.writeFileSync(path.join(wtRepo, "tests/wt.test.ts"), "// empty\n");
-        }
-        child.stdout.write(`{"type":"thread.started","thread_id":"${sessionId}"}\n`);
-        fs.writeFileSync(
-          outputPath,
-          JSON.stringify({
-            status: "completed",
-            summary: "ok",
-            changed_files: [],
-            commands_run: [],
-            blockers: [],
-            next_steps: [],
-          }),
-          "utf8"
-        );
-        child.stdout.end();
-        child.stderr.end();
-        child.emit("close", 0);
-      });
-      return child as unknown as ChildProcess;
-    };
-
-    const runner = new TaskRunner({
-      marshaiHome: home,
-      configPath,
-      spawnFn: fakeSpawn,
-      env: isolatedRunnerEnv(home),
-    });
-
-    const runRec = await runner.run({
-      cwd: nonGitCaller,
-      prompt: "Initial worktree run from non-Git caller",
-      worktree: true,
-      waitMs: 5000,
-    });
-    expect(runRec.worktreePath).toBe(path.resolve(wtRepo));
-    expect(runRec.worktreePathVerified).toBe(true);
-    expect(runRec.reviewGate?.policy_source).not.toBe("error:worktree_unavailable");
-
-    weakenOnClose = true;
-    const resumedRec = await runner.resume({
-      taskId: runRec.taskId,
-      cwd: nonGitCaller,
-      prompt: "Resume worktree run from non-Git caller",
-      worktree: true,
-      waitMs: 5000,
-    });
-    expect(resumedRec.worktreePathVerified).toBe(true);
-    expect(resumedRec.reviewGate?.policy_source).not.toBe("error:worktree_unavailable");
-    expect(resumedRec.gateWeakening?.detected).toBe(true);
-    expect(resumedRec.reviewGate?.human_approval_required).toBe(true);
-  });
-
-  it("rejects reported worktree when Codex session_meta contradicts worktree:true by running in caller checkout", async () => {
-    const home = makeTempDir("marshai-runner-contradict-wt-home-");
-    const callerRepo = makeTempDir("marshai-runner-contradict-wt-repo-");
-    const linkedWt = path.join(
-      makeTempDir("marshai-runner-contradict-wt-link-"),
-      "wt"
-    );
-    const codexHome = makeTempDir("marshai-runner-contradict-codex-");
-
-    execFileSync("git", ["init"], { cwd: callerRepo });
-    fs.writeFileSync(path.join(callerRepo, "a.ts"), "export const a = 1;\n");
-    execFileSync("git", ["add", "."], { cwd: callerRepo });
-    execFileSync(
-      "git",
-      [
-        "-c",
-        "user.name=Test",
-        "-c",
-        "user.email=test@example.com",
-        "commit",
-        "-m",
-        "init",
-      ],
-      { cwd: callerRepo }
-    );
-
-    const sessionId = "ses_contradict_caller_wt";
-    const sessionDir = path.join(codexHome, "sessions", "2026", "12", "08");
-    fs.mkdirSync(sessionDir, { recursive: true });
-    // Session metadata explicitly says Codex ran in callerRepo, not linkedWt.
-    fs.writeFileSync(
-      path.join(sessionDir, `rollout-${sessionId}.jsonl`),
-      JSON.stringify({
-        type: "session_meta",
-        payload: { id: sessionId, cwd: callerRepo },
-      }) + "\n",
-      "utf8"
-    );
-
-    const cfg = getDefaultConfig();
-    cfg.executors.codex.env = { CODEX_HOME: codexHome };
-    const configPath = path.join(home, "config.json");
-    saveConfig(cfg, configPath);
-
-    const fakeSpawn: SpawnFn = (_cmd, args) => {
-      const child = new FakeChildProcess();
-      const outputPath = args[args.indexOf("-o") + 1];
-      child.stdin.resume();
-      child.stdin.on("end", () => {
-        execFileSync(
-          "git",
-          ["worktree", "add", "-b", "wt-contradict", linkedWt],
-          { cwd: callerRepo }
-        );
-        child.stdout.write(
-          `${JSON.stringify({ type: "thread.started", thread_id: sessionId, worktree_path: linkedWt })}\n`
-        );
-        fs.writeFileSync(
-          outputPath,
-          JSON.stringify({
-            status: "completed",
-            summary: "ok",
-            changed_files: [],
-            commands_run: [],
-            blockers: [],
-            next_steps: [],
-          }),
-          "utf8"
-        );
-        child.stdout.end();
-        child.stderr.end();
-        child.emit("close", 0);
-      });
-      return child as unknown as ChildProcess;
-    };
-
-    const runner = new TaskRunner({
-      marshaiHome: home,
-      configPath,
-      spawnFn: fakeSpawn,
-      env: isolatedRunnerEnv(home),
-    });
-
-    const record = await runner.run({
-      cwd: callerRepo,
-      prompt: "Contradictory session worktree metadata test",
-      worktree: true,
-      waitMs: 5000,
-    });
-
-    expect(record.worktreePathVerified).toBe(false);
-    expect(record.reviewGate?.required).toBe(true);
-    expect(record.reviewGate?.policy_source).toBe("error:worktree_unavailable");
+  it("rejects missing, invalid, and previously rejected parent paths before resuming", async () => {
+    let spawns = 0;
+    const { repo, home, runner } = setupWorktreeRunner(() => { spawns++; });
+    initRepo(repo);
+    const run = await runner.run({ cwd: repo, worktree: true, prompt: "Start", waitMs: 5000 });
+    const request = { taskId: run.taskId, prompt: "Resume" };
+    await expect(runner.resume({ ...request, sessionId: "different" })).rejects.toThrow(/Session ID/);
+    saveTask({ ...run, worktreePath: null }, home);
+    await expect(runner.resume(request)).rejects.toThrow(/no verified worktree path/);
+    saveTask({ ...run, worktreePathVerified: false }, home);
+    await expect(runner.resume(request)).rejects.toThrow(/no verified worktree path/);
+    saveTask(run, home);
+    gitCmd(repo, "worktree", "remove", run.worktreePath!);
+    await expect(runner.resume(request)).rejects.toThrow(/invalid worktree/);
+    expect(spawns).toBe(1);
   });
 
   it("appends review convergence guidance to Codex review instructions when provided and leaves native review stdin empty otherwise", async () => {

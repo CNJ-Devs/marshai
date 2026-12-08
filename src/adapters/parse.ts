@@ -185,27 +185,42 @@ function shellSingleQuote(value: string): string {
   return `'${value.replace(/'/g, "'\\''")}'`;
 }
 
-function tryResolveGitReviewRef(
+function readGitOutput(
   cwd: string,
-  args: readonly string[]
+  args: readonly string[],
+  env?: NodeJS.ProcessEnv
 ): string | null {
-  if (!cwd || !fs.existsSync(cwd)) {
-    return null;
-  }
+  if (!cwd) return null;
   try {
-    const out = execFileSync("git", args, {
+    return execFileSync("git", args, {
       cwd,
+      env,
       encoding: "utf8",
       stdio: ["ignore", "pipe", "ignore"],
     }).trim();
-    return /^[0-9a-f]{7,64}$/i.test(out) ? out : null;
   } catch {
     return null;
   }
 }
 
+function tryResolveGitReviewRef(
+  cwd: string,
+  args: readonly string[],
+  env?: NodeJS.ProcessEnv
+): string | null {
+  const out = readGitOutput(cwd, args, env);
+  return out && /^[0-9a-f]{7,64}$/i.test(out) ? out : null;
+}
+
+function isInsideGitWorkTree(cwd: string, env?: NodeJS.ProcessEnv): boolean {
+  return readGitOutput(cwd, ["rev-parse", "--is-inside-work-tree"], env) === "true";
+}
+
 /** Builds a read-only code review prompt for executors without a native review subcommand (or when honoring output schemas). */
-export function buildGitReviewPrompt(req: ReviewRequest): string {
+export function buildGitReviewPrompt(
+  req: ReviewRequest,
+  { env }: { env?: NodeJS.ProcessEnv } = {}
+): string {
   let targetClause: string;
   if (req.base) {
     const baseCommit = tryResolveGitReviewRef(req.cwd, [
@@ -213,15 +228,18 @@ export function buildGitReviewPrompt(req: ReviewRequest): string {
       "--verify",
       "--end-of-options",
       `${req.base}^{commit}`,
-    ]);
+    ], env);
     const mergeBase = baseCommit
-      ? tryResolveGitReviewRef(req.cwd, ["merge-base", baseCommit, "HEAD"])
+      ? tryResolveGitReviewRef(req.cwd, ["merge-base", baseCommit, "HEAD"], env)
       : null;
     if (mergeBase) {
       targetClause = `Review all changes relative to merge-base ${mergeBase} (base "${req.base}") by inspecting committed changes (git diff ${mergeBase}..HEAD), staged changes (git diff --cached), unstaged changes (git diff), and untracked files (git status) separately.`;
     } else if (baseCommit) {
       targetClause = `Review all changes relative to base commit ${baseCommit} (base "${req.base}"; no common merge-base was found — verify fetched history if shallow/diverged) by inspecting committed changes (git diff ${baseCommit}..HEAD), staged changes (git diff --cached), unstaged changes (git diff), and untracked files (git status) separately.`;
     } else {
+      if (isInsideGitWorkTree(req.cwd, env)) {
+        throw new Error(`Failed to resolve Git base ref "${req.base}" in "${req.cwd}".`);
+      }
       const quotedBase = shellSingleQuote(req.base);
       targetClause = `Review all changes against base branch "${req.base}" by inspecting committed changes (git diff ${quotedBase}..HEAD), staged changes (git diff --cached), unstaged changes (git diff), and untracked files (git status) separately.`;
     }
@@ -231,10 +249,13 @@ export function buildGitReviewPrompt(req: ReviewRequest): string {
       "--verify",
       "--end-of-options",
       `${req.commit}^{commit}`,
-    ]);
+    ], env);
     if (commitSha) {
       targetClause = `Review the changes introduced by commit ${commitSha} (e.g. git show ${commitSha}).`;
     } else {
+      if (isInsideGitWorkTree(req.cwd, env)) {
+        throw new Error(`Failed to resolve Git commit ref "${req.commit}" in "${req.cwd}".`);
+      }
       const quotedCommit = shellSingleQuote(req.commit);
       targetClause = `Review the changes introduced by commit "${req.commit}" (e.g. git show ${quotedCommit}).`;
     }

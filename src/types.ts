@@ -226,17 +226,6 @@ export interface ExecutorAdapter {
     stderr: string;
     outputPath: string;
   }): ParsedFinalOutput;
-  /**
-   * Resolves the execution worktree for a session:
-   * - `string`: isolated worktree path distinct from caller checkout
-   * - `null`: session metadata confirms execution ran in caller checkout
-   * - `undefined`: no session metadata available
-   */
-  resolveWorktreePath?(input: {
-    cwd: string;
-    sessionId?: string;
-    profile: ExecutorProfileConfig;
-  }): string | null | undefined;
 }
 
 export type SpawnFn = (

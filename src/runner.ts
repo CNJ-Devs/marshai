@@ -4,11 +4,7 @@ import path from "node:path";
 import { getAdapter } from "./adapters/index.js";
 import { isStructuredTaskResult } from "./adapters/parse.js";
 import { getMarshaiHome, loadConfig, resolveExecutorProfile } from "./config.js";
-import {
-  captureGateBaseline,
-  evaluateReviewGate,
-  resolveGitWorktreeRoot,
-} from "./gate.js";
+import { captureGateBaseline, evaluateReviewGate } from "./gate.js";
 import { ensureRuntimeSchemaFile } from "./schema.js";
 import {
   createTaskDir,
@@ -20,6 +16,7 @@ import {
   type CorruptTaskEntry,
 } from "./store.js";
 import { isTerminalStatus, waitForTasks } from "./wait.js";
+import { createManagedWorktree, validateManagedWorktree } from "./worktree.js";
 import type {
   EffortLevel,
   ExecutorAdapter,
@@ -390,13 +387,16 @@ export class TaskRunner {
       ? ensureRuntimeSchemaFile(this.home())
       : undefined;
     const taskId = createTaskId();
+    const managed = params.worktree
+      ? createManagedWorktree(cwd, taskId, this.home())
+      : undefined;
     const paths = {
       ...createTaskDir(taskId, this.home()),
       schemaPath,
     };
     const spec = adapter.buildRunSpec(
       {
-        cwd,
+        cwd: managed?.worktreePath ?? cwd,
         prompt: wrapExecutorPrompt(params.prompt, {
           taskId,
           executor: executorName,
@@ -405,7 +405,6 @@ export class TaskRunner {
         model: params.model,
         effort: params.effort,
         sandbox: params.sandbox,
-        worktree: params.worktree,
         ephemeral: params.ephemeral,
         skipGitRepoCheck: params.skipGitRepoCheck,
         useOutputSchema: params.useOutputSchema,
@@ -419,12 +418,12 @@ export class TaskRunner {
       kind: "run",
       executor: executorName,
       adapter,
-      profile,
       model: params.model ?? profile.model,
       effort: params.effort ?? profile.effort,
       sessionOwner: extractSessionOwner(profile),
       cwd,
       worktree: params.worktree,
+      worktreePath: managed?.worktreePath,
       depth: nextDepth,
       spec,
       logPath: paths.logPath,
@@ -458,7 +457,23 @@ export class TaskRunner {
       );
     }
 
-    const rawCwd = params.cwd ?? parentTask?.cwd;
+    let worktreePath: string | undefined;
+    if (parentTask?.worktree) {
+      if (!parentTask.worktreePath || parentTask.worktreePathVerified === false) {
+        throw new Error(`Task "${parentTask.taskId}" has no verified worktree path to resume.`);
+      }
+      if (sessionId !== parentTask.sessionId) {
+        throw new Error(`Session ID does not match the worktree task "${parentTask.taskId}".`);
+      }
+      const validated = validateManagedWorktree(parentTask.worktreePath);
+      if (!validated) {
+        throw new Error(`Cannot resume task "${parentTask.taskId}": invalid worktree "${parentTask.worktreePath}".`);
+      }
+      worktreePath = validated;
+    } else if (params.worktree) {
+      throw new Error("Resuming in a managed worktree requires a parent task with a recorded worktree path.");
+    }
+    const rawCwd = worktreePath ? parentTask?.cwd : params.cwd ?? parentTask?.cwd;
     if (!rawCwd) {
       throw new Error("cwd is required when resuming by session_id.");
     }
@@ -485,7 +500,7 @@ export class TaskRunner {
     };
     const spec = adapter.buildResumeSpec(
       {
-        cwd,
+        cwd: worktreePath ?? cwd,
         sessionId,
         prompt: wrapExecutorPrompt(params.prompt, {
           taskId,
@@ -494,7 +509,6 @@ export class TaskRunner {
         }),
         model: params.model,
         effort: params.effort,
-        worktree: params.worktree,
         skipGitRepoCheck: params.skipGitRepoCheck,
         useOutputSchema: params.useOutputSchema,
       },
@@ -502,28 +516,19 @@ export class TaskRunner {
       paths
     );
 
-    const expectedWorktreePath =
-      parentTask &&
-      parentTask.worktreePath &&
-      parentTask.worktreePathVerified === true &&
-      parentTask.sessionId === sessionId
-        ? parentTask.worktreePath
-        : undefined;
-
     return this.executeSpec({
       taskId,
       kind: "resume",
       executor: executorName,
       adapter,
-      profile,
       model: params.model ?? profile.model,
       effort: params.effort ?? profile.effort,
       sessionOwner: extractSessionOwner(profile),
       cwd,
       parentTaskId: parentTask?.taskId,
       initialSessionId: sessionId,
-      expectedWorktreePath,
-      worktree: params.worktree,
+      worktreePath,
+      worktree: parentTask?.worktree || params.worktree,
       depth: nextDepth,
       spec,
       logPath: paths.logPath,
@@ -582,7 +587,6 @@ export class TaskRunner {
       kind: "review",
       executor: executorName,
       adapter,
-      profile,
       model: params.model ?? profile.model,
       effort: params.effort ?? profile.effort,
       sessionOwner: extractSessionOwner(profile),
@@ -737,14 +741,13 @@ export class TaskRunner {
     kind: TaskKind;
     executor: string;
     adapter: ExecutorAdapter;
-    profile: ExecutorProfileConfig;
     model?: string;
     effort?: EffortLevel;
     sessionOwner: SessionOwner;
     cwd: string;
     parentTaskId?: string;
     initialSessionId?: string;
-    expectedWorktreePath?: string | null;
+    worktreePath?: string;
     worktree?: boolean;
     depth: number;
     spec: SpawnSpec;
@@ -773,58 +776,20 @@ export class TaskRunner {
       sessionOwner: input.sessionOwner,
       parentTaskId: input.parentTaskId,
       worktree: input.worktree,
-      worktreePath: input.worktree ? undefined : null,
+      worktreePath: input.worktreePath ?? null,
       logPath: input.logPath,
       outputPath: input.outputPath,
     };
     saveTask(record, home);
-
-    const normalizeCompareWorktree = (p: string): string => {
-      const root = resolveGitWorktreeRoot(p);
-      return fs.existsSync(root) ? fs.realpathSync(root) : path.resolve(root);
-    };
-
-    const adapterResumeResolution =
-      input.kind === "resume" && input.worktree
-        ? input.adapter.resolveWorktreePath?.({
-            cwd: input.cwd,
-            sessionId: input.initialSessionId,
-            profile: input.profile,
-          })
-        : undefined;
-
-    const adapterResumeWorktree =
-      typeof adapterResumeResolution === "string"
-        ? adapterResumeResolution
-        : undefined;
-
-    const preResolvedResumeWorktree =
-      input.kind === "resume" && input.worktree
-        ? adapterResumeResolution === null
-          ? undefined
-          : input.expectedWorktreePath &&
-              adapterResumeWorktree &&
-              normalizeCompareWorktree(input.expectedWorktreePath) !==
-                normalizeCompareWorktree(adapterResumeWorktree)
-            ? undefined
-            : input.expectedWorktreePath ?? adapterResumeWorktree ?? undefined
-        : undefined;
-
-    const capturedResumeWorktreeBaseline = Boolean(
-      input.kind === "resume" &&
-        input.worktree &&
-        preResolvedResumeWorktree &&
-        fs.existsSync(preResolvedResumeWorktree)
-    );
 
     const baselineEnv = this.currentEnv();
     let gateBaseline: ReturnType<typeof captureGateBaseline> & {
       baselineCallerInGitRepo?: boolean;
       baselineCallerRepoRoot?: string;
     };
-    if (capturedResumeWorktreeBaseline && preResolvedResumeWorktree) {
+    if (input.kind === "resume" && input.worktreePath) {
       const wtBase = captureGateBaseline(
-        preResolvedResumeWorktree,
+        input.worktreePath,
         { marshaiHome: home, env: baselineEnv },
         { isolatedWorktree: false }
       );
@@ -902,7 +867,6 @@ export class TaskRunner {
     const applyParsedEvent = (parsed: {
       sessionId?: string;
       tokensUsed?: number;
-      worktreePath?: string;
     }) => {
       let dirty = false;
       if (parsed.sessionId && parsed.sessionId !== record.sessionId) {
@@ -911,14 +875,6 @@ export class TaskRunner {
       }
       if (parsed.tokensUsed !== undefined) {
         record.tokensUsed = parsed.tokensUsed;
-        dirty = true;
-      }
-      if (
-        input.worktree &&
-        parsed.worktreePath &&
-        parsed.worktreePath !== record.worktreePath
-      ) {
-        record.worktreePath = parsed.worktreePath;
         dirty = true;
       }
       if (dirty) {
@@ -1021,47 +977,6 @@ export class TaskRunner {
         if (parsedFinal.tokensUsed !== undefined) {
           record.tokensUsed = parsedFinal.tokensUsed;
         }
-        const sessionResolvedWorktree =
-          input.worktree && input.adapter.resolveWorktreePath
-            ? input.adapter.resolveWorktreePath({
-                cwd: input.cwd,
-                sessionId: record.sessionId,
-                profile: input.profile,
-              })
-            : undefined;
-        if (input.worktree && parsedFinal.worktreePath && !record.worktreePath) {
-          record.worktreePath = parsedFinal.worktreePath;
-        }
-        if (
-          input.worktree &&
-          !record.worktreePath &&
-          typeof sessionResolvedWorktree === "string"
-        ) {
-          record.worktreePath = sessionResolvedWorktree;
-        }
-        let sessionWorktreePath: string | null | undefined;
-        if (!input.worktree) {
-          sessionWorktreePath = undefined;
-        } else if (input.kind === "resume") {
-          if (!capturedResumeWorktreeBaseline) {
-            sessionWorktreePath =
-              sessionResolvedWorktree === null || gateBaseline.baselineInGitRepo
-                ? null
-                : undefined;
-          } else if (
-            sessionResolvedWorktree === null ||
-            (typeof sessionResolvedWorktree === "string" &&
-              normalizeCompareWorktree(sessionResolvedWorktree) !==
-                normalizeCompareWorktree(preResolvedResumeWorktree!))
-          ) {
-            sessionWorktreePath = null;
-          } else {
-            sessionWorktreePath = preResolvedResumeWorktree;
-          }
-        } else {
-          sessionWorktreePath = sessionResolvedWorktree;
-        }
-
         let status: TaskRecord["status"];
         let errorMsg: string | undefined;
 
@@ -1091,7 +1006,6 @@ export class TaskRunner {
           completedAt: completedIso,
           durationMs: completedAtMs - startedAtMs,
           exitCode,
-          worktreePath: record.worktreePath ?? null,
           result: parsedFinal.result,
           rawLastMessage: parsedFinal.rawLastMessage,
           error: errorMsg,
@@ -1106,9 +1020,7 @@ export class TaskRunner {
                 marshaiHome: home,
                 env: this.currentEnv(),
                 ...gateBaseline,
-                ...(sessionWorktreePath !== undefined
-                  ? { sessionWorktreePath }
-                  : {}),
+                sessionWorktreePath: input.worktreePath,
               },
             });
             record.reviewGate = gateOutcome.reviewGate;

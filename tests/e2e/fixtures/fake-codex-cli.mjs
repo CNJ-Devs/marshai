@@ -1,7 +1,5 @@
 #!/usr/bin/env node
-import { execFileSync } from "node:child_process";
 import fs from "node:fs";
-import path from "node:path";
 
 const args = process.argv.slice(2);
 
@@ -37,7 +35,10 @@ function getFlagValue(flag) {
 
 const outputPath = getFlagValue("-o");
 const schemaPath = getFlagValue("--output-schema");
-const useWorktree = args.includes("--worktree");
+if (args.includes("--worktree")) {
+  process.stderr.write("Unexpected executor --worktree flag\n");
+  process.exit(2);
+}
 const readsStdin = args.includes("-");
 
 let promptText = "";
@@ -72,45 +73,6 @@ if (schemaPath) {
 const sessionId =
   resumeSessionId ||
   `ses_e2e_${Date.now().toString(36)}_${Math.random().toString(16).slice(2, 6)}`;
-
-if (useWorktree && process.env.CODEX_HOME) {
-  const worktreeDir = path.join(
-    process.env.CODEX_HOME,
-    "worktrees",
-    "wt-e2e",
-    path.basename(process.cwd())
-  );
-  let createdGitWorktree = false;
-  try {
-    execFileSync("git", ["rev-parse", "--verify", "HEAD"], {
-      cwd: process.cwd(),
-      stdio: "ignore",
-    });
-    fs.mkdirSync(path.dirname(worktreeDir), { recursive: true });
-    if (!fs.existsSync(worktreeDir)) {
-      execFileSync("git", ["worktree", "add", "--detach", worktreeDir, "HEAD"], {
-        cwd: process.cwd(),
-        stdio: "ignore",
-      });
-    }
-    createdGitWorktree = true;
-  } catch {
-    createdGitWorktree = false;
-  }
-  if (!createdGitWorktree) {
-    fs.mkdirSync(worktreeDir, { recursive: true });
-  }
-  const sessionsDir = path.join(process.env.CODEX_HOME, "sessions", "2026", "12", "08");
-  fs.mkdirSync(sessionsDir, { recursive: true });
-  fs.writeFileSync(
-    path.join(sessionsDir, `rollout-${sessionId}.jsonl`),
-    `${JSON.stringify({
-      type: "session_meta",
-      payload: { id: sessionId, cwd: worktreeDir },
-    })}\n`,
-    "utf8"
-  );
-}
 
 const sleepMatch = promptText.match(/SLEEP_MS=(\d+)/);
 const sleepMs = sleepMatch ? Number.parseInt(sleepMatch[1], 10) : 0;
@@ -147,6 +109,8 @@ const finish = () => {
       commands_run: [{ command: "fake-check", passed: true, notes: "ok" }],
       blockers: [],
       next_steps: [
+        `cwd=${process.cwd()}`,
+        `model=${getFlagValue("-m") ?? ""}`,
         `MARSHAI_ROLE=${process.env.MARSHAI_ROLE ?? ""}`,
         `MARSHAI_DEPTH=${process.env.MARSHAI_DEPTH ?? ""}`,
         `MARSHAI_TASK_ID=${process.env.MARSHAI_TASK_ID ?? ""}`,

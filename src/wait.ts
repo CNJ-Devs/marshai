@@ -317,8 +317,8 @@ export async function waitForTasks(
       }
     }
 
+    // Keep standalone CLI waits alive even when every filesystem watcher fails.
     pollTimer = setInterval(() => refresh(), pollIntervalMs);
-    pollTimer.unref();
 
     if (timeoutMs > 0) {
       timeoutTimer = setTimeout(() => {

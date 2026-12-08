@@ -163,9 +163,6 @@ export class ClaudeAdapter implements ExecutorAdapter {
     if (effort) {
       args.push("--effort", effort);
     }
-    if (req.worktree) {
-      args.push("--worktree");
-    }
     if (req.ephemeral) {
       args.push("--no-session-persistence");
     }
@@ -208,9 +205,6 @@ export class ClaudeAdapter implements ExecutorAdapter {
     if (effort) {
       args.push("--effort", effort);
     }
-    if (req.worktree) {
-      args.push("--worktree");
-    }
     if (profile.extraArgs?.length) {
       args.push(...profile.extraArgs);
     }
@@ -229,6 +223,7 @@ export class ClaudeAdapter implements ExecutorAdapter {
     profile: ExecutorProfileConfig,
     _paths: TaskPaths
   ): SpawnSpec {
+    const env = buildEnv(profile);
     const useSchema = req.useOutputSchema ?? profile.useOutputSchema ?? true;
     const model = req.model ?? profile.model;
     const effort = req.effort ?? profile.effort;
@@ -258,8 +253,8 @@ export class ClaudeAdapter implements ExecutorAdapter {
       command: profile.command,
       args,
       cwd: req.cwd,
-      env: buildEnv(profile),
-      stdin: buildGitReviewPrompt(req),
+      env,
+      stdin: buildGitReviewPrompt(req, { env }),
     };
   }
 

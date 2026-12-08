@@ -21,7 +21,7 @@ const paths: TaskPaths = {
 describe("ClaudeAdapter", () => {
   const adapter = new ClaudeAdapter();
 
-  it("builds claude -p spec with permission-mode, json-schema, worktree, and stdin", () => {
+  it("builds claude -p spec with permission-mode, json-schema and stdin in the supplied cwd", () => {
     const spec = adapter.buildRunSpec(
       {
         cwd: "/repo",
@@ -46,7 +46,7 @@ describe("ClaudeAdapter", () => {
     expect(spec.args).toContain("--json-schema");
     expect(spec.args).toContain("--model");
     expect(spec.args).toContain("sonnet");
-    expect(spec.args).toContain("--worktree");
+    expect(spec.args).not.toContain("--worktree");
     expect(spec.args).toContain("--no-session-persistence");
     expect(spec.args).toContain("--effort");
   });
@@ -84,10 +84,12 @@ describe("ClaudeAdapter", () => {
         cwd: "/repo",
         sessionId: "ses_claude_42",
         prompt: "Fix edge case",
+        worktree: true,
       },
       profile,
       paths
     );
+    expect(resumeSpec.args).not.toContain("--worktree");
     expect(resumeSpec.args).toContain("--resume");
     expect(resumeSpec.args).toContain("ses_claude_42");
     expect(resumeSpec.stdin).toBe("Fix edge case");

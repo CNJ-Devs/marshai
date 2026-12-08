@@ -27,6 +27,7 @@ describe("AntigravityAdapter", () => {
         cwd: "/repo",
         prompt: "Implement feature C",
         sandbox: "read-only",
+        worktree: true,
       },
       profile,
       paths
@@ -76,11 +77,13 @@ describe("AntigravityAdapter", () => {
         cwd: "/repo",
         sessionId: "42a5a22e-d842-4736-ab23-1a66f8e0b353",
         prompt: "Continue",
+        worktree: true,
         effort: "medium",
       },
       profile,
       paths
     );
+    expect(resumeSpec.args).not.toContain("--worktree");
     expect(resumeSpec.args).toContain("--resume");
     expect(resumeSpec.args).toContain("42a5a22e-d842-4736-ab23-1a66f8e0b353");
     expect(resumeSpec.args[resumeSpec.args.indexOf("--effort") + 1]).toBe("medium");
@@ -97,15 +100,7 @@ describe("AntigravityAdapter", () => {
     expect(reviewSpec.args.at(-1)).toContain("Scoped re-review (round 2+):");
   });
 
-  it("rejects unsupported worktree and ephemeral flags cleanly", () => {
-    expect(() =>
-      adapter.buildRunSpec(
-        { cwd: "/repo", prompt: "Run", worktree: true },
-        profile,
-        paths
-      )
-    ).toThrow(/does not support "worktree: true"/);
-
+  it("rejects unsupported ephemeral execution", () => {
     expect(() =>
       adapter.buildRunSpec(
         { cwd: "/repo", prompt: "Run", ephemeral: true },
@@ -113,14 +108,6 @@ describe("AntigravityAdapter", () => {
         paths
       )
     ).toThrow(/does not support "ephemeral: true"/);
-
-    expect(() =>
-      adapter.buildResumeSpec(
-        { cwd: "/repo", sessionId: "ses_1", prompt: "Resume", worktree: true },
-        profile,
-        paths
-      )
-    ).toThrow(/does not support "worktree: true"/);
   });
 
   it("parses agy JSON envelope with leading warnings and structured_output", () => {

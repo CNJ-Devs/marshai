@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
-import type { ChildProcess } from "node:child_process";
+import { execFileSync, type ChildProcess } from "node:child_process";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { afterEach, describe, expect, it } from "vitest";
@@ -408,22 +408,26 @@ describe("MarshAI MCP Server", () => {
 
   it("redacts rejected unverified worktree_path in MCP responses while keeping reported_worktree_path for diagnostics", async () => {
     const home = makeTempDir("marshai-home-");
-    const repo = makeTempDir("marshai-non-git-repo-");
-    const bogusWorktree = makeTempDir("marshai-bogus-wt-");
+    const repo = makeTempDir("marshai-repo-");
+    execFileSync("git", ["init"], { cwd: repo });
+    execFileSync("git", [
+      "-c", "user.name=Test", "-c", "user.email=test@example.com",
+      "commit", "--allow-empty", "-m", "init",
+    ], { cwd: repo });
     const configPath = path.join(home, "config.json");
     saveConfig(getDefaultConfig(), configPath);
 
-    const fakeSpawn: SpawnFn = () => {
+    const fakeSpawn: SpawnFn = (_cmd, _args, opts) => {
       const child = new FakeChildProcess();
       child.stdin.resume();
       child.stdin.on("end", () => {
+        fs.unlinkSync(path.join(String(opts.cwd), ".git"));
         child.stdout.write(
           JSON.stringify({
             session_id: "cld_bad_wt_1",
-            worktree_path: bogusWorktree,
             structured_output: {
               status: "completed",
-              summary: "Reported non-git dir",
+              summary: "Removed the worktree Git link",
               changed_files: [],
               commands_run: [],
               blockers: [],
@@ -458,12 +462,13 @@ describe("MarshAI MCP Server", () => {
       arguments: {
         cwd: repo,
         executor: "claude",
-        prompt: "Worktree request without git",
+        prompt: "Invalidate the managed checkout",
         worktree: true,
         wait_ms: 5000,
       },
     });
     const runData = JSON.parse((runRes.content[0] as { text: string }).text) as {
+      task_id: string;
       worktree?: boolean;
       worktree_path: string | null;
       worktree_path_verified?: boolean;
@@ -473,7 +478,7 @@ describe("MarshAI MCP Server", () => {
     expect(runData.worktree).toBe(true);
     expect(runData.worktree_path).toBeNull();
     expect(runData.worktree_path_verified).toBe(false);
-    expect(runData.reported_worktree_path).toBe(bogusWorktree);
+    expect(runData.reported_worktree_path).toBe(path.join(fs.realpathSync(home), "worktrees", runData.task_id));
     expect(runData.review_gate?.required).toBe(true);
     expect(runData.review_gate?.policy_source).toBe("error:worktree_unavailable");
 

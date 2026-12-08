@@ -28,7 +28,6 @@ function buildCommonFlags(
   options: {
     model?: string;
     effort?: EffortLevel;
-    worktree?: boolean;
     ephemeral?: boolean;
     skipGitRepoCheck?: boolean;
     useOutputSchema?: boolean;
@@ -55,9 +54,6 @@ function buildCommonFlags(
   if (effort) {
     args.push("-c", `model_reasoning_effort="${effort}"`);
   }
-  if (options.worktree) {
-    args.push("--worktree");
-  }
   if (options.ephemeral) {
     args.push("--ephemeral");
   }
@@ -78,89 +74,33 @@ function buildEnv(profile: ExecutorProfileConfig): NodeJS.ProcessEnv {
   };
 }
 
-function findSessionMetaCwd(
-  dir: string,
-  sessionId: string,
-  depth = 0
-): string | null {
-  if (depth > 4 || !fs.existsSync(dir)) {
-    return null;
-  }
-  const entries = fs.readdirSync(dir, { withFileTypes: true });
-  // Scan newest date directories first.
-  entries.sort((a, b) => b.name.localeCompare(a.name));
-  for (const entry of entries) {
-    const full = path.join(dir, entry.name);
-    if (
-      entry.isFile() &&
-      entry.name.includes(sessionId) &&
-      entry.name.endsWith(".jsonl")
-    ) {
-      try {
-        const firstLine = readFirstLine(full);
-        if (!firstLine) {
-          continue;
-        }
-        const meta = JSON.parse(firstLine) as {
-          type?: unknown;
-          payload?: { id?: unknown; cwd?: unknown };
-        };
-        if (
-          meta.type === "session_meta" &&
-          meta.payload?.id === sessionId &&
-          typeof meta.payload.cwd === "string"
-        ) {
-          return meta.payload.cwd;
-        }
-      } catch {
-        // Ignore unreadable or malformed session files and continue scanning.
-      }
-      continue;
-    }
-    if (entry.isDirectory()) {
-      const found = findSessionMetaCwd(full, sessionId, depth + 1);
-      if (found) {
-        return found;
-      }
-    }
-  }
-  return null;
-}
-
-function readFirstLine(filePath: string): string | null {
-  const maxLineBytes = 8 * 1024 * 1024;
-  const chunkSize = 16 * 1024;
-  const fd = fs.openSync(filePath, "r");
+function readReviewModel(env: NodeJS.ProcessEnv): string | undefined {
+  const codexHome =
+    env.CODEX_HOME || process.env.CODEX_HOME || path.join(os.homedir(), ".codex");
+  let config: string;
   try {
-    const chunks: Buffer[] = [];
-    let totalBytes = 0;
-    let offset = 0;
-    while (totalBytes < maxLineBytes) {
-      const toRead = Math.min(chunkSize, maxLineBytes - totalBytes);
-      const buf = Buffer.allocUnsafe(toRead);
-      const bytesRead = fs.readSync(fd, buf, 0, toRead, offset);
-      if (bytesRead <= 0) {
-        break;
-      }
-      const slice = buf.subarray(0, bytesRead);
-      const nlIdx = slice.indexOf(0x0a);
-      if (nlIdx >= 0) {
-        chunks.push(slice.subarray(0, nlIdx));
-        totalBytes += nlIdx;
-        break;
-      }
-      chunks.push(slice);
-      totalBytes += bytesRead;
-      offset += bytesRead;
-    }
-    if (chunks.length === 0) {
-      return null;
-    }
-    const line = Buffer.concat(chunks, totalBytes).toString("utf8");
-    return line.endsWith("\r") ? line.slice(0, -1) : line;
-  } finally {
-    fs.closeSync(fd);
+    config = fs.readFileSync(path.join(codexHome, "config.toml"), "utf8");
+  } catch {
+    return undefined;
   }
+  // Ignore comments and multiline strings (e.g. developer_instructions)
+  // without interpreting their contents as keys or table headers.
+  const literalsAndComments = /#.*|"""(?:\\[\s\S]|(?!""")[^\\])*"""|'''[\s\S]*?'''|"(?:\\.|[^"\\\n])*"|'[^'\n]*'/g;
+  const settings = config.replace(literalsAndComments, (token) => {
+    if (token.startsWith("#")) return "";
+    if (token.startsWith('"""') || token.startsWith("'''")) return '""';
+    return token;
+  });
+  for (const line of settings.split(/\r?\n/)) {
+    if (line.trimStart().startsWith("[")) {
+      break;
+    }
+    const match = /^\s*review_model\s*=\s*(?:"([^"]+)"|'([^']+)')\s*$/.exec(line);
+    if (match) {
+      return match[1] ?? match[2];
+    }
+  }
+  return undefined;
 }
 
 /** Adapter for OpenAI Codex CLI (`codex exec`, `resume`, `review`). */
@@ -228,12 +168,6 @@ export class CodexAdapter implements ExecutorAdapter {
     profile: ExecutorProfileConfig,
     paths: TaskPaths
   ): SpawnSpec {
-    if (req.worktree && req.ephemeral) {
-      throw new Error(
-        'The "codex" adapter cannot combine "worktree: true" with "ephemeral: true" (codex exec rejects --worktree with --ephemeral).'
-      );
-    }
-
     const sandbox = req.sandbox ?? profile.sandbox ?? "workspace-write";
     const useOutputSchema =
       req.useOutputSchema ?? profile.useOutputSchema ?? true;
@@ -242,7 +176,6 @@ export class CodexAdapter implements ExecutorAdapter {
       {
         model: req.model,
         effort: req.effort,
-        worktree: req.worktree,
         ephemeral: req.ephemeral,
         skipGitRepoCheck: req.skipGitRepoCheck,
         useOutputSchema,
@@ -273,7 +206,6 @@ export class CodexAdapter implements ExecutorAdapter {
       {
         model: req.model,
         effort: req.effort,
-        worktree: req.worktree,
         skipGitRepoCheck: req.skipGitRepoCheck,
         useOutputSchema,
       },
@@ -300,9 +232,10 @@ export class CodexAdapter implements ExecutorAdapter {
     const useOutputSchema =
       req.useOutputSchema ?? profile.useOutputSchema ?? true;
     const schemaPath = useOutputSchema ? this.resolveSchemaPath(paths) : "";
+    const env = buildEnv(profile);
     const common = buildCommonFlags(
       {
-        model: req.model,
+        model: req.model ?? profile.model ?? readReviewModel(env),
         effort: req.effort,
         skipGitRepoCheck: req.skipGitRepoCheck,
         useOutputSchema,
@@ -315,8 +248,8 @@ export class CodexAdapter implements ExecutorAdapter {
       command: profile.command,
       args: ["exec", ...common, "-s", "read-only", "-"],
       cwd: req.cwd,
-      env: buildEnv(profile),
-      stdin: buildGitReviewPrompt(req),
+      env,
+      stdin: buildGitReviewPrompt(req, { env }),
     };
   }
 
@@ -370,41 +303,6 @@ export class CodexAdapter implements ExecutorAdapter {
       return { sessionId, tokensUsed, worktreePath };
     } catch {
       return {};
-    }
-  }
-
-  resolveWorktreePath(input: {
-    cwd: string;
-    sessionId?: string;
-    profile: ExecutorProfileConfig;
-  }): string | null | undefined {
-    if (!input.sessionId) {
-      return undefined;
-    }
-    const codexHome =
-      input.profile.env?.CODEX_HOME ??
-      process.env.CODEX_HOME ??
-      path.join(os.homedir(), ".codex");
-    const sessionsDir = path.join(codexHome, "sessions");
-    const normalizeCwd = (dirPath: string): string => {
-      const resolved = path.resolve(dirPath);
-      try {
-        return fs.realpathSync(resolved);
-      } catch {
-        return resolved;
-      }
-    };
-    try {
-      const matchedCwd = findSessionMetaCwd(sessionsDir, input.sessionId);
-      if (!matchedCwd) {
-        return undefined;
-      }
-      const sessionCwd = path.resolve(matchedCwd);
-      return normalizeCwd(sessionCwd) !== normalizeCwd(input.cwd)
-        ? sessionCwd
-        : null;
-    } catch {
-      return undefined;
     }
   }
 }

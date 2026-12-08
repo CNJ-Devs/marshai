@@ -223,7 +223,7 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
         worktree: z
           .boolean()
           .optional()
-          .describe("Run inside an isolated Git worktree when supported by the executor."),
+          .describe("Run in a detached Git worktree created by MarshAI from the caller's HEAD."),
         ephemeral: z
           .boolean()
           .optional()
@@ -310,7 +310,7 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
         effort: EffortLevelSchema.optional().describe(
           "Reasoning/effort level override (low, medium, high, xhigh, max)."
         ),
-        worktree: z.boolean().optional().describe("Run resumed session in a managed Git worktree."),
+        worktree: z.boolean().optional().describe("Resume in the parent task's recorded Git worktree. Worktree tasks reuse it automatically."),
         skip_git_repo_check: z.boolean().optional(),
         use_output_schema: z.boolean().optional(),
         wait_ms: z.number().int().min(0).optional(),

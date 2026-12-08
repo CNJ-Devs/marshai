@@ -61,7 +61,6 @@ describe("CodexAdapter", () => {
       paths.outputPath,
       "--output-schema",
       "/abs/schemas/task-result.schema.json",
-      "--worktree",
       "--skip-git-repo-check",
       "-c",
       'model_reasoning_effort="high"',
@@ -71,19 +70,13 @@ describe("CodexAdapter", () => {
     ]);
 
     const ephSpec = adapter.buildRunSpec(
-      { cwd: "/repo", prompt: "Dry", ephemeral: true },
+      { cwd: "/repo", prompt: "Dry", worktree: true, ephemeral: true },
       profile,
       paths
     );
     expect(ephSpec.args).toContain("--ephemeral");
 
-    expect(() =>
-      adapter.buildRunSpec(
-        { cwd: "/repo", prompt: "Bad", worktree: true, ephemeral: true },
-        profile,
-        paths
-      )
-    ).toThrow(/cannot combine "worktree: true" with "ephemeral: true"/);
+    expect(ephSpec.args).not.toContain("--worktree");
 
     const effortSpec = adapter.buildRunSpec(
       { cwd: "/repo", prompt: "Fast", effort: "medium" },
@@ -107,6 +100,7 @@ describe("CodexAdapter", () => {
         cwd: "/repo",
         sessionId: "01a24e13-5684-78b2-b413-3ee354f9536d",
         prompt: "Fix edge case",
+        worktree: true,
         model: "gpt-6.2-astra",
       },
       profile,
@@ -237,94 +231,60 @@ describe("CodexAdapter", () => {
     expect(adapter.parseStdoutLine("not json")).toEqual({});
   });
 
-  it("resolves Codex worktree path from session_meta under CODEX_HOME/sessions", () => {
+  it("resolves Git refs and rejects unknown refs using the profile environment", () => {
+    const repo = makeTempDir();
+    const cwd = makeTempDir();
+    execFileSync("git", ["init"], { cwd: repo });
+    execFileSync("git", [
+      "-c", "user.name=Test", "-c", "user.email=test@example.com",
+      "commit", "--allow-empty", "-m", "init",
+    ], { cwd: repo });
+    const head = execFileSync("git", ["rev-parse", "HEAD"], { cwd: repo, encoding: "utf8" }).trim();
+    const gitProfile = { ...profile, env: { GIT_DIR: path.join(repo, ".git"), GIT_WORK_TREE: cwd } };
+    const review = (ref: { base?: string; commit?: string }) =>
+      adapter.buildReviewSpec({ cwd, ...ref }, gitProfile, paths);
+
+    expect(review({ base: "HEAD" }).stdin).toContain(`merge-base ${head}`);
+    expect(review({ commit: "HEAD" }).stdin).toContain(`git show ${head}`);
+    for (const target of ["base", "commit"]) {
+      expect(() => review({ [target]: "absent" })).toThrow(
+        `Failed to resolve Git ${target} ref "absent" in "${cwd}".`
+      );
+    }
+  });
+
+  it("uses only a top-level review_model as a fallback behind request and profile models", () => {
     const codexHome = makeTempDir();
-    const sessionDir = path.join(codexHome, "sessions", "2026", "12", "08");
-    fs.mkdirSync(sessionDir, { recursive: true });
-    const sessionId = "01a2522f-d59a-7122-b674-d6d7c52f35c5";
-    const worktreeDir = path.join(codexHome, "worktrees", "a952", "repo");
+    const config = path.join(codexHome, "config.toml");
+    const reviewArgs = (model?: string, profileModel?: string) => adapter.buildReviewSpec(
+      { cwd: codexHome, model },
+      { ...profile, model: profileModel, env: { CODEX_HOME: codexHome } },
+      paths
+    ).args;
+    expect(reviewArgs()).not.toContain("-m");
 
-    fs.writeFileSync(
-      path.join(sessionDir, `rollout-2026-12-08T04-26-36-${sessionId}.jsonl`),
-      JSON.stringify({
-        type: "session_meta",
-        payload: { id: sessionId, cwd: worktreeDir },
-      }) + "\n",
-      "utf8"
-    );
+    for (const quote of ["'", '"']) {
+      fs.writeFileSync(config, [
+        '# review_model = "comment"',
+        'developer_instructions = """',
+        'review_model = "example in instructions"',
+        '[example]',
+        '"""',
+        `review_model = ${quote}codex#review${quote} # config default`,
+        '[profiles.other]',
+        'review_model = "other"',
+      ].join("\n"));
+      for (const [request, configured, expected] of [
+        [undefined, undefined, "codex#review"],
+        [undefined, "profile-model", "profile-model"],
+        ["requested", "profile-model", "requested"],
+      ]) {
+        const args = reviewArgs(request, configured);
+        expect(args.slice(args.indexOf("-m"), args.indexOf("-m") + 2)).toEqual(["-m", expected]);
+      }
+    }
 
-    const profileWithHome: ExecutorProfileConfig = {
-      ...profile,
-      env: { CODEX_HOME: codexHome },
-    };
-
-    expect(
-      adapter.resolveWorktreePath({
-        cwd: "/repo",
-        sessionId,
-        profile: profileWithHome,
-      })
-    ).toBe(path.resolve(worktreeDir));
-
-    // When session cwd matches original cwd, return null (distinct from missing metadata).
-    expect(
-      adapter.resolveWorktreePath({
-        cwd: worktreeDir,
-        sessionId,
-        profile: profileWithHome,
-      })
-    ).toBeNull();
-
-    // Reads full >16 KiB session_meta first line without truncating JSON
-    const longSessionId = "01a25346-60d4-7871-af96-fc5bde571c00";
-    const longWorktree = path.join(codexHome, "worktrees", "long-meta", "repo");
-    const longInstructions = `${"x".repeat(16380)}中文${"y".repeat(6000)}`;
-    fs.writeFileSync(
-      path.join(sessionDir, `rollout-2026-12-08T04-30-00-${longSessionId}.jsonl`),
-      JSON.stringify({
-        type: "session_meta",
-        payload: {
-          id: longSessionId,
-          instructions: longInstructions,
-          cwd: longWorktree,
-        },
-      }) + "\n{\"type\":\"turn.started\"}\n",
-      "utf8"
-    );
-    expect(
-      adapter.resolveWorktreePath({
-        cwd: "/repo",
-        sessionId: longSessionId,
-        profile: profileWithHome,
-      })
-    ).toBe(path.resolve(longWorktree));
-
-    // Partial substring match on filename must NOT return another session's worktree
-    const exactPrefixId = "01a2522f";
-    expect(
-      adapter.resolveWorktreePath({
-        cwd: "/repo",
-        sessionId: exactPrefixId,
-        profile: profileWithHome,
-      })
-    ).toBeUndefined();
-
-    // Exact payload.id match resolves even when other substring-matching rollout files exist
-    const targetWorktree = path.join(codexHome, "worktrees", "b123", "repo");
-    fs.writeFileSync(
-      path.join(sessionDir, `rollout-2026-12-08T04-20-00-${exactPrefixId}.jsonl`),
-      JSON.stringify({
-        type: "session_meta",
-        payload: { id: exactPrefixId, cwd: targetWorktree },
-      }) + "\n",
-      "utf8"
-    );
-    expect(
-      adapter.resolveWorktreePath({
-        cwd: "/repo",
-        sessionId: exactPrefixId,
-        profile: profileWithHome,
-      })
-    ).toBe(path.resolve(targetWorktree));
+    fs.writeFileSync(config, '[profiles.other]\nreview_model = "other"\n');
+    expect(reviewArgs()).not.toContain("-m");
   });
 });

@@ -68,7 +68,7 @@ function buildIsolatedEnv(
   };
 }
 
-function writeCodexOnlyConfig(marshaiHome: string): void {
+function writeCodexOnlyConfig(marshaiHome: string, profileEnv?: Record<string, string>): void {
   fs.mkdirSync(marshaiHome, { recursive: true });
   fs.writeFileSync(
     path.join(marshaiHome, "config.json"),
@@ -83,6 +83,7 @@ function writeCodexOnlyConfig(marshaiHome: string): void {
             adapter: "codex",
             enabled: true,
             command: "codex",
+            env: profileEnv,
             sandbox: "workspace-write",
             useOutputSchema: true,
           },
@@ -366,7 +367,7 @@ describe("MarshAI built-artifact stdio MCP & CLI E2E", () => {
     }
   });
 
-  it("records resolved worktree_path when worktree=true", async () => {
+  it("runs and resumes in the same verified MarshAI worktree", async () => {
     const marshaiHome = makeTempDir("marshai-e2e-wt-home-");
     const codexHome = makeTempDir("marshai-e2e-wt-codex-");
     const targetRepo = makeTempDir("marshai-e2e-wt-repo-");
@@ -388,6 +389,8 @@ describe("MarshAI built-artifact stdio MCP & CLI E2E", () => {
     try {
       const runData = parseToolJson<{
         status: string;
+        task_id: string;
+        result: { next_steps: string[] };
         worktree: boolean;
         worktree_path: string | null;
         worktree_path_verified?: boolean;
@@ -404,11 +407,51 @@ describe("MarshAI built-artifact stdio MCP & CLI E2E", () => {
       expect(runData.status).toBe("completed");
       expect(runData.worktree).toBe(true);
       expect(runData.worktree_path_verified).toBe(true);
-      expect(fs.realpathSync(runData.worktree_path!)).toBe(
-        fs.realpathSync(
-          path.join(codexHome, "worktrees", "wt-e2e", path.basename(targetRepo))
-        )
-      );
+      const expected = fs.realpathSync(path.join(marshaiHome, "worktrees", runData.task_id));
+      expect(runData.worktree_path).toBe(expected);
+      expect(runData.result.next_steps).toContain(`cwd=${expected}`);
+      const resumed = parseToolJson<typeof runData>(await conn.client.callTool({
+        name: "marshai_resume",
+        arguments: { task_id: runData.task_id, prompt: "Continue in the same worktree" },
+      }));
+      expect(resumed.status).toBe("completed");
+      expect(resumed.worktree_path_verified).toBe(true);
+      expect(resumed.worktree_path).toBe(expected);
+      expect(resumed.result.next_steps).toContain(`cwd=${expected}`);
+    } finally {
+      await conn.close();
+    }
+  });
+
+  it("reviews refs from the profile Git environment using the configured Codex review model", async () => {
+    const marshaiHome = makeTempDir("marshai-e2e-review-home-");
+    const codexHome = makeTempDir("marshai-e2e-review-codex-");
+    const repo = makeTempDir("marshai-e2e-review-repo-");
+    const cwd = makeTempDir("marshai-e2e-review-cwd-");
+    await execFileAsync("git", ["init"], { cwd: repo });
+    await execFileAsync("git", [
+      "-c", "user.name=Test", "-c", "user.email=test@example.com",
+      "commit", "--allow-empty", "-m", "init",
+    ], { cwd: repo });
+    fs.writeFileSync(path.join(codexHome, "config.toml"), 'review_model = "review-default"\n');
+    writeCodexOnlyConfig(marshaiHome, { GIT_DIR: path.join(repo, ".git"), GIT_WORK_TREE: cwd });
+
+    const env = buildIsolatedEnv(marshaiHome, codexHome, createFakeBinDir());
+    const conn = await connectStdioClient(DIST_ENTRY, env);
+    try {
+      const review = await conn.client.callTool({
+        name: "marshai_review", arguments: { cwd, commit: "HEAD" },
+      });
+      expect(parseToolJson<{ result: { next_steps: string[] } }>(review).result.next_steps)
+        .toContain("model=review-default");
+      for (const ref of ["base", "commit"]) {
+        const invalid = await conn.client.callTool({
+          name: "marshai_review", arguments: { cwd, [ref]: "absent" },
+        });
+        expect(invalid.isError).toBe(true);
+        expect(parseToolJson<{ error: string }>(invalid).error)
+          .toBe(`Failed to resolve Git ${ref} ref "absent" in "${cwd}".`);
+      }
     } finally {
       await conn.close();
     }

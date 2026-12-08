@@ -115,11 +115,6 @@ export class AntigravityAdapter implements ExecutorAdapter {
     profile: ExecutorProfileConfig,
     paths: TaskPaths
   ): SpawnSpec {
-    if (req.worktree) {
-      throw new Error(
-        'The "antigravity" adapter does not support "worktree: true" (agy CLI has no --worktree flag). Omit worktree or use "codex" or "claude".'
-      );
-    }
     if (req.ephemeral) {
       throw new Error(
         'The "antigravity" adapter does not support "ephemeral: true" (agy CLI has no no-session-persistence flag). Omit ephemeral or use "codex" or "claude".'
@@ -165,11 +160,6 @@ export class AntigravityAdapter implements ExecutorAdapter {
     profile: ExecutorProfileConfig,
     paths: TaskPaths
   ): SpawnSpec {
-    if (req.worktree) {
-      throw new Error(
-        'The "antigravity" adapter does not support "worktree: true" (agy CLI has no --worktree flag). Omit worktree or use "codex" or "claude".'
-      );
-    }
 
     const useSchema = req.useOutputSchema ?? profile.useOutputSchema ?? true;
     const model = req.model ?? profile.model;
@@ -209,6 +199,7 @@ export class AntigravityAdapter implements ExecutorAdapter {
     profile: ExecutorProfileConfig,
     paths: TaskPaths
   ): SpawnSpec {
+    const env = buildEnv(profile);
     const useSchema = req.useOutputSchema ?? profile.useOutputSchema ?? true;
     const model = req.model ?? profile.model;
     const effort = req.effort ?? profile.effort;
@@ -227,13 +218,13 @@ export class AntigravityAdapter implements ExecutorAdapter {
     if (profile.extraArgs?.length) {
       args.push(...profile.extraArgs);
     }
-    args.push("-p", buildGitReviewPrompt(req));
+    args.push("-p", buildGitReviewPrompt(req, { env }));
 
     return {
       command: profile.command,
       args,
       cwd: req.cwd,
-      env: buildEnv(profile),
+      env,
     };
   }
 
