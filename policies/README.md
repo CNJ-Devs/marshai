@@ -4,19 +4,18 @@ MarshAI separates **Execution Mechanism** (routing, `run`/`resume`/`review`/`wai
 
 ## Policy Precedence (Highest to Lowest)
 
-1. **Repository override**: `<repo>/.marshai-gate.json`
-2. **User external policy**: `$MARSHAI_GATE_POLICY` (file path, or `"off"` / `"none"` / `"disabled"` to disable) or `<MARSHAI_HOME>/gate-policy.json` (defaults to `~/.config/marshai/gate-policy.json`)
-3. **Bundled external default policy**: `policies/default-gate.json` (shipped with `@cnj-devs/marshai`, preloaded into memory on startup)
-4. **Explicit disable / replacement**: set `"enabled": false` in user/repo config or `MARSHAI_GATE_POLICY=off` (or `"extends": "none"` to replace inherited lists entirely)
+1. Repository overrides come from `<repo>/.marshai-gate.json`.
+2. The user layer comes from `$MARSHAI_GATE_POLICY` or `<MARSHAI_HOME>/gate-policy.json`. The environment values `off`, `none`, and `disabled` set the user layer’s `enabled` flag to false.
+3. The bundled policy in `policies/default-gate.json` supplies the defaults. A layer with `extends: "none"` replaces inherited pattern lists and still participates in ratchet comparisons.
 
-> Note: The Monotonic Ratchet always inspects `git diff` against `HEAD` for `.marshai-gate.json`, tests, and critical gate scripts — attempting to sneak `"enabled": false` or `"extends": "none"` into a repo without prior commit history flags `gate_weakening` and requires explicit human approval.
+Repository policy paths must be free of symlinks from the checkout root to the leaf, on disk and in the Git index and commit tree. An external user policy must be a regular file. OS parent aliases such as macOS `/var` and `/tmp` are supported. Invalid or symlinked policies require human approval.
 
 ---
 
 ## Bidirectional Governance Loop
 
 ### 1. Dispatch vs. Independent Review (Three-Way Separation)
-- **Execute** deterministic specs in isolated worker sessions (`marshai_run` / `marshai_resume` / `marshai_wait`).
+- **Execute** deterministic specs in worker sessions (`marshai_run` / `marshai_resume` / `marshai_wait`). For Codex, Claude Code, and Antigravity, the orchestrator creates the detached checkout for `worktree: true` and reuses it on resume.
 - **Adjudicate** using deterministic verification receipts (e.g., `pnpm verify`) plus an independent read-only `marshai_review` session (preferring a different/cross-model executor than the author) whenever `review_gate.required` is `true`:
   - `alwaysRequireReview: true` in `.marshai-gate.json` (recommended for high-risk infra repos)
   - `protectedPaths` hit (tests, CI, gate scripts, Docker/Compose, infra, SQL/migration/backup/restore)
@@ -27,7 +26,9 @@ MarshAI separates **Execution Mechanism** (routing, `run`/`resume`/`review`/`wai
 
 ### 2. Receipt Verification & Monotonic Ratchet
 - Verification receipts bind test/E2E outcomes to `git_head` and `working_tree_hash` (including untracked files).
-- **Monotonic Ratchet (`gate_weakening`)**: pure tightening (`old ⊆ new`, `newThreshold <= oldThreshold`, non-decreasing assertions) is safe; removing `protectedPaths`, deleting/renaming tests or gate scripts out of boundary, reducing assertions in tests or critical gate scripts, or adding `.skip` raises `gate_weakening` and requires explicit human sign-off (never bundled inside feature PRs).
+- Verification writes receipts atomically. `MARSHAI_RECEIPT_PATH` rejects symlink destinations and symlink segments inside the repository. In-repo destinations must be Git-ignored.
+- The ratchet compares launch, commit, staged, and working policies. Disabling checks, removing patterns, raising blast-radius limits, or deleting an active policy requires explicit human approval. Deleting, moving outside a configured boundary, or leaving an unresolved conflict on a test or gate script also requires approval.
+- Pure tightening passes the ratchet. Configured anti-bypass matches on added lines trigger review. Independent read-only `marshai_review` evaluates semantic test quality, including whether helper extraction preserves coverage.
 
 ### 3. Three-Track Bidirectional Evolution (Human-Only Gate Authority)
 1. **Track 1 — Feature / Fix Tasks**: Run only the current locked stable gates. If review spots a blind spot, emit a passive `GATE_PROPOSAL:` entry in `next_steps` — **never** add or rewrite gates mid-task.

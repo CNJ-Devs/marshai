@@ -292,189 +292,79 @@ function isPathInsideDir(rootDir: string, candidatePath: string): boolean {
   );
 }
 
-function resolvePathComponents(
-  initialRoot: string,
-  initialSegments: string[],
-  maxDepth = 40
-): string {
-  let currentRoot = initialRoot;
-  let resolvedParts: string[] = [];
-  let virtualParts: string[] = [];
-  const pending = [...initialSegments];
-  let symlinksFollowed = 0;
-
-  while (pending.length > 0) {
-    const seg = pending.shift()!;
-    if (!seg || seg === ".") {
-      continue;
-    }
-    if (seg === "..") {
-      if (virtualParts.length > 0) {
-        virtualParts.pop();
-      } else if (resolvedParts.length > 0) {
-        resolvedParts.pop();
+export function validateReceiptTarget(receiptEnv: string): string {
+  const repo = fs.realpathSync(REPO_ROOT);
+  const absolute = path.isAbsolute(receiptEnv) ? receiptEnv : process.cwd() + path.sep + receiptEnv;
+  const root = path.parse(absolute).root;
+  let candidate = root;
+  // Canonicalize existing parents, including system aliases such as /tmp on macOS.
+  const parts = absolute.slice(root.length).split(path.sep).filter(Boolean);
+  for (const [i, part] of parts.entries()) {
+    const parent = candidate;
+    candidate = path.resolve(parent, part);
+    const stat = fs.lstatSync(candidate, { throwIfNoEntry: false });
+    if (stat?.isSymbolicLink()) {
+      if (i === parts.length - 1 || isPathInsideDir(repo, parent)) {
+        throw new Error(`Refusing symlink MARSHAI_RECEIPT_PATH destination (${candidate}).`);
       }
-      continue;
-    }
-    if (virtualParts.length > 0) {
-      virtualParts.push(seg);
-      continue;
-    }
-    const candidate = path.join(currentRoot, ...resolvedParts, seg);
-    try {
-      const stat = fs.lstatSync(candidate);
-      if (stat.isSymbolicLink()) {
-        symlinksFollowed += 1;
-        if (symlinksFollowed > maxDepth) {
-          throw new Error(
-            `Exceeded symlink resolution depth resolving "${path.join(initialRoot, ...initialSegments)}".`
-          );
-        }
-        const rawTarget = fs.readlinkSync(candidate);
-        const splitTarget =
-          process.platform === "win32"
-            ? rawTarget.split(/[\\/]/)
-            : rawTarget.split("/");
-        if (path.isAbsolute(rawTarget)) {
-          const targetRoot = path.parse(rawTarget).root;
-          currentRoot = targetRoot;
-          resolvedParts = [];
-          virtualParts = [];
-          const tail = rawTarget.slice(targetRoot.length);
-          const tailSegs =
-            process.platform === "win32"
-              ? tail.split(/[\\/]/)
-              : tail.split("/");
-          pending.unshift(...tailSegs);
-        } else {
-          pending.unshift(...splitTarget);
-        }
-        continue;
-      }
-      resolvedParts.push(seg);
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException).code;
-      if (code === "ENOENT" || code === "ENOTDIR") {
-        virtualParts.push(seg);
-        continue;
-      }
-      throw err;
+      candidate = fs.realpathSync(candidate);
+    } else if (stat && i < parts.length - 1 && !stat.isDirectory()) {
+      throw new Error(`Refusing non-directory receipt parent (${candidate}).`);
     }
   }
-
-  const base = path.join(currentRoot, ...resolvedParts);
-  let realBase = base;
-  try {
-    realBase = fs.realpathSync(base);
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException).code;
-    if (code !== "ENOENT" && code !== "ENOTDIR") {
-      throw err;
-    }
+  if (candidate === "/dev/null" && fs.lstatSync(candidate).isCharacterDevice()) return candidate;
+  const target = fs.lstatSync(candidate, { throwIfNoEntry: false });
+  if (target && !target.isFile()) {
+    throw new Error(`Refusing non-regular MARSHAI_RECEIPT_PATH destination (${candidate}).`);
   }
-  return virtualParts.length === 0
-    ? realBase
-    : path.join(realBase, ...virtualParts);
-}
-
-function resolvePathFollowingSymlinks(
-  targetPath: string,
-  maxDepth = 40
-): string {
-  const cwdBase =
-    process.cwd().replace(/[\\/]+$/, "") || path.parse(process.cwd()).root;
-  const raw = path.isAbsolute(targetPath)
-    ? targetPath
-    : `${cwdBase}${path.sep}${targetPath}`;
-  const root = path.parse(raw).root;
-  const tail = raw.slice(root.length);
-  const segments =
-    process.platform === "win32" ? tail.split(/[\\/]/) : tail.split("/");
-  return resolvePathComponents(root, segments, maxDepth);
-}
-
-interface ValidatedReceiptTarget {
-  kind: "file" | "devnull";
-  realParentDir: string;
-  fileName: string;
-  fullRealPath: string;
-}
-
-function classifyExistingReceiptDest(fullRealPath: string): "file" | "devnull" {
-  let stat: fs.Stats;
-  try {
-    stat = fs.lstatSync(fullRealPath);
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === "ENOENT") {
-      return "file";
-    }
-    throw err;
-  }
-  if (stat.isFile()) {
-    return "file";
-  }
-  if (stat.isCharacterDevice() && fullRealPath === "/dev/null") {
-    return "devnull";
-  }
-  throw new Error(
-    `Refusing non-regular MARSHAI_RECEIPT_PATH destination (${fullRealPath}).`
-  );
-}
-
-function validateReceiptTarget(receiptEnv: string): ValidatedReceiptTarget {
-  const resolvedReceiptPath = path.resolve(receiptEnv);
-  const realRepoRoot = fs.realpathSync(REPO_ROOT);
-  const realReceiptPath = resolvePathFollowingSymlinks(resolvedReceiptPath);
-  const kind = classifyExistingReceiptDest(realReceiptPath);
-  if (isPathInsideDir(realRepoRoot, realReceiptPath)) {
-    const relToRepo = path.relative(realRepoRoot, realReceiptPath);
-    const ignored = spawnSync("git", ["check-ignore", "-q", realReceiptPath], {
-      cwd: REPO_ROOT,
-      stdio: "ignore",
-    });
+  if (isPathInsideDir(repo, candidate)) {
+    const ignored = spawnSync("git", ["check-ignore", "-q", "--", candidate], { cwd: repo });
     if (ignored.status !== 0) {
-      throw new Error(
-        `Refusing MARSHAI_RECEIPT_PATH inside repository (${relToRepo || "."}) unless git-ignored.`
-      );
+      throw new Error(`Refusing MARSHAI_RECEIPT_PATH inside repository (${candidate}) unless git-ignored.`);
     }
   }
-  return {
-    kind,
-    realParentDir: path.dirname(realReceiptPath),
-    fileName: path.basename(realReceiptPath),
-    fullRealPath: realReceiptPath,
-  };
+  return candidate;
+}
+
+function writeReceipt(destination: string, receipt: object): void {
+  const target = validateReceiptTarget(destination);
+  const data = JSON.stringify(receipt, null, 2) + "\n";
+  if (target === "/dev/null") {
+    fs.writeFileSync(target, data);
+    return;
+  }
+  const parent = path.dirname(target);
+  fs.mkdirSync(parent, { recursive: true });
+  if (validateReceiptTarget(destination) !== target || fs.realpathSync(parent) !== parent) {
+    throw new Error(`Receipt directory changed during verification (${parent}).`);
+  }
+  const mode = (fs.lstatSync(target, { throwIfNoEntry: false })?.mode ?? 0o600) & 0o777;
+  const tmp = path.join(parent, `.marshai-receipt-${crypto.randomUUID()}.tmp`);
+  const fd = fs.openSync(tmp, "wx", mode);
+  try {
+    try {
+      fs.writeFileSync(fd, data);
+      fs.fchmodSync(fd, mode);
+    } finally {
+      fs.closeSync(fd);
+    }
+    fs.renameSync(tmp, target);
+  } finally {
+    fs.rmSync(tmp, { force: true });
+  }
 }
 
 async function main(): Promise<void> {
   const receiptEnv = process.env.MARSHAI_RECEIPT_PATH?.trim();
-  if (receiptEnv) {
-    try {
-      validateReceiptTarget(receiptEnv);
-    } catch (err) {
-      console.error(
-        `[verify] ${err instanceof Error ? err.message : String(err)}`
-      );
-      process.exitCode = 1;
-      return;
-    }
-  }
+  if (receiptEnv) validateReceiptTarget(receiptEnv);
 
-  const nodeBinDir = path.dirname(process.execPath);
-  const env: Record<string, string> = {};
-  for (const [k, v] of Object.entries(process.env)) {
-    if (typeof v === "string") {
-      env[k] = v;
-    }
-  }
-  env.PATH = `${nodeBinDir}:${env.PATH ?? "/usr/bin:/bin"}`;
-
+  const env = { ...process.env, PATH: path.dirname(process.execPath) + path.delimiter + (process.env.PATH ?? "") };
   const pnpmCmd = process.platform === "win32" ? "pnpm.cmd" : "pnpm";
   const gates: GateDefinition[] = [
     {
       id: "static:prebuild",
-      command: pnpmCmd,
-      args: ["exec", "tsx", "scripts/check-static.ts", "--prebuild"],
+      command: process.execPath,
+      args: ["--import", "tsx", "scripts/check-static.ts", "--prebuild"],
       budget_ms: 3000,
       description:
         "Schema sync, MCP/Skill contract sync, policy purity & stdio stdout check",
@@ -495,8 +385,8 @@ async function main(): Promise<void> {
     },
     {
       id: "static:dist",
-      command: pnpmCmd,
-      args: ["exec", "tsx", "scripts/check-static.ts", "--check-dist"],
+      command: process.execPath,
+      args: ["--import", "tsx", "scripts/check-static.ts", "--check-dist"],
       budget_ms: 3000,
       description:
         "Verify built dist/index.js shebang, permissions, and package files",
@@ -521,36 +411,18 @@ async function main(): Promise<void> {
   const results: GateResult[] = [];
   let failed = false;
 
-  for (let i = 0; i < gates.length; i += 1) {
-    const gate = gates[i];
-    if (!gate) {
-      continue;
-    }
-    const res = runGate(gate, env);
-    results.push(res);
-    if (res.status === "failed") {
-      failed = true;
-      for (const skippedGate of gates.slice(i + 1)) {
-        results.push({
-          id: skippedGate.id,
-          description: skippedGate.description,
-          status: "skipped",
-          duration_ms: 0,
-          budget_ms: skippedGate.budget_ms,
-          over_budget: false,
-        });
-      }
-      break;
+  for (const gate of gates) {
+    if (failed) {
+      results.push({ id: gate.id, description: gate.description, status: "skipped",
+        duration_ms: 0, budget_ms: gate.budget_ms, over_budget: false });
+    } else {
+      const result = runGate(gate, env);
+      results.push(result);
+      failed = result.status === "failed";
     }
   }
-
-  const overBudgetGates = results
-    .filter((r) => r.over_budget)
-    .map((r) => ({
-      id: r.id,
-      duration_ms: r.duration_ms,
-      budget_ms: r.budget_ms,
-    }));
+  const overBudgetGates = results.filter(r => r.over_budget)
+    .map(({ id, duration_ms, budget_ms }) => ({ id, duration_ms, budget_ms }));
 
   const gitSnapshot = await readGitSnapshot();
   if (!gitSnapshot.snapshot_complete) {
@@ -577,71 +449,9 @@ async function main(): Promise<void> {
   };
 
   if (receiptEnv) {
-    let tmpReceiptPath: string | undefined;
     try {
-      const target = validateReceiptTarget(receiptEnv);
-      if (target.kind === "devnull") {
-        fs.writeFileSync("/dev/null", `${JSON.stringify(receipt, null, 2)}\n`, "utf8");
-      } else {
-        fs.mkdirSync(target.realParentDir, { recursive: true });
-        const revalidated = validateReceiptTarget(receiptEnv);
-        if (revalidated.kind === "devnull") {
-          fs.writeFileSync(
-            "/dev/null",
-            `${JSON.stringify(receipt, null, 2)}\n`,
-            "utf8"
-          );
-        } else {
-          const confirmedParent = fs.realpathSync(revalidated.realParentDir);
-          const finalDest = path.join(confirmedParent, revalidated.fileName);
-          if (classifyExistingReceiptDest(finalDest) !== "file") {
-            throw new Error(
-              `Refusing non-regular MARSHAI_RECEIPT_PATH destination (${finalDest}).`
-            );
-          }
-          let destMode = 0o600;
-          try {
-            const existingStat = fs.lstatSync(finalDest);
-            if (existingStat.isFile()) {
-              destMode = existingStat.mode & 0o777;
-            }
-          } catch (err) {
-            if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
-              throw err;
-            }
-          }
-          const candidateTmpPath = path.join(
-            confirmedParent,
-            `.marshai-receipt-${process.pid}-${Date.now()}-${crypto.randomBytes(6).toString("hex")}.tmp`
-          );
-          const fd = fs.openSync(
-            candidateTmpPath,
-            fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL,
-            destMode
-          );
-          tmpReceiptPath = candidateTmpPath;
-          try {
-            fs.writeFileSync(
-              fd,
-              `${JSON.stringify(receipt, null, 2)}\n`,
-              "utf8"
-            );
-            fs.fchmodSync(fd, destMode);
-          } finally {
-            fs.closeSync(fd);
-          }
-          fs.renameSync(tmpReceiptPath, finalDest);
-          tmpReceiptPath = undefined;
-        }
-      }
+      writeReceipt(receiptEnv, receipt);
     } catch (err) {
-      if (tmpReceiptPath) {
-        try {
-          fs.unlinkSync(tmpReceiptPath);
-        } catch {
-          // Best-effort cleanup of temp receipt.
-        }
-      }
       const writeErr = err instanceof Error ? err.message : String(err);
       console.error(`[verify] Failed writing receipt: ${writeErr}`);
       failed = true;
@@ -658,7 +468,7 @@ async function main(): Promise<void> {
   }
 }
 
-void main().catch((err) => {
+if (path.resolve(process.argv[1] ?? "") === fileURLToPath(import.meta.url)) void main().catch((err) => {
   console.error(
     `[verify] Fatal error: ${err instanceof Error ? err.message : String(err)}`
   );

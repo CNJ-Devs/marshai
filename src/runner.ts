@@ -782,59 +782,10 @@ export class TaskRunner {
     };
     saveTask(record, home);
 
-    const baselineEnv = this.currentEnv();
-    let gateBaseline: ReturnType<typeof captureGateBaseline> & {
-      baselineCallerInGitRepo?: boolean;
-      baselineCallerRepoRoot?: string;
-    };
-    if (input.kind === "resume" && input.worktreePath) {
-      const wtBase = captureGateBaseline(
-        input.worktreePath,
-        { marshaiHome: home, env: baselineEnv },
-        { isolatedWorktree: false }
-      );
-      const callerBase = captureGateBaseline(
-        input.cwd,
-        { marshaiHome: home, env: baselineEnv },
-        { isolatedWorktree: true }
-      );
-      const mergedLoadErrors = [
-        ...new Set([
-          ...(wtBase.baselineLoadErrors ?? []),
-          ...(callerBase.baselineLoadErrors ?? []),
-        ]),
-      ];
-      gateBaseline = {
-        ...wtBase,
-        baselineCallerInGitRepo: callerBase.baselineInGitRepo,
-        ...(callerBase.baselineRepoRoot !== undefined
-          ? { baselineCallerRepoRoot: callerBase.baselineRepoRoot }
-          : {}),
-        ...(callerBase.baselineWorktreePaths !== undefined
-          ? { baselineWorktreePaths: callerBase.baselineWorktreePaths }
-          : {}),
-        ...(callerBase.baselineWorktreeHeads !== undefined
-          ? { baselineWorktreeHeads: callerBase.baselineWorktreeHeads }
-          : {}),
-        ...(wtBase.baselineUserPolicyRelPath === undefined &&
-        callerBase.baselineUserPolicyRelPath !== undefined
-          ? {
-              baselineUserPolicyRelPath: callerBase.baselineUserPolicyRelPath,
-              baselineCommittedUserPolicy:
-                callerBase.baselineCommittedUserPolicy,
-            }
-          : {}),
-        ...(mergedLoadErrors.length > 0
-          ? { baselineLoadErrors: mergedLoadErrors }
-          : {}),
-      };
-    } else {
-      gateBaseline = captureGateBaseline(
-        input.cwd,
-        { marshaiHome: home, env: baselineEnv },
-        { isolatedWorktree: Boolean(input.worktree) }
-      );
-    }
+    const gateBaseline = captureGateBaseline(input.worktreePath ?? input.cwd, {
+      marshaiHome: home,
+      env: this.currentEnv(),
+    });
 
     const logStream = fs.createWriteStream(input.logPath, { flags: "a" });
     const childEnv: NodeJS.ProcessEnv = {
@@ -1020,7 +971,6 @@ export class TaskRunner {
                 marshaiHome: home,
                 env: this.currentEnv(),
                 ...gateBaseline,
-                sessionWorktreePath: input.worktreePath,
               },
             });
             record.reviewGate = gateOutcome.reviewGate;

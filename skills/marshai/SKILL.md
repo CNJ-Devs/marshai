@@ -81,7 +81,7 @@ Never forward raw conversational fragments. Always compile the agreed plan into 
 Call `marshai_run` with:
 - `cwd`: absolute path to the repository root
 - `prompt`: the compiled task spec
-- `worktree: true`: when running parallel tasks or risky refactors on supported executors (`codex`, `claude`) so the main working tree stays clean
+- `worktree: true`: when running parallel tasks or risky refactors on `codex`, `claude`, or `antigravity`. The orchestrator creates a detached checkout at the caller’s HEAD and reuses its verified path on resume
 - `wait_ms`: defaults to `30000` (30s); pass `wait_ms: 0` when dispatching multiple parallel tasks right away. If a task takes longer, `marshai_run` returns `status: "running"` with a `task_id`.
 
 When `status === "running"`, **never tight-poll `marshai_status` with `wait_ms: 0` or run `sleep` loops**:
@@ -94,9 +94,11 @@ When `status === "running"`, **never tight-poll `marshai_status` with `wait_ms: 
 ### 5. Mandatory Commander Verification, `review_gate` & Bidirectional Evolution
 When `marshai_run`, `marshai_resume`, or `marshai wait` finishes:
 1. Check `result.status`, `result.changed_files`, `result.commands_run`, `result.blockers`, and `touched_gate_or_test_files`.
-2. **Enforce `review_gate`**: Inspect `review_gate: { required, human_approval_required, policy_source, reasons }` (resolved via `<repo>/.marshai-gate.json` > `$MARSHAI_GATE_POLICY` / `~/.config/marshai/gate-policy.json` > bundled `policies/default-gate.json` > explicit disable):
-   - If `review_gate.human_approval_required` or `gate_weakening.detected` is `true` (e.g., deleted/renamed tests or gate scripts, reduced assertions, added `.skip(`, removed `protectedPaths`, or relaxed thresholds), **STOP immediately** and escalate to the user for explicit approval — never approve or bundle gate relaxations inside feature work.
+2. **Enforce `review_gate`**: Inspect `review_gate: { required, human_approval_required, policy_source, reasons }` (resolved via `<repo>/.marshai-gate.json` > `$MARSHAI_GATE_POLICY` / `~/.config/marshai/gate-policy.json` > bundled `policies/default-gate.json`):
+   - If `review_gate.human_approval_required` or `gate_weakening.detected` is `true` (e.g., tests or gate scripts deleted, moved outside their configured paths, or left in conflict, invalid policies, removed protections, or relaxed thresholds), **STOP immediately** and escalate to the user for explicit approval — never approve or bundle gate relaxations inside feature work.
    - If `review_gate.required` is `true` (triggered deterministically by protected paths, new files, anti-bypass diff patterns, blast radius, or rework/partial execution signals), you **MUST** run `marshai_review` before finalizing.
+   - Use independent read-only `marshai_review` to judge assertion coverage and semantic test quality. Configured anti-bypass patterns trigger review on added lines.
+   - Policy loading rejects symlink segments inside a checkout and symlinked external user policy files. Verification rejects symlink receipt destinations and repository symlink segments. In-repository receipts must be Git-ignored. OS parent aliases such as macOS `/tmp` are supported.
 3. Independently inspect `git status`, `git diff`, and deterministic verification receipts (e.g., `pnpm verify`) in `worktree_path` when non-null (`worktree_path_verified: true`). If `worktree: true` returned `worktree_path: null` (e.g., `reported_worktree_path` was rejected with `worktree_unavailable`), resolve the actual checkout and inspect execution logs manually rather than reviewing the rejected path.
 4. **Verify artifacts, not prose (Context Firewall)**: Adjudicate from deterministic artifacts (`git diff`, exit codes, `result.commands_run`, `review_gate`, `pnpm verify`) rather than executor prose. On clean structured completions (`status: "completed"`, `result.status: "completed"`), MarshAI isolates `raw_last_message` and `log_tail` by default (though raw output stays persisted on disk); do not read `log_path` or pass `include_raw: true` / `--include-raw` unless troubleshooting a failure, blocker, or unparsed output. Summarize outcomes to the user in your own Commander voice rather than parroting executor narration.
 
