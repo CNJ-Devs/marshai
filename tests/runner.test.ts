@@ -27,6 +27,8 @@ function isolatedRunnerEnv(home: string): NodeJS.ProcessEnv {
 }
 
 class FakeChildProcess extends EventEmitter {
+  exitCode = null;
+  signalCode = null;
   stdin = new PassThrough();
   stdout = new PassThrough();
   stderr = new PassThrough();
@@ -432,6 +434,60 @@ describe("TaskRunner", () => {
     initRepo(repo);
     const before = gitCmd(repo, "worktree", "list", "--porcelain");
     await expect(runner.run({ cwd: repo, prompt: "Edit", worktree: true })).rejects.toThrow(/E2BIG/);
+    expect(gitCmd(repo, "worktree", "list", "--porcelain")).toBe(before);
+    expect(listTasks(undefined, home)).toEqual([]);
+    for (const dir of ["tasks", "worktrees"]) expect(fs.readdirSync(path.join(home, dir))).toEqual([]);
+  });
+
+  it("rolls back the worktree without spawning when the initial metadata write fails", async () => {
+    let spawns = 0;
+    const { repo, home, runner } = setupWorktreeRunner(() => { spawns++; });
+    initRepo(repo);
+    const before = gitCmd(repo, "worktree", "list", "--porcelain");
+    const write = fs.writeFileSync;
+    const spy = vi.spyOn(fs, "writeFileSync").mockImplementation((file, ...args) => {
+      if (path.basename(String(file)) === `meta.json.${process.pid}.tmp`) {
+        throw Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC" });
+      }
+      write(file, ...args);
+    });
+    try {
+      await expect(runner.run({ cwd: repo, prompt: "Edit", worktree: true })).rejects.toThrow(/ENOSPC/);
+    } finally { spy.mockRestore(); }
+    expect(spawns).toBe(0);
+    expect(gitCmd(repo, "worktree", "list", "--porcelain")).toBe(before);
+    expect(listTasks(undefined, home)).toEqual([]);
+    for (const dir of ["tasks", "worktrees"]) expect(fs.readdirSync(path.join(home, dir))).toEqual([]);
+  });
+
+  it.each(["log open", "log stream", "stdin"])("reaps the child before rolling back a %s setup failure", async (stage) => {
+    const { repo, home, configPath } = setupWorktreeRunner();
+    initRepo(repo);
+    const before = gitCmd(repo, "worktree", "list", "--porcelain");
+    const child = new FakeChildProcess();
+    const fail = () => { throw new Error("setup failed"); };
+    const spawnFn = vi.fn(() => {
+      if (stage === "log open") {
+        const [taskId] = fs.readdirSync(path.join(home, "tasks"));
+        fs.mkdirSync(loadTask(taskId, home)!.logPath);
+      }
+      return child as unknown as ChildProcess;
+    });
+    const runner = new TaskRunner({ marshaiHome: home, configPath, spawnFn, env: isolatedRunnerEnv(home) });
+    const spy = stage === "log stream"
+      ? vi.spyOn(fs, "createWriteStream").mockImplementationOnce(fail)
+      : stage === "stdin" ? vi.spyOn(child.stdin, "end").mockImplementationOnce(fail) : undefined;
+    // Hold close until we can observe that rollback is waiting for the child.
+    const kill = vi.spyOn(child, "kill").mockReturnValue(true);
+    try {
+      const rejected = expect(runner.run({ cwd: repo, prompt: "Edit", worktree: true })).rejects.toThrow(stage === "log open" ? /EISDIR/ : /setup failed/);
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(spawnFn).toHaveBeenCalledOnce();
+      expect(kill).toHaveBeenCalledWith("SIGKILL");
+      expect(fs.readdirSync(path.join(home, "tasks"))).toHaveLength(1);
+      child.emit("close", null);
+      await rejected;
+    } finally { spy?.mockRestore(); }
     expect(gitCmd(repo, "worktree", "list", "--porcelain")).toBe(before);
     expect(listTasks(undefined, home)).toEqual([]);
     for (const dir of ["tasks", "worktrees"]) expect(fs.readdirSync(path.join(home, dir))).toEqual([]);

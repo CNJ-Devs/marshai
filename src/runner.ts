@@ -1,4 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process";
+import { once } from "node:events";
 import fs from "node:fs";
 import path from "node:path";
 import { getAdapter } from "./adapters/index.js";
@@ -303,6 +304,13 @@ function parseOutputFile(outputPath: string): ParsedFinalOutput {
     // Fall back to returning the plain text message.
   }
   return { rawLastMessage: raw };
+}
+
+async function terminateAndReap(child: ChildProcess): Promise<void> {
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  const exit = once(child, "close").catch(() => undefined);
+  child.kill("SIGKILL");
+  await exit;
 }
 
 function waitWithRace(
@@ -788,15 +796,8 @@ export class TaskRunner {
       [MARSHAI_TASK_ID_ENV]: input.taskId,
       [MARSHAI_DEPTH_ENV]: String(input.depth),
     };
-    const child = this.spawnFn(input.spec.command, input.spec.args, {
-      cwd: input.spec.cwd,
-      env: childEnv,
-      stdio: ["pipe", "pipe", "pipe"],
-    });
-    input.onSpawned?.();
     saveTask(record, home);
-    const logStream = fs.createWriteStream(input.logPath, { flags: "a" });
-
+    let logStream!: fs.WriteStream;
     const MAX_CAPTURE_BYTES = 2 * 1024 * 1024;
     let stdoutBuffer = "";
     let stderrBuffer = "";
@@ -845,7 +846,8 @@ export class TaskRunner {
       applyParsedEvent(input.adapter.parseStderrLine(line));
     };
 
-    child.stdout?.on("data", (chunk: Buffer | string) => {
+    const onStdout = (chunk: Buffer | string) => {
+      if (logStream.destroyed) return;
       const text = chunk.toString();
       logStream.write(text);
       fullStdout = appendCaptured(fullStdout, text);
@@ -855,9 +857,10 @@ export class TaskRunner {
       for (const line of lines) {
         handleStdoutLine(line);
       }
-    });
+    };
 
-    child.stderr?.on("data", (chunk: Buffer | string) => {
+    const onStderr = (chunk: Buffer | string) => {
+      if (logStream.destroyed) return;
       const text = chunk.toString();
       logStream.write(text);
       fullStderr = appendCaptured(fullStderr, text);
@@ -872,169 +875,169 @@ export class TaskRunner {
         const lines = trimmed.split(/\r?\n/);
         lastStderrLine = lines.at(-1) ?? lastStderrLine;
       }
-    });
-
-    if (input.spec.stdin !== undefined && child.stdin) {
-      child.stdin.on("error", () => {
-        // Ignore EPIPE when child exits before consuming stdin.
-      });
-      child.stdin.end(input.spec.stdin);
-    } else {
-      child.stdin?.end();
-    }
+    };
 
     let execution!: ActiveExecution;
 
-    const completion = new Promise<TaskRecord>((resolve) => {
-      let finalized = false;
+    let resolveCompletion!: (record: TaskRecord) => void;
+    const completion = new Promise<TaskRecord>((resolve) => { resolveCompletion = resolve; });
+    const finalize = (exitCode: number | null, spawnError?: Error) => {
+      if (!this.active.has(input.taskId)) {
+        return;
+      }
 
-      const finalize = (exitCode: number | null, spawnError?: Error) => {
-        if (finalized) {
-          return;
-        }
-        finalized = true;
+      clearTimeout(execution.timeoutTimer);
+      if (execution.killTimer) {
+        clearTimeout(execution.killTimer);
+      }
+      this.active.delete(input.taskId);
 
-        clearTimeout(execution.timeoutTimer);
-        if (execution.killTimer) {
-          clearTimeout(execution.killTimer);
-        }
-        this.active.delete(input.taskId);
+      if (stdoutBuffer.trim()) {
+        handleStdoutLine(stdoutBuffer);
+        stdoutBuffer = "";
+      }
+      if (stderrBuffer.trim()) {
+        handleStderrLine(stderrBuffer);
+        stderrBuffer = "";
+      }
 
-        if (stdoutBuffer.trim()) {
-          handleStdoutLine(stdoutBuffer);
-          stdoutBuffer = "";
-        }
-        if (stderrBuffer.trim()) {
-          handleStderrLine(stderrBuffer);
-          stderrBuffer = "";
-        }
+      const completedAtMs = Date.now();
+      const completedIso = new Date(completedAtMs).toISOString();
+      const parsedFinal = input.adapter.parseFinalOutput
+        ? input.adapter.parseFinalOutput({
+            stdout: fullStdout,
+            stderr: fullStderr,
+            outputPath: input.outputPath,
+          })
+        : parseOutputFile(input.outputPath);
 
-        const completedAtMs = Date.now();
-        const completedIso = new Date(completedAtMs).toISOString();
-        const parsedFinal = input.adapter.parseFinalOutput
-          ? input.adapter.parseFinalOutput({
-              stdout: fullStdout,
-              stderr: fullStderr,
-              outputPath: input.outputPath,
-            })
-          : parseOutputFile(input.outputPath);
+      if (parsedFinal.sessionId && !record.sessionId) {
+        record.sessionId = parsedFinal.sessionId;
+      }
+      if (parsedFinal.tokensUsed !== undefined) {
+        record.tokensUsed = parsedFinal.tokensUsed;
+      }
+      let status: TaskRecord["status"];
+      let errorMsg: string | undefined;
 
-        if (parsedFinal.sessionId && !record.sessionId) {
-          record.sessionId = parsedFinal.sessionId;
-        }
-        if (parsedFinal.tokensUsed !== undefined) {
-          record.tokensUsed = parsedFinal.tokensUsed;
-        }
-        let status: TaskRecord["status"];
-        let errorMsg: string | undefined;
+      if (spawnError) {
+        status = "failed";
+        errorMsg = spawnError.message;
+      } else if (execution.cancelled) {
+        status = "cancelled";
+        errorMsg = "Task cancelled by caller.";
+      } else if (execution.timedOut) {
+        status = "timed_out";
+        errorMsg = `Task exceeded timeout of ${input.timeoutMs}ms.`;
+      } else if (exitCode === 0) {
+        status = "completed";
+      } else {
+        status = "failed";
+        errorMsg =
+          parsedFinal.error ||
+          lastStderrLine ||
+          `Executor exited with code ${exitCode ?? "null"}.`;
+      }
 
-        if (spawnError) {
-          status = "failed";
-          errorMsg = spawnError.message;
-        } else if (execution.cancelled) {
-          status = "cancelled";
-          errorMsg = "Task cancelled by caller.";
-        } else if (execution.timedOut) {
-          status = "timed_out";
-          errorMsg = `Task exceeded timeout of ${input.timeoutMs}ms.`;
-        } else if (exitCode === 0) {
-          status = "completed";
-        } else {
-          status = "failed";
-          errorMsg =
-            parsedFinal.error ||
-            lastStderrLine ||
-            `Executor exited with code ${exitCode ?? "null"}.`;
-        }
-
-        record = {
-          ...record,
-          status,
-          updatedAt: completedIso,
-          completedAt: completedIso,
-          durationMs: completedAtMs - startedAtMs,
-          exitCode,
-          result: parsedFinal.result,
-          rawLastMessage: parsedFinal.rawLastMessage,
-          error: errorMsg,
-        };
-
-        if (input.kind === "run" || input.kind === "resume") {
-          try {
-            const gateOutcome = evaluateReviewGate({
-              record,
-              repoDir: record.worktreePath ?? input.cwd,
-              policyOptions: {
-                marshaiHome: home,
-                env: this.currentEnv(),
-                ...gateBaseline,
-              },
-            });
-            record.reviewGate = gateOutcome.reviewGate;
-            record.gateWeakening = gateOutcome.gateWeakening;
-            record.worktreePathVerified = Boolean(
-              input.worktree &&
-                record.worktreePath &&
-                gateOutcome.reviewGate.policy_source !==
-                  "error:worktree_unavailable"
-            );
-          } catch (err) {
-            const msg = err instanceof Error ? err.message : String(err);
-            const reason = `gate_evaluation_error: ${msg}`;
-            record.worktreePathVerified = false;
-            record.reviewGate = {
-              required: true,
-              human_approval_required: true,
-              policy_source: "error:gate_evaluation_failed",
-              reasons: [reason],
-              recommended_action:
-                "STOP: Gate evaluation failed unexpectedly. Escalate to human for explicit approval before finalizing.",
-            };
-            record.gateWeakening = {
-              detected: false,
-              human_approval_required: true,
-              violations: [reason],
-            };
-          }
-        }
-
-        saveTask(record, home);
-
-        logStream.end(() => {
-          resolve(record);
-        });
+      record = {
+        ...record,
+        status,
+        updatedAt: completedIso,
+        completedAt: completedIso,
+        durationMs: completedAtMs - startedAtMs,
+        exitCode,
+        result: parsedFinal.result,
+        rawLastMessage: parsedFinal.rawLastMessage,
+        error: errorMsg,
       };
 
+      if (input.kind === "run" || input.kind === "resume") {
+        try {
+          const gateOutcome = evaluateReviewGate({
+            record,
+            repoDir: record.worktreePath ?? input.cwd,
+            policyOptions: {
+              marshaiHome: home,
+              env: this.currentEnv(),
+              ...gateBaseline,
+            },
+          });
+          record.reviewGate = gateOutcome.reviewGate;
+          record.gateWeakening = gateOutcome.gateWeakening;
+          record.worktreePathVerified = Boolean(
+            input.worktree &&
+              record.worktreePath &&
+              gateOutcome.reviewGate.policy_source !==
+                "error:worktree_unavailable"
+          );
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          const reason = `gate_evaluation_error: ${msg}`;
+          record.worktreePathVerified = false;
+          record.reviewGate = {
+            required: true,
+            human_approval_required: true,
+            policy_source: "error:gate_evaluation_failed",
+            reasons: [reason],
+            recommended_action:
+              "STOP: Gate evaluation failed unexpectedly. Escalate to human for explicit approval before finalizing.",
+          };
+          record.gateWeakening = {
+            detected: false,
+            human_approval_required: true,
+            violations: [reason],
+          };
+        }
+      }
+
+      saveTask(record, home);
+
+      logStream.end(() => resolveCompletion(record));
+    };
+
+    const child = this.spawnFn(input.spec.command, input.spec.args, {
+      cwd: input.spec.cwd,
+      env: childEnv,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    let timeoutTimer: NodeJS.Timeout | undefined;
+    let logFd: number | undefined;
+    try {
+      // Open synchronously so startup can roll back before reporting the task as running.
+      logFd = fs.openSync(input.logPath, "a");
+      logStream = fs.createWriteStream(input.logPath, { flags: "a", fd: logFd });
+      logFd = undefined; // The stream owns the descriptor now.
+      child.stdout?.on("data", onStdout);
+      child.stderr?.on("data", onStderr);
       child.on("error", (err) => {
-        logStream.write(`\n[marshai] spawn error: ${err.message}\n`);
+        if (!logStream.destroyed) logStream.write(`\n[marshai] spawn error: ${err.message}\n`);
         finalize(null, err);
       });
-
-      child.on("close", (code) => {
-        finalize(code);
-      });
-    });
-
-    const timeoutTimer = setTimeout(() => {
-      execution.timedOut = true;
-      child.kill("SIGTERM");
-      execution.killTimer = setTimeout(() => {
-        if (this.active.has(input.taskId)) {
-          child.kill("SIGKILL");
-        }
-      }, 5000);
-      execution.killTimer.unref();
-    }, input.timeoutMs);
-    timeoutTimer.unref();
-
-    execution = {
-      child,
-      cancelled: false,
-      timedOut: false,
-      timeoutTimer,
-      completion,
-    };
-    this.active.set(input.taskId, execution);
+      child.on("close", (code) => finalize(code));
+      timeoutTimer = setTimeout(() => {
+        execution.timedOut = true;
+        child.kill("SIGTERM");
+        execution.killTimer = setTimeout(() => {
+          if (this.active.has(input.taskId)) {
+            child.kill("SIGKILL");
+          }
+        }, 5000);
+        execution.killTimer.unref();
+      }, input.timeoutMs);
+      timeoutTimer.unref();
+      // Ignore EPIPE when the executor exits before consuming stdin.
+      child.stdin?.on("error", () => {});
+      child.stdin?.end(input.spec.stdin);
+      execution = { child, cancelled: false, timedOut: false, timeoutTimer, completion };
+      this.active.set(input.taskId, execution);
+      input.onSpawned?.();
+    } catch (err) {
+      clearTimeout(timeoutTimer);
+      logStream?.destroy();
+      if (logFd !== undefined) fs.closeSync(logFd);
+      await terminateAndReap(child);
+      throw err;
+    }
 
     const stopHeartbeat =
       input.waitMs > 0
