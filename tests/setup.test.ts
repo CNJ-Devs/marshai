@@ -861,6 +861,7 @@ process.exit(1);
       "/bin/sh: 1: /opt/MCP Server/codex-backend: not found",
       "Error: No MCP server named 'marshai-backup' found.",
       "Error: No MCP server named marshai-backup found.",
+      "Error: No MCP server named 'MarshAI' found.",
     ]) {
       fs.rmSync(codexErrState, { force: true });
       createNodeCliShim(
