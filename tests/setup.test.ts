@@ -859,6 +859,8 @@ process.exit(1);
       "Error parsing config.toml: invalid TOML at line 3",
       "/bin/sh: codex-backend: not found",
       "/bin/sh: 1: /opt/MCP Server/codex-backend: not found",
+      "Error: No MCP server named 'marshai-backup' found.",
+      "Error: No MCP server named marshai-backup found.",
     ]) {
       fs.rmSync(codexErrState, { force: true });
       createNodeCliShim(
@@ -890,6 +892,7 @@ process.exit(0);
       fs.writeFileSync(path.join(homeDir, ".claude.json"), "{ broken", "utf8");
 
       for (const dryRun of [true, false]) {
+        fs.rmSync(codexErrState, { force: true });
         const errInspect = await runSetup({
           homeDir,
           packageRoot,
@@ -903,9 +906,9 @@ process.exit(0);
         });
         expect(errInspect.ok).toBe(false);
         expect(errInspect.hosts.map((h) => h.status)).toEqual(["error", "error"]);
+        const codexCalls = (JSON.parse(fs.readFileSync(codexErrState, "utf8")) as any).calls as string[][];
+        expect(codexCalls).toEqual([["mcp", "get", "marshai", "--json"]]);
       }
-      const codexCalls = (JSON.parse(fs.readFileSync(codexErrState, "utf8")) as any).calls as string[][];
-      expect(codexCalls.every((c) => c[1] === "get")).toBe(true);
       expect(fs.existsSync(claudeBinState)).toBe(false);
     }
 

@@ -367,10 +367,8 @@ function runHostCli(
 
 function isCodexMcpNotFound(res: { stdout: string; stderr: string }): boolean {
   const text = `${res.stderr}\n${res.stdout}`.toLowerCase();
-  return (
-    text.includes("no mcp server named 'marshai'") ||
-    text.includes('no mcp server named "marshai"') ||
-    /no mcp server named marshai\b/.test(text)
+  return /(?:^|[\s:])no mcp server named ['"]?marshai['"]? found(?:\.|\s|$)/.test(
+    text
   );
 }
 
