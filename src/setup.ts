@@ -303,6 +303,10 @@ function summarizeCliError(
     : `${commandLabel} exited with code ${res.exitCode ?? "unknown"}`;
 }
 
+function quoteCmdLiteralSegment(segment: string): string {
+  return `"${segment.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, "$1$1")}"`;
+}
+
 function quoteWindowsCmdArg(arg: string): string {
   if (!arg) {
     return '""';
@@ -310,7 +314,14 @@ function quoteWindowsCmdArg(arg: string): string {
   if (!/[\s"&|<>^()%!]/.test(arg)) {
     return arg;
   }
-  return `"${arg.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, "$1$1")}"`;
+  if (!arg.includes("%")) {
+    return quoteCmdLiteralSegment(arg);
+  }
+  // Escape literal '%' outside quotes via '^%' so `cmd.exe /c` never expands %VAR%.
+  return arg
+    .split("%")
+    .map((segment) => (segment.length > 0 ? quoteCmdLiteralSegment(segment) : ""))
+    .join("^%");
 }
 
 /** Builds platform-safe spawn command/args, wrapping Windows .cmd/.bat shims via cmd.exe. */
@@ -329,7 +340,7 @@ export function buildHostCliInvocation(
     const commandLine = [command, ...args].map(quoteWindowsCmdArg).join(" ");
     return {
       command: comspec,
-      args: ["/d", "/s", "/c", `"${commandLine}"`],
+      args: ["/d", "/v:off", "/s", "/c", `"${commandLine}"`],
       windowsVerbatimArguments: true,
     };
   }
@@ -357,8 +368,9 @@ function runHostCli(
 function isCodexMcpNotFound(res: { stdout: string; stderr: string }): boolean {
   const text = `${res.stderr}\n${res.stdout}`.toLowerCase();
   return (
-    text.includes("no mcp server") ||
-    /mcp server[^.\n]*not found/i.test(text)
+    text.includes("no mcp server named 'marshai'") ||
+    text.includes('no mcp server named "marshai"') ||
+    /no mcp server named marshai\b/.test(text)
   );
 }
 

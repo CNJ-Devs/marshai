@@ -653,6 +653,12 @@ process.exit(1);
     const base = makeTempDir();
     const homeDir = path.join(base, "home");
     fs.mkdirSync(homeDir, { recursive: true });
+    const cliEnv = {
+      ...process.env,
+      HOME: homeDir,
+      MARSHAI_HOME: path.join(homeDir, ".config", "marshai"),
+      PATH: path.dirname(process.execPath),
+    };
 
     const helpOut = execFileSync(
       process.execPath,
@@ -660,6 +666,7 @@ process.exit(1);
       {
         cwd: REPO_ROOT,
         encoding: "utf8",
+        env: cliEnv,
       }
     );
     expect(helpOut).toContain("marshai setup [options]");
@@ -679,12 +686,7 @@ process.exit(1);
       {
         cwd: REPO_ROOT,
         encoding: "utf8",
-        env: {
-          ...process.env,
-          HOME: homeDir,
-          MARSHAI_HOME: path.join(homeDir, ".config", "marshai"),
-          PATH: path.dirname(process.execPath),
-        },
+        env: cliEnv,
       }
     );
     const parsed = JSON.parse(jsonOut) as {
@@ -856,6 +858,7 @@ process.exit(1);
     for (const errText of [
       "Error parsing config.toml: invalid TOML at line 3",
       "/bin/sh: codex-backend: not found",
+      "/bin/sh: 1: /opt/MCP Server/codex-backend: not found",
     ]) {
       fs.rmSync(codexErrState, { force: true });
       createNodeCliShim(
@@ -1159,7 +1162,16 @@ process.exit(1);
     expect(
       buildHostCliInvocation(
         "C:\\Users\\dev\\AppData\\Roaming\\npm\\codex.cmd",
-        ["mcp", "add", "marshai", "--", "C:\\Program Files\\node.exe", "C:\\marshai\\dist\\index.js"],
+        [
+          "mcp",
+          "add",
+          "--env",
+          "CACHE=%USERPROFILE%\\cache",
+          "marshai",
+          "--",
+          "C:\\Program Files\\node.exe",
+          "C:\\marshai\\dist\\index.js",
+        ],
         { ComSpec: "C:\\Windows\\System32\\cmd.exe" },
         "win32"
       )
@@ -1167,9 +1179,10 @@ process.exit(1);
       command: "C:\\Windows\\System32\\cmd.exe",
       args: [
         "/d",
+        "/v:off",
         "/s",
         "/c",
-        '"C:\\Users\\dev\\AppData\\Roaming\\npm\\codex.cmd mcp add marshai -- "C:\\Program Files\\node.exe" C:\\marshai\\dist\\index.js"',
+        '"C:\\Users\\dev\\AppData\\Roaming\\npm\\codex.cmd mcp add --env "CACHE="^%"USERPROFILE"^%"\\cache" marshai -- "C:\\Program Files\\node.exe" C:\\marshai\\dist\\index.js"',
       ],
       windowsVerbatimArguments: true,
     });
