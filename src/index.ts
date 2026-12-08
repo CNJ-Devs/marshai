@@ -102,7 +102,7 @@ async function cmdSetup(args: string[]): Promise<void> {
 Options:
   --host <list>        Target hosts (${SUPPORTED_HOSTS.join(", ")}); comma-separated or repeatable
   --executor <profile> Set defaultExecutor profile during setup
-  --dry-run            Preview planned changes without writing files or running host CLIs
+  --dry-run            Preview planned changes without writing files or mutating host configs
   --json               Output structured JSON report
   --force              Overwrite existing config.json or conflicting non-symlink skill folders
   --skip-mcp           Skip host MCP server registration
@@ -182,6 +182,13 @@ Options:
     if (arg === "--host" || arg.startsWith("--host=")) {
       hasHostFlag = true;
       const raw = arg === "--host" ? args[++i] : arg.slice("--host=".length);
+      if (!raw || (arg === "--host" && raw.startsWith("-"))) {
+        console.error(
+          `Missing --host value. Supported hosts: ${SUPPORTED_HOSTS.join(", ")}`
+        );
+        process.exitCode = 1;
+        return;
+      }
       if (!parseHostList(raw)) {
         process.exitCode = 1;
         return;
@@ -191,7 +198,7 @@ Options:
     if (arg === "--executor" || arg.startsWith("--executor=")) {
       const raw =
         arg === "--executor" ? args[++i] : arg.slice("--executor=".length);
-      if (!raw) {
+      if (!raw || (arg === "--executor" && raw.startsWith("-"))) {
         console.error("Missing --executor value.");
         process.exitCode = 1;
         return;
@@ -226,6 +233,9 @@ Options:
     `MarshAI v${VERSION} setup${report.dryRun ? " (dry-run)" : ""}`
   );
   console.log(`Entrypoint: ${report.entrypoint}`);
+  if (report.error) {
+    console.error(`Error:      ${report.error}`);
+  }
   console.log(
     `Config:     [${report.config.status}] ${report.config.path}${
       report.config.defaultExecutor

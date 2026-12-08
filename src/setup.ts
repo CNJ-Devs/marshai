@@ -68,6 +68,7 @@ export interface SetupReport {
   dryRun: boolean;
   entrypoint: string;
   nodePath: string;
+  error?: string;
   config: SetupConfigResult;
   hosts: HostSetupResult[];
   skills: SkillLinkResult[];
@@ -104,6 +105,7 @@ export interface RunSetupOptions {
 }
 
 const PROBE_TIMEOUT_MS = 10_000;
+const DEFAULT_HOST_FILE_MODE = 0o600;
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -117,20 +119,87 @@ function arraysEqual(a: unknown, b: readonly string[]): boolean {
   );
 }
 
-function isExecutableFile(candidate: string): boolean {
+function isSameOrParentPath(parentPath: string, childPath: string): boolean {
+  const rel = path.relative(parentPath, childPath);
+  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+}
+
+function extractStringEnv(envObj: unknown): Record<string, string> {
+  if (!isPlainObject(envObj)) {
+    return {};
+  }
+  const out: Record<string, string> = {};
+  for (const [key, val] of Object.entries(envObj)) {
+    if (typeof val === "string") {
+      out[key] = val;
+    }
+  }
+  return out;
+}
+
+function mergeLaunchEnv(
+  existingEnv: unknown,
+  explicitMarshaiHome?: string
+): Record<string, string> | undefined {
+  const base = extractStringEnv(existingEnv);
+  if (explicitMarshaiHome) {
+    base.MARSHAI_HOME = explicitMarshaiHome;
+  }
+  return Object.keys(base).length > 0 ? base : undefined;
+}
+
+function getPathSeparator(env: NodeJS.ProcessEnv): string {
+  if (env.PATH && env.PATH.includes(";") && !env.PATH.includes(":")) {
+    return ";";
+  }
+  return path.delimiter;
+}
+
+function getExecutableCandidates(
+  basePath: string,
+  env: NodeJS.ProcessEnv
+): string[] {
+  const pathext =
+    process.platform === "win32" || env.PATHEXT
+      ? (env.PATHEXT || ".COM;.EXE;.BAT;.CMD")
+          .split(";")
+          .map((ext) => ext.trim())
+          .filter(Boolean)
+      : [];
+  if (pathext.length === 0) {
+    return [basePath];
+  }
+  const lower = basePath.toLowerCase();
+  if (pathext.some((ext) => lower.endsWith(ext.toLowerCase()))) {
+    return [basePath];
+  }
+  const candidates = [basePath];
+  for (const ext of pathext) {
+    const lowerExt = ext.toLowerCase();
+    if (lowerExt !== ext) {
+      candidates.push(`${basePath}${lowerExt}`);
+    }
+    candidates.push(`${basePath}${ext}`);
+  }
+  return candidates;
+}
+
+function isExecutableFile(candidate: string, windowsMode: boolean): boolean {
   try {
     const stat = fs.statSync(candidate);
     if (!stat.isFile()) {
       return false;
     }
-    fs.accessSync(candidate, fs.constants.X_OK);
+    if (!windowsMode) {
+      fs.accessSync(candidate, fs.constants.X_OK);
+    }
     return true;
   } catch {
     return false;
   }
 }
 
-/** Resolves an executable path by inspecting PATH without spawning a subshell. */
+/** Resolves an executable path by inspecting PATH (including Windows PATHEXT) without spawning a subshell. */
 export function findExecutableInPath(
   command: string,
   env: NodeJS.ProcessEnv = process.env
@@ -138,32 +207,89 @@ export function findExecutableInPath(
   if (!command) {
     return null;
   }
-  if (command.includes("/") || command.includes(path.sep)) {
-    return isExecutableFile(command) ? path.resolve(command) : null;
+  const windowsMode = process.platform === "win32" || Boolean(env.PATHEXT);
+  if (command.includes("/") || command.includes("\\") || command.includes(path.sep)) {
+    for (const candidate of getExecutableCandidates(command, env)) {
+      if (isExecutableFile(candidate, windowsMode)) {
+        return path.resolve(candidate);
+      }
+    }
+    return null;
   }
   const pathValue = env.PATH ?? "";
-  for (const dir of pathValue.split(path.delimiter)) {
+  const sep = getPathSeparator(env);
+  for (const dir of pathValue.split(sep)) {
     if (!dir) {
       continue;
     }
-    const candidate = path.join(dir, command);
-    if (isExecutableFile(candidate)) {
-      return candidate;
+    for (const candidate of getExecutableCandidates(path.join(dir, command), env)) {
+      if (isExecutableFile(candidate, windowsMode)) {
+        return candidate;
+      }
     }
   }
   return null;
 }
 
-function getDefaultEntrypoint(): string {
-  const selfExt = path.extname(fileURLToPath(import.meta.url)) || ".js";
-  return path.resolve(
-    fileURLToPath(new URL(`./index${selfExt}`, import.meta.url))
-  );
+function resolveDefaultEntrypoint(
+  explicitEntrypoint?: string,
+  explicitPackageRoot?: string
+): {
+  entrypoint: string;
+  builtExists: boolean;
+  packageRoot: string;
+} {
+  if (explicitEntrypoint) {
+    const resolved = path.resolve(explicitEntrypoint);
+    return {
+      entrypoint: resolved,
+      builtExists: fs.existsSync(resolved),
+      packageRoot: explicitPackageRoot
+        ? path.resolve(explicitPackageRoot)
+        : path.resolve(path.dirname(resolved), ".."),
+    };
+  }
+
+  if (explicitPackageRoot) {
+    const packageRoot = path.resolve(explicitPackageRoot);
+    const distEntry = path.join(packageRoot, "dist", "index.js");
+    return {
+      entrypoint: distEntry,
+      builtExists: fs.existsSync(distEntry),
+      packageRoot,
+    };
+  }
+
+  const selfPath = fileURLToPath(import.meta.url);
+  const selfExt = path.extname(selfPath);
+  if (selfExt === ".js") {
+    const entry = path.resolve(fileURLToPath(new URL("./index.js", import.meta.url)));
+    return {
+      entrypoint: entry,
+      builtExists: fs.existsSync(entry),
+      packageRoot: path.resolve(path.dirname(entry), ".."),
+    };
+  }
+
+  // Running TypeScript sources directly (e.g., via tsx): point MCP hosts at built dist/index.js.
+  const packageRoot = path.resolve(path.dirname(selfPath), "..");
+  const distEntry = path.join(packageRoot, "dist", "index.js");
+  return {
+    entrypoint: distEntry,
+    builtExists: fs.existsSync(distEntry),
+    packageRoot,
+  };
 }
 
 function summarizeCliError(
   commandLabel: string,
-  res: { exitCode: number | null; stderr: string; stdout: string; timedOut: boolean; spawnError?: string }
+  res: {
+    exitCode: number | null;
+    stderr: string;
+    stdout: string;
+    timedOut: boolean;
+    spawnError?: string;
+  }
 ): string {
   if (res.timedOut) {
     return `${commandLabel} timed out after ${PROBE_TIMEOUT_MS}ms`;
@@ -177,10 +303,31 @@ function summarizeCliError(
     : `${commandLabel} exited with code ${res.exitCode ?? "unknown"}`;
 }
 
+function isNotFoundOutput(res: { stdout: string; stderr: string }): boolean {
+  const text = `${res.stderr}\n${res.stdout}`.toLowerCase();
+  return text.includes("not found") || text.includes("no mcp server");
+}
+
+function isAlreadyExistsOutput(res: { stdout: string; stderr: string }): boolean {
+  const text = `${res.stderr}\n${res.stdout}`.toLowerCase();
+  return text.includes("already exists");
+}
+
+function matchesExpectedMarshaiHome(
+  entryEnv: unknown,
+  expectedMarshaiHome?: string
+): boolean {
+  if (!expectedMarshaiHome) {
+    return true;
+  }
+  return isPlainObject(entryEnv) && entryEnv.MARSHAI_HOME === expectedMarshaiHome;
+}
+
 function matchesExpectedStdioServer(
   entry: unknown,
   nodePath: string,
-  entrypoint: string
+  entrypoint: string,
+  expectedMarshaiHome?: string
 ): boolean {
   if (!isPlainObject(entry)) {
     return false;
@@ -197,13 +344,14 @@ function matchesExpectedStdioServer(
   if (entry.disabled === true) {
     return false;
   }
-  return true;
+  return matchesExpectedMarshaiHome(entry.env, expectedMarshaiHome);
 }
 
 function matchesCodexMcpEntry(
   parsed: unknown,
   nodePath: string,
-  entrypoint: string
+  entrypoint: string,
+  expectedMarshaiHome?: string
 ): boolean {
   if (!isPlainObject(parsed)) {
     return false;
@@ -216,16 +364,30 @@ function matchesCodexMcpEntry(
     if (t.type !== undefined && t.type !== "stdio") {
       return false;
     }
-    return t.command === nodePath && arraysEqual(t.args, [entrypoint]);
+    if (t.command !== nodePath || !arraysEqual(t.args, [entrypoint])) {
+      return false;
+    }
+    return matchesExpectedMarshaiHome(t.env, expectedMarshaiHome);
   }
-  return matchesExpectedStdioServer(parsed, nodePath, entrypoint);
+  return matchesExpectedStdioServer(
+    parsed,
+    nodePath,
+    entrypoint,
+    expectedMarshaiHome
+  );
 }
 
 function readOptionalJsonObject(
   filePath: string
 ):
   | { exists: false }
-  | { exists: true; ok: true; data: Record<string, unknown>; writeTarget: string }
+  | {
+      exists: true;
+      ok: true;
+      data: Record<string, unknown>;
+      writeTarget: string;
+      mode: number;
+    }
   | { exists: true; ok: false; message: string } {
   let lstat: fs.Stats;
   try {
@@ -242,6 +404,7 @@ function readOptionalJsonObject(
   }
 
   let writeTarget = filePath;
+  let mode = DEFAULT_HOST_FILE_MODE;
   try {
     const targetStat = fs.statSync(filePath);
     if (!targetStat.isFile()) {
@@ -251,6 +414,7 @@ function readOptionalJsonObject(
         message: `Expected a regular JSON file at ${filePath}`,
       };
     }
+    mode = targetStat.mode & 0o777;
     if (lstat.isSymbolicLink()) {
       writeTarget = fs.realpathSync.native(filePath);
     }
@@ -272,7 +436,7 @@ function readOptionalJsonObject(
         message: `Expected top-level JSON object in ${filePath}`,
       };
     }
-    return { exists: true, ok: true, data: parsed, writeTarget };
+    return { exists: true, ok: true, data: parsed, writeTarget, mode };
   } catch (err) {
     return {
       exists: true,
@@ -282,7 +446,11 @@ function readOptionalJsonObject(
   }
 }
 
-function writeFileAtomically(targetPath: string, content: string): void {
+function writeFileAtomically(
+  targetPath: string,
+  content: string,
+  mode = DEFAULT_HOST_FILE_MODE
+): void {
   const dir = path.dirname(targetPath);
   fs.mkdirSync(dir, { recursive: true });
   const tmpPath = path.join(
@@ -290,7 +458,8 @@ function writeFileAtomically(targetPath: string, content: string): void {
     `.${path.basename(targetPath)}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
   );
   try {
-    fs.writeFileSync(tmpPath, content, "utf8");
+    fs.writeFileSync(tmpPath, content, { encoding: "utf8", mode });
+    fs.chmodSync(tmpPath, mode);
     fs.renameSync(tmpPath, targetPath);
   } catch (err) {
     try {
@@ -415,18 +584,24 @@ function setupConfig(options: {
     };
   }
 
+  // Avoid rewriting an existing valid config when requested default already matches.
+  if (!force && existing && (!executor || executor === existing.defaultExecutor)) {
+    return {
+      result: {
+        path: configPath,
+        status: "unchanged",
+        defaultExecutor: existing.defaultExecutor,
+      },
+      config: existing,
+    };
+  }
+
   try {
-    const previousDefault = existing?.defaultExecutor;
     const initRes = initConfig(force, configPath, executor);
-    const status: SetupActionStatus = force
-      ? "updated"
-      : executor && executor !== previousDefault
-        ? "updated"
-        : "unchanged";
     return {
       result: {
         path: initRes.configPath,
-        status,
+        status: "updated",
         defaultExecutor: initRes.config.defaultExecutor,
       },
       config: initRes.config,
@@ -449,6 +624,7 @@ function configureJsonMcpHost(params: {
   configFilePath: string;
   nodePath: string;
   entrypoint: string;
+  explicitMarshaiHome?: string;
   dryRun: boolean;
 }): HostSetupResult {
   const {
@@ -458,6 +634,7 @@ function configureJsonMcpHost(params: {
     configFilePath,
     nodePath,
     entrypoint,
+    explicitMarshaiHome,
     dryRun,
   } = params;
 
@@ -501,7 +678,15 @@ function configureJsonMcpHost(params: {
     Object.prototype.hasOwnProperty.call(servers, "marshai") &&
     existingMarshai !== undefined;
 
-  if (hadMarshai && matchesExpectedStdioServer(existingMarshai, nodePath, entrypoint)) {
+  if (
+    hadMarshai &&
+    matchesExpectedStdioServer(
+      existingMarshai,
+      nodePath,
+      entrypoint,
+      explicitMarshaiHome
+    )
+  ) {
     return {
       host,
       detected,
@@ -521,19 +706,36 @@ function configureJsonMcpHost(params: {
     };
   }
 
-  const nextMarshai: Record<string, unknown> = {
-    command: nodePath,
-    args: [entrypoint],
-  };
-  if (isPlainObject(existingMarshai) && isPlainObject(existingMarshai.env)) {
-    nextMarshai.env = existingMarshai.env;
+  const nextMarshai: Record<string, unknown> = isPlainObject(existingMarshai)
+    ? { ...existingMarshai }
+    : {};
+  delete nextMarshai.url;
+  delete nextMarshai.serverUrl;
+  delete nextMarshai.disabled;
+  if (nextMarshai.type !== undefined && nextMarshai.type !== "stdio") {
+    delete nextMarshai.type;
   }
+  nextMarshai.command = nodePath;
+  nextMarshai.args = [entrypoint];
+  const mergedEnv = mergeLaunchEnv(
+    isPlainObject(existingMarshai) ? existingMarshai.env : undefined,
+    explicitMarshaiHome
+  );
+  if (mergedEnv) {
+    nextMarshai.env = mergedEnv;
+  }
+
   servers.marshai = nextMarshai;
   root.mcpServers = servers;
 
   const writeTarget = readRes.exists ? readRes.writeTarget : configFilePath;
+  const writeMode = readRes.exists ? readRes.mode : DEFAULT_HOST_FILE_MODE;
   try {
-    writeFileAtomically(writeTarget, `${JSON.stringify(root, null, 2)}\n`);
+    writeFileAtomically(
+      writeTarget,
+      `${JSON.stringify(root, null, 2)}\n`,
+      writeMode
+    );
   } catch (err) {
     return {
       host,
@@ -557,11 +759,20 @@ async function configureCodexHost(params: {
   codexBin: string | null;
   nodePath: string;
   entrypoint: string;
+  explicitMarshaiHome?: string;
   dryRun: boolean;
   env: NodeJS.ProcessEnv;
   spawnFn?: SpawnFn;
 }): Promise<HostSetupResult> {
-  const { codexBin, nodePath, entrypoint, dryRun, env, spawnFn } = params;
+  const {
+    codexBin,
+    nodePath,
+    entrypoint,
+    explicitMarshaiHome,
+    dryRun,
+    env,
+    spawnFn,
+  } = params;
   if (!codexBin) {
     return {
       host: "codex",
@@ -588,21 +799,44 @@ async function configureCodexHost(params: {
   }
 
   let hadExisting = false;
+  let existingEnv: unknown;
   if (probe.exitCode === 0) {
-    hadExisting = true;
+    let parsed: unknown;
     try {
-      const parsed: unknown = JSON.parse(probe.stdout);
-      if (matchesCodexMcpEntry(parsed, nodePath, entrypoint)) {
-        return {
-          host: "codex",
-          detected: true,
-          status: "unchanged",
-          target: "codex mcp",
-        };
-      }
+      parsed = JSON.parse(probe.stdout);
     } catch {
-      // Non-JSON or malformed output: overwrite cleanly via `codex mcp add`.
+      return {
+        host: "codex",
+        detected: true,
+        status: "error",
+        target: "codex mcp",
+        message: "Failed to parse JSON output from codex mcp get marshai --json",
+      };
     }
+    hadExisting = true;
+    if (
+      matchesCodexMcpEntry(parsed, nodePath, entrypoint, explicitMarshaiHome)
+    ) {
+      return {
+        host: "codex",
+        detected: true,
+        status: "unchanged",
+        target: "codex mcp",
+      };
+    }
+    if (isPlainObject(parsed)) {
+      existingEnv = isPlainObject(parsed.transport)
+        ? parsed.transport.env
+        : parsed.env;
+    }
+  } else if (!isNotFoundOutput(probe)) {
+    return {
+      host: "codex",
+      detected: true,
+      status: "error",
+      target: "codex mcp",
+      message: summarizeCliError("codex mcp get", probe),
+    };
   }
 
   if (dryRun) {
@@ -614,9 +848,13 @@ async function configureCodexHost(params: {
     };
   }
 
+  const mergedEnv = mergeLaunchEnv(existingEnv, explicitMarshaiHome);
+  const envFlags = mergedEnv
+    ? Object.entries(mergedEnv).flatMap(([k, v]) => ["--env", `${k}=${v}`])
+    : [];
   const addRes = await runCliProbe(
     codexBin,
-    ["mcp", "add", "marshai", "--", nodePath, entrypoint],
+    ["mcp", "add", ...envFlags, "marshai", "--", nodePath, entrypoint],
     env,
     PROBE_TIMEOUT_MS,
     spawnFn
@@ -639,28 +877,149 @@ async function configureCodexHost(params: {
   };
 }
 
-function isNotFoundOutput(res: { stdout: string; stderr: string }): boolean {
-  const text = `${res.stderr}\n${res.stdout}`.toLowerCase();
-  return text.includes("not found") || text.includes("no mcp server");
+function buildClaudeAddArgs(
+  nodePath: string,
+  entrypoint: string,
+  mergedEnv?: Record<string, string>
+): string[] {
+  const envFlags = mergedEnv
+    ? Object.entries(mergedEnv).flatMap(([k, v]) => ["-e", `${k}=${v}`])
+    : [];
+  return [
+    "mcp",
+    "add",
+    "-s",
+    "user",
+    "marshai",
+    ...envFlags,
+    "--",
+    nodePath,
+    entrypoint,
+  ];
 }
 
-function isAlreadyExistsOutput(res: { stdout: string; stderr: string }): boolean {
-  const text = `${res.stderr}\n${res.stdout}`.toLowerCase();
-  return text.includes("already exists");
+async function restoreClaudeEntry(params: {
+  claudeBin: string;
+  previousEntry: unknown;
+  readRes: ReturnType<typeof readOptionalJsonObject>;
+  env: NodeJS.ProcessEnv;
+  spawnFn?: SpawnFn;
+}): Promise<boolean> {
+  const { claudeBin, previousEntry, readRes, env, spawnFn } = params;
+  if (!isPlainObject(previousEntry)) {
+    return false;
+  }
+
+  if (
+    typeof previousEntry.command === "string" &&
+    Array.isArray(previousEntry.args) &&
+    previousEntry.args.every((item) => typeof item === "string") &&
+    previousEntry.url === undefined &&
+    previousEntry.serverUrl === undefined
+  ) {
+    const prevEnv = mergeLaunchEnv(previousEntry.env);
+    const envFlags = prevEnv
+      ? Object.entries(prevEnv).flatMap(([k, v]) => ["-e", `${k}=${v}`])
+      : [];
+    const restoreArgs = [
+      "mcp",
+      "add",
+      "-s",
+      "user",
+      "marshai",
+      ...envFlags,
+      "--",
+      previousEntry.command,
+      ...previousEntry.args,
+    ];
+    const restoreCli = await runCliProbe(
+      claudeBin,
+      restoreArgs,
+      env,
+      PROBE_TIMEOUT_MS,
+      spawnFn
+    );
+    if (!restoreCli.timedOut && !restoreCli.spawnError && restoreCli.exitCode === 0) {
+      return true;
+    }
+  } else {
+    const addJsonRes = await runCliProbe(
+      claudeBin,
+      ["mcp", "add-json", "-s", "user", "marshai", JSON.stringify(previousEntry)],
+      env,
+      PROBE_TIMEOUT_MS,
+      spawnFn
+    );
+    if (!addJsonRes.timedOut && !addJsonRes.spawnError && addJsonRes.exitCode === 0) {
+      return true;
+    }
+  }
+
+  if (readRes.exists && readRes.ok) {
+    try {
+      const current = readOptionalJsonObject(readRes.writeTarget);
+      if (current.exists && current.ok) {
+        const root = { ...current.data };
+        const servers = isPlainObject(root.mcpServers) ? { ...root.mcpServers } : {};
+        if (!Object.prototype.hasOwnProperty.call(servers, "marshai")) {
+          servers.marshai = previousEntry;
+          root.mcpServers = servers;
+          writeFileAtomically(
+            current.writeTarget,
+            `${JSON.stringify(root, null, 2)}\n`,
+            current.mode
+          );
+          return true;
+        }
+      }
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+function resolveClaudePaths(
+  homeDir: string,
+  env: NodeJS.ProcessEnv
+): {
+  claudeJsonPath: string;
+  claudeSkillsTarget: string;
+} {
+  const configDir = env.CLAUDE_CONFIG_DIR?.trim();
+  if (configDir) {
+    const resolved = path.resolve(configDir);
+    return {
+      claudeJsonPath: path.join(resolved, ".claude.json"),
+      claudeSkillsTarget: path.join(resolved, "skills", "marshai"),
+    };
+  }
+  return {
+    claudeJsonPath: path.join(homeDir, ".claude.json"),
+    claudeSkillsTarget: path.join(homeDir, ".claude", "skills", "marshai"),
+  };
 }
 
 async function configureClaudeHost(params: {
   claudeBin: string | null;
-  homeDir: string;
+  claudeJsonPath: string;
   nodePath: string;
   entrypoint: string;
+  explicitMarshaiHome?: string;
   dryRun: boolean;
   env: NodeJS.ProcessEnv;
   spawnFn?: SpawnFn;
 }): Promise<HostSetupResult> {
-  const { claudeBin, homeDir, nodePath, entrypoint, dryRun, env, spawnFn } =
-    params;
-  const claudeJsonPath = path.join(homeDir, ".claude.json");
+  const {
+    claudeBin,
+    claudeJsonPath,
+    nodePath,
+    entrypoint,
+    explicitMarshaiHome,
+    dryRun,
+    env,
+    spawnFn,
+  } = params;
   if (!claudeBin) {
     return {
       host: "claude",
@@ -670,15 +1029,46 @@ async function configureClaudeHost(params: {
     };
   }
 
-  let hadExisting = false;
   const readRes = readOptionalJsonObject(claudeJsonPath);
-  if (readRes.exists && readRes.ok && isPlainObject(readRes.data.mcpServers)) {
+  if (readRes.exists && !readRes.ok) {
+    return {
+      host: "claude",
+      detected: true,
+      status: "error",
+      target: claudeJsonPath,
+      message: readRes.message,
+    };
+  }
+
+  let hadExisting = false;
+  let existingEntry: unknown;
+  if (readRes.exists && readRes.ok) {
+    if (
+      readRes.data.mcpServers !== undefined &&
+      !isPlainObject(readRes.data.mcpServers)
+    ) {
+      return {
+        host: "claude",
+        detected: true,
+        status: "error",
+        target: claudeJsonPath,
+        message: `Expected "mcpServers" to be a JSON object in ${claudeJsonPath}`,
+      };
+    }
     const servers = readRes.data.mcpServers;
-    if (Object.prototype.hasOwnProperty.call(servers, "marshai")) {
+    if (isPlainObject(servers) && Object.prototype.hasOwnProperty.call(servers, "marshai")) {
       const existing = servers.marshai;
       if (existing !== undefined) {
         hadExisting = true;
-        if (matchesExpectedStdioServer(existing, nodePath, entrypoint)) {
+        existingEntry = existing;
+        if (
+          matchesExpectedStdioServer(
+            existing,
+            nodePath,
+            entrypoint,
+            explicitMarshaiHome
+          )
+        ) {
           return {
             host: "claude",
             detected: true,
@@ -699,6 +1089,7 @@ async function configureClaudeHost(params: {
     };
   }
 
+  let removedExisting = false;
   if (hadExisting) {
     const rmRes = await runCliProbe(
       claudeBin,
@@ -719,11 +1110,20 @@ async function configureClaudeHost(params: {
         message: summarizeCliError("claude mcp remove", rmRes),
       };
     }
+    if (!rmRes.timedOut && !rmRes.spawnError && rmRes.exitCode === 0) {
+      removedExisting = true;
+    }
   }
+
+  const mergedEnv = mergeLaunchEnv(
+    isPlainObject(existingEntry) ? existingEntry.env : undefined,
+    explicitMarshaiHome
+  );
+  const addArgs = buildClaudeAddArgs(nodePath, entrypoint, mergedEnv);
 
   let addRes = await runCliProbe(
     claudeBin,
-    ["mcp", "add", "-s", "user", "marshai", "--", nodePath, entrypoint],
+    addArgs,
     env,
     PROBE_TIMEOUT_MS,
     spawnFn
@@ -752,9 +1152,10 @@ async function configureClaudeHost(params: {
         message: summarizeCliError("claude mcp remove", rmRes),
       };
     }
+    removedExisting = true;
     addRes = await runCliProbe(
       claudeBin,
-      ["mcp", "add", "-s", "user", "marshai", "--", nodePath, entrypoint],
+      addArgs,
       env,
       PROBE_TIMEOUT_MS,
       spawnFn
@@ -762,12 +1163,25 @@ async function configureClaudeHost(params: {
   }
 
   if (addRes.timedOut || addRes.spawnError || addRes.exitCode !== 0) {
+    let message = summarizeCliError("claude mcp add", addRes);
+    if (removedExisting && existingEntry !== undefined) {
+      const restored = await restoreClaudeEntry({
+        claudeBin,
+        previousEntry: existingEntry,
+        readRes,
+        env,
+        spawnFn,
+      });
+      message += restored
+        ? " (restored previous registration)"
+        : " (warning: previous registration could not be restored)";
+    }
     return {
       host: "claude",
       detected: true,
       status: "error",
       target: claudeJsonPath,
-      message: summarizeCliError("claude mcp add", addRes),
+      message,
     };
   }
 
@@ -782,11 +1196,19 @@ async function configureClaudeHost(params: {
 function linkSingleSkillTarget(params: {
   source: string;
   canonicalSource: string;
+  canonicalPackageRoot: string;
   target: string;
   dryRun: boolean;
   force: boolean;
 }): SkillLinkResult {
-  const { source, canonicalSource, target, dryRun, force } = params;
+  const {
+    source,
+    canonicalSource,
+    canonicalPackageRoot,
+    target,
+    dryRun,
+    force,
+  } = params;
   let lstat: fs.Stats | null = null;
   try {
     lstat = fs.lstatSync(target);
@@ -846,6 +1268,28 @@ function linkSingleSkillTarget(params: {
     }
   }
 
+  try {
+    const canonicalTarget = fs.realpathSync.native(target);
+    if (
+      isSameOrParentPath(canonicalTarget, canonicalSource) ||
+      isSameOrParentPath(canonicalTarget, canonicalPackageRoot)
+    ) {
+      return {
+        target,
+        source,
+        status: "conflict",
+        message: `Refusing to replace ${target} because it contains the running MarshAI installation (${canonicalPackageRoot})`,
+      };
+    }
+  } catch (err) {
+    return {
+      target,
+      source,
+      status: "error",
+      message: err instanceof Error ? err.message : String(err),
+    };
+  }
+
   if (!force) {
     return {
       target,
@@ -876,11 +1320,11 @@ function linkSingleSkillTarget(params: {
 function setupSkillLinks(params: {
   homeDir: string;
   packageRoot: string;
-  includeClaudeSkill: boolean;
+  claudeSkillsTarget?: string;
   dryRun: boolean;
   force: boolean;
 }): SkillLinkResult[] {
-  const { homeDir, packageRoot, includeClaudeSkill, dryRun, force } = params;
+  const { homeDir, packageRoot, claudeSkillsTarget, dryRun, force } = params;
   const source = path.join(packageRoot, "skills", "marshai");
   const agentsTarget = path.join(homeDir, ".agents", "skills", "marshai");
 
@@ -896,15 +1340,17 @@ function setupSkillLinks(params: {
   }
 
   const canonicalSource = fs.realpathSync.native(source);
+  const canonicalPackageRoot = fs.realpathSync.native(packageRoot);
   const targets = [agentsTarget];
-  if (includeClaudeSkill) {
-    targets.push(path.join(homeDir, ".claude", "skills", "marshai"));
+  if (claudeSkillsTarget && claudeSkillsTarget !== agentsTarget) {
+    targets.push(claudeSkillsTarget);
   }
 
   return targets.map((target) =>
     linkSingleSkillTarget({
       source,
       canonicalSource,
+      canonicalPackageRoot,
       target,
       dryRun,
       force,
@@ -937,14 +1383,21 @@ export async function runSetup(
 ): Promise<SetupReport> {
   const env = options.env ?? process.env;
   const homeDir = options.homeDir ?? os.homedir();
+  const rawMarshaiHome = env.MARSHAI_HOME?.trim();
+  const explicitMarshaiHome = rawMarshaiHome
+    ? path.resolve(rawMarshaiHome)
+    : undefined;
   const marshaiHome =
-    env.MARSHAI_HOME || path.join(homeDir, ".config", "marshai");
+    explicitMarshaiHome || path.join(homeDir, ".config", "marshai");
   const configPath =
     options.configPath ?? path.join(marshaiHome, "config.json");
-  const entrypoint = path.resolve(options.entrypoint ?? getDefaultEntrypoint());
-  const packageRoot = path.resolve(
-    options.packageRoot ?? path.resolve(path.dirname(entrypoint), "..")
+
+  const resolvedEntry = resolveDefaultEntrypoint(
+    options.entrypoint,
+    options.packageRoot
   );
+  const entrypoint = resolvedEntry.entrypoint;
+  const packageRoot = resolvedEntry.packageRoot;
   const nodePath = options.nodePath ?? process.execPath;
   const dryRun = options.dryRun ?? false;
   const force = options.force ?? false;
@@ -954,6 +1407,19 @@ export async function runSetup(
     ? Array.from(new Set(options.hosts))
     : [...SUPPORTED_HOSTS];
 
+  if (!options.skipMcp && !options.entrypoint && !resolvedEntry.builtExists) {
+    return {
+      ok: false,
+      dryRun,
+      entrypoint,
+      nodePath,
+      error: `Built entrypoint not found at ${entrypoint}. Run "pnpm build" before registering MCP hosts.`,
+      config: { path: configPath, status: "skipped" },
+      hosts: [],
+      skills: [],
+    };
+  }
+
   const cfgPhase = setupConfig({
     configPath,
     executor: options.executor,
@@ -962,6 +1428,10 @@ export async function runSetup(
   });
 
   const claudeBin = commandLookup("claude", env);
+  const { claudeJsonPath, claudeSkillsTarget } = resolveClaudePaths(
+    homeDir,
+    env
+  );
   const hosts: HostSetupResult[] = [];
 
   if (!options.skipMcp) {
@@ -970,7 +1440,9 @@ export async function runSetup(
         const detected =
           commandLookup("agy", env) !== null ||
           fs.existsSync(path.join(homeDir, ".gemini", "antigravity")) ||
-          fs.existsSync(path.join(homeDir, ".gemini", "config", "mcp_config.json"));
+          fs.existsSync(
+            path.join(homeDir, ".gemini", "config", "mcp_config.json")
+          );
         hosts.push(
           configureJsonMcpHost({
             host: "antigravity",
@@ -984,6 +1456,7 @@ export async function runSetup(
             ),
             nodePath,
             entrypoint,
+            explicitMarshaiHome,
             dryRun,
           })
         );
@@ -999,6 +1472,7 @@ export async function runSetup(
             configFilePath: path.join(homeDir, ".cursor", "mcp.json"),
             nodePath,
             entrypoint,
+            explicitMarshaiHome,
             dryRun,
           })
         );
@@ -1008,6 +1482,7 @@ export async function runSetup(
             codexBin: commandLookup("codex", env),
             nodePath,
             entrypoint,
+            explicitMarshaiHome,
             dryRun,
             env,
             spawnFn: options.spawnFn,
@@ -1017,9 +1492,10 @@ export async function runSetup(
         hosts.push(
           await configureClaudeHost({
             claudeBin,
-            homeDir,
+            claudeJsonPath,
             nodePath,
             entrypoint,
+            explicitMarshaiHome,
             dryRun,
             env,
             spawnFn: options.spawnFn,
@@ -1038,7 +1514,7 @@ export async function runSetup(
     : setupSkillLinks({
         homeDir,
         packageRoot,
-        includeClaudeSkill,
+        claudeSkillsTarget: includeClaudeSkill ? claudeSkillsTarget : undefined,
         dryRun,
         force,
       });

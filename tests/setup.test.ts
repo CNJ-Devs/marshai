@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -592,12 +592,439 @@ process.exit(0);
     const parsed = JSON.parse(jsonOut) as {
       ok: boolean;
       dryRun: boolean;
+      entrypoint: string;
       config: { status: string };
       skills: Array<{ status: string }>;
     };
     expect(parsed.ok).toBe(true);
     expect(parsed.dryRun).toBe(true);
+    expect(parsed.entrypoint).toBe(path.join(REPO_ROOT, "dist", "index.js"));
     expect(parsed.config.status).toBe("would_create");
     expect(parsed.skills[0]?.status).toBe("would_create");
+
+    // Reject missing option values before --dry-run / --host (no files written)
+    for (const badArgs of [
+      ["--import", "tsx", "src/index.ts", "setup", "--executor", "--dry-run", "--host", "cursor"],
+      ["--import", "tsx", "src/index.ts", "setup", "--host", "--dry-run"],
+    ]) {
+      const badRes = spawnSync(process.execPath, badArgs, {
+        cwd: REPO_ROOT,
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          HOME: homeDir,
+          MARSHAI_HOME: path.join(homeDir, ".config", "marshai"),
+          PATH: path.dirname(process.execPath),
+        },
+      });
+      expect(badRes.status).toBe(1);
+      expect(fs.existsSync(path.join(homeDir, ".cursor"))).toBe(false);
+    }
+
+    // Valid control `--executor codex --dry-run --json`
+    const validExecOut = execFileSync(
+      process.execPath,
+      [
+        "--import",
+        "tsx",
+        "src/index.ts",
+        "setup",
+        "--executor",
+        "codex",
+        "--dry-run",
+        "--json",
+        "--skip-doctor",
+      ],
+      {
+        cwd: REPO_ROOT,
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          HOME: homeDir,
+          MARSHAI_HOME: path.join(homeDir, ".config", "marshai"),
+          PATH: path.dirname(process.execPath),
+        },
+      }
+    );
+    expect(JSON.parse(validExecOut)).toMatchObject({ ok: true, dryRun: true });
+  });
+
+  it("guards running checkout from --force skill deletion, preserves file modes, and handles read-only unchanged configs", async () => {
+    const base = makeTempDir();
+    const homeDir = path.join(base, "home");
+
+    // Clone residing directly at ~/.agents/skills/marshai must never be deleted by --force
+    const nestedRoot = path.join(homeDir, ".agents", "skills", "marshai");
+    fs.mkdirSync(path.join(nestedRoot, "dist"), { recursive: true });
+    fs.mkdirSync(path.join(nestedRoot, "skills", "marshai"), { recursive: true });
+    const nestedEntry = path.join(nestedRoot, "dist", "index.js");
+    fs.writeFileSync(nestedEntry, "#!/usr/bin/env node\n", "utf8");
+    fs.writeFileSync(path.join(nestedRoot, "skills", "marshai", "SKILL.md"), "# MarshAI\n", "utf8");
+
+    for (const dryRun of [true, false]) {
+      const selfGuard = await runSetup({
+        homeDir,
+        packageRoot: nestedRoot,
+        entrypoint: nestedEntry,
+        force: true,
+        dryRun,
+        skipMcp: true,
+        skipDoctor: true,
+      });
+      expect(selfGuard.ok).toBe(false);
+      expect(selfGuard.skills[0]?.status).toBe("conflict");
+      expect(fs.existsSync(nestedEntry)).toBe(true);
+    }
+
+    // File mode preservation (0600 existing stays 0600; newly created Cursor MCP gets 0600)
+    const home2 = path.join(base, "home2");
+    const { packageRoot, entrypoint } = createFakePackageRoot(base);
+    const agyConfig = path.join(home2, ".gemini", "config", "mcp_config.json");
+    fs.mkdirSync(path.dirname(agyConfig), { recursive: true });
+    fs.writeFileSync(
+      agyConfig,
+      JSON.stringify({ mcpServers: { marshai: { command: "old", args: ["old"] } } }),
+      { mode: 0o600 }
+    );
+    fs.chmodSync(agyConfig, 0o600);
+
+    const cursorDir = path.join(home2, ".cursor");
+    fs.mkdirSync(cursorDir, { recursive: true });
+    const cursorConfig = path.join(cursorDir, "mcp.json");
+
+    const modeReport = await runSetup({
+      homeDir: home2,
+      packageRoot,
+      entrypoint,
+      hosts: ["antigravity", "cursor"],
+      nodePath: "/node",
+      env: { PATH: "" },
+      skipSkill: true,
+      skipDoctor: true,
+    });
+    expect(modeReport.ok).toBe(true);
+    expect(fs.statSync(agyConfig).mode & 0o777).toBe(0o600);
+    expect(fs.statSync(cursorConfig).mode & 0o777).toBe(0o600);
+
+    // Repeating setup with same --executor does not write read-only config.json
+    const configPath = path.join(home2, ".config", "marshai", "config.json");
+    fs.chmodSync(configPath, 0o444);
+    try {
+      const roReport = await runSetup({
+        homeDir: home2,
+        packageRoot,
+        entrypoint,
+        executor: "codex",
+        skipMcp: true,
+        skipSkill: true,
+        skipDoctor: true,
+      });
+      expect(roReport.ok).toBe(true);
+      expect(roReport.config.status).toBe("unchanged");
+    } finally {
+      fs.chmodSync(configPath, 0o644);
+    }
+  });
+
+  it("distinguishes inspection errors, supports CLAUDE_CONFIG_DIR, preserves env/envFile, rolls back Claude failures, propagates MARSHAI_HOME, checks dist, and resolves PATHEXT", async () => {
+    const base = makeTempDir();
+    const homeDir = path.join(base, "home");
+    const binDir = path.join(base, "bin");
+    const { packageRoot, entrypoint } = createFakePackageRoot(base);
+    fs.mkdirSync(homeDir, { recursive: true });
+    fs.mkdirSync(binDir, { recursive: true });
+
+    // 1. Codex invalid-TOML failure must return error even in dry-run and never call add
+    const codexErrState = path.join(base, "codex-err.json");
+    createNodeCliShim(
+      binDir,
+      "codex",
+      codexErrState,
+      `
+const st = readState();
+st.calls.push(args);
+writeState(st);
+console.error("Error parsing config.toml: invalid TOML at line 3");
+process.exit(1);
+`
+    );
+
+    // 2. Malformed ~/.claude.json must return error (dryRun and apply) without calling add
+    const claudeBinState = path.join(base, "claude-err.json");
+    createNodeCliShim(
+      binDir,
+      "claude",
+      claudeBinState,
+      `
+const st = readState();
+st.calls.push(args);
+writeState(st);
+process.exit(0);
+`
+    );
+    fs.writeFileSync(path.join(homeDir, ".claude.json"), "{ broken", "utf8");
+
+    for (const dryRun of [true, false]) {
+      const errInspect = await runSetup({
+        homeDir,
+        packageRoot,
+        entrypoint,
+        hosts: ["codex", "claude"],
+        nodePath: "/node",
+        env: { PATH: binDir },
+        dryRun,
+        skipSkill: true,
+        skipDoctor: true,
+      });
+      expect(errInspect.ok).toBe(false);
+      expect(errInspect.hosts.map((h) => h.status)).toEqual(["error", "error"]);
+    }
+    const codexCalls = (JSON.parse(fs.readFileSync(codexErrState, "utf8")) as any).calls as string[][];
+    expect(codexCalls.every((c) => c[1] === "get")).toBe(true);
+    expect(fs.existsSync(claudeBinState)).toBe(false);
+
+    // 3. CLAUDE_CONFIG_DIR isolation + Claude env preservation & rollback on failed replacement add
+    fs.writeFileSync(
+      path.join(homeDir, ".claude.json"),
+      JSON.stringify({
+        mcpServers: { marshai: { type: "stdio", command: "/node", args: [entrypoint] } },
+      })
+    );
+    const customClaudeDir = path.join(base, "claude-profile");
+    fs.mkdirSync(customClaudeDir, { recursive: true });
+    const customClaudeJson = path.join(customClaudeDir, ".claude.json");
+    fs.writeFileSync(
+      customClaudeJson,
+      JSON.stringify({
+        mcpServers: {
+          marshai: {
+            type: "stdio",
+            command: "/old-node",
+            args: ["/old/index.js"],
+            env: { CUSTOM_TOKEN: "keep-me" },
+          },
+        },
+      })
+    );
+
+    const rollbackState = path.join(base, "claude-rollback.json");
+    createNodeCliShim(
+      binDir,
+      "claude",
+      rollbackState,
+      `
+const fsPath = ${JSON.stringify(customClaudeJson)};
+const st = readState();
+st.calls.push(args);
+writeState(st);
+if (args[1] === "remove") {
+  const cfg = JSON.parse(fs.readFileSync(fsPath, "utf8"));
+  delete cfg.mcpServers.marshai;
+  fs.writeFileSync(fsPath, JSON.stringify(cfg, null, 2));
+  process.exit(0);
+}
+if (args[1] === "add") {
+  const sep = args.indexOf("--");
+  const cmd = args[sep + 1];
+  if (cmd === "/new-node") {
+    console.error("simulated config lock on add");
+    process.exit(1);
+  }
+  const cfg = JSON.parse(fs.readFileSync(fsPath, "utf8"));
+  cfg.mcpServers = cfg.mcpServers || {};
+  const env = {};
+  for (let i = 0; i < sep; i++) {
+    if (args[i] === "-e" && args[i + 1]) {
+      const [k, ...rest] = args[i + 1].split("=");
+      env[k] = rest.join("=");
+    }
+  }
+  cfg.mcpServers.marshai = { type: "stdio", command: cmd, args: args.slice(sep + 2), env };
+  fs.writeFileSync(fsPath, JSON.stringify(cfg, null, 2));
+  process.exit(0);
+}
+process.exit(1);
+`
+    );
+
+    const rollbackReport = await runSetup({
+      homeDir,
+      packageRoot,
+      entrypoint,
+      hosts: ["claude"],
+      nodePath: "/new-node",
+      env: { PATH: binDir, CLAUDE_CONFIG_DIR: customClaudeDir },
+      skipDoctor: true,
+    });
+    expect(rollbackReport.ok).toBe(false);
+    expect(rollbackReport.hosts[0]?.status).toBe("error");
+    expect(rollbackReport.hosts[0]?.message).toContain("restored previous registration");
+    const restoredJson = JSON.parse(fs.readFileSync(customClaudeJson, "utf8")) as any;
+    expect(restoredJson.mcpServers.marshai).toEqual({
+      type: "stdio",
+      command: "/old-node",
+      args: ["/old/index.js"],
+      env: { CUSTOM_TOKEN: "keep-me" },
+    });
+    expect(rollbackReport.skills.some((s) => s.target === path.join(customClaudeDir, "skills", "marshai"))).toBe(true);
+
+    // 4. Cursor envFile + stale type: "http" + MARSHAI_HOME propagation across Cursor, Codex, Claude
+    const customMarshaiHome = path.join(base, "custom-marshai-home");
+    const cursorCfgPath = path.join(homeDir, ".cursor", "mcp.json");
+    fs.mkdirSync(path.dirname(cursorCfgPath), { recursive: true });
+    fs.writeFileSync(
+      cursorCfgPath,
+      JSON.stringify({
+        mcpServers: {
+          marshai: {
+            type: "http",
+            url: "https://old.example/mcp",
+            envFile: "/custom/host.env",
+            env: { EXTRA: "1" },
+          },
+        },
+      })
+    );
+
+    const codexOkState = path.join(base, "codex-ok.json");
+    createNodeCliShim(
+      binDir,
+      "codex",
+      codexOkState,
+      `
+const st = readState();
+st.calls.push(args);
+if (args[1] === "get") {
+  if (!st.mcp) {
+    writeState(st);
+    console.error("No MCP server named 'marshai' found.");
+    process.exit(1);
+  }
+  writeState(st);
+  console.log(JSON.stringify({ name: "marshai", enabled: true, transport: { type: "stdio", ...st.mcp } }));
+  process.exit(0);
+}
+if (args[1] === "add") {
+  const sep = args.indexOf("--");
+  const env = {};
+  for (let i = 0; i < sep; i++) {
+    if (args[i] === "--env" && args[i + 1]) {
+      const [k, ...rest] = args[i + 1].split("=");
+      env[k] = rest.join("=");
+    }
+  }
+  st.mcp = { command: args[sep + 1], args: args.slice(sep + 2), env };
+  writeState(st);
+  process.exit(0);
+}
+process.exit(1);
+`
+    );
+
+    const claudeOkState = path.join(base, "claude-ok.json");
+    createNodeCliShim(
+      binDir,
+      "claude",
+      claudeOkState,
+      `
+const fsPath = ${JSON.stringify(customClaudeJson)};
+const st = readState();
+st.calls.push(args);
+writeState(st);
+if (args[1] === "remove") {
+  const cfg = JSON.parse(fs.readFileSync(fsPath, "utf8"));
+  delete cfg.mcpServers.marshai;
+  fs.writeFileSync(fsPath, JSON.stringify(cfg, null, 2));
+  process.exit(0);
+}
+if (args[1] === "add") {
+  const sep = args.indexOf("--");
+  const cfg = JSON.parse(fs.readFileSync(fsPath, "utf8"));
+  const env = {};
+  for (let i = 0; i < sep; i++) {
+    if (args[i] === "-e" && args[i + 1]) {
+      const [k, ...rest] = args[i + 1].split("=");
+      env[k] = rest.join("=");
+    }
+  }
+  cfg.mcpServers.marshai = { type: "stdio", command: args[sep + 1], args: args.slice(sep + 2), env };
+  fs.writeFileSync(fsPath, JSON.stringify(cfg, null, 2));
+  process.exit(0);
+}
+process.exit(1);
+`
+    );
+
+    const propEnv = {
+      PATH: binDir,
+      MARSHAI_HOME: customMarshaiHome,
+      CLAUDE_CONFIG_DIR: customClaudeDir,
+    };
+    const propReport = await runSetup({
+      homeDir,
+      packageRoot,
+      entrypoint,
+      hosts: ["cursor", "codex", "claude"],
+      nodePath: "/ok-node",
+      env: propEnv,
+      skipSkill: true,
+      skipDoctor: true,
+    });
+    expect(propReport.ok).toBe(true);
+    const cursorSaved = JSON.parse(fs.readFileSync(cursorCfgPath, "utf8")) as any;
+    expect(cursorSaved.mcpServers.marshai).toEqual({
+      command: "/ok-node",
+      args: [entrypoint],
+      envFile: "/custom/host.env",
+      env: { EXTRA: "1", MARSHAI_HOME: customMarshaiHome },
+    });
+    const claudeSaved = JSON.parse(fs.readFileSync(customClaudeJson, "utf8")) as any;
+    expect(claudeSaved.mcpServers.marshai.env).toEqual({
+      CUSTOM_TOKEN: "keep-me",
+      MARSHAI_HOME: customMarshaiHome,
+    });
+    const codexSaved = (JSON.parse(fs.readFileSync(codexOkState, "utf8")) as any).mcp;
+    expect(codexSaved.env).toEqual({ MARSHAI_HOME: customMarshaiHome });
+
+    // Second run stays unchanged across Cursor, Codex, and Claude
+    const propRepeat = await runSetup({
+      homeDir,
+      packageRoot,
+      entrypoint,
+      hosts: ["cursor", "codex", "claude"],
+      nodePath: "/ok-node",
+      env: propEnv,
+      skipSkill: true,
+      skipDoctor: true,
+    });
+    expect(propRepeat.ok).toBe(true);
+    expect(propRepeat.hosts.map((h) => h.status)).toEqual([
+      "unchanged",
+      "unchanged",
+      "unchanged",
+    ]);
+
+    // 5. Missing built dist/index.js check fails before touching config/hosts
+    const unbuiltPkg = path.join(base, "unbuilt");
+    const homeUnbuilt = path.join(base, "home-unbuilt");
+    fs.mkdirSync(path.join(unbuiltPkg, "skills", "marshai"), { recursive: true });
+    const unbuiltReport = await runSetup({
+      homeDir: homeUnbuilt,
+      packageRoot: unbuiltPkg,
+      skipDoctor: true,
+    });
+    expect(unbuiltReport.ok).toBe(false);
+    expect(unbuiltReport.error).toMatch(/pnpm build/);
+    expect(unbuiltReport.config.status).toBe("skipped");
+    expect(fs.existsSync(path.join(homeUnbuilt, ".config", "marshai"))).toBe(false);
+
+    // 6. Windows PATHEXT lookup resolves claude.exe
+    const winBin = path.join(base, "winbin");
+    fs.mkdirSync(winBin, { recursive: true });
+    const claudeExe = path.join(winBin, "claude.exe");
+    fs.writeFileSync(claudeExe, "", { mode: 0o644 });
+    expect(
+      findExecutableInPath("claude", { PATH: winBin, PATHEXT: ".EXE;.CMD" })
+    ).toBe(claudeExe);
   });
 });
