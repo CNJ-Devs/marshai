@@ -7,7 +7,7 @@ import { execFileSync, type ChildProcess } from "node:child_process";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { getDefaultConfig, saveConfig } from "../src/config.js";
 import { TaskRunner } from "../src/runner.js";
-import { CorruptTaskMetadataError, createTaskDir, loadTask, saveTask } from "../src/store.js";
+import { CorruptTaskMetadataError, createTaskDir, listTasks, loadTask, saveTask } from "../src/store.js";
 import type { SpawnFn } from "../src/types.js";
 
 const tempDirs: string[] = [];
@@ -423,6 +423,18 @@ describe("TaskRunner", () => {
     expect(spawned).toEqual([repo, expected, expected]);
     expect(fs.readFileSync(path.join(expected, "changes.txt"), "utf8")).toBe("work\nwork\n");
     expect(gitCmd(repo, "status", "--porcelain")).toBe("");
+  });
+
+  it("removes the task and unregisters the worktree when spawn throws synchronously", async () => {
+    const { repo, home, runner } = setupWorktreeRunner(() => {
+      throw Object.assign(new Error("spawn E2BIG"), { code: "E2BIG" });
+    });
+    initRepo(repo);
+    const before = gitCmd(repo, "worktree", "list", "--porcelain");
+    await expect(runner.run({ cwd: repo, prompt: "Edit", worktree: true })).rejects.toThrow(/E2BIG/);
+    expect(gitCmd(repo, "worktree", "list", "--porcelain")).toBe(before);
+    expect(listTasks(undefined, home)).toEqual([]);
+    for (const dir of ["tasks", "worktrees"]) expect(fs.readdirSync(path.join(home, dir))).toEqual([]);
   });
 
   it("retains the worktree when the executor fails", async () => {

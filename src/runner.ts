@@ -394,10 +394,10 @@ export class TaskRunner {
       ? createManagedWorktree(cwd, taskId, this.home())
       : undefined;
     let paths: TaskPaths | undefined;
-    let spec: SpawnSpec;
+    let spawned = false;
     try {
       paths = { ...createTaskDir(taskId, this.home()), schemaPath };
-      spec = adapter.buildRunSpec({
+      const spec = adapter.buildRunSpec({
         cwd: managed?.worktreePath ?? cwd,
         prompt: wrapExecutorPrompt(params.prompt, { taskId, executor: executorName, depth: nextDepth }),
         model: params.model,
@@ -407,34 +407,37 @@ export class TaskRunner {
         skipGitRepoCheck: params.skipGitRepoCheck,
         useOutputSchema: params.useOutputSchema,
       }, profile, paths);
+
+      return await this.executeSpec({
+        taskId,
+        kind: "run",
+        executor: executorName,
+        adapter,
+        model: params.model ?? profile.model,
+        effort: params.effort ?? profile.effort,
+        sessionOwner: extractSessionOwner(profile),
+        cwd,
+        worktree: params.worktree,
+        worktreePath: managed?.worktreePath,
+        depth: nextDepth,
+        spec,
+        logPath: paths.logPath,
+        outputPath: paths.outputPath,
+        waitMs: params.waitMs ?? cfg.defaultWaitMs,
+        timeoutMs: params.timeoutMs ?? cfg.defaultTimeoutMs,
+        onProgress: params.onProgress,
+        onSpawned: () => { spawned = true; },
+      });
     } catch (err) {
-      try {
-        if (paths) fs.rmSync(paths.taskDir, { recursive: true, force: true });
-      } finally {
-        if (managed) removeManagedWorktree(managed.repoRoot, managed.worktreePath);
+      if (!spawned) {
+        try {
+          if (paths) fs.rmSync(paths.taskDir, { recursive: true, force: true });
+        } finally {
+          if (managed) removeManagedWorktree(managed.repoRoot, managed.worktreePath);
+        }
       }
       throw err;
     }
-
-    return this.executeSpec({
-      taskId,
-      kind: "run",
-      executor: executorName,
-      adapter,
-      model: params.model ?? profile.model,
-      effort: params.effort ?? profile.effort,
-      sessionOwner: extractSessionOwner(profile),
-      cwd,
-      worktree: params.worktree,
-      worktreePath: managed?.worktreePath,
-      depth: nextDepth,
-      spec,
-      logPath: paths.logPath,
-      outputPath: paths.outputPath,
-      waitMs: params.waitMs ?? cfg.defaultWaitMs,
-      timeoutMs: params.timeoutMs ?? cfg.defaultTimeoutMs,
-      onProgress: params.onProgress,
-    });
   }
 
   async resume(params: ResumeTaskParams): Promise<TaskRecord> {
@@ -492,55 +495,49 @@ export class TaskRunner {
     }
 
     const adapter = this.getAdapterFn(profile.adapter);
-    const useOutputSchema =
-      params.useOutputSchema ?? profile.useOutputSchema ?? true;
-    const schemaPath = useOutputSchema
-      ? ensureRuntimeSchemaFile(home)
-      : undefined;
+    const useOutputSchema = params.useOutputSchema ?? profile.useOutputSchema ?? true;
+    const schemaPath = useOutputSchema ? ensureRuntimeSchemaFile(home) : undefined;
     const taskId = createTaskId();
-    const paths = {
-      ...createTaskDir(taskId, home),
-      schemaPath,
-    };
-    const spec = adapter.buildResumeSpec(
-      {
+    let paths: TaskPaths | undefined;
+    let spawned = false;
+    try {
+      paths = { ...createTaskDir(taskId, home), schemaPath };
+      const spec = adapter.buildResumeSpec({
         cwd: worktreePath ?? cwd,
         sessionId,
-        prompt: wrapExecutorPrompt(params.prompt, {
-          taskId,
-          executor: executorName,
-          depth: nextDepth,
-        }),
+        prompt: wrapExecutorPrompt(params.prompt, { taskId, executor: executorName, depth: nextDepth }),
         model: params.model,
         effort: params.effort,
         skipGitRepoCheck: params.skipGitRepoCheck,
         useOutputSchema: params.useOutputSchema,
-      },
-      profile,
-      paths
-    );
+      }, profile, paths);
 
-    return this.executeSpec({
-      taskId,
-      kind: "resume",
-      executor: executorName,
-      adapter,
-      model: params.model ?? profile.model,
-      effort: params.effort ?? profile.effort,
-      sessionOwner: extractSessionOwner(profile),
-      cwd,
-      parentTaskId: parentTask?.taskId,
-      initialSessionId: sessionId,
-      worktreePath,
-      worktree: parentTask?.worktree || params.worktree,
-      depth: nextDepth,
-      spec,
-      logPath: paths.logPath,
-      outputPath: paths.outputPath,
-      waitMs: params.waitMs ?? cfg.defaultWaitMs,
-      timeoutMs: params.timeoutMs ?? cfg.defaultTimeoutMs,
-      onProgress: params.onProgress,
-    });
+      return await this.executeSpec({
+        taskId,
+        kind: "resume",
+        executor: executorName,
+        adapter,
+        model: params.model ?? profile.model,
+        effort: params.effort ?? profile.effort,
+        sessionOwner: extractSessionOwner(profile),
+        cwd,
+        parentTaskId: parentTask?.taskId,
+        initialSessionId: sessionId,
+        worktreePath,
+        worktree: parentTask?.worktree || params.worktree,
+        depth: nextDepth,
+        spec,
+        logPath: paths.logPath,
+        outputPath: paths.outputPath,
+        waitMs: params.waitMs ?? cfg.defaultWaitMs,
+        timeoutMs: params.timeoutMs ?? cfg.defaultTimeoutMs,
+        onProgress: params.onProgress,
+        onSpawned: () => { spawned = true; },
+      });
+    } catch (err) {
+      if (!spawned && paths) fs.rmSync(paths.taskDir, { recursive: true, force: true });
+      throw err;
+    }
   }
 
   async review(params: ReviewTaskParams): Promise<TaskRecord> {
@@ -553,56 +550,50 @@ export class TaskRunner {
       params.executor
     );
     const adapter = this.getAdapterFn(profile.adapter);
-    const useOutputSchema =
-      params.useOutputSchema ?? profile.useOutputSchema ?? true;
-    const schemaPath = useOutputSchema
-      ? ensureRuntimeSchemaFile(this.home())
-      : undefined;
+    const useOutputSchema = params.useOutputSchema ?? profile.useOutputSchema ?? true;
+    const schemaPath = useOutputSchema ? ensureRuntimeSchemaFile(this.home()) : undefined;
     const taskId = createTaskId();
-    const paths = {
-      ...createTaskDir(taskId, this.home()),
-      schemaPath,
-    };
-    const spec = adapter.buildReviewSpec(
-      {
+    let paths: TaskPaths | undefined;
+    let spawned = false;
+    try {
+      paths = { ...createTaskDir(taskId, this.home()), schemaPath };
+      const spec = adapter.buildReviewSpec({
         cwd,
         base: params.base,
         commit: params.commit,
         uncommitted: params.uncommitted,
         title: params.title,
         instructions: params.instructions
-          ? wrapExecutorPrompt(params.instructions, {
-              taskId,
-              executor: executorName,
-              depth: nextDepth,
-            })
+          ? wrapExecutorPrompt(params.instructions, { taskId, executor: executorName, depth: nextDepth })
           : undefined,
         model: params.model,
         effort: params.effort,
         skipGitRepoCheck: params.skipGitRepoCheck,
         useOutputSchema: params.useOutputSchema,
-      },
-      profile,
-      paths
-    );
+      }, profile, paths);
 
-    return this.executeSpec({
-      taskId,
-      kind: "review",
-      executor: executorName,
-      adapter,
-      model: params.model ?? profile.model,
-      effort: params.effort ?? profile.effort,
-      sessionOwner: extractSessionOwner(profile),
-      cwd,
-      depth: nextDepth,
-      spec,
-      logPath: paths.logPath,
-      outputPath: paths.outputPath,
-      waitMs: params.waitMs ?? cfg.defaultWaitMs,
-      timeoutMs: params.timeoutMs ?? cfg.defaultTimeoutMs,
-      onProgress: params.onProgress,
-    });
+      return await this.executeSpec({
+        taskId,
+        kind: "review",
+        executor: executorName,
+        adapter,
+        model: params.model ?? profile.model,
+        effort: params.effort ?? profile.effort,
+        sessionOwner: extractSessionOwner(profile),
+        cwd,
+        depth: nextDepth,
+        spec,
+        logPath: paths.logPath,
+        outputPath: paths.outputPath,
+        waitMs: params.waitMs ?? cfg.defaultWaitMs,
+        timeoutMs: params.timeoutMs ?? cfg.defaultTimeoutMs,
+        onProgress: params.onProgress,
+        onSpawned: () => { spawned = true; },
+      });
+    } catch (err) {
+      if (!spawned && paths) fs.rmSync(paths.taskDir, { recursive: true, force: true });
+      throw err;
+    }
   }
 
   async waitForTask(
@@ -760,6 +751,7 @@ export class TaskRunner {
     waitMs: number;
     timeoutMs: number;
     onProgress?: ProgressCallback;
+    onSpawned?: () => void;
   }): Promise<TaskRecord> {
     const home = this.home();
     const startedAtMs = Date.now();
@@ -784,14 +776,12 @@ export class TaskRunner {
       logPath: input.logPath,
       outputPath: input.outputPath,
     };
-    saveTask(record, home);
 
     const gateBaseline = captureGateBaseline(input.worktreePath ?? input.cwd, {
       marshaiHome: home,
       env: this.currentEnv(),
     });
 
-    const logStream = fs.createWriteStream(input.logPath, { flags: "a" });
     const childEnv: NodeJS.ProcessEnv = {
       ...(input.worktreePath ? stripGitLocationEnv(input.spec.env) : input.spec.env),
       [MARSHAI_ROLE_ENV]: "executor",
@@ -803,6 +793,9 @@ export class TaskRunner {
       env: childEnv,
       stdio: ["pipe", "pipe", "pipe"],
     });
+    input.onSpawned?.();
+    saveTask(record, home);
+    const logStream = fs.createWriteStream(input.logPath, { flags: "a" });
 
     const MAX_CAPTURE_BYTES = 2 * 1024 * 1024;
     let stdoutBuffer = "";
