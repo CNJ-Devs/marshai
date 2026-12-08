@@ -12,8 +12,8 @@ Prerequisites:
 - At least one executor CLI installed and authenticated (see Section 3 below)
 
 ```bash
-git clone git@github.com:CNJ-Devs/MarshAI.git
-cd MarshAI
+git clone git@github.com:CNJ-Devs/marshai.git
+cd marshai
 pnpm install
 pnpm build
 ```
@@ -39,14 +39,14 @@ node dist/index.js config set-default claude
 
 ## 2. Register MarshAI MCP in Your Commander Host
 
-Pick the section matching the **Commander host** you are setting up. Replace `/ABS/PATH/TO/MarshAI/dist/index.js` with your actual path.
+Pick the section matching the **Commander host** you are setting up. Replace `/ABS/PATH/TO/marshai/dist/index.js` with your actual path.
 
 > **Tip for `nvm` / GUI users**: If `node` is managed by `nvm` and not in `/usr/local/bin` or `/opt/homebrew/bin`, pass the absolute path to `node` (e.g. `$(which node)`) so GUI-launched hosts can spawn MarshAI reliably.
 
 ### Antigravity
 
 ```bash
-agy mcp add marshai "$(which node)" /ABS/PATH/TO/MarshAI/dist/index.js
+agy mcp add marshai "$(which node)" /ABS/PATH/TO/marshai/dist/index.js
 ```
 
 Or edit `~/.gemini/config/mcp_config.json`:
@@ -56,7 +56,7 @@ Or edit `~/.gemini/config/mcp_config.json`:
   "mcpServers": {
     "marshai": {
       "command": "node",
-      "args": ["/ABS/PATH/TO/MarshAI/dist/index.js"]
+      "args": ["/ABS/PATH/TO/marshai/dist/index.js"]
     }
   }
 }
@@ -65,13 +65,13 @@ Or edit `~/.gemini/config/mcp_config.json`:
 ### Codex CLI
 
 ```bash
-codex mcp add marshai -- "$(which node)" /ABS/PATH/TO/MarshAI/dist/index.js
+codex mcp add marshai -- "$(which node)" /ABS/PATH/TO/marshai/dist/index.js
 ```
 
 ### Claude Code
 
 ```bash
-claude mcp add marshai -- "$(which node)" /ABS/PATH/TO/MarshAI/dist/index.js
+claude mcp add marshai -- "$(which node)" /ABS/PATH/TO/marshai/dist/index.js
 ```
 
 ### Cursor (`.cursor/mcp.json` or `~/.cursor/mcp.json`)
@@ -81,7 +81,7 @@ claude mcp add marshai -- "$(which node)" /ABS/PATH/TO/MarshAI/dist/index.js
   "mcpServers": {
     "marshai": {
       "command": "node",
-      "args": ["/ABS/PATH/TO/MarshAI/dist/index.js"]
+      "args": ["/ABS/PATH/TO/marshai/dist/index.js"]
     }
   }
 }
@@ -127,13 +127,13 @@ If `node dist/index.js doctor` shows that a desired executor CLI is missing or u
 Install globally via the [Agent Skills CLI](https://github.com/vercel-labs/skills):
 
 ```bash
-npx skills add CNJ-Devs/MarshAI -g
+npx skills add CNJ-Devs/marshai -g
 ```
 
 Or symlink `skills/marshai` from your local clone:
 
 ```bash
-ln -s /ABS/PATH/TO/MarshAI/skills/marshai ~/.agents/skills/marshai
+ln -s /ABS/PATH/TO/marshai/skills/marshai ~/.agents/skills/marshai
 ```
 
 ---
@@ -205,4 +205,4 @@ ln -s /ABS/PATH/TO/MarshAI/skills/marshai ~/.agents/skills/marshai
 }
 ```
 
-> **Trust Model**: Profiles can pass arbitrary `env` and `extraArgs`, and MarshAI runs executors in any valid `cwd` you supply. See [Security & Trust Model](https://github.com/CNJ-Devs/MarshAI#security--trust-model) (`README.md#security--trust-model`) before enabling `danger-full-access`.
+> **Trust Model**: Profiles can pass arbitrary `env` and `extraArgs`, and MarshAI runs executors in any valid `cwd` you supply. See [Security & Trust Model](https://github.com/CNJ-Devs/marshai#security--trust-model) (`README.md#security--trust-model`) before enabling `danger-full-access`.

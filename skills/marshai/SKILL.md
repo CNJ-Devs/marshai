@@ -24,7 +24,7 @@ If they are **not** available, follow these 4 steps:
 
 1. **Read Setup Guide & Build MarshAI**
    - Read [references/setup-guide.md](./references/setup-guide.md).
-   - Check if MarshAI is already cloned locally; otherwise clone `https://github.com/CNJ-Devs/MarshAI` and run `pnpm install && pnpm build`.
+   - Check if MarshAI is already cloned locally; otherwise clone `https://github.com/CNJ-Devs/marshai` and run `pnpm install && pnpm build`.
 
 2. **Initialize & Probe All Executor CLIs**
    - Run `node <marshai-dir>/dist/index.js init` and `node <marshai-dir>/dist/index.js doctor`.
@@ -66,7 +66,7 @@ When starting a session or routing a new task, call `marshai_list` (with `check_
 - **Worker Identity & Recursion Guard**: Every dispatched worker receives `MARSHAI_ROLE=executor`, `MARSHAI_TASK_ID`, `MARSHAI_DEPTH`, and a `[MarshAI Executor Context: ...]` prompt header. Nested `marshai_run`, `marshai_resume`, and `marshai_review` calls inside an executor session are blocked by default (`MARSHAI_MAX_DEPTH=1`) to prevent self-delegation recursion.
 - **Read-Only vs Read-Write**: Use `*-readonly` profiles (`codex-readonly`, `claude-readonly`, `antigravity-readonly`) for codebase audits, dry-run analysis, or second opinions, and read-write profiles for implementation tasks.
 - **Overrides & Persistence**: Override `executor`, `model`, or `effort` per call, or update persistent defaults/rules via `marshai config set-default <profile>` and `marshai policy ...`.
-- Respect the [Security & Trust Model](https://github.com/CNJ-Devs/MarshAI#security--trust-model): prefer `read-only` or `workspace-write`, and never pass `sandbox: "danger-full-access"` unless the user explicitly asks for it in a trusted/isolated environment.
+- Respect the [Security & Trust Model](https://github.com/CNJ-Devs/marshai#security--trust-model): prefer `read-only` or `workspace-write`, and never pass `sandbox: "danger-full-access"` unless the user explicitly asks for it in a trusted/isolated environment.
 
 ### 3. Write a Deterministic Task Specification
 Never forward raw conversational fragments. Always compile the agreed plan into the 5-section format in [references/task-spec.md](./references/task-spec.md):
@@ -114,7 +114,7 @@ When `marshai_run`, `marshai_resume`, or `marshai wait` finishes:
      - **(b) Realistic threat model**: sits within the system's practical threat model (e.g., anti-shortcut engineering safeguards, not rare multi-condition theoretical chains).
      - Findings missing either condition (style nits, unsubstantiated hypotheses) are recorded in prose/backlog only and **must not** trigger rework.
   2. **Scoped Re-Review with Hard-Bug Escape Hatch (Round 2+)**: Round 1 inspects the full diff. From Round 2 onward, pass scoped `instructions` to `marshai_review` focusing by default on whether prior Blocking findings were truly fixed and introduced no regressions; reviewers *may* still report a newly spotted concrete, reproducible, in-contract hard bug meeting both Blocking criteria, while open-ended speculative brainstorming over unchanged theory is prohibited.
-- **Three-Track Gate Evolution** (see [policies/README.md](https://github.com/CNJ-Devs/MarshAI/blob/main/policies/README.md)): decouple feature delivery, gate upgrades, and gate review into separate tracks:
+- **Three-Track Gate Evolution** (see [policies/README.md](https://github.com/CNJ-Devs/marshai/blob/main/policies/README.md)): decouple feature delivery, gate upgrades, and gate review into separate tracks:
   1. **Feature / Fix Tasks**: Run only the current locked stable gates. For each reproducible defect a Layer 3 blind review catches that the gates missed, put `GATE_PROPOSAL:` and the fault fixture in `next_steps` for promotion to a permanent deterministic check in a dedicated gate upgrade. Keep the current review focused on resolving Blocking findings. Once feature acceptance criteria pass, stable gates are green, and 0 Blocking findings remain, ship immediately.
   2. **Dedicated Gate Upgrade Tasks**: After collecting concrete tagged samples or real escaped incidents, open a dedicated task/PR adding the **minimal** rule needed to catch those samples and verify it via red-to-green fault injection.
   3. **Dedicated Gate Reviews**: Review gate changes strictly on target fault-sample catch rate, daily false-positive/runtime (`budget_ms`) cost, whether added complexity pays for itself (including negative pruning of slow/redundant gates), and a mandatory **false-positive check against legitimate future extensions** — rather than endless adversarial hardening.

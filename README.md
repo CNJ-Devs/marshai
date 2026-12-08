@@ -23,7 +23,7 @@
 > **Fastest way to install — copy and paste this prompt directly to your AI coding agent:**
 >
 > ```text
-> Install MarshAI from https://github.com/CNJ-Devs/MarshAI (or my local clone if present). Read README.md and skills/marshai/SKILL.md + skills/marshai/references/setup-guide.md first. Build the project, run init and doctor to probe available executor CLIs, ask me which executor(s) to set as default (help install/auth any missing CLI if needed), register the MarshAI stdio MCP server for this host, install the companion skill, and verify connectivity before reporting back.
+> Install MarshAI from https://github.com/CNJ-Devs/marshai (or my local clone if present). Read README.md and skills/marshai/SKILL.md + skills/marshai/references/setup-guide.md first. Build the project, run init and doctor to probe available executor CLIs, ask me which executor(s) to set as default (help install/auth any missing CLI if needed), register the MarshAI stdio MCP server for this host, install the companion skill, and verify connectivity before reporting back.
 > ```
 
 ---
@@ -54,13 +54,13 @@ Prerequisites: **Node.js >= 20**, **`pnpm`**, and at least one authenticated exe
 Install the companion skill with the [Agent Skills CLI](https://github.com/vercel-labs/skills) so any supported agent knows how to bootstrap the MCP server and follow the Commander → Executor SOP:
 
 ```bash
-npx skills add CNJ-Devs/MarshAI -g
+npx skills add CNJ-Devs/marshai -g
 ```
 
 Or symlink the skill from a local clone:
 
 ```bash
-ln -s /ABS/PATH/TO/MarshAI/skills/marshai ~/.agents/skills/marshai
+ln -s /ABS/PATH/TO/marshai/skills/marshai ~/.agents/skills/marshai
 ```
 
 Once the skill is installed, ask your agent to set up MarshAI — it reads [`skills/marshai/SKILL.md`](./skills/marshai/SKILL.md) and [`skills/marshai/references/setup-guide.md`](./skills/marshai/references/setup-guide.md) to handle building, `init`, `doctor`, and MCP registration.
@@ -68,8 +68,8 @@ Once the skill is installed, ask your agent to set up MarshAI — it reads [`ski
 ### Option B: Manual Installation
 
 ```bash
-git clone git@github.com:CNJ-Devs/MarshAI.git
-cd MarshAI
+git clone git@github.com:CNJ-Devs/marshai.git
+cd marshai
 pnpm install
 pnpm build
 
@@ -77,13 +77,13 @@ node dist/index.js init
 node dist/index.js doctor
 ```
 
-Then register the stdio MCP server in your host agent (replace `/ABS/PATH/TO/MarshAI` with your clone path):
+Then register the stdio MCP server in your host agent (replace `/ABS/PATH/TO/marshai` with your clone path):
 
 <details>
 <summary><strong>Antigravity</strong> (<code>~/.gemini/config/mcp_config.json</code>)</summary>
 
 ```bash
-agy mcp add marshai "$(which node)" /ABS/PATH/TO/MarshAI/dist/index.js
+agy mcp add marshai "$(which node)" /ABS/PATH/TO/marshai/dist/index.js
 ```
 
 Or edit `~/.gemini/config/mcp_config.json`:
@@ -93,7 +93,7 @@ Or edit `~/.gemini/config/mcp_config.json`:
   "mcpServers": {
     "marshai": {
       "command": "node",
-      "args": ["/ABS/PATH/TO/MarshAI/dist/index.js"]
+      "args": ["/ABS/PATH/TO/marshai/dist/index.js"]
     }
   }
 }
@@ -105,7 +105,7 @@ Or edit `~/.gemini/config/mcp_config.json`:
 <summary><strong>Claude Code</strong></summary>
 
 ```bash
-claude mcp add marshai -- "$(which node)" /ABS/PATH/TO/MarshAI/dist/index.js
+claude mcp add marshai -- "$(which node)" /ABS/PATH/TO/marshai/dist/index.js
 ```
 
 </details>
@@ -114,7 +114,7 @@ claude mcp add marshai -- "$(which node)" /ABS/PATH/TO/MarshAI/dist/index.js
 <summary><strong>Codex CLI</strong></summary>
 
 ```bash
-codex mcp add marshai -- "$(which node)" /ABS/PATH/TO/MarshAI/dist/index.js
+codex mcp add marshai -- "$(which node)" /ABS/PATH/TO/marshai/dist/index.js
 ```
 
 </details>
@@ -127,7 +127,7 @@ codex mcp add marshai -- "$(which node)" /ABS/PATH/TO/MarshAI/dist/index.js
   "mcpServers": {
     "marshai": {
       "command": "node",
-      "args": ["/ABS/PATH/TO/MarshAI/dist/index.js"]
+      "args": ["/ABS/PATH/TO/marshai/dist/index.js"]
     }
   }
 }
