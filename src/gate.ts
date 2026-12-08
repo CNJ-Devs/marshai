@@ -511,7 +511,7 @@ function inspect(root: string, options: PolicyResolutionOptions, record?: TaskRe
   if (record && policy.enabled) {
     if (policy.alwaysRequireReview) reasons.push(`always_require_review: ${source}`);
     const protectedFiles = [...new Set([...changed, ...removed])].filter(f => isProtectedPath(f, policy.protectedPaths));
-    if (protectedFiles.length) reasons.push(`protected_paths: ${protectedFiles.join(", ")}`, ...protectedFiles.map(f => `protected_path: ${f}`));
+    if (protectedFiles.length) reasons.push(`protected_paths: ${protectedFiles.join(", ")}`);
     if (added.size) reasons.push(`new_files: ${[...added].join(", ")}`);
     if (hits.size) reasons.push(`anti_bypass_pattern: ${[...hits].join("; ")}`);
     if (removed.size) reasons.push(`blast_radius: deleted or renamed files (${[...removed].join(", ")})`);

@@ -78,7 +78,7 @@ describe("deterministic review_gate & monotonic ratchet", () => {
     expect(reviewGate.human_approval_required).toBe(false);
     expect(gateWeakening.detected).toBe(false);
     const reasons = reviewGate.reasons.join("\n");
-    for (const reason of ["always_require_review:", "protected_path: nested/migrations/one.sql", "new_files: extra",
+    for (const reason of ["always_require_review:", "protected_paths: nested/migrations/one.sql", "new_files: extra",
       "anti_bypass_pattern:", "@ts-ignore", "--no-verify", "changed lines exceeds", "changed files exceeds",
       "deleted or renamed files (obsolete)", "marshai_resume", "task status=failed", "result.status=partial", "1 unresolved blocker"]) {
       expect(reasons).toContain(reason);
