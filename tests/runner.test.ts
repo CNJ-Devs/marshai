@@ -439,6 +439,47 @@ describe("TaskRunner", () => {
     for (const dir of ["tasks", "worktrees"]) expect(fs.readdirSync(path.join(home, dir))).toEqual([]);
   });
 
+  it("rolls back the task and worktree when the executable is missing", async () => {
+    const { repo, home, configPath } = setupWorktreeRunner();
+    initRepo(repo);
+    const before = gitCmd(repo, "worktree", "list", "--porcelain");
+    const config = getDefaultConfig();
+    config.executors.codex.command = "marshai-definitely-missing-binary-enoent";
+    saveConfig(config, configPath);
+    const runner = new TaskRunner({ marshaiHome: home, configPath, env: isolatedRunnerEnv(home) });
+    await expect(runner.run({ cwd: repo, prompt: "Edit", worktree: true })).rejects.toThrow(/ENOENT/);
+    expect(gitCmd(repo, "worktree", "list", "--porcelain")).toBe(before);
+    expect(listTasks(undefined, home)).toEqual([]);
+    for (const dir of ["tasks", "worktrees"]) expect(fs.readdirSync(path.join(home, dir))).toEqual([]);
+  });
+
+  it("preserves the completed exit when cancelled during the final log flush", async () => {
+    const { repo, home, configPath } = setupWorktreeRunner();
+    const child = new FakeChildProcess();
+    const runner = new TaskRunner({ marshaiHome: home, configPath, env: isolatedRunnerEnv(home),
+      spawnFn: () => child as unknown as ChildProcess });
+    const createStream = fs.createWriteStream;
+    let releaseFlush!: () => void;
+    const spy = vi.spyOn(fs, "createWriteStream").mockImplementationOnce((...args) => {
+      const stream = createStream(...args);
+      const end = stream.end.bind(stream);
+      vi.spyOn(stream, "end").mockImplementationOnce(() => {
+        releaseFlush = () => end();
+        return stream;
+      });
+      return stream;
+    });
+    try {
+      const started = await runner.run({ cwd: repo, prompt: "Edit", waitMs: 0 });
+      child.emit("close", 0);
+      const cancelP = runner.cancel(started.taskId);
+      await Promise.resolve();
+      releaseFlush();
+      expect(await cancelP).toMatchObject({ signalSent: false, task: { status: "completed", exitCode: 0 } });
+      expect(child.killedSignals).toEqual([]);
+    } finally { spy.mockRestore(); }
+  });
+
   it("rolls back the worktree without spawning when the initial metadata write fails", async () => {
     let spawns = 0;
     const { repo, home, runner } = setupWorktreeRunner(() => { spawns++; });
@@ -493,7 +534,7 @@ describe("TaskRunner", () => {
     for (const dir of ["tasks", "worktrees"]) expect(fs.readdirSync(path.join(home, dir))).toEqual([]);
   });
 
-  it("GATE_PROPOSAL: kills the executor and preserves partial work after an asynchronous log write failure", async () => {
+  it.each(["log only", "shared volume"])("GATE_PROPOSAL: preserves partial work after ENOSPC (%s)", async (failure) => {
     const { repo, home, configPath } = setupWorktreeRunner();
     initRepo(repo);
     const child = new FakeChildProcess();
@@ -508,18 +549,33 @@ describe("TaskRunner", () => {
       });
       return stream;
     });
+    const rename = fs.renameSync;
+    const metadata = vi.spyOn(fs, "renameSync");
     try {
       const started = await runner.run({ cwd: repo, prompt: "Edit", worktree: true, waitMs: 0 });
       expect(started.status).toBe("running");
       const partial = path.join(started.worktreePath!, "partial.txt");
       fs.writeFileSync(partial, "partial");
-      child.stdout.write("progress\n");
+      if (failure === "shared volume") {
+        metadata.mockImplementation((from, to) => {
+          if (path.basename(String(to)) === "meta.json") throw new Error("ENOSPC: no space left on device");
+          rename(from, to);
+        });
+      }
+      child.stdout.write(JSON.stringify({ type: "thread.started", thread_id: "ses_enospc" }) + "\n");
+      if (failure === "shared volume") expect(child.killedSignals).toEqual(["SIGKILL"]);
       const { task, isActive } = await runner.waitForTask(started.taskId, 2000);
       expect(child.killedSignals).toEqual(["SIGKILL"]);
       expect(isActive).toBe(false);
       expect(task).toMatchObject({ status: "failed", error: expect.stringMatching(/ENOSPC/) });
+      if (failure === "shared volume") {
+        expect(loadTask(started.taskId, home)?.status).toBe("running");
+        expect(runner.getStatus(started.taskId)).toMatchObject({ task, isActive: false });
+        expect(await runner.waitForTask(started.taskId, 2000)).toEqual({ task, isActive: false });
+        expect(runner.getStatus()).toMatchObject({ tasks: [task] });
+      }
       expect(fs.readFileSync(partial, "utf8")).toBe("partial");
-    } finally { spy.mockRestore(); }
+    } finally { metadata.mockRestore(); spy.mockRestore(); }
   });
 
   it("retains the worktree when the executor fails", async () => {

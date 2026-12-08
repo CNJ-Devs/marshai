@@ -1,4 +1,4 @@
-import { spawn, type ChildProcess } from "node:child_process";
+import { ChildProcess, spawn } from "node:child_process";
 import { once } from "node:events";
 import fs from "node:fs";
 import path from "node:path";
@@ -7,32 +7,14 @@ import { isStructuredTaskResult } from "./adapters/parse.js";
 import { getMarshaiHome, loadConfig, resolveExecutorProfile } from "./config.js";
 import { captureGateBaseline, evaluateReviewGate } from "./gate.js";
 import { ensureRuntimeSchemaFile } from "./schema.js";
-import {
-  createTaskDir,
-  createTaskId,
-  listTasksDetailed,
-  loadTask,
-  readLogTail,
-  saveTask,
-  type CorruptTaskEntry,
-} from "./store.js";
+import { createTaskDir, createTaskId, listTasksDetailed, loadTask, readLogTail, saveTask, type CorruptTaskEntry } from "./store.js";
 import { isTerminalStatus, waitForTasks } from "./wait.js";
 import {
   createManagedWorktree, GIT_LOCATION_ENV_KEYS, removeManagedWorktree, stripGitLocationEnv, validateManagedWorktree,
 } from "./worktree.js";
 import type {
-  EffortLevel,
-  ExecutorAdapter,
-  ExecutorProfileConfig,
-  MarshaiConfig,
-  ParsedFinalOutput,
-  SandboxMode,
-  SessionOwner,
-  SpawnFn,
-  SpawnSpec,
-  TaskKind,
-  TaskPaths,
-  TaskRecord,
+  EffortLevel, ExecutorAdapter, ExecutorProfileConfig, MarshaiConfig, ParsedFinalOutput, SandboxMode,
+  SessionOwner, SpawnFn, SpawnSpec, TaskKind, TaskPaths, TaskRecord,
 } from "./types.js";
 
 export interface TaskProgressEvent {
@@ -67,13 +49,9 @@ export interface MarshaiSessionContext {
 }
 
 function parseNonNegativeInt(raw: string | undefined): number | undefined {
-  if (!raw) {
-    return undefined;
-  }
+  if (!raw) return undefined;
   const trimmed = raw.trim();
-  if (!/^\d+$/.test(trimmed)) {
-    return undefined;
-  }
+  if (!/^\d+$/.test(trimmed)) return undefined;
   return Number.parseInt(trimmed, 10);
 }
 
@@ -90,12 +68,7 @@ export function getSessionContext(
   const maxDepth = parseNonNegativeInt(env[MARSHAI_MAX_DEPTH_ENV]) ?? 1;
   const taskId = env[MARSHAI_TASK_ID_ENV]?.trim() || null;
 
-  return {
-    role,
-    depth,
-    maxDepth,
-    taskId,
-  };
+  return { role, depth, maxDepth, taskId };
 }
 
 /** Rejects nested MarshAI delegation when the current process is already running at or beyond max depth. */
@@ -126,9 +99,7 @@ function startProgressHeartbeat(
   intervalMs: number,
   onProgress?: ProgressCallback
 ): () => void {
-  if (!onProgress) {
-    return () => undefined;
-  }
+  if (!onProgress) return () => undefined;
   let progress = 1;
   const emit = (isStart = false) => {
     const elapsedMs = Math.max(0, Date.now() - startedAtMs);
@@ -203,7 +174,8 @@ interface ActiveExecution {
   child: ChildProcess;
   cancelled: boolean;
   timedOut: boolean;
-  timeoutTimer: NodeJS.Timeout;
+  finalizing: boolean;
+  timeoutTimer?: NodeJS.Timeout;
   killTimer?: NodeJS.Timeout;
   completion: Promise<TaskRecord>;
 }
@@ -229,10 +201,7 @@ function extractSessionOwner(profile: ExecutorProfileConfig): SessionOwner {
       env[key] = val;
     }
   }
-  return {
-    command: profile.command,
-    env,
-  };
+  return { command: profile.command, env };
 }
 
 function assertResumeProfileCompatible(
@@ -254,9 +223,7 @@ function assertResumeProfileCompatible(
       ? extractSessionOwner(parentProfileFromConfig)
       : undefined);
 
-  if (!parentOwner) {
-    return;
-  }
+  if (!parentOwner) return;
 
   const targetOwner = extractSessionOwner(targetProfile);
   if (parentOwner.command !== targetOwner.command) {
@@ -277,29 +244,19 @@ function assertResumeProfileCompatible(
 
 function assertValidCwd(cwd: string): string {
   const resolved = path.resolve(cwd);
-  if (!fs.existsSync(resolved)) {
-    throw new Error(`Working directory does not exist: ${resolved}`);
-  }
+  if (!fs.existsSync(resolved)) throw new Error(`Working directory does not exist: ${resolved}`);
   const stat = fs.statSync(resolved);
-  if (!stat.isDirectory()) {
-    throw new Error(`Working directory is not a directory: ${resolved}`);
-  }
+  if (!stat.isDirectory()) throw new Error(`Working directory is not a directory: ${resolved}`);
   return resolved;
 }
 
 function parseOutputFile(outputPath: string): ParsedFinalOutput {
-  if (!fs.existsSync(outputPath)) {
-    return {};
-  }
+  if (!fs.existsSync(outputPath)) return {};
   const raw = fs.readFileSync(outputPath, "utf8").trim();
-  if (!raw) {
-    return {};
-  }
+  if (!raw) return {};
   try {
     const parsed: unknown = JSON.parse(raw);
-    if (isStructuredTaskResult(parsed)) {
-      return { result: parsed, rawLastMessage: raw };
-    }
+    if (isStructuredTaskResult(parsed)) return { result: parsed, rawLastMessage: raw };
   } catch {
     // Fall back to returning the plain text message.
   }
@@ -307,7 +264,7 @@ function parseOutputFile(outputPath: string): ParsedFinalOutput {
 }
 
 async function terminateAndReap(child: ChildProcess): Promise<void> {
-  if (child.exitCode !== null || child.signalCode !== null) return;
+  if (child.exitCode !== null || child.signalCode !== null || (child instanceof ChildProcess && child.pid === undefined)) return;
   const exit = once(child, "close").catch(() => undefined);
   child.kill("SIGKILL");
   await exit;
@@ -318,32 +275,24 @@ function waitWithRace(
   waitMs: number,
   getCurrent: () => TaskRecord
 ): Promise<TaskRecord> {
-  if (waitMs <= 0) {
-    return Promise.resolve(getCurrent());
-  }
+  if (waitMs <= 0) return Promise.resolve(getCurrent());
   return new Promise<TaskRecord>((resolve) => {
     let settled = false;
     const timer = setTimeout(() => {
-      if (settled) {
-        return;
-      }
+      if (settled) return;
       settled = true;
       resolve(getCurrent());
     }, waitMs);
 
     completion.then(
       (finalRecord) => {
-        if (settled) {
-          return;
-        }
+        if (settled) return;
         settled = true;
         clearTimeout(timer);
         resolve(finalRecord);
       },
       () => {
-        if (settled) {
-          return;
-        }
+        if (settled) return;
         settled = true;
         clearTimeout(timer);
         resolve(getCurrent());
@@ -361,6 +310,19 @@ export class TaskRunner {
   private readonly envOverride?: NodeJS.ProcessEnv;
   private readonly progressIntervalMs: number;
   private readonly active = new Map<string, ActiveExecution>();
+
+  private readonly unsavedTerminal = new Map<string, TaskRecord>();
+
+  private recordUnsavedTerminal(record: TaskRecord): void {
+    this.unsavedTerminal.delete(record.taskId);
+    this.unsavedTerminal.set(record.taskId, structuredClone(record));
+    if (this.unsavedTerminal.size > 200) this.unsavedTerminal.delete(this.unsavedTerminal.keys().next().value!);
+  }
+
+  private resolveTask(taskId: string, home: string): TaskRecord | null {
+    const cached = this.unsavedTerminal.get(taskId);
+    return cached ? structuredClone(cached) : loadTask(taskId, home);
+  }
 
   constructor(options: RunnerOptions = {}) {
     this.marshaiHome = options.marshaiHome;
@@ -456,10 +418,8 @@ export class TaskRunner {
 
     let parentTask: TaskRecord | null = null;
     if (params.taskId) {
-      parentTask = loadTask(params.taskId, home);
-      if (!parentTask) {
-        throw new Error(`Task not found: ${params.taskId}`);
-      }
+      parentTask = this.resolveTask(params.taskId, home);
+      if (!parentTask) throw new Error(`Task not found: ${params.taskId}`);
     }
 
     const sessionId = params.sessionId ?? parentTask?.sessionId;
@@ -473,24 +433,16 @@ export class TaskRunner {
 
     let worktreePath: string | undefined;
     if (parentTask?.worktree) {
-      if (!parentTask.worktreePath || parentTask.worktreePathVerified === false) {
-        throw new Error(`Task "${parentTask.taskId}" has no verified worktree path to resume.`);
-      }
-      if (sessionId !== parentTask.sessionId) {
-        throw new Error(`Session ID does not match the worktree task "${parentTask.taskId}".`);
-      }
+      if (!parentTask.worktreePath || parentTask.worktreePathVerified === false) throw new Error(`Task "${parentTask.taskId}" has no verified worktree path to resume.`);
+      if (sessionId !== parentTask.sessionId) throw new Error(`Session ID does not match the worktree task "${parentTask.taskId}".`);
       const validated = validateManagedWorktree(parentTask.worktreePath, parentTask.cwd);
-      if (validated !== parentTask.worktreePath || validated !== fs.realpathSync.native(parentTask.worktreePath)) {
-        throw new Error(`Cannot resume task "${parentTask.taskId}": invalid worktree "${parentTask.worktreePath}".`);
-      }
+      if (validated !== parentTask.worktreePath || validated !== fs.realpathSync.native(parentTask.worktreePath)) throw new Error(`Cannot resume task "${parentTask.taskId}": invalid worktree "${parentTask.worktreePath}".`);
       worktreePath = validated;
     } else if (params.worktree) {
       throw new Error("Resuming in a managed worktree requires a parent task with a recorded worktree path.");
     }
     const rawCwd = worktreePath ? parentTask?.cwd : params.cwd ?? parentTask?.cwd;
-    if (!rawCwd) {
-      throw new Error("cwd is required when resuming by session_id.");
-    }
+    if (!rawCwd) throw new Error("cwd is required when resuming by session_id.");
     const cwd = assertValidCwd(rawCwd);
 
     const { name: executorName, profile } = resolveExecutorProfile(
@@ -612,11 +564,9 @@ export class TaskRunner {
     const home = this.home();
     const activeEntry = this.active.get(taskId);
     if (activeEntry) {
-      const current = loadTask(taskId, home);
+      const current = this.resolveTask(taskId, home);
       if (waitMs <= 0) {
-        if (!current) {
-          throw new Error(`Task not found: ${taskId}`);
-        }
+        if (!current) throw new Error(`Task not found: ${taskId}`);
         return { task: current, isActive: true };
       }
       const startedAtMs = current ? Date.parse(current.createdAt) || Date.now() : Date.now();
@@ -631,7 +581,7 @@ export class TaskRunner {
         const task = await waitWithRace(
           activeEntry.completion,
           waitMs,
-          () => loadTask(taskId, home) as TaskRecord
+          () => this.resolveTask(taskId, home) as TaskRecord
         );
         return { task, isActive: this.active.has(taskId) };
       } finally {
@@ -639,13 +589,9 @@ export class TaskRunner {
       }
     }
 
-    const existing = loadTask(taskId, home);
-    if (!existing) {
-      throw new Error(`Task not found: ${taskId}`);
-    }
-    if (isTerminalStatus(existing.status) || waitMs <= 0) {
-      return { task: existing, isActive: false };
-    }
+    const existing = this.resolveTask(taskId, home);
+    if (!existing) throw new Error(`Task not found: ${taskId}`);
+    if (isTerminalStatus(existing.status) || waitMs <= 0) return { task: existing, isActive: false };
 
     const startedAtMs = Date.parse(existing.createdAt) || Date.now();
     const stopHeartbeat = startProgressHeartbeat(
@@ -666,7 +612,7 @@ export class TaskRunner {
     } finally {
       stopHeartbeat();
     }
-    return { task: loadTask(taskId, home) ?? existing, isActive: false };
+    return { task: this.resolveTask(taskId, home) ?? existing, isActive: false };
   }
 
   getStatus(
@@ -678,12 +624,11 @@ export class TaskRunner {
     | { tasks: TaskRecord[]; corrupt: CorruptTaskEntry[] } {
     const home = this.home();
     if (!taskId) {
-      return listTasksDetailed(limit, home);
+      const listed = listTasksDetailed(limit, home);
+      return { ...listed, tasks: listed.tasks.map(t => structuredClone(this.unsavedTerminal.get(t.taskId) ?? t)) };
     }
-    const task = loadTask(taskId, home);
-    if (!task) {
-      throw new Error(`Task not found: ${taskId}`);
-    }
+    const task = this.resolveTask(taskId, home);
+    if (!task) throw new Error(`Task not found: ${taskId}`);
     return {
       task,
       logTail: readLogTail(task.logPath, tailLines),
@@ -699,10 +644,8 @@ export class TaskRunner {
     const home = this.home();
     const entry = this.active.get(taskId);
     if (!entry) {
-      const existing = loadTask(taskId, home);
-      if (!existing) {
-        throw new Error(`Task not found: ${taskId}`);
-      }
+      const existing = this.resolveTask(taskId, home);
+      if (!existing) throw new Error(`Task not found: ${taskId}`);
       return {
         task: existing,
         signalSent: false,
@@ -710,6 +653,11 @@ export class TaskRunner {
       };
     }
 
+    const waitForExit = () => waitWithRace(entry.completion, 2000, () => this.resolveTask(taskId, home) as TaskRecord);
+    if (entry.finalizing || entry.child.exitCode !== null || entry.child.signalCode !== null) {
+      const task = await waitForExit();
+      return { task, signalSent: false, message: `Task "${taskId}" is already finishing (status: ${task.status}).` };
+    }
     entry.cancelled = true;
     entry.child.kill("SIGTERM");
     if (!entry.killTimer) {
@@ -721,11 +669,7 @@ export class TaskRunner {
       entry.killTimer.unref();
     }
 
-    const finalRecord = await waitWithRace(
-      entry.completion,
-      2000,
-      () => loadTask(taskId, home) as TaskRecord
-    );
+    const finalRecord = await waitForExit();
 
     return {
       task: finalRecord,
@@ -798,7 +742,8 @@ export class TaskRunner {
     };
     saveTask(record, home);
     let logStream!: fs.WriteStream;
-    let logError: Error | undefined;
+    let ioError: Error | undefined;
+    let ioKilled = false;
     const MAX_CAPTURE_BYTES = 2 * 1024 * 1024;
     let stdoutBuffer = "", stderrBuffer = "";
     let fullStdout = "", fullStderr = "";
@@ -820,9 +765,11 @@ export class TaskRunner {
         record.tokensUsed = parsed.tokensUsed;
         dirty = true;
       }
-      if (dirty && !finalizing) {
+      if (dirty && !execution.finalizing && !ioError) {
         record.updatedAt = new Date().toISOString();
-        saveTask(record, home);
+        try { saveTask(record, home); } catch (err) {
+          failRuntimeIo(err instanceof Error ? err : new Error(String(err)));
+        }
       }
     };
 
@@ -837,7 +784,7 @@ export class TaskRunner {
     };
 
     const onStdout = (chunk: Buffer | string) => {
-      if (logStream.destroyed) return;
+      if (logStream.destroyed || ioError) return;
       const text = chunk.toString();
       logStream.write(text);
       fullStdout = appendCaptured(fullStdout, text);
@@ -846,11 +793,12 @@ export class TaskRunner {
       stdoutBuffer = lines.pop() ?? "";
       for (const line of lines) {
         handleStdoutLine(line);
+        if (ioError) break;
       }
     };
 
     const onStderr = (chunk: Buffer | string) => {
-      if (logStream.destroyed) return;
+      if (logStream.destroyed || ioError) return;
       const text = chunk.toString();
       logStream.write(text);
       fullStderr = appendCaptured(fullStderr, text);
@@ -859,6 +807,7 @@ export class TaskRunner {
       stderrBuffer = errLines.pop() ?? "";
       for (const line of errLines) {
         handleStderrLine(line);
+        if (ioError) break;
       }
       const trimmed = text.trim();
       if (trimmed) {
@@ -867,14 +816,11 @@ export class TaskRunner {
       }
     };
 
-    let execution!: ActiveExecution;
-
     let resolveCompletion!: (record: TaskRecord) => void;
     const completion = new Promise<TaskRecord>((resolve) => { resolveCompletion = resolve; });
-    let finalizing = false;
     const finishRecord = (exitCode: number | null, spawnError?: Error) => {
       this.active.delete(input.taskId);
-      logError ??= logStream.errored ?? undefined;
+      ioError ??= logStream.errored ?? undefined;
       if (stdoutBuffer.trim()) {
         handleStdoutLine(stdoutBuffer);
         stdoutBuffer = "";
@@ -912,9 +858,9 @@ export class TaskRunner {
       } else if (execution.timedOut) {
         status = "timed_out";
         errorMsg = `Task exceeded timeout of ${input.timeoutMs}ms.`;
-      } else if (logError) {
+      } else if (ioError) {
         status = "failed";
-        errorMsg = logError.message;
+        errorMsg = ioError.message;
       } else if (exitCode === 0) {
         status = "completed";
       } else {
@@ -976,16 +922,21 @@ export class TaskRunner {
         }
       }
 
-      try { saveTask(record, home); } catch (err) {
+      try {
+        saveTask(record, home);
+        this.unsavedTerminal.delete(input.taskId);
+      } catch (err) {
         record.status = "failed";
         const message = err instanceof Error ? err.message : String(err);
-        record.error = record.error ? `${record.error}; ${message}` : message;
+        if (!record.error) record.error = message;
+        else if (!record.error.includes(message)) record.error = `${record.error}; ${message}`;
+        this.recordUnsavedTerminal(record);
       }
       resolveCompletion(record);
     };
     const finalize = (exitCode: number | null, spawnError?: Error) => {
-      if (finalizing || !this.active.has(input.taskId)) return;
-      finalizing = true;
+      if (execution.finalizing || !this.active.has(input.taskId)) return;
+      execution.finalizing = true;
 
       clearTimeout(execution.timeoutTimer);
       if (execution.killTimer) clearTimeout(execution.killTimer);
@@ -1002,20 +953,37 @@ export class TaskRunner {
       env: childEnv,
       stdio: ["pipe", "pipe", "pipe"],
     });
-    let timeoutTimer: NodeJS.Timeout | undefined;
+    const execution: ActiveExecution = { child, cancelled: false, timedOut: false, finalizing: false, completion };
+    const failRuntimeIo = (err: Error) => {
+      ioError ??= err;
+      if (logStream && !logStream.destroyed) logStream.destroy();
+      if (execution.finalizing || !this.active.has(input.taskId)) return;
+      if (child.exitCode !== null || child.signalCode !== null) finalize(child.exitCode, err);
+      else if (!ioKilled) {
+        ioKilled = true;
+        child.kill("SIGKILL");
+      }
+    };
+    let activeReady = false;
+    let earlyClose: { code: number | null } | undefined;
     let logFd: number | undefined;
     try {
+      child.on("close", (code) => {
+        if (activeReady) finalize(code);
+        else earlyClose = { code };
+      });
+      if (child instanceof ChildProcess) {
+        await new Promise<void>((resolve, reject) => {
+          const onSpawn = () => { child.off("error", onError); resolve(); };
+          const onError = (err: Error) => { child.off("spawn", onSpawn); reject(err); };
+          child.once("spawn", onSpawn);
+          child.once("error", onError);
+        });
+      }
       // Open synchronously so startup can roll back before reporting the task as running.
       logFd = fs.openSync(input.logPath, "a");
       logStream = fs.createWriteStream(input.logPath, { flags: "a", fd: logFd });
-      logStream.on("error", (err) => {
-        logError ??= err;
-        if (!logStream.destroyed) logStream.destroy();
-        if (!finalizing && this.active.has(input.taskId)) {
-          if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
-          else finalize(child.exitCode, err);
-        }
-      });
+      logStream.on("error", failRuntimeIo);
       logFd = undefined; // The stream owns the descriptor now.
       child.stdout?.on("data", onStdout);
       child.stderr?.on("data", onStderr);
@@ -1023,26 +991,28 @@ export class TaskRunner {
         if (!logStream.destroyed) logStream.write(`\n[marshai] spawn error: ${err.message}\n`);
         finalize(null, err);
       });
-      child.on("close", (code) => finalize(code));
-      timeoutTimer = setTimeout(() => {
+      execution.timeoutTimer = setTimeout(() => {
+        if (execution.finalizing) return;
         execution.timedOut = true;
         child.kill("SIGTERM");
         execution.killTimer = setTimeout(() => {
-          if (this.active.has(input.taskId)) {
+          if (!execution.finalizing && this.active.has(input.taskId)) {
             child.kill("SIGKILL");
           }
         }, 5000);
         execution.killTimer.unref();
       }, input.timeoutMs);
-      timeoutTimer.unref();
+      execution.timeoutTimer.unref();
       // Ignore EPIPE when the executor exits before consuming stdin.
       child.stdin?.on("error", () => {});
       child.stdin?.end(input.spec.stdin);
-      execution = { child, cancelled: false, timedOut: false, timeoutTimer, completion };
       this.active.set(input.taskId, execution);
+      activeReady = true;
       input.onSpawned?.();
+      if (earlyClose !== undefined) finalize(earlyClose.code);
+      else if (ioError) failRuntimeIo(ioError);
     } catch (err) {
-      clearTimeout(timeoutTimer);
+      clearTimeout(execution.timeoutTimer);
       logStream?.destroy();
       if (logFd !== undefined) fs.closeSync(logFd);
       await terminateAndReap(child);
