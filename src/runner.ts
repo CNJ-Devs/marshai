@@ -798,25 +798,19 @@ export class TaskRunner {
     };
     saveTask(record, home);
     let logStream!: fs.WriteStream;
+    let logError: Error | undefined;
     const MAX_CAPTURE_BYTES = 2 * 1024 * 1024;
-    let stdoutBuffer = "";
-    let stderrBuffer = "";
-    let fullStdout = "";
-    let fullStderr = "";
+    let stdoutBuffer = "", stderrBuffer = "";
+    let fullStdout = "", fullStderr = "";
     let lastStderrLine = "";
 
     const appendCaptured = (current: string, chunkText: string): string => {
-      if (current.length >= MAX_CAPTURE_BYTES) {
-        return current;
-      }
+      if (current.length >= MAX_CAPTURE_BYTES) return current;
       const remaining = MAX_CAPTURE_BYTES - current.length;
       return current + chunkText.slice(0, remaining);
     };
 
-    const applyParsedEvent = (parsed: {
-      sessionId?: string;
-      tokensUsed?: number;
-    }) => {
+    const applyParsedEvent = (parsed: { sessionId?: string; tokensUsed?: number }) => {
       let dirty = false;
       if (parsed.sessionId && parsed.sessionId !== record.sessionId) {
         record.sessionId = parsed.sessionId;
@@ -826,23 +820,19 @@ export class TaskRunner {
         record.tokensUsed = parsed.tokensUsed;
         dirty = true;
       }
-      if (dirty) {
+      if (dirty && !finalizing) {
         record.updatedAt = new Date().toISOString();
         saveTask(record, home);
       }
     };
 
     const handleStdoutLine = (line: string) => {
-      if (!input.adapter.parseStdoutLine) {
-        return;
-      }
+      if (!input.adapter.parseStdoutLine) return;
       applyParsedEvent(input.adapter.parseStdoutLine(line));
     };
 
     const handleStderrLine = (line: string) => {
-      if (!input.adapter.parseStderrLine) {
-        return;
-      }
+      if (!input.adapter.parseStderrLine) return;
       applyParsedEvent(input.adapter.parseStderrLine(line));
     };
 
@@ -881,17 +871,10 @@ export class TaskRunner {
 
     let resolveCompletion!: (record: TaskRecord) => void;
     const completion = new Promise<TaskRecord>((resolve) => { resolveCompletion = resolve; });
-    const finalize = (exitCode: number | null, spawnError?: Error) => {
-      if (!this.active.has(input.taskId)) {
-        return;
-      }
-
-      clearTimeout(execution.timeoutTimer);
-      if (execution.killTimer) {
-        clearTimeout(execution.killTimer);
-      }
+    let finalizing = false;
+    const finishRecord = (exitCode: number | null, spawnError?: Error) => {
       this.active.delete(input.taskId);
-
+      logError ??= logStream.errored ?? undefined;
       if (stdoutBuffer.trim()) {
         handleStdoutLine(stdoutBuffer);
         stdoutBuffer = "";
@@ -929,6 +912,9 @@ export class TaskRunner {
       } else if (execution.timedOut) {
         status = "timed_out";
         errorMsg = `Task exceeded timeout of ${input.timeoutMs}ms.`;
+      } else if (logError) {
+        status = "failed";
+        errorMsg = logError.message;
       } else if (exitCode === 0) {
         status = "completed";
       } else {
@@ -990,9 +976,25 @@ export class TaskRunner {
         }
       }
 
-      saveTask(record, home);
+      try { saveTask(record, home); } catch (err) {
+        record.status = "failed";
+        const message = err instanceof Error ? err.message : String(err);
+        record.error = record.error ? `${record.error}; ${message}` : message;
+      }
+      resolveCompletion(record);
+    };
+    const finalize = (exitCode: number | null, spawnError?: Error) => {
+      if (finalizing || !this.active.has(input.taskId)) return;
+      finalizing = true;
 
-      logStream.end(() => resolveCompletion(record));
+      clearTimeout(execution.timeoutTimer);
+      if (execution.killTimer) clearTimeout(execution.killTimer);
+      const done = () => finishRecord(exitCode, spawnError);
+      if (logStream.destroyed || logStream.writableFinished) done();
+      else {
+        logStream.once("close", done);
+        logStream.end();
+      }
     };
 
     const child = this.spawnFn(input.spec.command, input.spec.args, {
@@ -1006,6 +1008,14 @@ export class TaskRunner {
       // Open synchronously so startup can roll back before reporting the task as running.
       logFd = fs.openSync(input.logPath, "a");
       logStream = fs.createWriteStream(input.logPath, { flags: "a", fd: logFd });
+      logStream.on("error", (err) => {
+        logError ??= err;
+        if (!logStream.destroyed) logStream.destroy();
+        if (!finalizing && this.active.has(input.taskId)) {
+          if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+          else finalize(child.exitCode, err);
+        }
+      });
       logFd = undefined; // The stream owns the descriptor now.
       child.stdout?.on("data", onStdout);
       child.stderr?.on("data", onStderr);
@@ -1041,13 +1051,7 @@ export class TaskRunner {
 
     const stopHeartbeat =
       input.waitMs > 0
-        ? startProgressHeartbeat(
-            input.taskId,
-            input.executor,
-            startedAtMs,
-            this.progressIntervalMs,
-            input.onProgress
-          )
+        ? startProgressHeartbeat(input.taskId, input.executor, startedAtMs, this.progressIntervalMs, input.onProgress)
         : () => undefined;
 
     try {

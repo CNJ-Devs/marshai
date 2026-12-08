@@ -493,6 +493,35 @@ describe("TaskRunner", () => {
     for (const dir of ["tasks", "worktrees"]) expect(fs.readdirSync(path.join(home, dir))).toEqual([]);
   });
 
+  it("GATE_PROPOSAL: kills the executor and preserves partial work after an asynchronous log write failure", async () => {
+    const { repo, home, configPath } = setupWorktreeRunner();
+    initRepo(repo);
+    const child = new FakeChildProcess();
+    const runner = new TaskRunner({ marshaiHome: home, configPath, env: isolatedRunnerEnv(home),
+      spawnFn: () => child as unknown as ChildProcess });
+    const createStream = fs.createWriteStream;
+    const spy = vi.spyOn(fs, "createWriteStream").mockImplementationOnce((...args) => {
+      const stream = createStream(...args);
+      vi.spyOn(stream, "write").mockImplementationOnce(() => {
+        setImmediate(() => stream.emit("error", new Error("ENOSPC: no space left on device")));
+        return false;
+      });
+      return stream;
+    });
+    try {
+      const started = await runner.run({ cwd: repo, prompt: "Edit", worktree: true, waitMs: 0 });
+      expect(started.status).toBe("running");
+      const partial = path.join(started.worktreePath!, "partial.txt");
+      fs.writeFileSync(partial, "partial");
+      child.stdout.write("progress\n");
+      const { task, isActive } = await runner.waitForTask(started.taskId, 2000);
+      expect(child.killedSignals).toEqual(["SIGKILL"]);
+      expect(isActive).toBe(false);
+      expect(task).toMatchObject({ status: "failed", error: expect.stringMatching(/ENOSPC/) });
+      expect(fs.readFileSync(partial, "utf8")).toBe("partial");
+    } finally { spy.mockRestore(); }
+  });
+
   it("retains the worktree when the executor fails", async () => {
     const { repo, runner } = setupWorktreeRunner((cwd) => {
       fs.writeFileSync(path.join(cwd, "partial.txt"), "partial");
