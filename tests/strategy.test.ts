@@ -276,7 +276,7 @@ describe("strategy & isolated workspace binding", () => {
     fs.writeFileSync(path.join(badWsHome, "workspaces", "custom"), "file", "utf8");
     expect(() => ensureWorkspaceDir("custom", badWsHome)).toThrow(/Expected directory/);
 
-    // Discovery does not advertise workspace_path in either symlink orientation
+    // Discovery and write paths fail closed in both symlink orientations
     const wsAliasHome = path.join(base, "ws-alias-home");
     fs.mkdirSync(path.join(wsAliasHome, "strategies", "edd"), { recursive: true });
     fs.writeFileSync(path.join(wsAliasHome, "strategies", "edd", "STRATEGY.md"), "# EDD\n");
@@ -286,7 +286,20 @@ describe("strategy & isolated workspace binding", () => {
       path.join(wsAliasHome, "workspaces", "edd"),
       "dir"
     );
-    expect(resolveStrategyInfo("edd", wsAliasHome).workspace_path).toBeNull();
+    expect(resolveStrategyInfo("edd", wsAliasHome)).toEqual({
+      name: "edd",
+      definition_path: path.join(wsAliasHome, "strategies", "edd"),
+      workspace_path: null,
+      installed: false,
+    });
+    expect(() => ensureWorkspaceDir("edd", wsAliasHome)).toThrow();
+    expect(
+      syncStrategyFiles({
+        strategyName: "edd",
+        packageRoot: pkgRoot,
+        marshaiHome: wsAliasHome,
+      }).workspace_status
+    ).toBe("error");
 
     const defAliasHome = path.join(base, "def-alias-home");
     fs.mkdirSync(path.join(defAliasHome, "workspaces", "edd"), { recursive: true });
@@ -296,13 +309,27 @@ describe("strategy & isolated workspace binding", () => {
       path.join(defAliasHome, "strategies", "edd"),
       "dir"
     );
-    const defAliasInfo = resolveStrategyInfo("edd", defAliasHome);
-    expect(defAliasInfo.installed).toBe(false);
-    expect(defAliasInfo.workspace_path).toBeNull();
+    expect(resolveStrategyInfo("edd", defAliasHome)).toEqual({
+      name: "edd",
+      definition_path: path.join(defAliasHome, "strategies", "edd"),
+      workspace_path: null,
+      installed: false,
+    });
+    expect(() => ensureWorkspaceDir("edd", defAliasHome)).toThrow();
+    expect(
+      syncStrategyFiles({
+        strategyName: "edd",
+        packageRoot: pkgRoot,
+        marshaiHome: defAliasHome,
+      }).workspace_status
+    ).toBe("error");
 
-    expect(resolveStrategyInfo("edd", home).workspace_path).toBe(
-      path.join(home, "workspaces", "edd")
-    );
+    expect(resolveStrategyInfo("edd", home)).toEqual({
+      name: "edd",
+      definition_path: path.join(home, "strategies", "edd"),
+      workspace_path: path.join(home, "workspaces", "edd"),
+      installed: true,
+    });
 
     // Case-only rename (strategy.md -> STRATEGY.md) and dir->file (templates/old.md -> templates) upgrades
     const upgradePkg = path.join(base, "upgrade-pkg");

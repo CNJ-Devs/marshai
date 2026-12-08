@@ -164,17 +164,16 @@ export function resolveStrategyInfo(
   }
 
   let installed = false;
-  if (isRealDirectory(strategiesRoot) && isRealDirectory(defPath)) {
+  if (workspaceSafe && isRealDirectory(strategiesRoot) && isRealDirectory(defPath)) {
     try {
       const canonicalDef = resolveCanonicalPath(defPath);
       const canonicalWsRoot = resolveCanonicalPath(workspacesRoot);
-      const canonicalWs = workspaceSafe ? resolveCanonicalPath(wsPath) : null;
+      const canonicalWs = resolveCanonicalPath(wsPath);
       if (
         !isSameOrParentPath(canonicalWsRoot, canonicalDef) &&
         !isSameOrParentPath(canonicalDef, canonicalWsRoot) &&
-        (!canonicalWs ||
-          (!isSameOrParentPath(canonicalWs, canonicalDef) &&
-            !isSameOrParentPath(canonicalDef, canonicalWs)))
+        !isSameOrParentPath(canonicalWs, canonicalDef) &&
+        !isSameOrParentPath(canonicalDef, canonicalWs)
       ) {
         readDirectoryTree(defPath);
         installed = true;
