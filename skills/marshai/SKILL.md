@@ -26,22 +26,18 @@ If they are **not** available, follow these 4 steps:
    - Read [references/setup-guide.md](./references/setup-guide.md).
    - Check if MarshAI is already cloned locally; otherwise clone `https://github.com/CNJ-Devs/marshai` and run `pnpm install && pnpm build`.
 
-2. **Initialize & Probe All Executor CLIs**
-   - Run `node <marshai-dir>/dist/index.js init` and `node <marshai-dir>/dist/index.js doctor`.
+2. **Preview Setup & Probe All Executor CLIs**
+   - Run `node <marshai-dir>/dist/index.js setup --dry-run` and `node <marshai-dir>/dist/index.js doctor`.
    - `doctor` checks availability of all supported executor CLIs (`codex`, `claude`, `agy`).
 
 3. **Choose & Provision Executors (Never Assume Codex)**
    - Present the `doctor` results to the user and ask which executor(s) they want to use and which profile should be the default (`codex`, `claude`, `antigravity`, or their `*-readonly` variants).
    - Recommend complementary pairing when helpful (for example, if you are running inside Codex, highlight `antigravity` or `claude` as executors; if inside Antigravity, highlight `codex` or `claude`).
-   - If the user's chosen executor CLI is **missing or not authenticated**, follow the **Executor CLI Install & Auth** section in [references/setup-guide.md](./references/setup-guide.md) to help install/authenticate it, re-run `doctor`, and run:
-     ```bash
-     node <marshai-dir>/dist/index.js config set-default <profile>
-     ```
+   - If the user's chosen executor CLI is **missing or not authenticated**, follow the **Executor CLI Install & Auth** section in [references/setup-guide.md](./references/setup-guide.md) to help install/authenticate it, then re-run `doctor`.
 
-4. **Register Host MCP, Link Skill & Verify**
-   - Identify your own Commander host (`Antigravity`, `Codex CLI`, `Claude Code`, `Cursor`) and register the MarshAI stdio MCP server using that host's exact command/config in [references/setup-guide.md](./references/setup-guide.md) (preferring the absolute path to `node` when using `nvm`).
-   - Ensure the companion `marshai` skill is installed/linked globally if not already present.
-   - Verify end-to-end stdio MCP connectivity (and optionally run a tiny read-only check with the chosen `*-readonly` executor), then tell the user to reload/start a new host session if MCP reload is required.
+4. **One-Command Host Setup & Verify**
+   - Run `node <marshai-dir>/dist/index.js setup --executor <profile>` (optionally scoping `--host <antigravity|codex|claude|cursor>`) to persist config, register the MarshAI stdio MCP server with the absolute `node` path, link `~/.agents/skills/marshai` (plus `~/.claude/skills/marshai` when Claude Code is targeted/detected), and confirm health checks — or fall back to manual registration in [references/setup-guide.md](./references/setup-guide.md).
+   - Verify end-to-end stdio MCP connectivity (and optionally run a tiny read-only check with the chosen `*-readonly` executor), then tell the user to reload/start a new host session if `restartRequired` is reported.
 
 ---
 

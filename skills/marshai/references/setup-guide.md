@@ -11,14 +11,32 @@ Prerequisites:
 - `pnpm` (or `npm`)
 - At least one executor CLI installed and authenticated (see Section 3 below)
 
+Build MarshAI and run one-command setup (recommended):
+
 ```bash
 git clone git@github.com:CNJ-Devs/marshai.git
 cd marshai
 pnpm install
 pnpm build
+
+# Preview planned changes without writing files:
+node dist/index.js setup --dry-run
+
+# Initialize config, register detected hosts, link companion skill, and run doctor:
+node dist/index.js setup
 ```
 
-Initialize configuration and probe available executor CLIs:
+`marshai setup` options:
+- `--host <list>`: target specific host(s) (`antigravity`, `codex`, `claude`, `cursor`; comma-separated or repeatable). By default, setup auto-detects installed hosts.
+- `--executor <profile>`: set `defaultExecutor` during setup.
+- `--dry-run`: inspect planned changes (`would_create`, `would_update`, `unchanged`) without modifying files or invoking host write commands.
+- `--json`: emit a machine-readable JSON report.
+- `--force`: overwrite an existing `config.json` or replace a conflicting non-symlink skill folder.
+- `--skip-mcp` / `--skip-skill` / `--skip-doctor`: skip individual stages.
+
+By default, `setup` writes `~/.config/marshai/config.json` (override root via `MARSHAI_HOME`), merges `mcpServers.marshai` into `~/.gemini/config/mcp_config.json` and `~/.cursor/mcp.json`, runs `codex mcp add` / `claude mcp add -s user`, links `~/.agents/skills/marshai` (and `~/.claude/skills/marshai` when Claude Code is detected or targeted), and runs `doctor`. Existing non-symlink skill directories trigger a `conflict` failure unless `--force` is passed.
+
+Or initialize and probe manually:
 
 ```bash
 node dist/index.js init
@@ -71,7 +89,7 @@ codex mcp add marshai -- "$(which node)" /ABS/PATH/TO/marshai/dist/index.js
 ### Claude Code
 
 ```bash
-claude mcp add marshai -- "$(which node)" /ABS/PATH/TO/marshai/dist/index.js
+claude mcp add -s user marshai -- "$(which node)" /ABS/PATH/TO/marshai/dist/index.js
 ```
 
 ### Cursor (`.cursor/mcp.json` or `~/.cursor/mcp.json`)

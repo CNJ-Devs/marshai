@@ -16,6 +16,7 @@ import {
 import { TaskRunner } from "./runner.js";
 import { MARSHAI_VERSION } from "./runtime.js";
 import { createMarshaiServer } from "./server.js";
+import { runSetup, SUPPORTED_HOSTS, type SupportedHost } from "./setup.js";
 import { waitForTasks } from "./wait.js";
 
 const VERSION = MARSHAI_VERSION;
@@ -42,6 +43,7 @@ function printHelp(): void {
 
 Usage:
   marshai [serve]                           Start stdio MCP server (default)
+  marshai setup [options]                   Init config, register host MCPs, and link skill
   marshai init [--force] [--executor <p>]   Create ~/.config/marshai/config.json
   marshai doctor                            Check runtime, config, and executor CLIs
   marshai wait <task_id...> [--any]         Wait without polling until task(s) finish
@@ -90,6 +92,200 @@ function cmdInit(args: string[]): void {
   );
   console.log("\nRegister this stdio MCP server in your host (or via host CLI):");
   console.log(JSON.stringify(snippet, null, 2));
+}
+
+async function cmdSetup(args: string[]): Promise<void> {
+  if (args.includes("--help") || args.includes("-h")) {
+    console.log(`Usage:
+  marshai setup [options]
+
+Options:
+  --host <list>        Target hosts (${SUPPORTED_HOSTS.join(", ")}); comma-separated or repeatable
+  --executor <profile> Set defaultExecutor profile during setup
+  --dry-run            Preview planned changes without writing files or running host CLIs
+  --json               Output structured JSON report
+  --force              Overwrite existing config.json or conflicting non-symlink skill folders
+  --skip-mcp           Skip host MCP server registration
+  --skip-skill         Skip companion Skill symlink creation
+  --skip-doctor        Skip post-setup executor CLI health checks`);
+    return;
+  }
+
+  const parsedHosts: SupportedHost[] = [];
+  let hasHostFlag = false;
+  let executor: string | undefined;
+  let dryRun = false;
+  let json = false;
+  let force = false;
+  let skipMcp = false;
+  let skipSkill = false;
+  let skipDoctor = false;
+
+  const parseHostList = (raw: string | undefined): boolean => {
+    if (!raw) {
+      console.error(
+        `Missing --host value. Supported hosts: ${SUPPORTED_HOSTS.join(", ")}`
+      );
+      return false;
+    }
+    const items = raw
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (items.length === 0) {
+      console.error(
+        `Empty --host value. Supported hosts: ${SUPPORTED_HOSTS.join(", ")}`
+      );
+      return false;
+    }
+    for (const item of items) {
+      if (!(SUPPORTED_HOSTS as readonly string[]).includes(item)) {
+        console.error(
+          `Unknown host "${item}". Supported hosts: ${SUPPORTED_HOSTS.join(", ")}`
+        );
+        return false;
+      }
+      parsedHosts.push(item as SupportedHost);
+    }
+    return true;
+  };
+
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (!arg) {
+      continue;
+    }
+    if (arg === "--dry-run") {
+      dryRun = true;
+      continue;
+    }
+    if (arg === "--json") {
+      json = true;
+      continue;
+    }
+    if (arg === "--force") {
+      force = true;
+      continue;
+    }
+    if (arg === "--skip-mcp") {
+      skipMcp = true;
+      continue;
+    }
+    if (arg === "--skip-skill") {
+      skipSkill = true;
+      continue;
+    }
+    if (arg === "--skip-doctor") {
+      skipDoctor = true;
+      continue;
+    }
+    if (arg === "--host" || arg.startsWith("--host=")) {
+      hasHostFlag = true;
+      const raw = arg === "--host" ? args[++i] : arg.slice("--host=".length);
+      if (!parseHostList(raw)) {
+        process.exitCode = 1;
+        return;
+      }
+      continue;
+    }
+    if (arg === "--executor" || arg.startsWith("--executor=")) {
+      const raw =
+        arg === "--executor" ? args[++i] : arg.slice("--executor=".length);
+      if (!raw) {
+        console.error("Missing --executor value.");
+        process.exitCode = 1;
+        return;
+      }
+      executor = raw;
+      continue;
+    }
+    console.error(`Unknown setup option: ${arg}`);
+    process.exitCode = 1;
+    return;
+  }
+
+  const report = await runSetup({
+    hosts: hasHostFlag ? parsedHosts : undefined,
+    executor,
+    dryRun,
+    force,
+    skipMcp,
+    skipSkill,
+    skipDoctor,
+  });
+
+  if (json) {
+    console.log(JSON.stringify(report, null, 2));
+    if (!report.ok) {
+      process.exitCode = 1;
+    }
+    return;
+  }
+
+  console.log(
+    `MarshAI v${VERSION} setup${report.dryRun ? " (dry-run)" : ""}`
+  );
+  console.log(`Entrypoint: ${report.entrypoint}`);
+  console.log(
+    `Config:     [${report.config.status}] ${report.config.path}${
+      report.config.defaultExecutor
+        ? ` (default=${report.config.defaultExecutor})`
+        : ""
+    }${report.config.message ? ` — ${report.config.message}` : ""}`
+  );
+
+  if (skipMcp) {
+    console.log("\nHosts:      [skipped]");
+  } else {
+    console.log("\nHosts:");
+    for (const h of report.hosts) {
+      const details = [h.target, h.message].filter(Boolean).join(" — ");
+      console.log(
+        `  - ${h.host}: [${h.status}]${details ? ` ${details}` : ""}`
+      );
+    }
+  }
+
+  if (skipSkill) {
+    console.log("\nSkills:     [skipped]");
+  } else {
+    console.log("\nSkills:");
+    for (const s of report.skills) {
+      console.log(
+        `  - [${s.status}] ${s.target} -> ${s.source}${
+          s.message ? ` — ${s.message}` : ""
+        }`
+      );
+    }
+  }
+
+  if (report.doctor) {
+    console.log("\nExecutors:");
+    for (const entry of report.doctor) {
+      const state = entry.enabled ? "enabled" : "disabled";
+      const detailParts = [entry.health.version, entry.health.message].filter(
+        Boolean
+      );
+      const detail =
+        detailParts.length > 0 ? ` (${detailParts.join(" — ")})` : "";
+      console.log(
+        `  - ${entry.name}: ${entry.health.status}${detail}, ${state}`
+      );
+    }
+  }
+
+  const restartHosts = report.hosts
+    .filter((h) => h.restartRequired)
+    .map((h) => h.host);
+  if (!report.dryRun && restartHosts.length > 0) {
+    console.log(
+      `\nRestart or reload MCP in: ${restartHosts.join(", ")} to load MarshAI.`
+    );
+  }
+
+  if (!report.ok) {
+    process.exitCode = 1;
+  }
 }
 
 async function cmdDoctor(): Promise<void> {
@@ -431,6 +627,11 @@ async function main(): Promise<void> {
 
   if (command === "--version" || command === "-v") {
     console.log(VERSION);
+    return;
+  }
+
+  if (command === "setup") {
+    await cmdSetup(rest);
     return;
   }
 
