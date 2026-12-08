@@ -25,22 +25,10 @@ const SessionOwnerSchema = z.object({
   env: z.record(z.string(), z.string()),
 });
 
-const GateWeakeningReportSchema = z.object({
-  detected: z.boolean(),
-  human_approval_required: z.boolean(),
-  violations: z.array(z.string()),
-});
-
-const ReviewGateDecisionSchema = z.object({
-  required: z.boolean(),
-  human_approval_required: z.boolean(),
-  disabled: z.boolean().optional(),
-  policy_source: z.string().optional(),
+const GitSnapshotSchema = z.object({
   base_commit: z.string().optional(),
   head_commit: z.string().optional(),
   has_uncommitted_changes: z.boolean().optional(),
-  reasons: z.array(z.string()),
-  recommended_action: z.string().optional(),
 });
 
 export const TaskRecordSchema = z.object({
@@ -63,14 +51,13 @@ export const TaskRecordSchema = z.object({
   worktree: z.boolean().optional(),
   worktreePath: z.string().nullable().optional(),
   worktreePathVerified: z.boolean().optional(),
+  gitSnapshot: GitSnapshotSchema.optional(),
   logPath: z.string().min(1),
   outputPath: z.string().min(1),
   result: StructuredTaskResultSchema.optional(),
   rawLastMessage: z.string().optional(),
   error: z.string().optional(),
   tokensUsed: z.number().optional(),
-  reviewGate: ReviewGateDecisionSchema.optional(),
-  gateWeakening: GateWeakeningReportSchema.optional(),
 });
 
 export interface CorruptTaskEntry {

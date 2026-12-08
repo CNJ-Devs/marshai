@@ -5,12 +5,12 @@ import path from "node:path";
 import { getAdapter } from "./adapters/index.js";
 import { isStructuredTaskResult } from "./adapters/parse.js";
 import { getMarshaiHome, loadConfig, resolveExecutorProfile } from "./config.js";
-import { captureGateBaseline, evaluateReviewGate } from "./gate.js";
 import { ensureRuntimeSchemaFile } from "./schema.js";
 import { createTaskDir, createTaskId, listTasksDetailed, loadTask, readLogTail, saveTask, type CorruptTaskEntry } from "./store.js";
 import { isTerminalStatus, waitForTasks } from "./wait.js";
 import {
-  createManagedWorktree, GIT_LOCATION_ENV_KEYS, removeManagedWorktree, stripGitLocationEnv, validateManagedWorktree,
+  captureExecutionBaseline, createManagedWorktree, finalizeExecutionSnapshot,
+  GIT_LOCATION_ENV_KEYS, removeManagedWorktree, stripGitLocationEnv, validateManagedWorktree,
 } from "./worktree.js";
 import type {
   EffortLevel, ExecutorAdapter, ExecutorProfileConfig, MarshaiConfig, ParsedFinalOutput, SandboxMode,
@@ -727,10 +727,10 @@ export class TaskRunner {
       outputPath: input.outputPath,
     };
 
-    const gateBaseline = captureGateBaseline(input.worktreePath ?? input.cwd, {
-      marshaiHome: home,
-      env: this.currentEnv(),
-    });
+    const executionBaseline = captureExecutionBaseline(
+      input.worktreePath ?? input.cwd,
+      input.worktreePath
+    );
 
     const childEnv: NodeJS.ProcessEnv = {
       ...(input.worktreePath ? stripGitLocationEnv(input.spec.env) : input.spec.env),
@@ -881,46 +881,28 @@ export class TaskRunner {
         error: errorMsg,
       };
 
-      const applyReviewGate = () => {
+      const applyExecutionSnapshot = () => {
         if (input.kind !== "run" && input.kind !== "resume") return;
         try {
-          const gateOutcome = evaluateReviewGate({
-            record,
-            repoDir: record.worktreePath ?? input.cwd,
-            policyOptions: {
-              marshaiHome: home,
-              env: this.currentEnv(),
-              ...gateBaseline,
-            },
+          const snapshot = finalizeExecutionSnapshot({
+            callerCwd: input.cwd,
+            worktree: input.worktree,
+            worktreePath: record.worktreePath,
+            baseline: executionBaseline,
           });
-          record.reviewGate = gateOutcome.reviewGate;
-          record.gateWeakening = gateOutcome.gateWeakening;
-          record.worktreePathVerified = Boolean(
-            input.worktree &&
-              record.worktreePath &&
-              gateOutcome.reviewGate.policy_source !==
-                "error:worktree_unavailable"
-          );
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          const reason = `gate_evaluation_error: ${msg}`;
-          record.worktreePathVerified = false;
-          record.reviewGate = {
-            required: true,
-            human_approval_required: true,
-            policy_source: "error:gate_evaluation_failed",
-            reasons: [reason],
-            recommended_action:
-              "STOP: Gate evaluation failed unexpectedly. Escalate to human for explicit approval before finalizing.",
-          };
-          record.gateWeakening = {
-            detected: false,
-            human_approval_required: true,
-            violations: [reason],
-          };
+          if (snapshot.worktreePathVerified !== undefined) {
+            record.worktreePathVerified = snapshot.worktreePathVerified;
+          }
+          if (snapshot.gitSnapshot !== undefined) {
+            record.gitSnapshot = snapshot.gitSnapshot;
+          }
+        } catch {
+          if (input.worktree) {
+            record.worktreePathVerified = false;
+          }
         }
       };
-      applyReviewGate();
+      applyExecutionSnapshot();
       try {
         saveTask(record, home);
         this.unsavedTerminal.delete(input.taskId);
@@ -930,7 +912,7 @@ export class TaskRunner {
         const message = err instanceof Error ? err.message : String(err);
         if (!record.error) record.error = message;
         else if (!record.error.includes(message)) record.error = `${record.error}; ${message}`;
-        if (prevStatus !== "failed") applyReviewGate();
+        if (prevStatus !== "failed") applyExecutionSnapshot();
         this.recordUnsavedTerminal(record);
       }
       resolveCompletion(record);

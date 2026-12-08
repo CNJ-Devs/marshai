@@ -8,8 +8,15 @@ import {
   getDefaultConfig,
   initConfig,
   loadConfig,
+  resolveActiveStrategy,
   resolveExecutorProfile,
 } from "./config.js";
+import {
+  assertValidStrategyName,
+  DEFAULT_STRATEGY_NAME,
+  syncStrategyFiles,
+  type StrategySyncResult,
+} from "./strategy.js";
 import type { AdapterHealth, MarshaiConfig, SpawnFn } from "./types.js";
 
 export const SUPPORTED_HOSTS = [
@@ -36,6 +43,7 @@ export interface SetupConfigResult {
   path: string;
   status: SetupActionStatus;
   defaultExecutor?: string;
+  strategy?: string;
   message?: string;
 }
 
@@ -72,6 +80,7 @@ export interface SetupReport {
   config: SetupConfigResult;
   hosts: HostSetupResult[];
   skills: SkillLinkResult[];
+  strategy?: StrategySyncResult;
   doctor?: DoctorSummaryEntry[];
 }
 
@@ -88,10 +97,12 @@ export type DoctorProbeFn = (
 export interface RunSetupOptions {
   hosts?: SupportedHost[];
   executor?: string;
+  strategy?: string;
   dryRun?: boolean;
   force?: boolean;
   skipMcp?: boolean;
   skipSkill?: boolean;
+  skipStrategy?: boolean;
   skipDoctor?: boolean;
   homeDir?: string;
   configPath?: string;
@@ -545,10 +556,26 @@ function writeFileAtomically(
 function setupConfig(options: {
   configPath: string;
   executor?: string;
+  strategy?: string;
   dryRun: boolean;
   force: boolean;
 }): { result: SetupConfigResult; config?: MarshaiConfig } {
-  const { configPath, executor, dryRun, force } = options;
+  const { configPath, executor, strategy, dryRun, force } = options;
+
+  if (strategy !== undefined) {
+    try {
+      assertValidStrategyName(strategy);
+    } catch (err) {
+      return {
+        result: {
+          path: configPath,
+          status: "error",
+          message: err instanceof Error ? err.message : String(err),
+        },
+      };
+    }
+  }
+
   const exists = fs.existsSync(configPath);
 
   if (!exists) {
@@ -567,24 +594,28 @@ function setupConfig(options: {
       };
     }
     const targetDefault = executor || defaults.defaultExecutor;
+    const targetStrategy = strategy ?? defaults.strategy ?? DEFAULT_STRATEGY_NAME;
     if (dryRun) {
       defaults.defaultExecutor = targetDefault;
+      defaults.strategy = targetStrategy;
       return {
         result: {
           path: configPath,
           status: "would_create",
           defaultExecutor: targetDefault,
+          strategy: targetStrategy,
         },
         config: defaults,
       };
     }
     try {
-      const initRes = initConfig(force, configPath, executor);
+      const initRes = initConfig(force, configPath, executor, strategy);
       return {
         result: {
           path: initRes.configPath,
           status: "created",
           defaultExecutor: initRes.config.defaultExecutor,
+          strategy: resolveActiveStrategy(initRes.config),
         },
         config: initRes.config,
       };
@@ -633,47 +664,62 @@ function setupConfig(options: {
     if (force) {
       const defaults = getDefaultConfig();
       const nextDefault = executor || defaults.defaultExecutor;
+      const nextStrategy = strategy ?? defaults.strategy ?? DEFAULT_STRATEGY_NAME;
       defaults.defaultExecutor = nextDefault;
+      defaults.strategy = nextStrategy;
       return {
         result: {
           path: configPath,
           status: "would_update",
           defaultExecutor: nextDefault,
+          strategy: nextStrategy,
         },
         config: defaults,
       };
     }
-    const unchanged = !executor || executor === existing!.defaultExecutor;
+    const executorChanged = Boolean(executor && executor !== existing!.defaultExecutor);
+    const strategyChanged = strategy !== undefined && strategy !== existing!.strategy;
+    const unchanged = !executorChanged && !strategyChanged;
     const nextDefault = executor || existing!.defaultExecutor;
+    const nextStrategy = strategy ?? resolveActiveStrategy(existing!);
     return {
       result: {
         path: configPath,
         status: unchanged ? "unchanged" : "would_update",
         defaultExecutor: nextDefault,
+        strategy: nextStrategy,
       },
-      config: { ...existing!, defaultExecutor: nextDefault },
+      config: {
+        ...existing!,
+        defaultExecutor: nextDefault,
+        ...(strategy !== undefined ? { strategy } : {}),
+      },
     };
   }
 
-  // Avoid rewriting an existing valid config when requested default already matches.
-  if (!force && existing && (!executor || executor === existing.defaultExecutor)) {
+  // Avoid rewriting an existing valid config when requested settings already match.
+  const executorChanged = Boolean(executor && existing && executor !== existing.defaultExecutor);
+  const strategyChanged = Boolean(strategy !== undefined && existing && strategy !== existing.strategy);
+  if (!force && existing && !executorChanged && !strategyChanged) {
     return {
       result: {
         path: configPath,
         status: "unchanged",
         defaultExecutor: existing.defaultExecutor,
+        strategy: resolveActiveStrategy(existing),
       },
       config: existing,
     };
   }
 
   try {
-    const initRes = initConfig(force, configPath, executor);
+    const initRes = initConfig(force, configPath, executor, strategy);
     return {
       result: {
         path: initRes.configPath,
         status: "updated",
         defaultExecutor: initRes.config.defaultExecutor,
+        strategy: resolveActiveStrategy(initRes.config),
       },
       config: initRes.config,
     };
@@ -1543,6 +1589,7 @@ export async function runSetup(
   const cfgPhase = setupConfig({
     configPath,
     executor: options.executor,
+    strategy: options.strategy,
     dryRun,
     force,
   });
@@ -1639,6 +1686,21 @@ export async function runSetup(
         force,
       });
 
+  let strategyResult: StrategySyncResult | undefined;
+  if (
+    !options.skipStrategy &&
+    cfgPhase.result.status !== "error" &&
+    cfgPhase.config
+  ) {
+    const activeStrategy = options.strategy ?? resolveActiveStrategy(cfgPhase.config);
+    strategyResult = syncStrategyFiles({
+      strategyName: activeStrategy,
+      packageRoot,
+      marshaiHome,
+      dryRun,
+    });
+  }
+
   let doctor: DoctorSummaryEntry[] | undefined;
   if (
     !options.skipDoctor &&
@@ -1658,7 +1720,12 @@ export async function runSetup(
   const skillsOk = skills.every(
     (s) => s.status !== "error" && s.status !== "conflict"
   );
-  const ok = cfgPhase.result.status !== "error" && hostsOk && skillsOk;
+  const strategyOk =
+    !strategyResult ||
+    (strategyResult.definition_status !== "error" &&
+      strategyResult.workspace_status !== "error");
+  const ok =
+    cfgPhase.result.status !== "error" && hostsOk && skillsOk && strategyOk;
 
   return {
     ok,
@@ -1668,6 +1735,7 @@ export async function runSetup(
     config: cfgPhase.result,
     hosts,
     skills,
+    ...(strategyResult ? { strategy: strategyResult } : {}),
     ...(doctor ? { doctor } : {}),
   };
 }

@@ -693,18 +693,26 @@ process.exit(1);
       ok: boolean;
       dryRun: boolean;
       entrypoint: string;
-      config: { status: string };
+      config: { status: string; strategy?: string };
       skills: Array<{ status: string }>;
+      strategy?: { name: string; definition_status: string; workspace_status: string };
     };
     expect(parsed.ok).toBe(true);
     expect(parsed.dryRun).toBe(true);
     expect(parsed.entrypoint).toBe(path.join(REPO_ROOT, "dist", "index.js"));
     expect(parsed.config.status).toBe("would_create");
+    expect(parsed.config.strategy).toBe("edd");
     expect(parsed.skills[0]?.status).toBe("would_create");
+    expect(parsed.strategy).toMatchObject({
+      name: "edd",
+      definition_status: "would_create",
+      workspace_status: "would_create",
+    });
 
     // Reject missing option values before --dry-run / --host (no files written)
     for (const badArgs of [
       ["--import", "tsx", "src/index.ts", "setup", "--executor", "--dry-run", "--host", "cursor"],
+      ["--import", "tsx", "src/index.ts", "setup", "--strategy", "--dry-run"],
       ["--import", "tsx", "src/index.ts", "setup", "--host", "--dry-run"],
     ]) {
       const badRes = spawnSync(process.execPath, badArgs, {
@@ -1190,5 +1198,71 @@ process.exit(1);
       ],
       windowsVerbatimArguments: true,
     });
+
+    // 7. Strategy setup sync, --strategy none, --skip-strategy, and invalid --strategy handling
+    const stratHome = path.join(base, "strat-home");
+    const stratPkg = createFakePackageRoot(path.join(base, "strat-pkg"));
+    fs.mkdirSync(path.join(stratPkg.packageRoot, "strategies", "edd"), { recursive: true });
+    fs.writeFileSync(
+      path.join(stratPkg.packageRoot, "strategies", "edd", "STRATEGY.md"),
+      "# Strategy v1\n",
+      "utf8"
+    );
+    const stratApplied = await runSetup({
+      homeDir: stratHome,
+      packageRoot: stratPkg.packageRoot,
+      entrypoint: stratPkg.entrypoint,
+      strategy: "edd",
+      env: { PATH: "" },
+      skipMcp: true,
+      skipSkill: true,
+      skipDoctor: true,
+    });
+    expect(stratApplied.ok).toBe(true);
+    expect(stratApplied.strategy).toMatchObject({
+      name: "edd",
+      definition_status: "created",
+      workspace_status: "created",
+    });
+
+    const stratNone = await runSetup({
+      homeDir: stratHome,
+      packageRoot: stratPkg.packageRoot,
+      entrypoint: stratPkg.entrypoint,
+      strategy: "none",
+      env: { PATH: "" },
+      skipMcp: true,
+      skipSkill: true,
+      skipDoctor: true,
+    });
+    expect(stratNone.ok).toBe(true);
+    expect(stratNone.config.strategy).toBe("none");
+    expect(stratNone.strategy?.definition_status).toBe("skipped");
+
+    const stratSkipped = await runSetup({
+      homeDir: stratHome,
+      packageRoot: stratPkg.packageRoot,
+      entrypoint: stratPkg.entrypoint,
+      env: { PATH: "" },
+      skipMcp: true,
+      skipSkill: true,
+      skipStrategy: true,
+      skipDoctor: true,
+    });
+    expect(stratSkipped.ok).toBe(true);
+    expect(stratSkipped.strategy).toBeUndefined();
+
+    const stratBad = await runSetup({
+      homeDir: stratHome,
+      packageRoot: stratPkg.packageRoot,
+      entrypoint: stratPkg.entrypoint,
+      strategy: "../escape",
+      dryRun: true,
+      env: { PATH: "" },
+      skipMcp: true,
+      skipSkill: true,
+    });
+    expect(stratBad.ok).toBe(false);
+    expect(stratBad.config.status).toBe("error");
   });
 });

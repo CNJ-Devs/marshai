@@ -7,6 +7,7 @@ import {
   initConfig,
   loadConfig,
   removeRoutingRule,
+  resolveActiveStrategy,
   resolveExecutorProfile,
   saveConfig,
   upsertRoutingRule,
@@ -31,6 +32,8 @@ describe("config", () => {
     const dir = makeTempDir();
     const cfg = loadConfig(path.join(dir, "missing.json"));
     expect(cfg.defaultExecutor).toBe("codex");
+    expect(cfg.strategy).toBe("edd");
+    expect(resolveActiveStrategy(cfg)).toBe("edd");
     expect(cfg.executors.codex?.enabled).toBe(true);
     expect(cfg.executors["codex-readonly"]?.sandbox).toBe("read-only");
     expect(cfg.executors.claude?.enabled).toBe(true);
@@ -119,5 +122,22 @@ describe("config", () => {
     expect(removed.removed).toBe(true);
     expect(removed.config.policy?.rules).toHaveLength(0);
     expect(removeRoutingRule(removed.config, "ui-polish").removed).toBe(false);
+  });
+
+  it("supports explicit strategy selection including none and rejects unsafe strategy names", () => {
+    const dir = makeTempDir();
+    const configPath = path.join(dir, "config.json");
+
+    const initNone = initConfig(false, configPath, undefined, "none");
+    expect(initNone.config.strategy).toBe("none");
+    expect(resolveActiveStrategy(initNone.config)).toBe("none");
+
+    const switchCustom = initConfig(false, configPath, undefined, "custom-flow");
+    expect(switchCustom.config.strategy).toBe("custom-flow");
+    expect(resolveActiveStrategy(switchCustom.config)).toBe("custom-flow");
+
+    expect(() => initConfig(false, configPath, undefined, "../escape")).toThrow(
+      /Invalid strategy name/
+    );
   });
 });

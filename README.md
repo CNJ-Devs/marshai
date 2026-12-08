@@ -37,7 +37,8 @@
 | **Delivery** | Audits `git status`, `git diff`, and test claims independently | Returns strict structured JSON (`status`, `changed_files`, `commands_run`) |
 
 ### Key Capabilities
-- **Ecosystem-Neutral Distribution**: Packaged as a standard **stdio MCP server** plus a portable [`SKILL.md`](./skills/marshai/SKILL.md) instead of tying into a single vendor's plugin format.
+- **Clean Core Mechanism vs. Pluggable Strategy Packs**: MarshAI Core handles pure orchestration plumbing (MCP tools, adapters, `worktree` isolation, recursion guards, structured schemas, and objective `git_snapshot` facts). Optional agent-facing strategies live under `strategies/<name>/` (defaulting to [`edd`](./strategies/edd/STRATEGY.md) — Evaluation-Driven Development, which pairs with [`CNJ-Devs/trust-gates`](https://github.com/CNJ-Devs/trust-gates)) with isolated per-strategy runtime directories under `<MARSHAI_HOME>/workspaces/<name>/`. Set `strategy: "none"` anytime for pure Core mode.
+- **Ecosystem-Neutral Distribution**: Packaged as a standard **stdio MCP server**, a portable Core [`SKILL.md`](./skills/marshai/SKILL.md), and optional standalone strategy packs (`strategies/`) instead of tying into a single vendor's plugin format.
 - **Policy-Driven Roster & Isolated Self-Delegation**: Configure multiple specialist executors with `role`, `tags`, `model`, and `effort` alongside persistent routing `policy` rules — and even dispatch to an isolated worker session of the Commander's own backing CLI without polluting planning context.
 - **Zero-Polling Background Wake-Up & Progress Heartbeats**: Calls wait up to `wait_ms` (default `30000`ms) while streaming zero-token MCP `notifications/progress` heartbeats. Longer jobs return `status: "running"` with a `task_id` — either await one or many tasks with zero LLM polling via `marshai wait <task_id...> [--any]` in a background shell, or block cleanly with `marshai_status(task_id, wait_ms)`. Clean structured completions omit redundant log tails to save context tokens.
 - **One-Call Rework & Review**: Captures `session_id` per task so `marshai_resume(task_id, prompt)` continues directly in the executor's original context, and `marshai_review` runs automated diff audits.
@@ -78,9 +79,9 @@ node dist/index.js setup --dry-run
 node dist/index.js setup
 ```
 
-`marshai setup` initializes `~/.config/marshai/config.json`, detects installed hosts (**Antigravity**, **Codex CLI**, **Claude Code**, **Cursor**) and registers the stdio MCP server using absolute Node/entrypoint paths, links `~/.agents/skills/marshai` (plus `~/.claude/skills/marshai` when Claude Code is detected or targeted), and runs `doctor`.
+`marshai setup` initializes `~/.config/marshai/config.json` (defaulting `strategy` to `"edd"`), detects installed hosts (**Antigravity**, **Codex CLI**, **Claude Code**, **Cursor**) and registers the stdio MCP server using absolute Node/entrypoint paths, links `~/.agents/skills/marshai` (plus `~/.claude/skills/marshai` when Claude Code is detected or targeted), syncs static strategy files into `<MARSHAI_HOME>/strategies/<name>/` while ensuring an isolated `<MARSHAI_HOME>/workspaces/<name>/`, and runs `doctor`.
 
-Useful flags: `--host <antigravity,codex,claude,cursor>`, `--executor <profile>`, `--force`, `--json`, `--skip-mcp`, `--skip-skill`, `--skip-doctor`.
+Useful flags: `--host <antigravity,codex,claude,cursor>`, `--executor <profile>`, `--strategy <edd|custom|none>`, `--force`, `--json`, `--skip-mcp`, `--skip-skill`, `--skip-strategy`, `--skip-doctor`.
 
 <details>
 <summary><strong>Manual Host Registration Reference</strong> (if you prefer configuring individual hosts by hand)</summary>
@@ -165,7 +166,7 @@ codex mcp add marshai -- "$(which node)" /ABS/PATH/TO/marshai/dist/index.js
 
 1. **Spec**: Commander investigates the repo and compiles Goal, Target Files, Constraints, Verification Commands, and Escalation Rules.
 2. **Dispatch**: Calls `marshai_run`. With `worktree: true`, MarshAI creates a detached Git checkout of the caller’s HEAD under `<MARSHAI_HOME>/worktrees/<task_id>` for Codex, Claude Code, or Antigravity. Resume reuses the recorded checkout.
-3. **Audit**: Commander inspects `git status` and `git diff` in the verified `worktree_path` for isolated tasks and in `cwd` for ordinary tasks. A `worktree_unavailable` reason requires locating the execution checkout before review.
+3. **Audit**: Commander inspects `git status`, `git diff`, and objective `git_snapshot` facts in the verified `worktree_path` for isolated tasks and in `cwd` for ordinary tasks (applying the active strategy's checks such as `edd` + `CNJ-Devs/trust-gates` when enabled). A `worktree_path_verified: false` signal requires locating the execution checkout manually before accepting edits.
 4. **Iterate / Review**: Calls `marshai_resume` with `task_id` for targeted fixes, and `marshai_review` for a second-pass diff check.
 
 ---
@@ -174,12 +175,40 @@ codex mcp add marshai -- "$(which node)" /ABS/PATH/TO/marshai/dist/index.js
 
 | Tool | Purpose |
 | :--- | :--- |
-| `marshai_list` | List configured executor profiles (`role`, `tags`, `model`, `effort`), persistent routing `policy`, default executor, and optional auth-aware CLI health checks (`ready`, `needs_auth`, `unavailable`) |
-| `marshai_run` | Dispatch a deterministic task spec (`cwd`, `prompt`, `executor`, `model`, `effort`, `worktree`, `sandbox`, `wait_ms`); returns `worktree_path` after verification |
+| `marshai_list` | List configured executor profiles (`role`, `tags`, `model`, `effort`), persistent routing `policy`, active `strategy` & isolated `workspace_path`, default executor, and optional auth-aware CLI health checks (`ready`, `needs_auth`, `unavailable`) |
+| `marshai_run` | Dispatch a deterministic task spec (`cwd`, `prompt`, `executor`, `model`, `effort`, `worktree`, `sandbox`, `wait_ms`); returns verified `worktree_path` and objective `git_snapshot` facts |
 | `marshai_status` | Check a `task_id`'s status, structured result, and log tail — optionally waiting up to `wait_ms` for completion — or list recent tasks (omits `log_tail` and `raw_last_message` on clean structured completions unless `tail_lines` / `include_raw` is set) |
 | `marshai_resume` | Resume a prior session by `task_id` (or `session_id`) with rework instructions (`executor` overrides must match the parent adapter and session-isolation env) |
 | `marshai_review` | Run an independent executor code review (`--uncommitted`, `--base`, or `--commit`, optional `model` / `effort`) |
 | `marshai_cancel` | Terminate a running background task (`SIGTERM` → `SIGKILL`) |
+
+---
+
+## Pluggable Strategies & Isolated Workspaces
+
+MarshAI Core is 100% strategy-agnostic orchestration plumbing. Strategies are optional, agent-facing resources separated strictly from runtime state:
+
+```text
+<MARSHAI_HOME>/
+├── config.json          # Executors, routing policy, active `strategy` ("edd" | "none" | <custom>)
+├── tasks/               # Core task metadata & logs
+├── worktrees/           # Core managed detached git checkouts
+├── strategies/          # Static strategy definitions (safe to overwrite on upgrade)
+│   └── edd/             # Bundled Evaluation-Driven Development strategy (`STRATEGY.md`)
+└── workspaces/          # Dynamic, isolated per-strategy writable directories (never touched by upgrades)
+    └── edd/
+```
+
+- **Pure Core Mode (`none`)**: Switching to `"none"` omits any methodology opinion and exposes pure delegation (`marshai strategy use none`).
+- **Default Bundled Strategy ([`strategies/edd/STRATEGY.md`](./strategies/edd/STRATEGY.md))**: Ships Evaluation-Driven Development guidance and delegates deterministic diff gates, monotonic ratchets, and receipts to [`CNJ-Devs/trust-gates`](https://github.com/CNJ-Devs/trust-gates) rather than embedding domain gate code inside MarshAI Core.
+- Manage active strategy selection anytime via CLI:
+
+```bash
+node dist/index.js strategy show
+node dist/index.js strategy list
+node dist/index.js strategy use edd
+node dist/index.js strategy use none
+```
 
 ---
 
@@ -218,6 +247,7 @@ node dist/index.js policy self-delegation on
   "defaultExecutor": "codex",
   "defaultWaitMs": 30000,
   "defaultTimeoutMs": 600000,
+  "strategy": "edd",
   "executors": {
     "codex": {
       "adapter": "codex",
@@ -278,6 +308,9 @@ marshai policy set-strategy <text>       # Update routing policy strategy
 marshai policy self-delegation <on|off>  # Toggle isolated self-delegation
 marshai policy set-rule <id> ...         # Add or update a routing rule
 marshai policy remove-rule <id>          # Remove a routing rule
+marshai strategy [show]                  # Print active strategy & workspace paths
+marshai strategy list                    # List installed and bundled strategies
+marshai strategy use <name|none>         # Switch active strategy (or disable with none)
 ```
 
 ---
@@ -303,9 +336,8 @@ MarshAI is a local developer MCP server designed for **trusted local hosts**, no
   - `danger-full-access`: Maps to Codex `-s danger-full-access` (disables Codex command sandboxing), Claude `--permission-mode bypassPermissions` (bypasses permission prompts), and Antigravity `--mode auto`. Use only in trusted or externally isolated environments.
 - **Profile `env` and `extraArgs`**: Profiles in `~/.config/marshai/config.json` can supply arbitrary environment variables (`env`) and CLI arguments (`extraArgs`); treat `config.json` as trusted executable configuration.
 - **Recursion Guard**: MarshAI stamps spawned executor processes with `MARSHAI_ROLE=executor`, `MARSHAI_TASK_ID`, and `MARSHAI_DEPTH` (overriding profile `env` on those keys) and blocks nested delegation when `MARSHAI_DEPTH >= MARSHAI_MAX_DEPTH` (default `1`).
-- **Test / Gate Tamper Audit**: When an executor's `changed_files` touches tests, workflows, gate scripts, or schema contracts, `marshai_run`, `marshai_resume`, `marshai_review`, and `marshai_status` surface `touched_gate_or_test_files` alongside an `audit_warning` so Commanders verify diffs did not weaken checks.
-- MarshAI layers the bundled policy, user policy, and repository override in that order. The review gate checks paths, added lines against anti-bypass patterns, change size, and execution signals. The ratchet requires human approval for policy weakening and deleted, moved-out, or conflicted tests and gate scripts. Independent read-only `marshai_review` assesses assertion coverage and test quality. [Policy rules](./policies/README.md)
-- Repository policy files must have symlink-free paths within the checkout, including Git index and commit entries. External user policy files and verification receipt destinations must have regular-file leaves. Receipt paths inside the repository must also be Git-ignored and free of symlink segments. System parent aliases such as macOS `/tmp` are supported.
+- **Strategy & Workspace Isolation**: Strategy definitions live under `<MARSHAI_HOME>/strategies/<name>/`, separate from mutable strategy artifacts under `<MARSHAI_HOME>/workspaces/<name>/`. Target repositories stay clean, and `workspace-write` executors scoped to repository `cwd` cannot tamper with `<MARSHAI_HOME>/workspaces/<name>/`.
+- **Objective Execution Facts**: MarshAI verifies managed `worktree_path` ownership (`worktree_path_verified`) and captures objective `git_snapshot` (`base_commit`, `head_commit`, `has_uncommitted_changes`) without embedding domain gate policy inside Core. When enabled, strategies such as [`edd`](./strategies/edd/STRATEGY.md) direct the Commander to run external deterministic verification tools such as [`CNJ-Devs/trust-gates`](https://github.com/CNJ-Devs/trust-gates).
 
 ---
 

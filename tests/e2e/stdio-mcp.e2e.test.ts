@@ -55,7 +55,7 @@ function buildIsolatedEnv(
   const basePath = process.env.PATH ?? "/usr/bin:/bin";
   const result: Record<string, string> = {};
   for (const [key, val] of Object.entries(process.env)) {
-    if (typeof val === "string" && key !== "MARSHAI_GATE_POLICY") {
+    if (typeof val === "string") {
       result[key] = val;
     }
   }
@@ -150,7 +150,7 @@ afterEach(() => {
 });
 
 describe("MarshAI built-artifact stdio MCP & CLI E2E", () => {
-  it("runs the full MCP main path (list -> run -> status -> resume -> review) with schema enforcement and audit warning", async () => {
+  it("runs the full MCP main path (list -> run -> status -> resume -> review) with schema enforcement and strategy metadata", async () => {
     const marshaiHome = makeTempDir("marshai-e2e-home-");
     const codexHome = makeTempDir("marshai-e2e-codex-");
     const targetRepo = makeTempDir("marshai-e2e-repo-");
@@ -169,17 +169,19 @@ describe("MarshAI built-artifact stdio MCP & CLI E2E", () => {
       const listData = parseToolJson<{
         server: { stale: boolean; version: string };
         session: { role: string; depth: number };
+        strategy: { name: string; definition_path: string | null; workspace_path: string | null };
         executors: Array<{ name: string; health?: { status: string } }>;
       }>(listRes);
       expect(listData.server.stale).toBe(false);
       expect(listData.session.role).toBe("commander");
+      expect(listData.strategy.name).toBe("edd");
       expect(listData.executors[0]?.health?.status).toBe("ready");
 
       const runRes = await conn.client.callTool({
         name: "marshai_run",
         arguments: {
           cwd: targetRepo,
-          prompt: "TOUCH_TEST_FILE implement main path",
+          prompt: "implement main path",
         },
       });
       expect(runRes.isError).not.toBe(true);
@@ -187,13 +189,6 @@ describe("MarshAI built-artifact stdio MCP & CLI E2E", () => {
         task_id: string;
         status: string;
         session_id: string;
-        touched_gate_or_test_files?: string[];
-        audit_warning?: string;
-        review_gate?: {
-          required: boolean;
-          human_approval_required: boolean;
-          reasons: string[];
-        };
         result?: { summary: string; next_steps: string[] };
       }>(runRes);
       expect(runData.status).toBe("completed");
@@ -203,13 +198,6 @@ describe("MarshAI built-artifact stdio MCP & CLI E2E", () => {
       expect(runData.result?.next_steps).toContain("MARSHAI_ROLE=executor");
       expect(runData.result?.next_steps).toContain("MARSHAI_DEPTH=1");
       expect(runData.result?.next_steps).toContain(`MARSHAI_TASK_ID=${runData.task_id}`);
-      expect(runData.touched_gate_or_test_files).toEqual(["tests/example.test.ts"]);
-      expect(runData.audit_warning).toContain("tests/example.test.ts");
-      expect(runData.review_gate?.required).toBe(true);
-      expect(runData.review_gate?.human_approval_required).toBe(false);
-      expect(
-        runData.review_gate?.reasons.some((r) => r.startsWith("protected_paths:"))
-      ).toBe(true);
 
       const statusRes = await conn.client.callTool({
         name: "marshai_status",
@@ -230,18 +218,11 @@ describe("MarshAI built-artifact stdio MCP & CLI E2E", () => {
         status: string;
         session_id: string;
         parent_task_id: string;
-        review_gate?: { required: boolean; reasons: string[] };
         result?: { summary: string };
       }>(resumeRes);
       expect(resumeData.status).toBe("completed");
       expect(resumeData.parent_task_id).toBe(runData.task_id);
       expect(resumeData.session_id).toBe(runData.session_id);
-      expect(resumeData.review_gate?.required).toBe(true);
-      expect(
-        resumeData.review_gate?.reasons.some((r) =>
-          r.includes("marshai_resume")
-        )
-      ).toBe(true);
       expect(resumeData.result?.summary).toContain("fake-codex(resume)");
 
       const reviewRes = await conn.client.callTool({
@@ -250,13 +231,9 @@ describe("MarshAI built-artifact stdio MCP & CLI E2E", () => {
       });
       const reviewData = parseToolJson<{
         status: string;
-        gate_proposals?: string[];
         result?: { summary: string };
       }>(reviewRes);
       expect(reviewData.status).toBe("completed");
-      expect(reviewData.gate_proposals).toContain(
-        "Add scripts/deploy.sh to protectedPaths"
-      );
       expect(reviewData.result?.summary).toContain("fake-codex(review)");
     } finally {
       await conn.close();
@@ -462,9 +439,12 @@ describe("MarshAI built-artifact stdio MCP & CLI E2E", () => {
     fs.cpSync(path.join(REPO_ROOT, "dist"), path.join(tmpInstall, "dist"), {
       recursive: true,
     });
-    fs.cpSync(path.join(REPO_ROOT, "policies"), path.join(tmpInstall, "policies"), {
-      recursive: true,
-    });
+    const strategiesSrc = path.join(REPO_ROOT, "strategies");
+    if (fs.existsSync(strategiesSrc)) {
+      fs.cpSync(strategiesSrc, path.join(tmpInstall, "strategies"), {
+        recursive: true,
+      });
+    }
     fs.copyFileSync(
       path.join(REPO_ROOT, "package.json"),
       path.join(tmpInstall, "package.json")

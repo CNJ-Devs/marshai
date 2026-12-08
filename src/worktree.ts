@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { getMarshaiHome } from "./config.js";
+import type { GitSnapshot } from "./types.js";
 
 export const GIT_LOCATION_ENV_KEYS = [
   "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
@@ -65,6 +66,90 @@ export function removeManagedWorktree(repoRoot: string, worktreePath: string): v
   try { git(repoRoot, ["worktree", "remove", "--force", worktreePath]); }
   catch { /* Remove remaining files even when Git cannot unregister the checkout. */ }
   fs.rmSync(worktreePath, { recursive: true, force: true });
+}
+
+function tryGit(cwd: string, args: string[]): string | null {
+  try {
+    return git(cwd, args);
+  } catch {
+    return null;
+  }
+}
+
+export interface ExecutionBaseline {
+  baselineWorktreeRoot: string | null;
+  baseCommit?: string;
+}
+
+/** Captures objective pre-execution Git HEAD and canonical worktree root without strategy rules. */
+export function captureExecutionBaseline(
+  targetDir: string,
+  managedWorktreePath?: string
+): ExecutionBaseline {
+  let baselineWorktreeRoot: string | null = null;
+  if (managedWorktreePath) {
+    const stat = fs.lstatSync(managedWorktreePath, { throwIfNoEntry: false });
+    if (stat && !stat.isSymbolicLink() && stat.isDirectory()) {
+      try {
+        baselineWorktreeRoot = fs.realpathSync.native(managedWorktreePath);
+      } catch {
+        baselineWorktreeRoot = null;
+      }
+    }
+  }
+  const baseCommit = tryGit(targetDir, ["rev-parse", "--verify", "HEAD"]) ?? undefined;
+  return { baselineWorktreeRoot, baseCommit };
+}
+
+/** Verifies managed worktree ownership and captures objective post-execution Git commit/dirty facts. */
+export function finalizeExecutionSnapshot(params: {
+  callerCwd: string;
+  worktree?: boolean;
+  worktreePath?: string | null;
+  baseline: ExecutionBaseline;
+}): { worktreePathVerified?: boolean; gitSnapshot?: GitSnapshot } {
+  if (params.worktree) {
+    if (!params.worktreePath || !params.baseline.baselineWorktreeRoot) {
+      return { worktreePathVerified: false };
+    }
+    const stat = fs.lstatSync(params.worktreePath, { throwIfNoEntry: false });
+    if (!stat || stat.isSymbolicLink() || !stat.isDirectory()) {
+      return { worktreePathVerified: false };
+    }
+    if (
+      validateManagedWorktree(params.worktreePath, params.callerCwd) !==
+      params.baseline.baselineWorktreeRoot
+    ) {
+      return { worktreePathVerified: false };
+    }
+  }
+
+  const inspectDir = params.worktree ? params.worktreePath! : params.callerCwd;
+  const repoTop = tryGit(inspectDir, ["rev-parse", "--show-toplevel"]);
+  if (!repoTop) {
+    return params.worktree ? { worktreePathVerified: true } : {};
+  }
+
+  const headCommit =
+    tryGit(inspectDir, ["rev-parse", "--verify", "HEAD"]) ?? undefined;
+  const statusOut = tryGit(inspectDir, ["status", "--porcelain"]);
+  const hasUncommitted =
+    statusOut !== null ? statusOut.trim().length > 0 : undefined;
+
+  const gitSnapshot: GitSnapshot = {
+    ...(params.baseline.baseCommit
+      ? { base_commit: params.baseline.baseCommit }
+      : {}),
+    ...(headCommit ? { head_commit: headCommit } : {}),
+    ...(hasUncommitted !== undefined
+      ? { has_uncommitted_changes: hasUncommitted }
+      : {}),
+  };
+
+  return {
+    ...(params.worktree ? { worktreePathVerified: true } : {}),
+    gitSnapshot,
+  };
 }
 
 export function validateManagedWorktree(worktreePath: string, callerCwd?: string): string | null {

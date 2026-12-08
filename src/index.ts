@@ -7,9 +7,11 @@ import { getAdapter } from "./adapters/index.js";
 import {
   EffortLevelSchema,
   getConfigPath,
+  getMarshaiHome,
   initConfig,
   loadConfig,
   removeRoutingRule,
+  resolveActiveStrategy,
   saveConfig,
   upsertRoutingRule,
 } from "./config.js";
@@ -17,6 +19,14 @@ import { TaskRunner } from "./runner.js";
 import { MARSHAI_VERSION } from "./runtime.js";
 import { createMarshaiServer } from "./server.js";
 import { runSetup, SUPPORTED_HOSTS, type SupportedHost } from "./setup.js";
+import {
+  assertValidStrategyName,
+  ensureWorkspaceDir,
+  listBundledStrategies,
+  listInstalledStrategies,
+  resolveStrategyInfo,
+  STRATEGY_NONE,
+} from "./strategy.js";
 import { waitForTasks } from "./wait.js";
 
 const VERSION = MARSHAI_VERSION;
@@ -56,6 +66,9 @@ Usage:
   marshai policy self-delegation <on|off>   Toggle isolated self-delegation
   marshai policy set-rule <id> ...          Add/update a routing rule
   marshai policy remove-rule <id>           Remove a routing rule
+  marshai strategy [show]                   Print active strategy and workspace paths
+  marshai strategy list                     List installed and bundled strategies
+  marshai strategy use <name|none>          Switch active strategy (or disable with none)
   marshai --help | -h                       Show this help
   marshai --version | -v                    Show version
 `);
@@ -102,11 +115,13 @@ async function cmdSetup(args: string[]): Promise<void> {
 Options:
   --host <list>        Target hosts (${SUPPORTED_HOSTS.join(", ")}); comma-separated or repeatable
   --executor <profile> Set defaultExecutor profile during setup
+  --strategy <name>    Set active strategy ("edd", custom slug, or "none") and sync bundle
   --dry-run            Preview planned changes without writing files or mutating host configs
   --json               Output structured JSON report
   --force              Overwrite existing config.json or conflicting non-symlink skill folders
   --skip-mcp           Skip host MCP server registration
   --skip-skill         Skip companion Skill symlink creation
+  --skip-strategy      Skip strategy file sync and workspace initialization
   --skip-doctor        Skip post-setup executor CLI health checks`);
     return;
   }
@@ -114,11 +129,13 @@ Options:
   const parsedHosts: SupportedHost[] = [];
   let hasHostFlag = false;
   let executor: string | undefined;
+  let strategy: string | undefined;
   let dryRun = false;
   let json = false;
   let force = false;
   let skipMcp = false;
   let skipSkill = false;
+  let skipStrategy = false;
   let skipDoctor = false;
 
   const parseHostList = (raw: string | undefined): boolean => {
@@ -175,6 +192,10 @@ Options:
       skipSkill = true;
       continue;
     }
+    if (arg === "--skip-strategy") {
+      skipStrategy = true;
+      continue;
+    }
     if (arg === "--skip-doctor") {
       skipDoctor = true;
       continue;
@@ -206,6 +227,17 @@ Options:
       executor = raw;
       continue;
     }
+    if (arg === "--strategy" || arg.startsWith("--strategy=")) {
+      const raw =
+        arg === "--strategy" ? args[++i] : arg.slice("--strategy=".length);
+      if (!raw || (arg === "--strategy" && raw.startsWith("-"))) {
+        console.error("Missing --strategy value.");
+        process.exitCode = 1;
+        return;
+      }
+      strategy = raw;
+      continue;
+    }
     console.error(`Unknown setup option: ${arg}`);
     process.exitCode = 1;
     return;
@@ -214,10 +246,12 @@ Options:
   const report = await runSetup({
     hosts: hasHostFlag ? parsedHosts : undefined,
     executor,
+    strategy,
     dryRun,
     force,
     skipMcp,
     skipSkill,
+    skipStrategy,
     skipDoctor,
   });
 
@@ -266,6 +300,21 @@ Options:
           s.message ? ` — ${s.message}` : ""
         }`
       );
+    }
+  }
+
+  if (skipStrategy) {
+    console.log("\nStrategy:   [skipped]");
+  } else if (report.strategy) {
+    console.log(`\nStrategy (${report.strategy.name}):`);
+    console.log(
+      `  - definition: [${report.strategy.definition_status}] ${report.strategy.definition_path ?? "(none)"}`
+    );
+    console.log(
+      `  - workspace:  [${report.strategy.workspace_status}] ${report.strategy.workspace_path ?? "(none)"}`
+    );
+    if (report.strategy.message) {
+      console.log(`  - note:       ${report.strategy.message}`);
     }
   }
 
@@ -396,6 +445,68 @@ function cmdConfig(args: string[]): void {
   }
 
   console.error(`Unknown config subcommand: ${sub}`);
+  process.exitCode = 1;
+}
+
+function cmdStrategy(args: string[]): void {
+  const sub = args[0];
+  const marshaiHome = getMarshaiHome();
+  const configPath = getConfigPath();
+  const packageRoot = path.resolve(path.dirname(getEntrypointPath()), "..");
+
+  if (!sub || sub === "show") {
+    const cfg = loadConfig(configPath);
+    const info = resolveStrategyInfo(resolveActiveStrategy(cfg), marshaiHome);
+    console.log(JSON.stringify(info, null, 2));
+    return;
+  }
+
+  if (sub === "list") {
+    const cfg = loadConfig(configPath);
+    const active = resolveActiveStrategy(cfg);
+    console.log(
+      JSON.stringify(
+        {
+          active,
+          installed: listInstalledStrategies(marshaiHome),
+          bundled: listBundledStrategies(packageRoot),
+        },
+        null,
+        2
+      )
+    );
+    return;
+  }
+
+  if (sub === "use") {
+    const target = args[1];
+    if (!target) {
+      console.error("Usage: marshai strategy use <name|none>");
+      process.exitCode = 1;
+      return;
+    }
+    let validated: string;
+    try {
+      validated = assertValidStrategyName(target);
+    } catch (err) {
+      console.error(err instanceof Error ? err.message : String(err));
+      process.exitCode = 1;
+      return;
+    }
+    initConfig(false, configPath, undefined, validated);
+    if (validated !== STRATEGY_NONE) {
+      ensureWorkspaceDir(validated, marshaiHome);
+    }
+    const info = resolveStrategyInfo(validated, marshaiHome);
+    console.log(
+      `Active strategy set to "${validated}" in ${configPath}${
+        info.workspace_path ? ` (workspace: ${info.workspace_path})` : ""
+      }`
+    );
+    return;
+  }
+
+  console.error(`Unknown strategy subcommand: ${sub}`);
   process.exitCode = 1;
 }
 
@@ -667,6 +778,11 @@ async function main(): Promise<void> {
 
   if (command === "policy") {
     cmdPolicy(rest);
+    return;
+  }
+
+  if (command === "strategy") {
+    cmdStrategy(rest);
     return;
   }
 

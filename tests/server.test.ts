@@ -97,6 +97,7 @@ describe("MarshAI MCP Server", () => {
       server: { version: string; entrypoint: string; package_root: string; stale: boolean };
       session: { role: string; depth: number; max_depth: number; task_id: string | null };
       policy: { allowSelfDelegation: boolean; rules: Array<{ id: string }> } | null;
+      strategy: { name: string; definition_path: string | null; workspace_path: string | null; installed: boolean };
       executors: Array<{ name: string; role?: string; tags?: string[] }>;
     };
     expect(listData.default_executor).toBe("codex");
@@ -111,6 +112,12 @@ describe("MarshAI MCP Server", () => {
     });
     expect(listData.policy?.allowSelfDelegation).toBe(true);
     expect(listData.policy?.rules.length).toBeGreaterThan(0);
+    expect(listData.strategy).toEqual({
+      name: "edd",
+      definition_path: path.join(home, "strategies", "edd"),
+      workspace_path: path.join(home, "workspaces", "edd"),
+      installed: false,
+    });
     expect(listData.executors[0]?.role).toBeTruthy();
 
     const runRes = await client.callTool({
@@ -473,14 +480,11 @@ describe("MarshAI MCP Server", () => {
       worktree_path: string | null;
       worktree_path_verified?: boolean;
       reported_worktree_path?: string;
-      review_gate?: { required: boolean; policy_source?: string };
     };
     expect(runData.worktree).toBe(true);
     expect(runData.worktree_path).toBeNull();
     expect(runData.worktree_path_verified).toBe(false);
     expect(runData.reported_worktree_path).toBe(path.join(fs.realpathSync(home), "worktrees", runData.task_id));
-    expect(runData.review_gate?.required).toBe(true);
-    expect(runData.review_gate?.policy_source).toBe("error:worktree_unavailable");
 
     await client.close();
     await server.close();
@@ -576,10 +580,12 @@ describe("MarshAI MCP Server", () => {
     await server.close();
   });
 
-  it("advertises severity-cutoff and scoped re-review convergence rules on marshai_review without a hard round cap", async () => {
+  it("exposes strategy-neutral marshai_review schema and supports strategy: none on marshai_list", async () => {
     const home = makeTempDir("marshai-review-meta-home-");
     const configPath = path.join(home, "config.json");
-    saveConfig(getDefaultConfig(), configPath);
+    const cfg = getDefaultConfig();
+    cfg.strategy = "none";
+    saveConfig(cfg, configPath);
 
     const runner = new TaskRunner({
       marshaiHome: home,
@@ -597,12 +603,34 @@ describe("MarshAI MCP Server", () => {
 
     const tools = await client.listTools();
     const reviewTool = tools.tools.find((t) => t.name === "marshai_review");
-    expect(reviewTool?.description).toContain("Objective Blocking Gate");
-    expect(reviewTool?.description).toContain("scoped round-2+ re-reviews");
+    expect(reviewTool?.description).toContain("independent non-interactive code review");
+    expect(reviewTool?.description).not.toContain("Objective Blocking Gate");
+    expect(reviewTool?.description).not.toContain("scoped round-2+ re-reviews");
+    expect(reviewTool?.description).not.toContain("Three-Track");
     const props = (reviewTool?.inputSchema as { properties?: Record<string, { description?: string }> })
       ?.properties;
-    expect(props?.instructions?.description).toContain("Blocking fixes");
+    expect(props).toHaveProperty("cwd");
+    expect(props).toHaveProperty("base");
+    expect(props).toHaveProperty("commit");
+    expect(props).toHaveProperty("uncommitted");
+    expect(props?.instructions?.description).toBe("Optional custom review focus instructions.");
     expect(props).not.toHaveProperty("max_review_rounds");
+
+    const listRes = await client.callTool({ name: "marshai_list", arguments: {} });
+    const listData = JSON.parse((listRes.content[0] as { text: string }).text) as {
+      strategy: {
+        name: string;
+        definition_path: string | null;
+        workspace_path: string | null;
+        installed: boolean;
+      };
+    };
+    expect(listData.strategy).toEqual({
+      name: "none",
+      definition_path: null,
+      workspace_path: null,
+      installed: false,
+    });
 
     await client.close();
     await server.close();

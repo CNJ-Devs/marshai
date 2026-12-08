@@ -1,11 +1,16 @@
+import path from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { RequestHandlerExtra } from "@modelcontextprotocol/sdk/shared/protocol.js";
 import type { ServerNotification, ServerRequest } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import { getAdapter } from "./adapters/index.js";
-import { detectTouchedGateOrTestFiles } from "./audit.js";
-import { EffortLevelSchema, getConfigPath, loadConfig } from "./config.js";
-import { extractGateProposals } from "./gate.js";
+import {
+  EffortLevelSchema,
+  getConfigPath,
+  getMarshaiHome,
+  loadConfig,
+  resolveActiveStrategy,
+} from "./config.js";
 import { type ProgressCallback, TaskRunner } from "./runner.js";
 import {
   inspectServerRuntime,
@@ -13,6 +18,7 @@ import {
   type ServerRuntimeInfo,
 } from "./runtime.js";
 import { readLogTail } from "./store.js";
+import { resolveStrategyInfo } from "./strategy.js";
 import type { TaskRecord } from "./types.js";
 import {
   formatWorktreeVisibility,
@@ -64,11 +70,6 @@ function formatTaskSummary(
   record: TaskRecord,
   options?: { includeRaw?: boolean }
 ) {
-  const touched = detectTouchedGateOrTestFiles(record.result?.changed_files);
-  const gateProposals =
-    record.kind === "review" && record.status === "completed"
-      ? extractGateProposals(record.result)
-      : undefined;
   const visibleRaw = resolveVisibleRawLastMessage(record, options?.includeRaw);
   return {
     task_id: record.taskId,
@@ -83,6 +84,7 @@ function formatTaskSummary(
     parent_task_id: record.parentTaskId,
     worktree: record.worktree,
     ...formatWorktreeVisibility(record),
+    ...(record.gitSnapshot ? { git_snapshot: record.gitSnapshot } : {}),
     duration_ms: record.durationMs,
     exit_code: record.exitCode,
     tokens_used: record.tokensUsed,
@@ -90,17 +92,6 @@ function formatTaskSummary(
     ...(visibleRaw !== undefined ? { raw_last_message: visibleRaw } : {}),
     error: record.error,
     log_path: record.logPath,
-    ...(record.reviewGate ? { review_gate: record.reviewGate } : {}),
-    ...(record.gateWeakening?.detected
-      ? { gate_weakening: record.gateWeakening }
-      : {}),
-    ...(gateProposals !== undefined ? { gate_proposals: gateProposals } : {}),
-    ...(touched.length > 0
-      ? {
-          touched_gate_or_test_files: touched,
-          audit_warning: `Executor modified ${touched.length} test/gate/contract file(s) (${touched.join(", ")}). Audit diffs carefully to ensure assertions or gates were not weakened.`,
-        }
-      : {}),
     ...(record.status === "running"
       ? {
           hint: "Task is still running in the background. For zero-polling wakeup in hosts with background shell tasks, run 'marshai wait <task_id>' in the background; otherwise call marshai_status with task_id and wait_ms (e.g. 120000).",
@@ -138,7 +129,7 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
     {
       title: "List Executors",
       description:
-        "List configured MarshAI execution profiles (with roles, tags, model, effort), current routing policy, default executor, and optional auth-aware CLI health checks.",
+        "List configured MarshAI execution profiles (with roles, tags, model, effort), current routing policy, active strategy & workspace paths, default executor, and optional auth-aware CLI health checks.",
       inputSchema: {
         check_health: z
           .boolean()
@@ -148,8 +139,19 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
     },
     async ({ check_health }) => {
       try {
-        const configPath = options.configPath ?? getConfigPath();
+        const marshaiHome =
+          options.marshaiHome ??
+          (options.configPath ? path.dirname(options.configPath) : getMarshaiHome());
+        const configPath =
+          options.configPath ??
+          (options.marshaiHome
+            ? path.join(options.marshaiHome, "config.json")
+            : getConfigPath());
         const cfg = loadConfig(configPath);
+        const strategy = resolveStrategyInfo(
+          resolveActiveStrategy(cfg),
+          marshaiHome
+        );
         const entries = await Promise.all(
           Object.entries(cfg.executors).map(async ([name, profile]) => {
             const adapter = getAdapter(profile.adapter);
@@ -188,6 +190,7 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
             task_id: session.taskId,
           },
           policy: cfg.policy ?? null,
+          strategy,
           executors: entries,
         });
       } catch (err) {
@@ -352,7 +355,7 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
     {
       title: "Run Executor Code Review",
       description:
-        "Run an independent non-interactive code review via the configured executor against uncommitted changes, a base branch, or a specific commit. Converges via an Objective Blocking Gate (rework only findings that both violate an explicit contract / have concrete reproduction AND fall inside the realistic threat model, with no hard round cap), scoped round-2+ re-reviews (prior Blocking fixes + regressions, plus concrete reproducible in-contract hard bugs), and three-track gate evolution (passive GATE_PROPOSAL tagging only).",
+        "Run an independent non-interactive code review via the configured executor against uncommitted changes, a base branch, or a specific commit.",
       inputSchema: {
         cwd: z.string().min(1).describe("Absolute path to the target Git repository."),
         executor: z.string().optional().describe("Executor profile override."),
@@ -366,9 +369,7 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
         instructions: z
           .string()
           .optional()
-          .describe(
-            "Custom review focus instructions (from round 2+, scope re-reviews to verifying prior Blocking fixes and regressions, allowing newly spotted concrete reproducible hard bugs)."
-          ),
+          .describe("Optional custom review focus instructions."),
         model: z.string().optional().describe("Model override."),
         effort: EffortLevelSchema.optional().describe(
           "Reasoning/effort level override (low, medium, high, xhigh, max)."

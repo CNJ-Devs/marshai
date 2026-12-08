@@ -8,6 +8,11 @@ import type {
   RoutingPolicyConfig,
   RoutingRule,
 } from "./types.js";
+import {
+  assertValidStrategyName,
+  DEFAULT_STRATEGY_NAME,
+  isValidStrategyName,
+} from "./strategy.js";
 
 const AdapterKindSchema = z.enum(["codex", "claude", "antigravity"]);
 const SandboxModeSchema = z.enum([
@@ -55,11 +60,19 @@ export const RoutingPolicyConfigSchema = z.object({
   rules: z.array(RoutingRuleSchema),
 });
 
+export const StrategyNameSchema = z
+  .string()
+  .refine((val) => isValidStrategyName(val), {
+    message:
+      'Invalid strategy name. Expected "none" or lowercase alphanumeric characters with "-" or "_".',
+  });
+
 export const MarshaiConfigSchema = z.object({
   version: z.literal(1),
   defaultExecutor: z.string().min(1),
   defaultWaitMs: z.number().int().min(0),
   defaultTimeoutMs: z.number().int().min(1000),
+  strategy: StrategyNameSchema.optional(),
   executors: z.record(z.string(), ExecutorProfileConfigSchema),
   policy: RoutingPolicyConfigSchema.optional(),
 });
@@ -117,6 +130,7 @@ export function getDefaultConfig(): MarshaiConfig {
     defaultExecutor: "codex",
     defaultWaitMs: 30_000,
     defaultTimeoutMs: 600_000,
+    strategy: DEFAULT_STRATEGY_NAME,
     executors: {
       codex: {
         adapter: "codex",
@@ -219,17 +233,36 @@ export function saveConfig(
   fs.writeFileSync(configPath, `${JSON.stringify(validated, null, 2)}\n`, "utf8");
 }
 
+/** Resolves the configured active strategy name, defaulting to "edd" for legacy configs. */
+export function resolveActiveStrategy(config: MarshaiConfig): string {
+  return config.strategy ?? DEFAULT_STRATEGY_NAME;
+}
+
 /** Initializes the default config file if missing or when force is true. */
 export function initConfig(
   force = false,
   configPath = getConfigPath(),
-  defaultExecutor?: string
+  defaultExecutor?: string,
+  strategy?: string
 ): { configPath: string; created: boolean; config: MarshaiConfig } {
+  if (strategy !== undefined) {
+    assertValidStrategyName(strategy);
+  }
   if (fs.existsSync(configPath) && !force) {
     const existing = loadConfig(configPath);
+    let dirty = false;
     if (defaultExecutor) {
       resolveExecutorProfile(existing, defaultExecutor);
-      existing.defaultExecutor = defaultExecutor;
+      if (existing.defaultExecutor !== defaultExecutor) {
+        existing.defaultExecutor = defaultExecutor;
+        dirty = true;
+      }
+    }
+    if (strategy !== undefined && existing.strategy !== strategy) {
+      existing.strategy = strategy;
+      dirty = true;
+    }
+    if (dirty) {
       saveConfig(existing, configPath);
     }
     return {
@@ -242,6 +275,9 @@ export function initConfig(
   if (defaultExecutor) {
     resolveExecutorProfile(config, defaultExecutor);
     config.defaultExecutor = defaultExecutor;
+  }
+  if (strategy !== undefined) {
+    config.strategy = strategy;
   }
   saveConfig(config, configPath);
   return {

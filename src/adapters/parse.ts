@@ -173,14 +173,6 @@ export function parseJsonEnvelopeOutput(stdout: string): ParsedFinalOutput {
   };
 }
 
-/** Shared objective blocking gate and three-track convergence rules injected into marshai_review guidance. */
-export const REVIEW_CONVERGENCE_GUIDANCE = [
-  "Review convergence rules:",
-  "1. Objective Blocking Gate: mark a finding as Blocking (requiring rework) ONLY when it satisfies BOTH criteria: (a) violates an explicit contract/acceptance criterion OR provides a concrete input/failing test proving a real bug (never vague 'theoretically possible' claims), AND (b) falls within the system's realistic threat model (practical engineering safeguards, not speculative multi-rare-condition hypothetical chains). Log style preferences and non-blocking hypotheticals in notes/next_steps without blocking acceptance.",
-  "2. Scoped re-review (round 2+): focus by default on verifying whether prior Blocking findings are fixed and whether fixes introduced regressions. Reporting a newly spotted concrete, reproducible, in-contract hard bug that satisfies BOTH Blocking criteria is permitted; open-ended speculative edge-case hunting on the same code is prohibited.",
-  "3. Three-track gate evolution: during feature/fix tasks, run stable locked gates and emit recurring gate/test blind spots passively in next_steps prefixed with 'GATE_PROPOSAL: ' (proposed rule/target fault fixture) without modifying gate logic mid-task. Human-only gate authority applies to every gate change; new gates remain low-frequency, derive only from concrete fault fixtures (never coincidental patterns in existing code), and dedicated gate reviews verify target-fault coverage, false-positive/runtime (budget_ms) cost, justified complexity, and a false-positive check against legitimate future extensions.",
-].join("\n");
-
 function shellSingleQuote(value: string): string {
   return `'${value.replace(/'/g, "'\\''")}'`;
 }
@@ -280,12 +272,8 @@ export function buildGitReviewPrompt(
   if (req.instructions) {
     parts.push(`Additional review focus:\n${req.instructions}`);
   }
-  parts.push(REVIEW_CONVERGENCE_GUIDANCE);
   parts.push(
-    "Perform a passive Gate Gap Audit: check whether newly added files, entrypoints, workflows, or rework failures expose blind spots in tests or review gates; emit any concrete tightening suggestions in next_steps prefixed with 'GATE_PROPOSAL: ' (emit none if existing gates cover the change) without modifying any files."
-  );
-  parts.push(
-    "Report Blocking defects (concrete contract violations or reproducible bugs within the realistic threat model) in blockers, and non-blocking notes, style suggestions, or GATE_PROPOSAL items in next_steps."
+    "Report blocking defects in blockers and non-blocking notes or follow-ups in next_steps."
   );
   return parts.join("\n\n");
 }

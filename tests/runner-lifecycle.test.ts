@@ -6,10 +6,10 @@ import { PassThrough } from "node:stream";
 import { execFileSync, type ChildProcess } from "node:child_process";
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import { getDefaultConfig, saveConfig } from "../src/config.js";
-import * as gate from "../src/gate.js";
 import { TaskRunner } from "../src/runner.js";
 import { listTasks, loadTask } from "../src/store.js";
 import type { SpawnFn } from "../src/types.js";
+import * as worktree from "../src/worktree.js";
 
 const tempDirs: string[] = [];
 
@@ -21,7 +21,6 @@ function makeTempDir(prefix = "marshai-runner-"): string {
 
 function isolatedRunnerEnv(home: string): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env };
-  delete env.MARSHAI_GATE_POLICY;
   env.HOME = home;
   env.XDG_CONFIG_HOME = home;
   return env;
@@ -194,8 +193,10 @@ describe("TaskRunner lifecycle and rollback", () => {
 
   it("retains the oldest terminal outcome after 201 final metadata saves fail", async () => {
     const { runner, repo, metadata } = setupFinalSaveFailure();
-    const baseline = gate.captureGateBaseline(repo);
-    const capture = vi.spyOn(gate, "captureGateBaseline").mockReturnValue(baseline);
+    const baseline = worktree.captureExecutionBaseline(repo);
+    const capture = vi
+      .spyOn(worktree, "captureExecutionBaseline")
+      .mockReturnValue(baseline);
     try {
       let firstId = "";
       for (let i = 0; i < 201; i++) {
@@ -209,14 +210,19 @@ describe("TaskRunner lifecycle and rollback", () => {
     } finally { capture.mockRestore(); metadata.mockRestore(); }
   });
 
-  it("requires review when a clean run fails its final metadata save", async () => {
+  it("records git snapshot even when a clean run fails its final metadata save", async () => {
     const { runner, repo, metadata } = setupFinalSaveFailure();
     try {
       initRepo(repo);
       const task = await runner.run({ cwd: repo, prompt: "Check", worktree: false, waitMs: 2000 });
       const expected = {
-        status: "failed", error: expect.stringMatching(/ENOSPC/),
-        reviewGate: { required: true, reasons: expect.arrayContaining(["execution_signal: task status=failed"]) },
+        status: "failed",
+        error: expect.stringMatching(/ENOSPC/),
+        gitSnapshot: {
+          base_commit: expect.stringMatching(/^[0-9a-f]{40}$/),
+          head_commit: expect.stringMatching(/^[0-9a-f]{40}$/),
+          has_uncommitted_changes: false,
+        },
       };
       expect(task).toMatchObject(expected);
       expect(runner.getStatus(task.taskId)).toMatchObject({ task: expected });
@@ -365,8 +371,15 @@ describe("TaskRunner lifecycle and rollback", () => {
     try {
       const run = await runner.run({ cwd: repo, worktree: true, prompt: "Edit", waitMs: 5000 });
       const expected = path.join(fs.realpathSync(home), "worktrees", run.taskId);
-      expect(run).toMatchObject({ status: "completed", worktreePathVerified: true,
-        gateWeakening: { detected: false }, reviewGate: { required: false } });
+      expect(run).toMatchObject({
+        status: "completed",
+        worktreePathVerified: true,
+        gitSnapshot: {
+          base_commit: expect.stringMatching(/^[0-9a-f]{40}$/),
+          head_commit: expect.stringMatching(/^[0-9a-f]{40}$/),
+          has_uncommitted_changes: false,
+        },
+      });
       const resumed = await runner.resume({ taskId: run.taskId, prompt: "Continue", waitMs: 5000 });
       expect(resumed).toMatchObject({ status: "completed", worktreePath: expected, worktreePathVerified: true });
       expect(spawned).toEqual([expected, expected]);
@@ -406,7 +419,6 @@ describe("TaskRunner lifecycle and rollback", () => {
     expect(run).toMatchObject({
       status: "completed",
       worktreePathVerified: false,
-      reviewGate: { required: true, policy_source: "error:worktree_unavailable" },
     });
   });
 

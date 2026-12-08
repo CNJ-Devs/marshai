@@ -5,8 +5,7 @@ import path from "node:path";
 import { PassThrough } from "node:stream";
 import type { ChildProcess } from "node:child_process";
 import { afterEach, describe, expect, it } from "vitest";
-import { detectTouchedGateOrTestFiles, isTestOrGateFile } from "../src/audit.js";
-import { loadConfig, resolveExecutorProfile } from "../src/config.js";
+import { loadConfig, resolveActiveStrategy, resolveExecutorProfile } from "../src/config.js";
 import { TaskRunner } from "../src/runner.js";
 import { loadTask } from "../src/store.js";
 import type { SpawnFn } from "../src/types.js";
@@ -36,7 +35,7 @@ afterEach(() => {
   }
 });
 
-describe("backward compatibility & audit signal", () => {
+describe("backward compatibility", () => {
   it("loads legacy v0.1 config (without policy/effort/role/tags/useOutputSchema) and runs minimal marshai_run({ cwd, prompt })", async () => {
     const home = makeTempDir("marshai-home-v01-");
     const repo = makeTempDir("marshai-repo-v01-");
@@ -67,6 +66,8 @@ describe("backward compatibility & audit signal", () => {
 
     const loaded = loadConfig(configPath);
     expect(loaded.policy).toBeUndefined();
+    expect(loaded.strategy).toBeUndefined();
+    expect(resolveActiveStrategy(loaded)).toBe("edd");
     expect(resolveExecutorProfile(loaded).name).toBe("codex");
 
     let capturedSchemaArg: string | undefined;
@@ -194,6 +195,8 @@ describe("backward compatibility & audit signal", () => {
       sessionId: "ses_legacy_123",
       logPath,
       outputPath,
+      reviewGate: { required: false, human_approval_required: false, reasons: [] },
+      gateWeakening: { detected: false, human_approval_required: false, violations: [] },
     };
     fs.writeFileSync(
       path.join(taskDir, "meta.json"),
@@ -238,26 +241,5 @@ describe("backward compatibility & audit signal", () => {
     expect(resumed.status).toBe("completed");
     expect(resumed.parentTaskId).toBe(legacyTaskId);
     expect(resumed.sessionId).toBe("ses_legacy_123");
-  });
-
-  it("flags test, gate, workflow, schema, and agent-contract files accurately", () => {
-    expect(isTestOrGateFile("src/runner.ts")).toBe(false);
-    expect(isTestOrGateFile("README.md")).toBe(false);
-    expect(isTestOrGateFile("tests/runner.test.ts")).toBe(true);
-    expect(isTestOrGateFile("./src/utils.spec.ts")).toBe(true);
-    expect(isTestOrGateFile(".github/workflows/ci.yml")).toBe(true);
-    expect(isTestOrGateFile("scripts/verify.ts")).toBe(true);
-    expect(isTestOrGateFile("vitest.config.ts")).toBe(true);
-    expect(isTestOrGateFile("schemas/task-result.schema.json")).toBe(true);
-    expect(isTestOrGateFile("AGENTS.md")).toBe(true);
-
-    expect(
-      detectTouchedGateOrTestFiles([
-        "src/runner.ts",
-        "tests/runner.test.ts",
-        "scripts/verify.ts",
-        "tests/runner.test.ts",
-      ])
-    ).toEqual(["tests/runner.test.ts", "scripts/verify.ts"]);
   });
 });

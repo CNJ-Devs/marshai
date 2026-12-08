@@ -1,17 +1,12 @@
 import fs from "node:fs";
 import { getMarshaiHome } from "./config.js";
-import { extractGateProposals } from "./gate.js";
 import {
   CorruptTaskMetadataError,
   getTaskPaths,
   loadTask,
   readLogTail,
 } from "./store.js";
-import type {
-  GateWeakeningReport,
-  ReviewGateDecision,
-  TaskRecord,
-} from "./types.js";
+import type { GitSnapshot, TaskRecord } from "./types.js";
 
 export type WaitMode = "all" | "any";
 
@@ -30,15 +25,13 @@ export interface CompactTaskOutcome {
   worktree_path: string | null;
   worktree_path_verified?: boolean;
   reported_worktree_path?: string;
+  git_snapshot?: GitSnapshot;
   duration_ms?: number;
   exit_code?: number | null;
   tokens_used?: number;
   result?: TaskRecord["result"];
   raw_last_message?: string;
   error?: string;
-  review_gate?: ReviewGateDecision;
-  gate_weakening?: GateWeakeningReport;
-  gate_proposals?: string[];
   log_path: string;
   log_tail?: string;
 }
@@ -149,10 +142,6 @@ export function formatCompactTaskOutcome(
     effectiveTailLines = 20;
   }
 
-  const gateProposals =
-    record.kind === "review" && record.status === "completed"
-      ? extractGateProposals(record.result)
-      : undefined;
   const visibleRaw = resolveVisibleRawLastMessage(record, includeRaw);
 
   const outcome: CompactTaskOutcome = {
@@ -168,17 +157,13 @@ export function formatCompactTaskOutcome(
     parent_task_id: record.parentTaskId,
     worktree: record.worktree,
     ...formatWorktreeVisibility(record),
+    ...(record.gitSnapshot ? { git_snapshot: record.gitSnapshot } : {}),
     duration_ms: record.durationMs,
     exit_code: record.exitCode,
     tokens_used: record.tokensUsed,
     result: record.result,
     ...(visibleRaw !== undefined ? { raw_last_message: visibleRaw } : {}),
     error: record.error,
-    ...(record.reviewGate ? { review_gate: record.reviewGate } : {}),
-    ...(record.gateWeakening?.detected
-      ? { gate_weakening: record.gateWeakening }
-      : {}),
-    ...(gateProposals !== undefined ? { gate_proposals: gateProposals } : {}),
     log_path: record.logPath,
   };
 

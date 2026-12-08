@@ -20,7 +20,6 @@ function makeTempDir(prefix = "marshai-runner-"): string {
 
 function isolatedRunnerEnv(home: string): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env };
-  delete env.MARSHAI_GATE_POLICY;
   env.HOME = home;
   env.XDG_CONFIG_HOME = home;
   return env;
@@ -553,22 +552,24 @@ describe("TaskRunner", () => {
       prompt: "Continue in worktree",
       waitMs: 5000,
     });
-    expect(safeResume.gateWeakening?.detected).toBe(false);
+    expect(safeResume.worktreePathVerified).toBe(true);
+    expect(safeResume.gitSnapshot?.base_commit).toBe(
+      gitCmd(wtDir, "rev-parse", "HEAD")
+    );
+    expect(safeResume.gitSnapshot?.has_uncommitted_changes).toBe(false);
 
     deleteWtTestOnClose = true;
-    const weakenedResume = await runner.resume({
+    const afterWtEdit = await runner.resume({
       taskId: runRec.taskId,
       cwd: callerRepo,
       prompt: "Delete worktree test",
       waitMs: 5000,
     });
-    expect(weakenedResume.gateWeakening?.detected).toBe(true);
-    expect(weakenedResume.reviewGate?.human_approval_required).toBe(true);
-    expect(
-      weakenedResume.gateWeakening?.violations.some((v) =>
-        v.includes("tests/wt-only.test.ts")
-      )
-    ).toBe(true);
+    expect(afterWtEdit.worktreePathVerified).toBe(true);
+    expect(afterWtEdit.gitSnapshot?.has_uncommitted_changes).toBe(true);
+    expect(fs.existsSync(path.join(callerRepo, "tests/caller-only.test.ts"))).toBe(
+      true
+    );
   });
 
   it("rejects worktree execution outside Git and isolated resume without a recorded parent", async () => {
@@ -669,7 +670,9 @@ describe("TaskRunner", () => {
       )
     ).toBe(false);
     expect(capturedCalls[0]?.stdin).toContain("staged, unstaged, and untracked");
-    expect(capturedCalls[0]?.stdin).toContain("Objective Blocking Gate:");
+    expect(capturedCalls[0]?.stdin).toContain("Report blocking defects in blockers");
+    expect(capturedCalls[0]?.stdin).not.toContain("Review convergence rules:");
+    expect(capturedCalls[0]?.stdin).not.toContain("GATE_PROPOSAL:");
 
     await runner.review({
       cwd: repo,
@@ -683,8 +686,8 @@ describe("TaskRunner", () => {
     expect(capturedCalls[1]?.stdin).toContain("git diff --cached");
     expect(capturedCalls[1]?.stdin).toContain("untracked files (git status)");
     expect(capturedCalls[1]?.stdin).toContain("Verify round 2 Blocking fixes only");
-    expect(capturedCalls[1]?.stdin).toContain("Review convergence rules:");
-    expect(capturedCalls[1]?.stdin).toContain("Objective Blocking Gate:");
-    expect(capturedCalls[1]?.stdin).toContain("Scoped re-review (round 2+):");
+    expect(capturedCalls[1]?.stdin).toContain("Report blocking defects in blockers");
+    expect(capturedCalls[1]?.stdin).not.toContain("Review convergence rules:");
+    expect(capturedCalls[1]?.stdin).not.toContain("GATE_PROPOSAL:");
   });
 });

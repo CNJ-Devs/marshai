@@ -367,7 +367,7 @@ async function main(): Promise<void> {
       args: ["--import", "tsx", "scripts/check-static.ts", "--prebuild"],
       budget_ms: 3000,
       description:
-        "Schema sync, MCP/Skill contract sync, policy purity & stdio stdout check",
+        "Schema sync, MCP/Skill contract sync, default safety & stdio stdout check",
     },
     {
       id: "typecheck",
@@ -397,7 +397,7 @@ async function main(): Promise<void> {
       args: ["test"],
       budget_ms: 15000,
       description:
-        "Unit, runtime schema, wait CLI, gate/ratchet, and legacy compatibility suite",
+        "Unit, runtime schema, strategy, wait CLI, and legacy compatibility suite",
     },
     {
       id: "test:e2e",

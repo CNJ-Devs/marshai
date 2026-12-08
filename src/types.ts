@@ -43,6 +43,7 @@ export interface MarshaiConfig {
   defaultExecutor: string;
   defaultWaitMs: number;
   defaultTimeoutMs: number;
+  strategy?: string;
   executors: Record<string, ExecutorProfileConfig>;
   policy?: RoutingPolicyConfig;
 }
@@ -76,22 +77,10 @@ export interface SessionOwner {
   env: Record<string, string>;
 }
 
-export interface GateWeakeningReport {
-  detected: boolean;
-  human_approval_required: boolean;
-  violations: string[];
-}
-
-export interface ReviewGateDecision {
-  required: boolean;
-  human_approval_required: boolean;
-  disabled?: boolean;
-  policy_source?: string;
+export interface GitSnapshot {
   base_commit?: string;
   head_commit?: string;
   has_uncommitted_changes?: boolean;
-  reasons: string[];
-  recommended_action?: string;
 }
 
 export interface TaskRecord {
@@ -114,14 +103,13 @@ export interface TaskRecord {
   worktree?: boolean;
   worktreePath?: string | null;
   worktreePathVerified?: boolean;
+  gitSnapshot?: GitSnapshot;
   logPath: string;
   outputPath: string;
   result?: StructuredTaskResult;
   rawLastMessage?: string;
   error?: string;
   tokensUsed?: number;
-  reviewGate?: ReviewGateDecision;
-  gateWeakening?: GateWeakeningReport;
 }
 
 export interface TaskPaths {

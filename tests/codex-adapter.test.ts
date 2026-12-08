@@ -148,10 +148,10 @@ describe("CodexAdapter", () => {
       )
     ).toBe(false);
     expect(uncommittedSpec.stdin).toContain("staged, unstaged, and untracked");
-    expect(uncommittedSpec.stdin).toContain("Objective Blocking Gate:");
-    expect(uncommittedSpec.stdin).toContain("Human-only gate authority");
-    expect(uncommittedSpec.stdin).toContain("concrete fault fixtures");
-    expect(uncommittedSpec.stdin).toContain("false-positive check");
+    expect(uncommittedSpec.stdin).toContain("Report blocking defects in blockers");
+    expect(uncommittedSpec.stdin).not.toContain("Objective Blocking Gate:");
+    expect(uncommittedSpec.stdin).not.toContain("Human-only gate authority");
+    expect(uncommittedSpec.stdin).not.toContain("GATE_PROPOSAL:");
 
     const baseSpec = adapter.buildReviewSpec(
       {

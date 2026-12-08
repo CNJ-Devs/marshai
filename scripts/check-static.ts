@@ -3,10 +3,6 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { getDefaultConfig } from "../src/config.js";
-import {
-  loadBundledDefaultGatePolicy,
-  loadRepoGateConfig,
-} from "../src/gate.js";
 import { MARSHAI_VERSION } from "../src/runtime.js";
 import { TASK_RESULT_SCHEMA } from "../src/schema.js";
 
@@ -160,8 +156,9 @@ function main(): void {
           path.join(REPO_ROOT, "src", "store.ts"),
           path.join(REPO_ROOT, "src", "schema.ts"),
           path.join(REPO_ROOT, "src", "runtime.ts"),
-          path.join(REPO_ROOT, "src", "audit.ts"),
-          path.join(REPO_ROOT, "src", "gate.ts"),
+          path.join(REPO_ROOT, "src", "strategy.ts"),
+          path.join(REPO_ROOT, "src", "worktree.ts"),
+          path.join(REPO_ROOT, "src", "setup.ts"),
           ...listTsFiles(path.join(REPO_ROOT, "src", "adapters")),
         ];
         for (const absPath of guardedFiles) {
@@ -185,7 +182,6 @@ function main(): void {
         );
         const files = pkg.files ?? [];
         assert.ok(files.includes("dist"), 'package.json files must include "dist"');
-        assert.ok(files.includes("policies"), 'package.json files must include "policies"');
         assert.ok(files.includes("skills"), 'package.json files must include "skills"');
         assert.ok(files.includes("schemas"), 'package.json files must include "schemas"');
 
@@ -214,46 +210,6 @@ function main(): void {
             stat.mode & 0o111,
             0,
             "dist/index.js must have executable permission bits set"
-          );
-        }
-      },
-    },
-    {
-      name: "repo-gate-config-and-external-policy-valid",
-      fn: () => {
-        const repoGateConfig = loadRepoGateConfig(REPO_ROOT);
-        assert.ok(
-          repoGateConfig !== null,
-          ".marshai-gate.json must exist at repo root and load cleanly"
-        );
-
-        const defaultPolicyPath = path.join(REPO_ROOT, "policies", "default-gate.json");
-        loadBundledDefaultGatePolicy(defaultPolicyPath);
-
-        assert.ok(
-          fs.existsSync(path.join(REPO_ROOT, "policies", "README.md")),
-          "policies/README.md must exist"
-        );
-      },
-    },
-    {
-      name: "gate-mechanism-purity",
-      fn: () => {
-        const gateSource = readRepoFile("src/gate.ts");
-        const forbiddenHardcoded = [
-          "k8s/**",
-          "helm/**",
-          "Caddyfile*",
-          "docker-compose",
-          "compose.yml",
-          "*.tf",
-          "*.sql",
-        ];
-        for (const token of forbiddenHardcoded) {
-          assert.equal(
-            gateSource.includes(token),
-            false,
-            `src/gate.ts must stay policy-agnostic and must not hardcode downstream rule "${token}"`
           );
         }
       },

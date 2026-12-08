@@ -96,8 +96,9 @@ describe("AntigravityAdapter", () => {
     );
     expect(reviewSpec.args.slice(0, 2)).toEqual(["--mode", "plan"]);
     expect(reviewSpec.args.at(-1)).toContain('commit "deadbeef"');
-    expect(reviewSpec.args.at(-1)).toContain("Objective Blocking Gate:");
-    expect(reviewSpec.args.at(-1)).toContain("Scoped re-review (round 2+):");
+    expect(reviewSpec.args.at(-1)).toContain("Report blocking defects in blockers");
+    expect(reviewSpec.args.at(-1)).not.toContain("Objective Blocking Gate:");
+    expect(reviewSpec.args.at(-1)).not.toContain("GATE_PROPOSAL:");
   });
 
   it("rejects unsupported ephemeral execution", () => {
