@@ -455,12 +455,25 @@ describe("TaskRunner", () => {
   });
 
   it("strips inherited Git locations from managed worker environments", async () => {
-    const { repo, runner } = setupWorktreeRunner((_cwd, env) => expect(env).not.toHaveProperty("GIT_INDEX_FILE"));
+    const spawned: string[] = [];
+    const { repo, home, runner } = setupWorktreeRunner((cwd, env) => {
+      spawned.push(cwd);
+      expect(env).not.toHaveProperty("GIT_WORK_TREE");
+      expect(env).not.toHaveProperty("GIT_INDEX_FILE");
+    });
     initRepo(repo);
+    fs.writeFileSync(path.join(repo, "caller-only.txt"), "staged");
+    gitCmd(repo, "add", "caller-only.txt");
+    vi.stubEnv("GIT_WORK_TREE", repo);
     vi.stubEnv("GIT_INDEX_FILE", path.join(repo, ".git/index"));
     try {
       const run = await runner.run({ cwd: repo, worktree: true, prompt: "Edit", waitMs: 5000 });
-      expect(run.status).toBe("completed");
+      const expected = path.join(fs.realpathSync(home), "worktrees", run.taskId);
+      expect(run).toMatchObject({ status: "completed", worktreePathVerified: true,
+        gateWeakening: { detected: false }, reviewGate: { required: false } });
+      const resumed = await runner.resume({ taskId: run.taskId, prompt: "Continue", waitMs: 5000 });
+      expect(resumed).toMatchObject({ status: "completed", worktreePath: expected, worktreePathVerified: true });
+      expect(spawned).toEqual([expected, expected]);
     } finally { vi.unstubAllEnvs(); }
   });
 

@@ -4,6 +4,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import { getMarshaiHome } from "./config.js";
+import { stripGitLocationEnv } from "./worktree.js";
 import type {
   GateWeakeningReport,
   ReviewGateDecision,
@@ -131,7 +132,7 @@ export function isProtectedPath(filePath: string, patterns: readonly string[]): 
 
 function git(root: string, ...args: string[]): string {
   return execFileSync("git", ["--literal-pathspecs", ...args], {
-    cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 50 * 1024 * 1024,
+    cwd: root, env: stripGitLocationEnv(process.env), encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 50 * 1024 * 1024,
   });
 }
 
@@ -300,7 +301,7 @@ export function resolveEffectiveGatePolicy(repoDir: string, options: PolicyResol
     if (head) policyEntries(root, head, [REPO_BUNDLED_POLICY_REL, GATE_CONFIG_FILENAME]);
   }
   const localPack = diskPolicy(localPackPath, hasGitDir ? root : undefined);
-  if (localPack !== null) parseRepoPack(localPack);
+  if (localPack !== null && userRelativePath(root, options) !== REPO_BUNDLED_POLICY_REL) parseRepoPack(localPack);
   const repoRaw = diskPolicy(path.join(root, GATE_CONFIG_FILENAME), hasGitDir ? root : undefined);
   const repo = repoRaw === null ? null : parsePolicy(repoRaw, RepoGateConfigSchema, path.join(root, GATE_CONFIG_FILENAME));
   const user = loadUserGatePolicy(options);
@@ -410,7 +411,7 @@ function inspect(root: string, options: PolicyResolutionOptions, record?: TaskRe
     const repo = layer(GATE_CONFIG_FILENAME);
     const userConfig = rel ? layer(rel) : user?.config ?? null;
     const effective = merge(merge(bundle, userConfig), repo);
-    const packText = raw(REPO_BUNDLED_POLICY_REL);
+    const packText = rel === REPO_BUNDLED_POLICY_REL ? null : raw(REPO_BUNDLED_POLICY_REL);
     const pack = packText === null ? null : parseRepoPack(packText);
     return { repo, userConfig, effective, pack };
   }
@@ -571,7 +572,7 @@ export function evaluateReviewGate(input: { record: TaskRecord; repoDir?: string
     else if (reasons.length) {
       action = "Run an independent read-only marshai_review";
       if (head && base !== head) {
-        const ancestor = base && spawnSync("git", ["merge-base", "--is-ancestor", base, head], { cwd: root }).status === 0;
+        const ancestor = base && spawnSync("git", ["merge-base", "--is-ancestor", base, head], { cwd: root, env: stripGitLocationEnv(process.env) }).status === 0;
         if (ancestor) action += ` with base: "${base}" (covering ${base}..${head})`;
         else {
           const from = base ?? git(root, "hash-object", "-t", "tree", "/dev/null").trim();

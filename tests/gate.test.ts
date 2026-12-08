@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import {
-  captureGateBaseline, loadUserGatePolicy, resolveEffectiveGatePolicy,
+  captureGateBaseline, loadBundledDefaultGatePolicy, loadUserGatePolicy, resolveEffectiveGatePolicy,
   evaluateMonotonicRatchet,
   evaluateReviewGate,
   extractGateProposals,
@@ -124,7 +124,23 @@ describe("deterministic review_gate & monotonic ratchet", () => {
     expect(loadUserGatePolicy(options)?.config).toEqual(config);
     expect(evaluateMonotonicRatchet(repo, options)).toEqual({ detected: false, human_approval_required: false, violations: [] });
     fs.writeFileSync(path.join(repo, file), "{");
-    expect(() => resolveEffectiveGatePolicy(repo, options)).toThrow(SyntaxError);
+    expect(() => resolveEffectiveGatePolicy(repo, options)).toThrow(`Invalid gate policy ${path.join(repo, file)}: SyntaxError`);
+  });
+
+  it("ratchets a full overlay at the bundled filename by its effective policy", () => {
+    const file = "policies/default-gate.json", config = loadBundledDefaultGatePolicy();
+    const repo = initGitRepo({ [file]: JSON.stringify(config) });
+    const overlay = path.join(repo, file), options = { env: { MARSHAI_GATE_POLICY: overlay } };
+    const ratchet = () => evaluateMonotonicRatchet(repo, options);
+    const { alwaysRequireReview, ...rest } = config;
+    expect(alwaysRequireReview).toBe(false);
+    fs.writeFileSync(overlay, JSON.stringify(rest));
+    expect(resolveEffectiveGatePolicy(repo, options).policy).toEqual(config);
+    expect(ratchet()).toEqual({ detected: false, human_approval_required: false, violations: [] });
+    fs.writeFileSync(overlay, JSON.stringify({ ...rest, blastRadius: { ...rest.blastRadius, maxFiles: 999 } }));
+    expect(ratchet().human_approval_required).toBe(true);
+    fs.unlinkSync(overlay);
+    expect(ratchet().human_approval_required).toBe(true);
   });
 
   it("accepts helper extraction, TSX generics and a move within the test boundary", () => {
