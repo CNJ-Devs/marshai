@@ -6,10 +6,7 @@ import { z } from "zod";
 import { getMarshaiHome } from "./config.js";
 import { stripGitLocationEnv } from "./worktree.js";
 import type {
-  GateWeakeningReport,
-  ReviewGateDecision,
-  StructuredTaskResult,
-  TaskRecord,
+  GateWeakeningReport, ReviewGateDecision, StructuredTaskResult, TaskRecord,
 } from "./types.js";
 
 export const GATE_CONFIG_FILENAME = ".marshai-gate.json";
@@ -22,9 +19,7 @@ export const DEFAULT_BLAST_RADIUS = {
   maxChangedLines: 120,
 } as const;
 
-const BUNDLED_DEFAULT_POLICY_PATH = path.resolve(
-  fileURLToPath(new URL("../policies/default-gate.json", import.meta.url))
-);
+const BUNDLED_DEFAULT_POLICY_PATH = fileURLToPath(new URL("../policies/default-gate.json", import.meta.url));
 
 export const RepoGateConfigSchema = z.object({
   version: z.literal(1),
@@ -139,6 +134,16 @@ function git(root: string, ...args: string[]): string {
 function rev(root: string, ...args: string[]): string | null {
   try { return git(root, "rev-parse", ...args).replace(/\r?\n$/, ""); }
   catch { return null; }
+}
+
+const gitCommonDir = (dir: string) => rev(dir, "--path-format=absolute", "--git-common-dir");
+function isShippedPackRepo(root: string): boolean {
+  const pkg = path.dirname(path.dirname(BUNDLED_DEFAULT_POLICY_PATH));
+  const same = (a: string, b: string) => fs.realpathSync.native(a) === fs.realpathSync.native(b);
+  if (same(root, pkg)) return true;
+  const top = rev(pkg, "--show-toplevel");
+  const pc = top && same(top, pkg) ? gitCommonDir(pkg) : null, rc = pc && gitCommonDir(root);
+  return Boolean(rc && pc && same(rc, pc));
 }
 
 export function resolveGitWorktreeRoot(dir: string): string {
@@ -301,7 +306,7 @@ export function resolveEffectiveGatePolicy(repoDir: string, options: PolicyResol
     if (head) policyEntries(root, head, [REPO_BUNDLED_POLICY_REL, GATE_CONFIG_FILENAME]);
   }
   const localPack = diskPolicy(localPackPath, hasGitDir ? root : undefined);
-  if (localPack !== null && userRelativePath(root, options) !== REPO_BUNDLED_POLICY_REL) parseRepoPack(localPack);
+  if (localPack !== null && (userRelativePath(root, options) !== REPO_BUNDLED_POLICY_REL || isShippedPackRepo(root))) parseRepoPack(localPack);
   const repoRaw = diskPolicy(path.join(root, GATE_CONFIG_FILENAME), hasGitDir ? root : undefined);
   const repo = repoRaw === null ? null : parsePolicy(repoRaw, RepoGateConfigSchema, path.join(root, GATE_CONFIG_FILENAME));
   const user = loadUserGatePolicy(options);
@@ -315,8 +320,7 @@ function userRelativePath(root: string, options: PolicyResolutionOptions) {
   const owner = containingCheckout(filePath);
   if (!owner) return undefined;
   if (fs.realpathSync(owner) !== root) {
-    const common = (dir: string) => rev(dir, "--path-format=absolute", "--git-common-dir");
-    if (common(owner) !== common(root)) return undefined;
+    if (gitCommonDir(owner) !== gitCommonDir(root)) return undefined;
   }
   return path.relative(owner, filePath).split(path.sep).join("/");
 }
@@ -393,6 +397,7 @@ function inspect(root: string, options: PolicyResolutionOptions, record?: TaskRe
   const bundle = loadBundledDefaultGatePolicy(options.bundledPolicyPath);
   const user = loadUserGatePolicy(options);
   const rel = options.baselineUserPolicyRelPath ?? userRelativePath(root, options);
+  const skipPack = rel === REPO_BUNDLED_POLICY_REL && !isShippedPackRepo(root);
   const files = [GATE_CONFIG_FILENAME, REPO_BUNDLED_POLICY_REL, ...(rel ? [rel] : [])];
   const cache = new Map<string, string>();
   function at(ref: string | null) {
@@ -411,7 +416,7 @@ function inspect(root: string, options: PolicyResolutionOptions, record?: TaskRe
     const repo = layer(GATE_CONFIG_FILENAME);
     const userConfig = rel ? layer(rel) : user?.config ?? null;
     const effective = merge(merge(bundle, userConfig), repo);
-    const packText = rel === REPO_BUNDLED_POLICY_REL ? null : raw(REPO_BUNDLED_POLICY_REL);
+    const packText = skipPack ? null : raw(REPO_BUNDLED_POLICY_REL);
     const pack = packText === null ? null : parseRepoPack(packText);
     return { repo, userConfig, effective, pack };
   }

@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   captureGateBaseline, loadBundledDefaultGatePolicy, loadUserGatePolicy, resolveEffectiveGatePolicy,
   evaluateMonotonicRatchet,
@@ -141,6 +141,28 @@ describe("deterministic review_gate & monotonic ratchet", () => {
     expect(ratchet().human_approval_required).toBe(true);
     fs.unlinkSync(overlay);
     expect(ratchet().human_approval_required).toBe(true);
+  });
+
+  it("ratchets the shipped pack when selected as the user policy", ({ skip }) => {
+    const root = process.cwd(), file = path.join(root, "policies/default-gate.json");
+    if (!fs.existsSync(path.join(root, ".git")) || !fs.existsSync(file)) return skip();
+    const canonical = fs.realpathSync.native(file), options = { env: { MARSHAI_GATE_POLICY: file } };
+    const baseline = captureGateBaseline(root, options);
+    const pack = loadBundledDefaultGatePolicy();
+    const { alwaysRequireReview, ...rest } = pack;
+    expect(alwaysRequireReview).toBe(false);
+    const read = fs.readFileSync;
+    let contents = JSON.stringify({ ...pack, protectedPaths: pack.protectedPaths.filter(pattern => pattern !== "*.sql") });
+    const spy = vi.spyOn(fs, "readFileSync").mockImplementation((name, options) =>
+      name === file || name === canonical ? contents : read(name, options));
+    try {
+      const check = (violation: string) => expect(evaluateMonotonicRatchet(root, { ...options, ...baseline })).toMatchObject({
+        detected: true, human_approval_required: true, violations: expect.arrayContaining([expect.stringContaining(violation)]),
+      });
+      check("*.sql");
+      contents = JSON.stringify(rest);
+      check("Deleted or replaced policies/default-gate.json");
+    } finally { spy.mockRestore(); }
   });
 
   it("accepts helper extraction, TSX generics and a move within the test boundary", () => {
