@@ -195,7 +195,7 @@ node dist/index.js policy self-delegation on
 
 | Adapter | Status | Backing CLI | Notes |
 | :--- | :--- | :--- | :--- |
-| `codex` | Available (v0.3) | `codex` | `exec`, `resume`, `review` (`exec -s read-only`), `--worktree`, `--output-schema`, `effort` (`low`–`xhigh`) ([`schemas/task-result.schema.json`](./schemas/task-result.schema.json)) |
+| `codex` | Available (v0.3) | `codex` | `exec`, `resume`, `review` (`exec -s read-only`), `--output-schema`, `effort` (`low`–`xhigh`) ([`schemas/task-result.schema.json`](./schemas/task-result.schema.json)). `worktree: true` uses the orchestrator-managed checkout |
 | `claude` | Available (v0.3) | `claude` | `-p`, `--resume`, `--no-session-persistence`, `--permission-mode`, `--effort` (`low`–`max`), `--json-schema`; `review` uses a read-only `plan` prompt; `skip_git_repo_check` is a no-op |
 | `antigravity` | Available (v0.3) | `agy` | `-p`, `--resume`, `--mode`, `--effort` (`low`–`max`), `--json-schema`, `--model`; `review` uses a read-only `plan` prompt; `worktree: true` uses the orchestrator-managed checkout. The adapter rejects `ephemeral: true` |
 
