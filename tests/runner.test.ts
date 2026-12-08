@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
 import { execFileSync, type ChildProcess } from "node:child_process";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { getDefaultConfig, saveConfig } from "../src/config.js";
 import { TaskRunner } from "../src/runner.js";
 import { CorruptTaskMetadataError, createTaskDir, loadTask, saveTask } from "../src/store.js";
@@ -53,14 +53,14 @@ function initRepo(repo: string): void {
     "commit", "--allow-empty", "-m", "init");
 }
 
-function setupWorktreeRunner(onSpawn?: (cwd: string) => void, exitCode = 0) {
+function setupWorktreeRunner(onSpawn?: (cwd: string, env: NodeJS.ProcessEnv) => void, exitCode = 0) {
   const home = makeTempDir("marshai-home-");
   const repo = makeTempDir("marshai-repo-");
   const configPath = path.join(home, "config.json");
   saveConfig(getDefaultConfig(), configPath);
   const spawnFn: SpawnFn = (_cmd, _args, opts) => {
     const child = new FakeChildProcess();
-    onSpawn?.(String(opts.cwd));
+    onSpawn?.(String(opts.cwd), opts.env!);
     child.stdin.resume();
     child.stdin.on("end", () => {
       // An executor-reported path must never redirect gate evaluation or resume.
@@ -71,7 +71,7 @@ function setupWorktreeRunner(onSpawn?: (cwd: string) => void, exitCode = 0) {
     return child as unknown as ChildProcess;
   };
   const runner = new TaskRunner({ marshaiHome: home, configPath, spawnFn, env: isolatedRunnerEnv(home) });
-  return { home, repo, runner };
+  return { home, repo, runner, configPath };
 }
 
 afterEach(() => {
@@ -436,6 +436,46 @@ describe("TaskRunner", () => {
     expect(gitCmd(repo, "status", "--porcelain")).toBe("");
   });
 
+  it("rejects Git location overrides in worktree profiles before allocation or resume", async () => {
+    let spawns = 0;
+    const { repo, home, configPath, runner } = setupWorktreeRunner(() => { spawns++; });
+    initRepo(repo);
+    const config = getDefaultConfig(), request = { cwd: repo, worktree: true, prompt: "Edit", waitMs: 5000 };
+    config.executors.codex.env = { GIT_DIR: "" };
+    saveConfig(config, configPath);
+    await expect(runner.run(request)).rejects.toThrow(/GIT_DIR/);
+    expect(fs.existsSync(path.join(home, "worktrees"))).toBe(false);
+    config.executors.codex.env = {};
+    saveConfig(config, configPath);
+    const parent = await runner.run(request);
+    config.executors.codex.env = { GIT_WORK_TREE: repo };
+    saveConfig(config, configPath);
+    await expect(runner.resume({ taskId: parent.taskId, prompt: "Continue" })).rejects.toThrow(/GIT_WORK_TREE/);
+    expect(spawns).toBe(1);
+  });
+
+  it("strips inherited Git locations from managed worker environments", async () => {
+    const { repo, runner } = setupWorktreeRunner((_cwd, env) => expect(env).not.toHaveProperty("GIT_INDEX_FILE"));
+    initRepo(repo);
+    vi.stubEnv("GIT_INDEX_FILE", path.join(repo, ".git/index"));
+    try {
+      const run = await runner.run({ cwd: repo, worktree: true, prompt: "Edit", waitMs: 5000 });
+      expect(run.status).toBe("completed");
+    } finally { vi.unstubAllEnvs(); }
+  });
+
+  it("removes the task directory and detached worktree when run spec validation fails", async () => {
+    let spawns = 0;
+    const { repo, home, runner } = setupWorktreeRunner(() => { spawns++; });
+    initRepo(repo);
+    const before = gitCmd(repo, "worktree", "list", "--porcelain");
+    await expect(runner.run({ cwd: repo, prompt: "Edit", executor: "codex", effort: "max", worktree: true }))
+      .rejects.toThrow(/does not support effort="max"/);
+    expect(gitCmd(repo, "worktree", "list", "--porcelain")).toBe(before);
+    for (const dir of ["tasks", "worktrees"]) expect(fs.readdirSync(path.join(home, dir))).toEqual([]);
+    expect(spawns).toBe(0);
+  });
+
   it("blocks nested run, resume, and review when already inside an executor session", async () => {
     const home = makeTempDir("marshai-home-");
     const repo = makeTempDir("marshai-repo-");
@@ -627,6 +667,10 @@ describe("TaskRunner", () => {
     await expect(runner.resume(request)).rejects.toThrow(/no verified worktree path/);
     saveTask(run, home);
     gitCmd(repo, "worktree", "remove", run.worktreePath!);
+    await expect(runner.resume(request)).rejects.toThrow(/invalid worktree/);
+    fs.symlinkSync(repo, run.worktreePath!, "dir");
+    await expect(runner.resume(request)).rejects.toThrow(/invalid worktree/);
+    saveTask({ ...run, worktreePath: repo }, home);
     await expect(runner.resume(request)).rejects.toThrow(/invalid worktree/);
     expect(spawns).toBe(1);
   });

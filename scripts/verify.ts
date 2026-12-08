@@ -293,7 +293,7 @@ function isPathInsideDir(rootDir: string, candidatePath: string): boolean {
 }
 
 export function validateReceiptTarget(receiptEnv: string): string {
-  const repo = fs.realpathSync(REPO_ROOT);
+  const repo = fs.realpathSync.native(REPO_ROOT);
   const absolute = path.isAbsolute(receiptEnv) ? receiptEnv : process.cwd() + path.sep + receiptEnv;
   const root = path.parse(absolute).root;
   let candidate = root;
@@ -307,10 +307,10 @@ export function validateReceiptTarget(receiptEnv: string): string {
       if (i === parts.length - 1 || isPathInsideDir(repo, parent)) {
         throw new Error(`Refusing symlink MARSHAI_RECEIPT_PATH destination (${candidate}).`);
       }
-      candidate = fs.realpathSync(candidate);
     } else if (stat && i < parts.length - 1 && !stat.isDirectory()) {
       throw new Error(`Refusing non-directory receipt parent (${candidate}).`);
     }
+    if (stat) candidate = fs.realpathSync.native(candidate);
   }
   if (candidate === "/dev/null" && fs.lstatSync(candidate).isCharacterDevice()) return candidate;
   const target = fs.lstatSync(candidate, { throwIfNoEntry: false });
@@ -335,7 +335,7 @@ function writeReceipt(destination: string, receipt: object): void {
   }
   const parent = path.dirname(target);
   fs.mkdirSync(parent, { recursive: true });
-  if (validateReceiptTarget(destination) !== target || fs.realpathSync(parent) !== parent) {
+  if (validateReceiptTarget(destination) !== target || fs.realpathSync.native(parent) !== parent) {
     throw new Error(`Receipt directory changed during verification (${parent}).`);
   }
   const mode = (fs.lstatSync(target, { throwIfNoEntry: false })?.mode ?? 0o600) & 0o777;

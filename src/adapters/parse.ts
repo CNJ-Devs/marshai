@@ -212,8 +212,8 @@ function tryResolveGitReviewRef(
   return out && /^[0-9a-f]{7,64}$/i.test(out) ? out : null;
 }
 
-function isInsideGitWorkTree(cwd: string, env?: NodeJS.ProcessEnv): boolean {
-  return readGitOutput(cwd, ["rev-parse", "--is-inside-work-tree"], env) === "true";
+function isGitRepository(cwd: string, env?: NodeJS.ProcessEnv): boolean {
+  return Boolean(readGitOutput(cwd, ["rev-parse", "--git-dir"], env));
 }
 
 /** Builds a read-only code review prompt for executors without a native review subcommand (or when honoring output schemas). */
@@ -237,7 +237,7 @@ export function buildGitReviewPrompt(
     } else if (baseCommit) {
       targetClause = `Review all changes relative to base commit ${baseCommit} (base "${req.base}"; no common merge-base was found — verify fetched history if shallow/diverged) by inspecting committed changes (git diff ${baseCommit}..HEAD), staged changes (git diff --cached), unstaged changes (git diff), and untracked files (git status) separately.`;
     } else {
-      if (isInsideGitWorkTree(req.cwd, env)) {
+      if (isGitRepository(req.cwd, env)) {
         throw new Error(`Failed to resolve Git base ref "${req.base}" in "${req.cwd}".`);
       }
       const quotedBase = shellSingleQuote(req.base);
@@ -253,7 +253,7 @@ export function buildGitReviewPrompt(
     if (commitSha) {
       targetClause = `Review the changes introduced by commit ${commitSha} (e.g. git show ${commitSha}).`;
     } else {
-      if (isInsideGitWorkTree(req.cwd, env)) {
+      if (isGitRepository(req.cwd, env)) {
         throw new Error(`Failed to resolve Git commit ref "${req.commit}" in "${req.cwd}".`);
       }
       const quotedCommit = shellSingleQuote(req.commit);

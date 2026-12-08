@@ -79,8 +79,10 @@ describe("monotonic ratchet", () => {
     fs.unlinkSync(path.join(repo, file));
     const expected = {detected: true, human_approval_required: true, violations: [`Deleted or replaced ${file}`]};
     expect(evaluateMonotonicRatchet(repo, opts)).toEqual(expected);
-    fs.writeFileSync(path.join(repo, file), '{"version":1,"extends":"none"}');
-    expect(evaluateMonotonicRatchet(repo, opts)).toEqual(expected);
+    for (const overlay of [{version: 1, extends: "none"}, {version: 1, alwaysRequireReview: true}]) {
+      fs.writeFileSync(path.join(repo, file), JSON.stringify(overlay));
+      expect(evaluateMonotonicRatchet(repo, opts)).toEqual(expected);
+    }
   });
 
   it("detects deletion of a launch policy that was never tracked in Git", () => {

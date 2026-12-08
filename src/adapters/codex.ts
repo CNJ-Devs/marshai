@@ -76,7 +76,7 @@ function buildEnv(profile: ExecutorProfileConfig): NodeJS.ProcessEnv {
 
 function readReviewModel(env: NodeJS.ProcessEnv): string | undefined {
   const codexHome =
-    env.CODEX_HOME || process.env.CODEX_HOME || path.join(os.homedir(), ".codex");
+    env.CODEX_HOME || process.env.CODEX_HOME || path.join(env.HOME || process.env.HOME || os.homedir(), ".codex");
   let config: string;
   try {
     config = fs.readFileSync(path.join(codexHome, "config.toml"), "utf8");
@@ -95,7 +95,7 @@ function readReviewModel(env: NodeJS.ProcessEnv): string | undefined {
     if (line.trimStart().startsWith("[")) {
       break;
     }
-    const match = /^\s*review_model\s*=\s*(?:"([^"]+)"|'([^']+)')\s*$/.exec(line);
+    const match = /^\s*(?:review_model|"review_model"|'review_model')\s*=\s*(?:"([^"]+)"|'([^']+)')\s*$/.exec(line);
     if (match) {
       return match[1] ?? match[2];
     }

@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createManagedWorktree, getWorktreesRoot, validateManagedWorktree } from "../src/worktree.js";
 
 describe("managed worktrees", () => {
@@ -29,7 +29,12 @@ describe("managed worktrees", () => {
     const subdir = path.join(repo, "subdir");
     fs.mkdirSync(subdir);
     const nestedHome = path.join(home, "nested", "marshai-home");
-    const managed = createManagedWorktree(subdir, "task-one", nestedHome);
+    vi.stubEnv("GIT_DIR", path.join(home, "missing.git"));
+    let managed;
+    try {
+      managed = createManagedWorktree(subdir, "task-one", nestedHome);
+      expect(validateManagedWorktree(managed.worktreePath, subdir)).toBe(managed.worktreePath);
+    } finally { vi.unstubAllEnvs(); }
     const wt = path.join(fs.realpathSync(nestedHome), "worktrees", "task-one");
     expect(getWorktreesRoot(nestedHome)).toBe(path.join(nestedHome, "worktrees"));
     const head = execFileSync("git", ["rev-parse", "HEAD"], { cwd: repo, encoding: "utf8" }).trim();
@@ -37,6 +42,11 @@ describe("managed worktrees", () => {
     expect(execFileSync("git", ["rev-parse", "HEAD"], { cwd: wt, encoding: "utf8" }).trim()).toBe(head);
     expect(execFileSync("git", ["branch", "--show-current"], { cwd: wt, encoding: "utf8" }).trim()).toBe("");
     expect(validateManagedWorktree(wt)).toBe(wt);
+    const link = path.join(home, "caller-link");
+    fs.symlinkSync(repo, link, "dir");
+    execFileSync("git", ["init", "-q"], { cwd: nestedHome });
+    expect(validateManagedWorktree(link)).toBeNull();
+    for (const invalid of [subdir, repo, nestedHome]) expect(validateManagedWorktree(invalid, repo)).toBeNull();
   });
 
   it("rejects a non-repository and an unborn HEAD before creating a worktree", () => {

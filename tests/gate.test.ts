@@ -117,6 +117,16 @@ describe("deterministic review_gate & monotonic ratchet", () => {
     expect(() => loadUserGatePolicy({env})).toThrow(`Repository gate policy "${link}" must not be or traverse a symlink`);
   });
 
+  it("loads a downstream overlay at the bundled filename without extends", () => {
+    const file = "policies/default-gate.json", config = { version: 1, alwaysRequireReview: true };
+    const repo = initGitRepo({ [file]: JSON.stringify(config) });
+    const options = { env: { MARSHAI_GATE_POLICY: path.join(repo, file) } };
+    expect(loadUserGatePolicy(options)?.config).toEqual(config);
+    expect(evaluateMonotonicRatchet(repo, options)).toEqual({ detected: false, human_approval_required: false, violations: [] });
+    fs.writeFileSync(path.join(repo, file), "{");
+    expect(() => resolveEffectiveGatePolicy(repo, options)).toThrow(SyntaxError);
+  });
+
   it("accepts helper extraction, TSX generics and a move within the test boundary", () => {
     const repo = initGitRepo({"tests/component.tsx": "expect(a).toBe(1); expect(b).toBe(1);"});
     git(repo, "mv", "tests/component.tsx", "tests/renamed.tsx");
@@ -167,6 +177,15 @@ describe("deterministic review_gate & monotonic ratchet", () => {
     expect(inspect(second)).toMatchObject({base_commit: second.baselineGitHead, head_commit: first.baselineGitHead,
       has_uncommitted_changes: true, recommended_action: expect.stringContaining(`git diff ${second.baselineGitHead} ${first.baselineGitHead}`)});
   });
+
+  const repo = fs.realpathSync.native(".");
+  const alternateCase = path.basename(repo).replace(/[a-z]/i, c => c === c.toUpperCase() ? c.toLowerCase() : c.toUpperCase());
+  const alias = path.join(path.dirname(repo), alternateCase);
+  it.skipIf(alias === repo || !fs.existsSync(alias) || fs.realpathSync.native(alias) !== repo)(
+    "checks tracked and ignored receipt targets through an alternate-case repository path", () => {
+      expect(() => validateReceiptTarget(path.join(alias, "README.md"))).toThrow(/unless git-ignored/);
+      expect(validateReceiptTarget(path.join(alias, "dist/receipt"))).toBe(path.join(repo, "dist/receipt"));
+    });
 
   it("rejects receipt symlinks and confines in-repo receipts to ignored paths", () => {
     const dir = makeTempDir(), link = path.join(dir, "receipt");

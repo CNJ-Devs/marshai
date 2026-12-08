@@ -222,7 +222,8 @@ function checkedFile(file: string, root = containingCheckout(file)): string | nu
 
 function parseRepoPack(raw: string) {
   // A downstream repository can ship an overlay under the same filename.
-  if (RepoGateConfigSchema.safeParse(JSON.parse(raw)).data?.extends) return null;
+  const parsed = JSON.parse(raw);
+  if (RepoGateConfigSchema.safeParse(parsed).success && !BundledGatePolicySchema.safeParse(parsed).success) return null;
   return parsePolicy(raw, BundledGatePolicySchema, REPO_BUNDLED_POLICY_REL);
 }
 

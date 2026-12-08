@@ -16,7 +16,9 @@ import {
   type CorruptTaskEntry,
 } from "./store.js";
 import { isTerminalStatus, waitForTasks } from "./wait.js";
-import { createManagedWorktree, validateManagedWorktree } from "./worktree.js";
+import {
+  createManagedWorktree, GIT_LOCATION_ENV_KEYS, removeManagedWorktree, stripGitLocationEnv, validateManagedWorktree,
+} from "./worktree.js";
 import type {
   EffortLevel,
   ExecutorAdapter,
@@ -28,6 +30,7 @@ import type {
   SpawnFn,
   SpawnSpec,
   TaskKind,
+  TaskPaths,
   TaskRecord,
 } from "./types.js";
 
@@ -212,6 +215,11 @@ const SESSION_ISOLATION_ENV_KEYS = [
   "HOME",
 ] as const;
 
+function assertWorktreeProfile(profile: ExecutorProfileConfig): void {
+  const conflicts = GIT_LOCATION_ENV_KEYS.filter(key => profile.env?.[key] !== undefined);
+  if (conflicts.length) throw new Error(`Managed worktree conflicts with profile env: ${conflicts.join(", ")}.`);
+}
+
 function extractSessionOwner(profile: ExecutorProfileConfig): SessionOwner {
   const env: Record<string, string> = {};
   for (const key of SESSION_ISOLATION_ENV_KEYS) {
@@ -376,42 +384,37 @@ export class TaskRunner {
     const nextDepth = session.depth + 1;
     const cfg = this.loadCfg();
     const cwd = assertValidCwd(params.cwd);
-    const { name: executorName, profile } = resolveExecutorProfile(
-      cfg,
-      params.executor
-    );
+    const { name: executorName, profile } = resolveExecutorProfile(cfg, params.executor);
+    if (params.worktree) assertWorktreeProfile(profile);
     const adapter = this.getAdapterFn(profile.adapter);
-    const useOutputSchema =
-      params.useOutputSchema ?? profile.useOutputSchema ?? true;
-    const schemaPath = useOutputSchema
-      ? ensureRuntimeSchemaFile(this.home())
-      : undefined;
+    const useOutputSchema = params.useOutputSchema ?? profile.useOutputSchema ?? true;
+    const schemaPath = useOutputSchema ? ensureRuntimeSchemaFile(this.home()) : undefined;
     const taskId = createTaskId();
     const managed = params.worktree
       ? createManagedWorktree(cwd, taskId, this.home())
       : undefined;
-    const paths = {
-      ...createTaskDir(taskId, this.home()),
-      schemaPath,
-    };
-    const spec = adapter.buildRunSpec(
-      {
+    let paths: TaskPaths | undefined;
+    let spec: SpawnSpec;
+    try {
+      paths = { ...createTaskDir(taskId, this.home()), schemaPath };
+      spec = adapter.buildRunSpec({
         cwd: managed?.worktreePath ?? cwd,
-        prompt: wrapExecutorPrompt(params.prompt, {
-          taskId,
-          executor: executorName,
-          depth: nextDepth,
-        }),
+        prompt: wrapExecutorPrompt(params.prompt, { taskId, executor: executorName, depth: nextDepth }),
         model: params.model,
         effort: params.effort,
         sandbox: params.sandbox,
         ephemeral: params.ephemeral,
         skipGitRepoCheck: params.skipGitRepoCheck,
         useOutputSchema: params.useOutputSchema,
-      },
-      profile,
-      paths
-    );
+      }, profile, paths);
+    } catch (err) {
+      try {
+        if (paths) fs.rmSync(paths.taskDir, { recursive: true, force: true });
+      } finally {
+        if (managed) removeManagedWorktree(managed.repoRoot, managed.worktreePath);
+      }
+      throw err;
+    }
 
     return this.executeSpec({
       taskId,
@@ -465,8 +468,8 @@ export class TaskRunner {
       if (sessionId !== parentTask.sessionId) {
         throw new Error(`Session ID does not match the worktree task "${parentTask.taskId}".`);
       }
-      const validated = validateManagedWorktree(parentTask.worktreePath);
-      if (!validated) {
+      const validated = validateManagedWorktree(parentTask.worktreePath, parentTask.cwd);
+      if (validated !== parentTask.worktreePath || validated !== fs.realpathSync.native(parentTask.worktreePath)) {
         throw new Error(`Cannot resume task "${parentTask.taskId}": invalid worktree "${parentTask.worktreePath}".`);
       }
       worktreePath = validated;
@@ -483,6 +486,7 @@ export class TaskRunner {
       cfg,
       params.executor ?? parentTask?.executor
     );
+    if (worktreePath) assertWorktreeProfile(profile);
     if (parentTask) {
       assertResumeProfileCompatible(parentTask, executorName, profile, cfg);
     }
@@ -789,7 +793,7 @@ export class TaskRunner {
 
     const logStream = fs.createWriteStream(input.logPath, { flags: "a" });
     const childEnv: NodeJS.ProcessEnv = {
-      ...input.spec.env,
+      ...(input.worktreePath ? stripGitLocationEnv(input.spec.env) : input.spec.env),
       [MARSHAI_ROLE_ENV]: "executor",
       [MARSHAI_TASK_ID_ENV]: input.taskId,
       [MARSHAI_DEPTH_ENV]: String(input.depth),

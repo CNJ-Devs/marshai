@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { CodexAdapter } from "../src/adapters/codex.js";
 import type { ExecutorProfileConfig, TaskPaths } from "../src/types.js";
 
@@ -240,7 +240,7 @@ describe("CodexAdapter", () => {
       "commit", "--allow-empty", "-m", "init",
     ], { cwd: repo });
     const head = execFileSync("git", ["rev-parse", "HEAD"], { cwd: repo, encoding: "utf8" }).trim();
-    const gitProfile = { ...profile, env: { GIT_DIR: path.join(repo, ".git"), GIT_WORK_TREE: cwd } };
+    const gitProfile = { ...profile, env: { GIT_DIR: path.join(repo, ".git"), GIT_WORK_TREE: repo } };
     const review = (ref: { base?: string; commit?: string }) =>
       adapter.buildReviewSpec({ cwd, ...ref }, gitProfile, paths);
 
@@ -263,14 +263,15 @@ describe("CodexAdapter", () => {
     ).args;
     expect(reviewArgs()).not.toContain("-m");
 
-    for (const quote of ["'", '"']) {
+    for (const key of ["review_model", '"review_model"', "'review_model'"]) {
+      const quote = key.startsWith("'") ? "'" : '"';
       fs.writeFileSync(config, [
         '# review_model = "comment"',
         'developer_instructions = """',
         'review_model = "example in instructions"',
         '[example]',
         '"""',
-        `review_model = ${quote}codex#review${quote} # config default`,
+        `${key} = ${quote}codex#review${quote} # config default`,
         '[profiles.other]',
         'review_model = "other"',
       ].join("\n"));
@@ -286,5 +287,15 @@ describe("CodexAdapter", () => {
 
     fs.writeFileSync(config, '[profiles.other]\nreview_model = "other"\n');
     expect(reviewArgs()).not.toContain("-m");
+  });
+
+  it("reads the profile HOME when CODEX_HOME is unset", () => {
+    const home = makeTempDir(), dir = path.join(home, ".codex");
+    fs.mkdirSync(dir);
+    fs.writeFileSync(path.join(dir, "config.toml"), 'review_model = "home-model"');
+    vi.stubEnv("CODEX_HOME", undefined);
+    try {
+      expect(adapter.buildReviewSpec({ cwd: home }, { ...profile, env: { HOME: home } }, paths).args).toContain("home-model");
+    } finally { vi.unstubAllEnvs(); }
   });
 });
