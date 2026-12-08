@@ -314,9 +314,7 @@ export class TaskRunner {
   private readonly unsavedTerminal = new Map<string, TaskRecord>();
 
   private recordUnsavedTerminal(record: TaskRecord): void {
-    this.unsavedTerminal.delete(record.taskId);
     this.unsavedTerminal.set(record.taskId, structuredClone(record));
-    if (this.unsavedTerminal.size > 200) this.unsavedTerminal.delete(this.unsavedTerminal.keys().next().value!);
   }
 
   private resolveTask(taskId: string, home: string): TaskRecord | null {
@@ -655,7 +653,7 @@ export class TaskRunner {
 
     const waitForExit = () => waitWithRace(entry.completion, 2000, () => this.resolveTask(taskId, home) as TaskRecord);
     if (entry.finalizing || entry.child.exitCode !== null || entry.child.signalCode !== null) {
-      const task = await waitForExit();
+      const task = await entry.completion;
       return { task, signalSent: false, message: `Task "${taskId}" is already finishing (status: ${task.status}).` };
     }
     entry.cancelled = true;
@@ -883,7 +881,8 @@ export class TaskRunner {
         error: errorMsg,
       };
 
-      if (input.kind === "run" || input.kind === "resume") {
+      const applyReviewGate = () => {
+        if (input.kind !== "run" && input.kind !== "resume") return;
         try {
           const gateOutcome = evaluateReviewGate({
             record,
@@ -920,16 +919,18 @@ export class TaskRunner {
             violations: [reason],
           };
         }
-      }
-
+      };
+      applyReviewGate();
       try {
         saveTask(record, home);
         this.unsavedTerminal.delete(input.taskId);
       } catch (err) {
+        const prevStatus = record.status;
         record.status = "failed";
         const message = err instanceof Error ? err.message : String(err);
         if (!record.error) record.error = message;
         else if (!record.error.includes(message)) record.error = `${record.error}; ${message}`;
+        if (prevStatus !== "failed") applyReviewGate();
         this.recordUnsavedTerminal(record);
       }
       resolveCompletion(record);

@@ -6,6 +6,7 @@ import { PassThrough } from "node:stream";
 import { execFileSync, type ChildProcess } from "node:child_process";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { getDefaultConfig, saveConfig } from "../src/config.js";
+import * as gate from "../src/gate.js";
 import { TaskRunner } from "../src/runner.js";
 import { CorruptTaskMetadataError, createTaskDir, listTasks, loadTask, saveTask } from "../src/store.js";
 import type { SpawnFn } from "../src/types.js";
@@ -74,6 +75,32 @@ function setupWorktreeRunner(onSpawn?: (cwd: string, env: NodeJS.ProcessEnv) => 
   };
   const runner = new TaskRunner({ marshaiHome: home, configPath, spawnFn, env: isolatedRunnerEnv(home) });
   return { home, repo, runner, configPath };
+}
+
+function setupFinalSaveFailure() {
+  const { home, repo, configPath } = setupWorktreeRunner();
+  const spawnFn: SpawnFn = () => {
+    const child = new FakeChildProcess();
+    child.stdin.resume();
+    child.stdin.on("end", () => {
+      child.stdout.end();
+      child.stderr.end();
+      child.emit("close", 0);
+    });
+    return child as unknown as ChildProcess;
+  };
+  const runner = new TaskRunner({ marshaiHome: home, configPath, spawnFn, env: isolatedRunnerEnv(home) });
+  const rename = fs.renameSync;
+  const initialWrites = new Set<string>();
+  const metadata = vi.spyOn(fs, "renameSync").mockImplementation((from, to) => {
+    const dest = String(to);
+    if (path.basename(dest) === "meta.json") {
+      if (initialWrites.has(dest)) throw Object.assign(new Error("ENOSPC"), { code: "ENOSPC" });
+      initialWrites.add(dest);
+    }
+    rename(from, to);
+  });
+  return { runner, repo, metadata };
 }
 
 afterEach(() => {
@@ -472,12 +499,48 @@ describe("TaskRunner", () => {
     try {
       const started = await runner.run({ cwd: repo, prompt: "Edit", waitMs: 0 });
       child.emit("close", 0);
+      vi.useFakeTimers();
       const cancelP = runner.cancel(started.taskId);
-      await Promise.resolve();
+      let settled = false;
+      cancelP.then(() => { settled = true; });
+      await vi.advanceTimersByTimeAsync(2500);
+      expect(settled).toBe(false);
+      expect(child.killedSignals).toEqual([]);
       releaseFlush();
       expect(await cancelP).toMatchObject({ signalSent: false, task: { status: "completed", exitCode: 0 } });
       expect(child.killedSignals).toEqual([]);
-    } finally { spy.mockRestore(); }
+    } finally { vi.useRealTimers(); spy.mockRestore(); }
+  });
+
+  it("retains the oldest terminal outcome after 201 final metadata saves fail", async () => {
+    const { runner, repo, metadata } = setupFinalSaveFailure();
+    const baseline = gate.captureGateBaseline(repo);
+    const capture = vi.spyOn(gate, "captureGateBaseline").mockReturnValue(baseline);
+    try {
+      let firstId = "";
+      for (let i = 0; i < 201; i++) {
+        const task = await runner.review({ cwd: repo, uncommitted: true, waitMs: 2000 });
+        firstId ||= task.taskId;
+      }
+      const task = { status: "failed", error: expect.stringMatching(/ENOSPC/) };
+      expect(runner.getStatus(firstId)).toMatchObject({ task, isActive: false });
+      expect(await runner.waitForTask(firstId, 0)).toMatchObject({ task, isActive: false });
+      expect(await runner.cancel(firstId)).toMatchObject({ task, signalSent: false });
+    } finally { capture.mockRestore(); metadata.mockRestore(); }
+  });
+
+  it("requires review when a clean run fails its final metadata save", async () => {
+    const { runner, repo, metadata } = setupFinalSaveFailure();
+    try {
+      initRepo(repo);
+      const task = await runner.run({ cwd: repo, prompt: "Check", worktree: false, waitMs: 2000 });
+      const expected = {
+        status: "failed", error: expect.stringMatching(/ENOSPC/),
+        reviewGate: { required: true, reasons: expect.arrayContaining(["execution_signal: task status=failed"]) },
+      };
+      expect(task).toMatchObject(expected);
+      expect(runner.getStatus(task.taskId)).toMatchObject({ task: expected });
+    } finally { metadata.mockRestore(); }
   });
 
   it("rolls back the worktree without spawning when the initial metadata write fails", async () => {
