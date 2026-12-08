@@ -130,17 +130,22 @@ describe("deterministic review_gate & monotonic ratchet", () => {
   it("ratchets a full overlay at the bundled filename by its effective policy", () => {
     const file = "policies/default-gate.json", config = loadBundledDefaultGatePolicy();
     const repo = initGitRepo({ [file]: JSON.stringify(config) });
-    const overlay = path.join(repo, file), options = { env: { MARSHAI_GATE_POLICY: overlay } };
-    const ratchet = () => evaluateMonotonicRatchet(repo, options);
+    const overlay = path.join(repo, file), alt = path.join(repo, "Policies/default-gate.json");
+    const paths = [overlay];
+    if (alt !== overlay && fs.existsSync(alt) && fs.realpathSync.native(alt) === fs.realpathSync.native(overlay)) paths.push(alt);
     const { alwaysRequireReview, ...rest } = config;
     expect(alwaysRequireReview).toBe(false);
-    fs.writeFileSync(overlay, JSON.stringify(rest));
-    expect(resolveEffectiveGatePolicy(repo, options).policy).toEqual(config);
-    expect(ratchet()).toEqual({ detected: false, human_approval_required: false, violations: [] });
-    fs.writeFileSync(overlay, JSON.stringify({ ...rest, blastRadius: { ...rest.blastRadius, maxFiles: 999 } }));
-    expect(ratchet().human_approval_required).toBe(true);
-    fs.unlinkSync(overlay);
-    expect(ratchet().human_approval_required).toBe(true);
+    for (const policyPath of paths) {
+      const options = { env: { MARSHAI_GATE_POLICY: policyPath } };
+      const ratchet = () => evaluateMonotonicRatchet(repo, options);
+      fs.writeFileSync(overlay, JSON.stringify(rest));
+      expect(resolveEffectiveGatePolicy(repo, options).policy).toEqual(config);
+      expect(ratchet()).toEqual({ detected: false, human_approval_required: false, violations: [] });
+      fs.writeFileSync(overlay, JSON.stringify({ ...rest, blastRadius: { ...rest.blastRadius, maxFiles: 999 } }));
+      expect(ratchet().human_approval_required).toBe(true);
+      fs.unlinkSync(overlay);
+      expect(ratchet().human_approval_required).toBe(true);
+    }
   });
 
   it("ratchets the shipped pack when selected as the user policy", ({ skip }) => {

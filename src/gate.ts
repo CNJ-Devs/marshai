@@ -5,19 +5,14 @@ import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import { getMarshaiHome } from "./config.js";
 import { stripGitLocationEnv } from "./worktree.js";
-import type {
-  GateWeakeningReport, ReviewGateDecision, StructuredTaskResult, TaskRecord,
-} from "./types.js";
+import type { GateWeakeningReport, ReviewGateDecision, StructuredTaskResult, TaskRecord } from "./types.js";
 
 export const GATE_CONFIG_FILENAME = ".marshai-gate.json";
 export const USER_GATE_POLICY_FILENAME = "gate-policy.json";
 export const GATE_POLICY_ENV_VAR = "MARSHAI_GATE_POLICY";
 const REPO_BUNDLED_POLICY_REL = "policies/default-gate.json";
 
-export const DEFAULT_BLAST_RADIUS = {
-  maxFiles: 5,
-  maxChangedLines: 120,
-} as const;
+export const DEFAULT_BLAST_RADIUS = { maxFiles: 5, maxChangedLines: 120 } as const;
 
 const BUNDLED_DEFAULT_POLICY_PATH = fileURLToPath(new URL("../policies/default-gate.json", import.meta.url));
 
@@ -139,7 +134,7 @@ function rev(root: string, ...args: string[]): string | null {
 const gitCommonDir = (dir: string) => rev(dir, "--path-format=absolute", "--git-common-dir");
 function isShippedPackRepo(root: string): boolean {
   const pkg = path.dirname(path.dirname(BUNDLED_DEFAULT_POLICY_PATH));
-  const same = (a: string, b: string) => fs.realpathSync.native(a) === fs.realpathSync.native(b);
+  const same = (a: string, b: string) => { try { return fs.realpathSync.native(a) === fs.realpathSync.native(b); } catch { return false; } };
   if (same(root, pkg)) return true;
   const top = rev(pkg, "--show-toplevel");
   const pc = top && same(top, pkg) ? gitCommonDir(pkg) : null, rc = pc && gitCommonDir(root);
@@ -216,9 +211,17 @@ function containingCheckout(file: string): string | undefined {
   return owner;
 }
 
+function checkoutRelPath(owner: string, file: string): string {
+  const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+  if (stat?.isSymbolicLink()) rejectLink(file);
+  const dir = path.dirname(file);
+  const target = stat ? fs.realpathSync.native(file) : fs.existsSync(dir) ? path.join(fs.realpathSync.native(dir), path.basename(file)) : null;
+  return (target ? path.relative(fs.realpathSync.native(owner), target) : path.relative(owner, file)).split(path.sep).join("/");
+}
+
 function checkedFile(file: string, root = containingCheckout(file)): string | null {
   if (root) {
-    const rel = path.relative(root, file).split(path.sep).join("/");
+    const rel = checkoutRelPath(root, file);
     policyEntries(root, "INDEX", [rel]);
     const head = rev(root, "--verify", "HEAD");
     if (head) policyEntries(root, head, [rel]);
@@ -319,10 +322,8 @@ function userRelativePath(root: string, options: PolicyResolutionOptions) {
   if (!filePath) return undefined;
   const owner = containingCheckout(filePath);
   if (!owner) return undefined;
-  if (fs.realpathSync(owner) !== root) {
-    if (gitCommonDir(owner) !== gitCommonDir(root)) return undefined;
-  }
-  return path.relative(owner, filePath).split(path.sep).join("/");
+  if (fs.realpathSync(owner) !== root && gitCommonDir(owner) !== gitCommonDir(root)) return undefined;
+  return checkoutRelPath(owner, filePath);
 }
 
 export function captureGateBaseline(repoDir: string, options: Pick<PolicyResolutionOptions, "marshaiHome" | "env"> = {},
