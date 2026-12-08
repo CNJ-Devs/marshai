@@ -63,6 +63,36 @@ describe("monotonic ratchet", () => {
     assertFailure(repo, opts, /symlink/);
   });
 
+  it("rejects a committed policy tree even after a regular file replaces it on disk", () => {
+    const repo = initGitRepo({".marshai-gate.json/child": "data"});
+    const file = path.join(repo, ".marshai-gate.json");
+    fs.rmSync(file, {recursive: true});
+    fs.writeFileSync(file, '{"version":1}');
+    git(repo, "add", "-A");
+    assertFailure(repo, isolatedPolicyOptions(), /Policy must be a regular file: \.marshai-gate\.json/);
+  });
+
+  it("detects deletion or replacement of the repository's bundled policy", () => {
+    const file = "policies/default-gate.json";
+    const repo = initGitRepo({[file]: JSON.stringify(loadBundledDefaultGatePolicy())});
+    const opts = isolatedPolicyOptions();
+    fs.unlinkSync(path.join(repo, file));
+    const expected = {detected: true, human_approval_required: true, violations: [`Deleted or replaced ${file}`]};
+    expect(evaluateMonotonicRatchet(repo, opts)).toEqual(expected);
+    fs.writeFileSync(path.join(repo, file), '{"version":1,"extends":"none"}');
+    expect(evaluateMonotonicRatchet(repo, opts)).toEqual(expected);
+  });
+
+  it("detects deletion of a launch policy that was never tracked in Git", () => {
+    const repo = initGitRepo({"file": "base"});
+    const file = path.join(repo, ".marshai-gate.json");
+    fs.writeFileSync(file, '{"version":1}');
+    const opts = {...isolatedPolicyOptions(), baselineRepoPolicy: loadRepoGateConfig(repo)};
+    fs.unlinkSync(file);
+    expect(evaluateMonotonicRatchet(repo, opts)).toEqual({detected: true, human_approval_required: true,
+      violations: ["Deleted .marshai-gate.json since launch"]});
+  });
+
   it("checks parent segments of the bundled file, including a symlink only in the index", () => {
     const bundle = JSON.stringify(loadBundledDefaultGatePolicy());
     const repo = initGitRepo({"policies/default-gate.json": bundle, "elsewhere/default-gate.json": bundle});
@@ -107,16 +137,20 @@ describe("monotonic ratchet", () => {
   });
 
   it("tracks test and gate boundaries across committed, staged and unstaged changes", () => {
-    const repo = initGitRepo({"tests/a.ts": "one", "tests/b.ts": "two", "scripts/verify.sh": "three", "scripts/check.sh": "four"});
+    const repo = initGitRepo({"tests/a.ts": "one", "tests/b.ts": "two", "tests/sample.test.ts": "sample",
+      "scripts/verify.sh": "three", "scripts/check.sh": "four"});
     const opts = isolatedPolicyOptions();
     const baseline = captureGateBaseline(repo, opts);
     git(repo, "mv", "tests/a.ts", "outside");
     git(repo, "commit", "-m", "move test");
+    fs.mkdirSync(path.join(repo, "src"));
+    git(repo, "mv", "tests/sample.test.ts", "src/sample.ts");
     git(repo, "mv", "scripts/check.sh", "check");
     git(repo, "rm", "scripts/verify.sh");
     fs.unlinkSync(path.join(repo, "tests/b.ts"));
     const result = evaluateMonotonicRatchet(repo, {...opts, ...baseline});
     expect(result).toMatchObject({detected: true, human_approval_required: true});
+    expect(result.violations).toContain("Renamed test file outside boundary: tests/sample.test.ts -> src/sample.ts");
     for (const reason of ["Renamed test file outside boundary: tests/a.ts", "Renamed gate script outside boundary: scripts/check.sh",
       "Deleted test file: tests/b.ts", "Deleted gate script: scripts/verify.sh"]) {
       expect(result.violations.join("\n")).toContain(reason);

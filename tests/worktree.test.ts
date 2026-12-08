@@ -15,7 +15,12 @@ describe("managed worktrees", () => {
   });
   afterEach(() => fs.rmSync(home, { recursive: true, force: true }));
 
-  it("creates a detached checkout of caller HEAD from a repository subdirectory", () => {
+  it.each(["", ".", "..", "nested/id"])("rejects task ID %j before creating a worktree", (taskId) => {
+    expect(() => createManagedWorktree(repo, taskId, home)).toThrow(/Invalid worktree task ID/);
+    expect(fs.existsSync(getWorktreesRoot(home))).toBe(false);
+  });
+
+  it("creates a detached checkout from a repository subdirectory under a missing nested home", () => {
     execFileSync("git", ["init"], { cwd: repo });
     execFileSync("git", [
       "-c", "user.name=Test", "-c", "user.email=test@example.com",
@@ -23,9 +28,10 @@ describe("managed worktrees", () => {
     ], { cwd: repo });
     const subdir = path.join(repo, "subdir");
     fs.mkdirSync(subdir);
-    const managed = createManagedWorktree(subdir, "task-one", home);
-    const wt = path.join(fs.realpathSync(home), "worktrees", "task-one");
-    expect(getWorktreesRoot(home)).toBe(path.join(home, "worktrees"));
+    const nestedHome = path.join(home, "nested", "marshai-home");
+    const managed = createManagedWorktree(subdir, "task-one", nestedHome);
+    const wt = path.join(fs.realpathSync(nestedHome), "worktrees", "task-one");
+    expect(getWorktreesRoot(nestedHome)).toBe(path.join(nestedHome, "worktrees"));
     const head = execFileSync("git", ["rev-parse", "HEAD"], { cwd: repo, encoding: "utf8" }).trim();
     expect(managed).toEqual({ repoRoot: fs.realpathSync(repo), worktreePath: wt, headCommit: head });
     expect(execFileSync("git", ["rev-parse", "HEAD"], { cwd: wt, encoding: "utf8" }).trim()).toBe(head);

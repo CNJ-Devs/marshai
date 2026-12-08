@@ -109,6 +109,14 @@ describe("deterministic review_gate & monotonic ratchet", () => {
     }
   });
 
+  it("rejects an environment policy reached through a symlinked checkout directory", () => {
+    const repo = initGitRepo({"config/policy.json": '{"version":1}'});
+    const link = path.join(repo, "linked-config");
+    fs.symlinkSync("config", link, "dir");
+    const env = {MARSHAI_GATE_POLICY: path.join(link, "policy.json")};
+    expect(() => loadUserGatePolicy({env})).toThrow(`Repository gate policy "${link}" must not be or traverse a symlink`);
+  });
+
   it("accepts helper extraction, TSX generics and a move within the test boundary", () => {
     const repo = initGitRepo({"tests/component.tsx": "expect(a).toBe(1); expect(b).toBe(1);"});
     git(repo, "mv", "tests/component.tsx", "tests/renamed.tsx");
