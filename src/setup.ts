@@ -173,7 +173,7 @@ function getExecutableCandidates(
   if (pathext.some((ext) => lower.endsWith(ext.toLowerCase()))) {
     return [basePath];
   }
-  const candidates = [basePath];
+  const candidates: string[] = [];
   for (const ext of pathext) {
     const lowerExt = ext.toLowerCase();
     if (lowerExt !== ext) {
@@ -301,6 +301,65 @@ function summarizeCliError(
   return detail
     ? `${commandLabel} exited with code ${res.exitCode ?? "unknown"}: ${detail}`
     : `${commandLabel} exited with code ${res.exitCode ?? "unknown"}`;
+}
+
+function quoteWindowsCmdArg(arg: string): string {
+  if (!arg) {
+    return '""';
+  }
+  if (!/[\s"&|<>^()%!]/.test(arg)) {
+    return arg;
+  }
+  return `"${arg.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, "$1$1")}"`;
+}
+
+/** Builds platform-safe spawn command/args, wrapping Windows .cmd/.bat shims via cmd.exe. */
+export function buildHostCliInvocation(
+  command: string,
+  args: string[],
+  env: NodeJS.ProcessEnv,
+  platform: NodeJS.Platform = process.platform
+): {
+  command: string;
+  args: string[];
+  windowsVerbatimArguments?: boolean;
+} {
+  if (platform === "win32" && /\.(cmd|bat)$/i.test(command)) {
+    const comspec = env.ComSpec || env.COMSPEC || "cmd.exe";
+    const commandLine = [command, ...args].map(quoteWindowsCmdArg).join(" ");
+    return {
+      command: comspec,
+      args: ["/d", "/s", "/c", `"${commandLine}"`],
+      windowsVerbatimArguments: true,
+    };
+  }
+  return { command, args };
+}
+
+function runHostCli(
+  command: string,
+  args: string[],
+  env: NodeJS.ProcessEnv,
+  timeoutMs = PROBE_TIMEOUT_MS,
+  spawnFn?: SpawnFn
+) {
+  const inv = buildHostCliInvocation(command, args, env);
+  return runCliProbe(
+    inv.command,
+    inv.args,
+    env,
+    timeoutMs,
+    spawnFn,
+    inv.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : undefined
+  );
+}
+
+function isCodexMcpNotFound(res: { stdout: string; stderr: string }): boolean {
+  const text = `${res.stderr}\n${res.stdout}`.toLowerCase();
+  return (
+    text.includes("no mcp server") ||
+    /mcp server[^.\n]*not found/i.test(text)
+  );
 }
 
 function isNotFoundOutput(res: { stdout: string; stderr: string }): boolean {
@@ -781,7 +840,7 @@ async function configureCodexHost(params: {
     };
   }
 
-  const probe = await runCliProbe(
+  const probe = await runHostCli(
     codexBin,
     ["mcp", "get", "marshai", "--json"],
     env,
@@ -829,7 +888,7 @@ async function configureCodexHost(params: {
         ? parsed.transport.env
         : parsed.env;
     }
-  } else if (!isNotFoundOutput(probe)) {
+  } else if (!isCodexMcpNotFound(probe)) {
     return {
       host: "codex",
       detected: true,
@@ -852,7 +911,7 @@ async function configureCodexHost(params: {
   const envFlags = mergedEnv
     ? Object.entries(mergedEnv).flatMap(([k, v]) => ["--env", `${k}=${v}`])
     : [];
-  const addRes = await runCliProbe(
+  const addRes = await runHostCli(
     codexBin,
     ["mcp", "add", ...envFlags, "marshai", "--", nodePath, entrypoint],
     env,
@@ -932,7 +991,7 @@ async function restoreClaudeEntry(params: {
       previousEntry.command,
       ...previousEntry.args,
     ];
-    const restoreCli = await runCliProbe(
+    const restoreCli = await runHostCli(
       claudeBin,
       restoreArgs,
       env,
@@ -943,7 +1002,7 @@ async function restoreClaudeEntry(params: {
       return true;
     }
   } else {
-    const addJsonRes = await runCliProbe(
+    const addJsonRes = await runHostCli(
       claudeBin,
       ["mcp", "add-json", "-s", "user", "marshai", JSON.stringify(previousEntry)],
       env,
@@ -1089,9 +1148,10 @@ async function configureClaudeHost(params: {
     };
   }
 
+  let activeReadRes = readRes;
   let removedExisting = false;
   if (hadExisting) {
-    const rmRes = await runCliProbe(
+    const rmRes = await runHostCli(
       claudeBin,
       ["mcp", "remove", "-s", "user", "marshai"],
       env,
@@ -1121,7 +1181,7 @@ async function configureClaudeHost(params: {
   );
   const addArgs = buildClaudeAddArgs(nodePath, entrypoint, mergedEnv);
 
-  let addRes = await runCliProbe(
+  let addRes = await runHostCli(
     claudeBin,
     addArgs,
     env,
@@ -1135,8 +1195,56 @@ async function configureClaudeHost(params: {
     addRes.exitCode !== 0 &&
     isAlreadyExistsOutput(addRes)
   ) {
+    const reread = readOptionalJsonObject(claudeJsonPath);
+    if (reread.exists && !reread.ok) {
+      return {
+        host: "claude",
+        detected: true,
+        status: "error",
+        target: claudeJsonPath,
+        message: reread.message,
+      };
+    }
+    const captured =
+      reread.exists &&
+      reread.ok &&
+      isPlainObject(reread.data.mcpServers) &&
+      Object.prototype.hasOwnProperty.call(reread.data.mcpServers, "marshai")
+        ? reread.data.mcpServers.marshai
+        : undefined;
+    if (captured === undefined) {
+      return {
+        host: "claude",
+        detected: true,
+        status: "error",
+        target: claudeJsonPath,
+        message: `Claude MCP server "marshai" already exists outside inspected user config (${claudeJsonPath}); inspect or remove it manually via 'claude mcp remove marshai' before re-running setup.`,
+      };
+    }
+    if (
+      matchesExpectedStdioServer(
+        captured,
+        nodePath,
+        entrypoint,
+        explicitMarshaiHome
+      )
+    ) {
+      return {
+        host: "claude",
+        detected: true,
+        status: "unchanged",
+        target: claudeJsonPath,
+      };
+    }
     hadExisting = true;
-    const rmRes = await runCliProbe(
+    existingEntry = captured;
+    activeReadRes = reread;
+    const retryMergedEnv = mergeLaunchEnv(
+      isPlainObject(captured) ? captured.env : undefined,
+      explicitMarshaiHome
+    );
+    const retryAddArgs = buildClaudeAddArgs(nodePath, entrypoint, retryMergedEnv);
+    const rmRes = await runHostCli(
       claudeBin,
       ["mcp", "remove", "-s", "user", "marshai"],
       env,
@@ -1153,9 +1261,9 @@ async function configureClaudeHost(params: {
       };
     }
     removedExisting = true;
-    addRes = await runCliProbe(
+    addRes = await runHostCli(
       claudeBin,
-      addArgs,
+      retryAddArgs,
       env,
       PROBE_TIMEOUT_MS,
       spawnFn
@@ -1168,7 +1276,7 @@ async function configureClaudeHost(params: {
       const restored = await restoreClaudeEntry({
         claudeBin,
         previousEntry: existingEntry,
-        readRes,
+        readRes: activeReadRes,
         env,
         spawnFn,
       });

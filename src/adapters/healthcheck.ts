@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { spawn, type SpawnOptions } from "node:child_process";
 import type { AdapterHealth, ExecutorProfileConfig, SpawnFn } from "../types.js";
 
 export interface CliProbeResult {
@@ -15,7 +15,8 @@ export function runCliProbe(
   args: string[],
   env: NodeJS.ProcessEnv,
   timeoutMs = 5000,
-  spawnFn: SpawnFn = spawn
+  spawnFn: SpawnFn = spawn,
+  extraOptions?: Partial<SpawnOptions>
 ): Promise<CliProbeResult> {
   return new Promise((resolve) => {
     let stdout = "";
@@ -32,6 +33,7 @@ export function runCliProbe(
     };
 
     const child = spawnFn(command, args, {
+      ...extraOptions,
       env,
       stdio: ["ignore", "pipe", "pipe"],
     });
