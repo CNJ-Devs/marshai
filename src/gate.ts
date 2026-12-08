@@ -240,8 +240,6 @@ const startupBundle = (() => {
 export function loadBundledDefaultGatePolicy(policyPath = BUNDLED_DEFAULT_POLICY_PATH): EffectiveGatePolicy {
   const file = path.isAbsolute(policyPath) ? policyPath : process.cwd() + path.sep + policyPath;
   if (file !== BUNDLED_DEFAULT_POLICY_PATH) return readBundle(file);
-  // Keep serving the startup policy if the entire installation moved while the server was running.
-  if (fs.existsSync(path.resolve(file, "../.."))) readBundle(file);
   if (startupBundle instanceof Error) throw startupBundle;
   return structuredClone(startupBundle);
 }
@@ -293,9 +291,17 @@ function policySource(policy: EffectiveGatePolicy, repo: RepoGateConfig | null, 
 
 export function resolveEffectiveGatePolicy(repoDir: string, options: PolicyResolutionOptions = {}) {
   const root = resolveGitWorktreeRoot(repoDir);
-  const localPack = checkedFile(path.join(root, REPO_BUNDLED_POLICY_REL));
+  const localPackPath = path.join(root, REPO_BUNDLED_POLICY_REL);
+  const hasGitDir = fs.existsSync(path.join(root, ".git"));
+  if (hasGitDir) {
+    policyEntries(root, "INDEX", [REPO_BUNDLED_POLICY_REL, GATE_CONFIG_FILENAME]);
+    const head = rev(root, "--verify", "HEAD");
+    if (head) policyEntries(root, head, [REPO_BUNDLED_POLICY_REL, GATE_CONFIG_FILENAME]);
+  }
+  const localPack = diskPolicy(localPackPath, hasGitDir ? root : undefined);
   if (localPack !== null) parseRepoPack(localPack);
-  const repo = loadRepoGateConfig(root);
+  const repoRaw = diskPolicy(path.join(root, GATE_CONFIG_FILENAME), hasGitDir ? root : undefined);
+  const repo = repoRaw === null ? null : parsePolicy(repoRaw, RepoGateConfigSchema, path.join(root, GATE_CONFIG_FILENAME));
   const user = loadUserGatePolicy(options);
   const policy = merge(merge(loadBundledDefaultGatePolicy(options.bundledPolicyPath), user?.config), repo);
   return { policy, policySource: policySource(policy, repo, user, options) };
