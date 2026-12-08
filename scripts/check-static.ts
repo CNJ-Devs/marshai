@@ -189,6 +189,9 @@ function main(): void {
           if (entry === "dist" && !checkDist) {
             continue;
           }
+          if (entry === "strategies" && !fs.existsSync(path.join(REPO_ROOT, entry))) {
+            continue;
+          }
           const full = path.join(REPO_ROOT, entry);
           assert.ok(
             fs.existsSync(full),

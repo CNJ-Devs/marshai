@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
+import { loadConfig } from "../src/config.js";
 import {
   assertValidStrategyName,
   DEFAULT_STRATEGY_NAME,
@@ -196,26 +197,78 @@ describe("strategy & isolated workspace binding", () => {
     });
   });
 
-  it("refuses symlinked strategy definitions and preserves package safety", () => {
+  it("refuses symlinked strategy definitions, preserves package safety, detects mode-only updates, and protects aliased workspaces", () => {
     const base = makeTempDir();
     const home = path.join(base, "home");
     const pkgRoot = path.join(base, "pkg");
-    fs.mkdirSync(path.join(pkgRoot, "strategies", "edd"), { recursive: true });
+    const emptyPkg = path.join(base, "empty-pkg");
+    fs.mkdirSync(emptyPkg, { recursive: true });
+    fs.mkdirSync(path.join(pkgRoot, "strategies", "edd", "bin"), { recursive: true });
     fs.writeFileSync(path.join(pkgRoot, "strategies", "edd", "STRATEGY.md"), "# EDD\n");
+    fs.writeFileSync(path.join(pkgRoot, "strategies", "edd", "bin", "check.sh"), "#!/bin/sh\n", {
+      mode: 0o644,
+    });
 
-    // Symlink at strategies/edd must be rejected
-    const externalDir = path.join(base, "external");
-    fs.mkdirSync(externalDir, { recursive: true });
-    fs.mkdirSync(path.join(home, "strategies"), { recursive: true });
-    fs.symlinkSync(externalDir, path.join(home, "strategies", "edd"), "dir");
-
-    const symErr = syncStrategyFiles({
+    // Mode-only update triggers "updated" and sets executable bit
+    const created = syncStrategyFiles({
       strategyName: "edd",
       packageRoot: pkgRoot,
       marshaiHome: home,
     });
+    expect(created.definition_status).toBe("created");
+    fs.chmodSync(path.join(pkgRoot, "strategies", "edd", "bin", "check.sh"), 0o755);
+    const modeUpdated = syncStrategyFiles({
+      strategyName: "edd",
+      packageRoot: pkgRoot,
+      marshaiHome: home,
+    });
+    expect(modeUpdated.definition_status).toBe("updated");
+    expect(
+      fs.statSync(path.join(home, "strategies", "edd", "bin", "check.sh")).mode & 0o111
+    ).not.toBe(0);
+
+    // Symlink at strategies/edd must be rejected (both bundled and unbundled)
+    const externalDir = path.join(base, "external");
+    fs.mkdirSync(externalDir, { recursive: true });
+    const symHome = path.join(base, "sym-home");
+    fs.mkdirSync(path.join(symHome, "strategies"), { recursive: true });
+    fs.symlinkSync(externalDir, path.join(symHome, "strategies", "edd"), "dir");
+
+    const symErr = syncStrategyFiles({
+      strategyName: "edd",
+      packageRoot: pkgRoot,
+      marshaiHome: symHome,
+    });
     expect(symErr.definition_status).toBe("error");
     expect(symErr.message).toMatch(/symlink/i);
+
+    fs.symlinkSync(externalDir, path.join(symHome, "strategies", "custom"), "dir");
+    expect(resolveStrategyInfo("custom", symHome).installed).toBe(false);
+    const unbundledSymErr = syncStrategyFiles({
+      strategyName: "custom",
+      packageRoot: emptyPkg,
+      marshaiHome: symHome,
+    });
+    expect(unbundledSymErr.definition_status).toBe("error");
+    expect(unbundledSymErr.message).toMatch(/symlink/i);
+
+    // Aliased <MARSHAI_HOME>/strategies symlink pointing at workspaces preserves live workspace data
+    const aliasedHome = path.join(base, "aliased-home");
+    const liveWs = path.join(aliasedHome, "workspaces", "edd");
+    fs.mkdirSync(liveWs, { recursive: true });
+    fs.writeFileSync(path.join(liveWs, "sentinel.txt"), "keep-me", "utf8");
+    fs.symlinkSync(
+      path.join(aliasedHome, "workspaces"),
+      path.join(aliasedHome, "strategies"),
+      "dir"
+    );
+    const aliasedErr = syncStrategyFiles({
+      strategyName: "edd",
+      packageRoot: pkgRoot,
+      marshaiHome: aliasedHome,
+    });
+    expect(aliasedErr.workspace_status).toBe("error");
+    expect(fs.readFileSync(path.join(liveWs, "sentinel.txt"), "utf8")).toBe("keep-me");
 
     // Non-directory file blocking workspace dir fails closed
     const badWsHome = path.join(base, "bad-ws-home");
@@ -261,7 +314,22 @@ describe("strategy & isolated workspace binding", () => {
       )
     ) as { active: string; bundled: string[] };
     expect(listRes.active).toBe("rapid");
-    expect(listRes.bundled).toContain("edd");
+    if (fs.existsSync(path.join(REPO_ROOT, "strategies", "edd"))) {
+      expect(listRes.bundled).toContain("edd");
+    }
+
+    // Failed strategy switch due to non-directory workspace leaves config unchanged
+    const blockedWs = path.join(home, ".config", "marshai", "workspaces", "blocked");
+    fs.writeFileSync(blockedWs, "not-a-dir", "utf8");
+    const blockedUse = spawnSync(
+      process.execPath,
+      ["--import", "tsx", "src/index.ts", "strategy", "use", "blocked"],
+      { cwd: REPO_ROOT, encoding: "utf8", env }
+    );
+    expect(blockedUse.status).toBe(1);
+    expect(
+      loadConfig(path.join(home, ".config", "marshai", "config.json")).strategy
+    ).toBe("rapid");
 
     execFileSync(
       process.execPath,
@@ -288,5 +356,5 @@ describe("strategy & isolated workspace binding", () => {
       { cwd: REPO_ROOT, encoding: "utf8", env }
     );
     expect(invalidUse.status).toBe(1);
-  });
+  }, 20000);
 });

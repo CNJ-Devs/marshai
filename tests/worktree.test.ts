@@ -3,7 +3,13 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { createManagedWorktree, getWorktreesRoot, validateManagedWorktree } from "../src/worktree.js";
+import {
+  captureExecutionBaseline,
+  createManagedWorktree,
+  finalizeExecutionSnapshot,
+  getWorktreesRoot,
+  validateManagedWorktree,
+} from "../src/worktree.js";
 
 describe("managed worktrees", () => {
   let home: string;
@@ -72,5 +78,20 @@ describe("managed worktrees", () => {
     fs.writeFileSync(path.join(existing, "keep.txt"), "precious");
     expect(() => createManagedWorktree(repo, "task-existing", home)).toThrow(/already exists/);
     expect(fs.readFileSync(path.join(existing, "keep.txt"), "utf8")).toBe("precious");
+  });
+
+  it("reports untracked new files in gitSnapshot even when status.showUntrackedFiles=no", () => {
+    execFileSync("git", ["init"], { cwd: repo });
+    execFileSync(
+      "git",
+      ["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "--allow-empty", "-m", "init"],
+      { cwd: repo }
+    );
+    execFileSync("git", ["config", "status.showUntrackedFiles", "no"], { cwd: repo });
+
+    const baseline = captureExecutionBaseline(repo);
+    fs.writeFileSync(path.join(repo, "brand-new.txt"), "hello\n", "utf8");
+    const snap = finalizeExecutionSnapshot({ callerCwd: repo, baseline });
+    expect(snap.gitSnapshot?.has_uncommitted_changes).toBe(true);
   });
 });

@@ -635,4 +635,57 @@ describe("MarshAI MCP Server", () => {
     await client.close();
     await server.close();
   });
+
+  it("aligns marshai_list and internal TaskRunner config resolution when only marshaiHome is passed", async () => {
+    const customHome = makeTempDir("marshai-home-only-server-");
+    const repo = makeTempDir("marshai-home-only-repo-");
+    const fakeBin = path.join(customHome, "fake-custom-only.sh");
+    fs.writeFileSync(fakeBin, "#!/bin/sh\ncat >/dev/null\nexit 1\n", { mode: 0o755 });
+    const cfg = getDefaultConfig();
+    cfg.defaultExecutor = "custom-only";
+    cfg.executors["custom-only"] = {
+      adapter: "codex",
+      enabled: true,
+      command: fakeBin,
+      sandbox: "read-only",
+    };
+    saveConfig(cfg, path.join(customHome, "config.json"));
+
+    const server = createMarshaiServer({ marshaiHome: customHome });
+    const client = new Client({ name: "test-client", version: "1.0.0" });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await Promise.all([
+      server.connect(serverTransport),
+      client.connect(clientTransport),
+    ]);
+
+    const listRes = await client.callTool({ name: "marshai_list", arguments: {} });
+    const listData = JSON.parse((listRes.content[0] as { text: string }).text) as {
+      config_path: string;
+      default_executor: string;
+    };
+    expect(listData.config_path).toBe(path.join(customHome, "config.json"));
+    expect(listData.default_executor).toBe("custom-only");
+
+    const runRes = await client.callTool({
+      name: "marshai_run",
+      arguments: {
+        cwd: repo,
+        prompt: "Test custom-only resolution",
+        skip_git_repo_check: true,
+        use_output_schema: false,
+        wait_ms: 5000,
+      },
+    });
+    const runData = JSON.parse((runRes.content[0] as { text: string }).text) as {
+      executor?: string;
+      status?: string;
+      error?: string;
+    };
+    expect(runData.executor).toBe("custom-only");
+    expect(runData.status).toBe("failed");
+
+    await client.close();
+    await server.close();
+  });
 });

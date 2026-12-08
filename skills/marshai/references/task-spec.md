@@ -12,7 +12,6 @@ When calling `marshai_run`, compile the agreed design into the following structu
 
 ## Constraints & Non-goals
 - Do NOT modify unrelated files or refactor outside scope.
-- Pre-Implementation Gate Alignment: confirm any conflicts with existing gates/tests or new redlines with the human BEFORE implementation starts (locking the new baseline separately first); do NOT modify or relax locked gates mid-task.
 - Keep existing public APIs/comments intact unless specified.
 - <any project-specific constraints>
 
@@ -22,5 +21,5 @@ Run the following commands and report exact outcomes:
 - `<e.g. pnpm test -- path/to/test>`
 
 ## Escalation Rule
-If any prerequisite file, dependency, locked gate, or assumption in this spec conflicts with the repository, STOP immediately and return `status: "blocked"` (or `"partial"`) explaining the mismatch in `blockers` rather than guessing or modifying gates unilaterally.
+If any prerequisite file, dependency, test contract, or assumption in this spec conflicts with the repository, STOP immediately and return `status: "blocked"` (or `"partial"`) explaining the mismatch in `blockers` rather than guessing.
 ```

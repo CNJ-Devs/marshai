@@ -132,9 +132,9 @@ export function finalizeExecutionSnapshot(params: {
 
   const headCommit =
     tryGit(inspectDir, ["rev-parse", "--verify", "HEAD"]) ?? undefined;
-  const statusOut = tryGit(inspectDir, ["status", "--porcelain"]);
+  const statusOut = tryGit(inspectDir, ["status", "--porcelain", "-uall"]);
   const hasUncommitted =
-    statusOut !== null ? statusOut.trim().length > 0 : undefined;
+    statusOut !== null ? statusOut.length > 0 : undefined;
 
   const gitSnapshot: GitSnapshot = {
     ...(params.baseline.baseCommit

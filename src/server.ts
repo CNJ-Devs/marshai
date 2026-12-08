@@ -102,11 +102,14 @@ function formatTaskSummary(
 
 /** Creates and configures the MarshAI MCP server instance. */
 export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServer {
+  const resolvedConfigPath =
+    options.configPath ??
+    (options.marshaiHome ? path.join(options.marshaiHome, "config.json") : undefined);
   const runner =
     options.runner ??
     new TaskRunner({
       marshaiHome: options.marshaiHome,
-      configPath: options.configPath,
+      configPath: resolvedConfigPath,
     });
 
   const getRuntimeInfo = options.runtimeInfoFn ?? (() => inspectServerRuntime());
@@ -141,12 +144,8 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
       try {
         const marshaiHome =
           options.marshaiHome ??
-          (options.configPath ? path.dirname(options.configPath) : getMarshaiHome());
-        const configPath =
-          options.configPath ??
-          (options.marshaiHome
-            ? path.join(options.marshaiHome, "config.json")
-            : getConfigPath());
+          (resolvedConfigPath ? path.dirname(resolvedConfigPath) : getMarshaiHome());
+        const configPath = resolvedConfigPath ?? getConfigPath();
         const cfg = loadConfig(configPath);
         const strategy = resolveStrategyInfo(
           resolveActiveStrategy(cfg),

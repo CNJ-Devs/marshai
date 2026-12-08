@@ -31,7 +31,8 @@ MarshAI Core intentionally ships **no** built-in diff-gate engine or hardcoded p
   ```bash
   npx skills add CNJ-Devs/trust-gates -g
   ```
-- When completing non-trivial repository changes under `edd`, run `trust-gates` (plus the repository's own verification command such as `pnpm verify` or project test suites) independently against the execution checkout (`worktree_path` when `worktree_path_verified: true`, otherwise `cwd`).
+- When completing non-trivial repository changes under `edd`, run `trust-gates` (plus the repository's own verification command such as `pnpm verify` or project test suites) independently against the execution checkout (`worktree_path` when `worktree_path_verified: true`, or `cwd` only for non-worktree tasks).
+- If `worktree: true` was requested and `worktree_path_verified` is `false` (or `worktree_unavailable`), **STOP verification** and inspect `error` / logs manually — never fall back to running verification in `cwd` as a proxy for an isolated worktree.
 - If `trust-gates` reports a human-approval trigger (such as deleted/moved tests, weakened gate configs, or unresolved test conflicts), **STOP immediately** and escalate to the user for explicit approval before continuing.
 
 ---

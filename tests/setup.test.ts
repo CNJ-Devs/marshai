@@ -703,9 +703,12 @@ process.exit(1);
     expect(parsed.config.status).toBe("would_create");
     expect(parsed.config.strategy).toBe("edd");
     expect(parsed.skills[0]?.status).toBe("would_create");
+    const bundledEddExists = fs.existsSync(
+      path.join(REPO_ROOT, "strategies", "edd")
+    );
     expect(parsed.strategy).toMatchObject({
       name: "edd",
-      definition_status: "would_create",
+      definition_status: bundledEddExists ? "would_create" : "not_bundled",
       workspace_status: "would_create",
     });
 

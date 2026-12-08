@@ -57,16 +57,46 @@ export function getWorkspacesRoot(marshaiHome = getMarshaiHome()): string {
   return path.join(marshaiHome, "workspaces");
 }
 
-function isExistingDirectory(dirPath: string): boolean {
+function isRealDirectory(dirPath: string): boolean {
   try {
-    return fs.statSync(dirPath).isDirectory();
+    const st = fs.lstatSync(dirPath);
+    return !st.isSymbolicLink() && st.isDirectory();
   } catch {
     return false;
   }
 }
 
+function resolveCanonicalPath(targetPath: string): string {
+  const abs = path.resolve(targetPath);
+  const pending: string[] = [];
+  let cur = abs;
+  while (true) {
+    const lstat = fs.lstatSync(cur, { throwIfNoEntry: false });
+    if (lstat) {
+      const base = lstat.isSymbolicLink()
+        ? fs.realpathSync.native(cur)
+        : fs.realpathSync.native(cur);
+      return pending.length > 0 ? path.join(base, ...pending.reverse()) : base;
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) {
+      return abs;
+    }
+    pending.push(path.basename(cur));
+    cur = parent;
+  }
+}
+
+function assertSafeNonSymlinkPath(targetPath: string, label: string): fs.Stats | undefined {
+  const lstat = fs.lstatSync(targetPath, { throwIfNoEntry: false });
+  if (lstat?.isSymbolicLink()) {
+    throw new Error(`Refusing symlink at ${label}: ${targetPath}`);
+  }
+  return lstat;
+}
+
 function listMatchingSubdirs(rootDir: string): string[] {
-  if (!isExistingDirectory(rootDir)) {
+  if (!isRealDirectory(rootDir)) {
     return [];
   }
   const names: string[] = [];
@@ -74,7 +104,7 @@ function listMatchingSubdirs(rootDir: string): string[] {
     if (!STRATEGY_NAME_REGEX.test(entry.name)) {
       continue;
     }
-    if (isExistingDirectory(path.join(rootDir, entry.name))) {
+    if (isRealDirectory(path.join(rootDir, entry.name))) {
       names.push(entry.name);
     }
   }
@@ -105,13 +135,31 @@ export function resolveStrategyInfo(
       installed: false,
     };
   }
-  const defPath = path.join(getStrategiesRoot(marshaiHome), name);
-  const wsPath = path.join(getWorkspacesRoot(marshaiHome), name);
+  const strategiesRoot = getStrategiesRoot(marshaiHome);
+  const workspacesRoot = getWorkspacesRoot(marshaiHome);
+  const defPath = path.join(strategiesRoot, name);
+  const wsPath = path.join(workspacesRoot, name);
+  let installed = false;
+  if (isRealDirectory(strategiesRoot) && isRealDirectory(defPath)) {
+    try {
+      const canonicalDef = resolveCanonicalPath(defPath);
+      const canonicalWsRoot = resolveCanonicalPath(workspacesRoot);
+      if (
+        !isSameOrParentPath(canonicalWsRoot, canonicalDef) &&
+        !isSameOrParentPath(canonicalDef, canonicalWsRoot)
+      ) {
+        readDirectoryTree(defPath);
+        installed = true;
+      }
+    } catch {
+      installed = false;
+    }
+  }
   return {
     name,
     definition_path: defPath,
     workspace_path: wsPath,
-    installed: isExistingDirectory(defPath),
+    installed,
   };
 }
 
@@ -124,7 +172,23 @@ export function ensureWorkspaceDir(
   if (name === STRATEGY_NONE) {
     return { path: null, created: false };
   }
-  const wsPath = path.join(getWorkspacesRoot(marshaiHome), name);
+  const strategiesRoot = getStrategiesRoot(marshaiHome);
+  const workspacesRoot = getWorkspacesRoot(marshaiHome);
+  const wsRootStat = assertSafeNonSymlinkPath(workspacesRoot, "workspaces root");
+  if (wsRootStat && !wsRootStat.isDirectory()) {
+    throw new Error(`Expected directory at strategy workspaces root ${workspacesRoot}`);
+  }
+  const wsPath = path.join(workspacesRoot, name);
+  const canonicalStrategiesRoot = resolveCanonicalPath(strategiesRoot);
+  const canonicalWsPath = resolveCanonicalPath(wsPath);
+  if (
+    isSameOrParentPath(canonicalStrategiesRoot, canonicalWsPath) ||
+    isSameOrParentPath(canonicalWsPath, canonicalStrategiesRoot)
+  ) {
+    throw new Error(
+      `Refusing strategy workspace path ${wsPath} overlapping with strategies root ${strategiesRoot}`
+    );
+  }
   const lstat = fs.lstatSync(wsPath, { throwIfNoEntry: false });
   if (!lstat) {
     fs.mkdirSync(wsPath, { recursive: true });
@@ -187,7 +251,7 @@ function treesEqual(a: TreeSnapshot, b: TreeSnapshot): boolean {
   for (let i = 0; i < a.files.length; i += 1) {
     const fa = a.files[i]!;
     const fb = b.files[i]!;
-    if (fa.relPath !== fb.relPath) {
+    if (fa.relPath !== fb.relPath || fa.mode !== fb.mode) {
       return false;
     }
     if (Buffer.compare(fa.content, fb.content) !== 0) {
@@ -209,6 +273,73 @@ function copyTreeToDir(snapshot: TreeSnapshot, targetDir: string): void {
   }
 }
 
+function convergeDirectoryTree(
+  sourceTree: TreeSnapshot,
+  targetTree: TreeSnapshot,
+  targetDir: string
+): void {
+  const targetDirsSet = new Set(targetTree.dirs);
+  const targetFilesMap = new Map(targetTree.files.map((f) => [f.relPath, f]));
+  const sourceDirSet = new Set(sourceTree.dirs);
+  const sourceFileSet = new Set(sourceTree.files.map((f) => f.relPath));
+
+  // Ensure every target directory exists (replacing conflicting files if needed).
+  for (const relDir of sourceTree.dirs) {
+    const absDir = path.join(targetDir, relDir);
+    if (targetFilesMap.has(relDir)) {
+      fs.unlinkSync(absDir);
+      targetFilesMap.delete(relDir);
+    }
+    fs.mkdirSync(absDir, { recursive: true });
+  }
+
+  // Atomically replace or create each file via sibling temp file + renameSync.
+  const suffixBase = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  sourceTree.files.forEach((file, idx) => {
+    const dest = path.join(targetDir, file.relPath);
+    if (targetDirsSet.has(file.relPath)) {
+      fs.rmSync(dest, { recursive: true, force: true });
+      targetDirsSet.delete(file.relPath);
+    }
+    const existing = targetFilesMap.get(file.relPath);
+    if (
+      existing &&
+      existing.mode === file.mode &&
+      Buffer.compare(existing.content, file.content) === 0
+    ) {
+      return;
+    }
+    const parent = path.dirname(dest);
+    fs.mkdirSync(parent, { recursive: true });
+    const tmpFile = path.join(parent, `.${path.basename(dest)}.tmp-${suffixBase}-${idx}`);
+    try {
+      fs.writeFileSync(tmpFile, file.content, { mode: file.mode });
+      fs.chmodSync(tmpFile, file.mode);
+      fs.renameSync(tmpFile, dest);
+    } catch (err) {
+      try {
+        fs.rmSync(tmpFile, { force: true });
+      } catch {
+        // Ignore temp file cleanup failure.
+      }
+      throw err;
+    }
+  });
+
+  // Remove stale files and directories no longer present in the bundled strategy.
+  for (const relFile of targetFilesMap.keys()) {
+    if (!sourceFileSet.has(relFile)) {
+      fs.rmSync(path.join(targetDir, relFile), { force: true });
+    }
+  }
+  const staleDirs = [...targetDirsSet]
+    .filter((d) => !sourceDirSet.has(d))
+    .sort((a, b) => b.length - a.length);
+  for (const relDir of staleDirs) {
+    fs.rmSync(path.join(targetDir, relDir), { recursive: true, force: true });
+  }
+}
+
 function isSameOrParentPath(parentPath: string, childPath: string): boolean {
   const rel = path.relative(parentPath, childPath);
   return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
@@ -220,6 +351,7 @@ function syncStaticDefinitionDir(params: {
   targetDefDir: string;
   strategiesRoot: string;
   canonicalPackageRoot: string;
+  canonicalWorkspacesRoot: string;
   dryRun: boolean;
 }): { status: StrategySyncStatus; message?: string } {
   const {
@@ -228,13 +360,66 @@ function syncStaticDefinitionDir(params: {
     targetDefDir,
     strategiesRoot,
     canonicalPackageRoot,
+    canonicalWorkspacesRoot,
     dryRun,
   } = params;
+
+  try {
+    const rootStat = assertSafeNonSymlinkPath(strategiesRoot, "strategies root");
+    if (rootStat && !rootStat.isDirectory()) {
+      return {
+        status: "error",
+        message: `Expected directory at strategies root ${strategiesRoot}`,
+      };
+    }
+    assertSafeNonSymlinkPath(targetDefDir, "strategy definition path");
+
+    const canonicalTarget = resolveCanonicalPath(targetDefDir);
+    if (
+      isSameOrParentPath(canonicalWorkspacesRoot, canonicalTarget) ||
+      isSameOrParentPath(canonicalTarget, canonicalWorkspacesRoot)
+    ) {
+      return {
+        status: "error",
+        message: `Refusing strategy definition path ${targetDefDir} overlapping with workspaces root`,
+      };
+    }
+    if (isSameOrParentPath(canonicalTarget, canonicalPackageRoot)) {
+      return {
+        status: "error",
+        message: `Refusing to use ${targetDefDir} because it contains the running MarshAI installation (${canonicalPackageRoot})`,
+      };
+    }
+  } catch (err) {
+    return {
+      status: "error",
+      message: err instanceof Error ? err.message : String(err),
+    };
+  }
+
+  const existingLstat = fs.lstatSync(targetDefDir, { throwIfNoEntry: false });
+  let existingTree: TreeSnapshot | undefined;
+  if (existingLstat) {
+    if (existingLstat.isSymbolicLink() || !existingLstat.isDirectory()) {
+      return {
+        status: "error",
+        message: `Refusing non-directory or symlink at strategy path ${targetDefDir}`,
+      };
+    }
+    try {
+      existingTree = readDirectoryTree(targetDefDir);
+    } catch (err) {
+      return {
+        status: "error",
+        message: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
 
   const bundledLstat = fs.lstatSync(bundledDir, { throwIfNoEntry: false });
   if (!bundledLstat || bundledLstat.isSymbolicLink() || !bundledLstat.isDirectory()) {
     return {
-      status: isExistingDirectory(targetDefDir) ? "unchanged" : "not_bundled",
+      status: existingTree ? "unchanged" : "not_bundled",
     };
   }
 
@@ -248,70 +433,36 @@ function syncStaticDefinitionDir(params: {
     };
   }
 
-  const existingLstat = fs.lstatSync(targetDefDir, { throwIfNoEntry: false });
-  if (existingLstat) {
-    if (existingLstat.isSymbolicLink() || !existingLstat.isDirectory()) {
-      return {
-        status: "error",
-        message: `Refusing non-directory or symlink at strategy path ${targetDefDir}`,
-      };
-    }
-    const canonicalTarget = fs.realpathSync.native(targetDefDir);
-    if (isSameOrParentPath(canonicalTarget, canonicalPackageRoot)) {
-      return {
-        status: "error",
-        message: `Refusing to replace ${targetDefDir} because it contains the running MarshAI installation (${canonicalPackageRoot})`,
-      };
-    }
-    try {
-      const targetTree = readDirectoryTree(targetDefDir);
-      if (treesEqual(sourceTree, targetTree)) {
-        return { status: "unchanged" };
-      }
-    } catch (err) {
-      return {
-        status: "error",
-        message: err instanceof Error ? err.message : String(err),
-      };
-    }
+  if (existingTree && treesEqual(sourceTree, existingTree)) {
+    return { status: "unchanged" };
   }
 
   if (dryRun) {
-    return { status: existingLstat ? "would_update" : "would_create" };
+    return { status: existingTree ? "would_update" : "would_create" };
   }
-
-  const suffix = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-  const tmpNew = path.join(strategiesRoot, `.${name}.tmp-new-${suffix}`);
-  const tmpOld = path.join(strategiesRoot, `.${name}.tmp-old-${suffix}`);
 
   try {
     fs.mkdirSync(strategiesRoot, { recursive: true });
-    copyTreeToDir(sourceTree, tmpNew);
-
-    if (existingLstat) {
-      fs.renameSync(targetDefDir, tmpOld);
-      try {
-        fs.renameSync(tmpNew, targetDefDir);
-      } catch (err) {
-        try {
-          fs.renameSync(tmpOld, targetDefDir);
-        } catch {
-          // Best-effort rollback if target rename fails.
-        }
-        throw err;
-      }
-      fs.rmSync(tmpOld, { recursive: true, force: true });
+    if (existingTree) {
+      convergeDirectoryTree(sourceTree, existingTree, targetDefDir);
       return { status: "updated" };
     }
 
-    fs.renameSync(tmpNew, targetDefDir);
+    const suffix = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const tmpNew = path.join(strategiesRoot, `.${name}.tmp-new-${suffix}`);
+    try {
+      copyTreeToDir(sourceTree, tmpNew);
+      fs.renameSync(tmpNew, targetDefDir);
+    } catch (err) {
+      try {
+        fs.rmSync(tmpNew, { recursive: true, force: true });
+      } catch {
+        // Best-effort staging cleanup.
+      }
+      throw err;
+    }
     return { status: "created" };
   } catch (err) {
-    try {
-      fs.rmSync(tmpNew, { recursive: true, force: true });
-    } catch {
-      // Best-effort staging cleanup.
-    }
     return {
       status: "error",
       message: err instanceof Error ? err.message : String(err),
@@ -351,28 +502,45 @@ export function syncStrategyFiles(options: {
   const marshaiHome = options.marshaiHome ?? getMarshaiHome();
   const packageRoot = path.resolve(options.packageRoot);
   const strategiesRoot = getStrategiesRoot(marshaiHome);
+  const workspacesRoot = getWorkspacesRoot(marshaiHome);
   const defPath = path.join(strategiesRoot, options.strategyName);
-  const wsPath = path.join(getWorkspacesRoot(marshaiHome), options.strategyName);
+  const wsPath = path.join(workspacesRoot, options.strategyName);
 
-  // Never touch existing files inside workspaces/<name>/.
+  // Never touch existing files inside workspaces/<name>/; guard symlinks & root overlap first.
   let workspaceStatus: StrategySyncStatus = "unchanged";
   let workspaceErr: string | undefined;
-  const wsLstat = fs.lstatSync(wsPath, { throwIfNoEntry: false });
-  if (!wsLstat) {
-    if (dryRun) {
-      workspaceStatus = "would_create";
-    } else {
-      try {
+  let canonicalStrategiesRoot: string;
+  let canonicalWorkspacesRoot = "";
+  try {
+    const wsRootStat = assertSafeNonSymlinkPath(workspacesRoot, "workspaces root");
+    if (wsRootStat && !wsRootStat.isDirectory()) {
+      throw new Error(`Expected directory at strategy workspaces root ${workspacesRoot}`);
+    }
+    const wsLstat = assertSafeNonSymlinkPath(wsPath, "strategy workspace path");
+    canonicalStrategiesRoot = resolveCanonicalPath(strategiesRoot);
+    canonicalWorkspacesRoot = resolveCanonicalPath(workspacesRoot);
+    const canonicalWsPath = resolveCanonicalPath(wsPath);
+    if (
+      isSameOrParentPath(canonicalStrategiesRoot, canonicalWsPath) ||
+      isSameOrParentPath(canonicalWsPath, canonicalStrategiesRoot)
+    ) {
+      throw new Error(
+        `Refusing strategy workspace path ${wsPath} overlapping with strategies root ${strategiesRoot}`
+      );
+    }
+    if (!wsLstat) {
+      if (dryRun) {
+        workspaceStatus = "would_create";
+      } else {
         fs.mkdirSync(wsPath, { recursive: true });
         workspaceStatus = "created";
-      } catch (err) {
-        workspaceStatus = "error";
-        workspaceErr = err instanceof Error ? err.message : String(err);
       }
+    } else if (!wsLstat.isDirectory()) {
+      throw new Error(`Expected directory at strategy workspace path ${wsPath}`);
     }
-  } else if (wsLstat.isSymbolicLink() || !wsLstat.isDirectory()) {
+  } catch (err) {
     workspaceStatus = "error";
-    workspaceErr = `Expected directory at strategy workspace path ${wsPath}`;
+    workspaceErr = err instanceof Error ? err.message : String(err);
   }
 
   if (workspaceStatus === "error") {
@@ -395,6 +563,7 @@ export function syncStrategyFiles(options: {
     targetDefDir: defPath,
     strategiesRoot,
     canonicalPackageRoot,
+    canonicalWorkspacesRoot,
     dryRun,
   });
 

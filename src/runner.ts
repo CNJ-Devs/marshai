@@ -344,7 +344,10 @@ export class TaskRunner {
   }
 
   private loadCfg(): MarshaiConfig {
-    return this.configPath ? loadConfig(this.configPath) : loadConfig();
+    const resolvedConfigPath =
+      this.configPath ??
+      (this.marshaiHome ? path.join(this.marshaiHome, "config.json") : undefined);
+    return resolvedConfigPath ? loadConfig(resolvedConfigPath) : loadConfig();
   }
 
   async run(params: RunTaskParams): Promise<TaskRecord> {

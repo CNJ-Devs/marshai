@@ -493,10 +493,10 @@ function cmdStrategy(args: string[]): void {
       process.exitCode = 1;
       return;
     }
-    initConfig(false, configPath, undefined, validated);
     if (validated !== STRATEGY_NONE) {
       ensureWorkspaceDir(validated, marshaiHome);
     }
+    initConfig(false, configPath, undefined, validated);
     const info = resolveStrategyInfo(validated, marshaiHome);
     console.log(
       `Active strategy set to "${validated}" in ${configPath}${

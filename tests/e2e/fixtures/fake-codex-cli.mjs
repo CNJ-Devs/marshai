@@ -115,7 +115,7 @@ const finish = () => {
         `MARSHAI_DEPTH=${process.env.MARSHAI_DEPTH ?? ""}`,
         `MARSHAI_TASK_ID=${process.env.MARSHAI_TASK_ID ?? ""}`,
         ...(kind === "review"
-          ? ["GATE_PROPOSAL: Add scripts/deploy.sh to protectedPaths"]
+          ? ["Follow-up: confirm scripts/deploy.sh permissions"]
           : []),
       ],
     };
