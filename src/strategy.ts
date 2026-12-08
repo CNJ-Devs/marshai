@@ -147,10 +147,13 @@ export function resolveStrategyInfo(
       const wsLstat = assertSafeNonSymlinkPath(wsPath, "strategy workspace path");
       if (!wsLstat || wsLstat.isDirectory()) {
         const canonicalStrategies = resolveCanonicalPath(strategiesRoot);
+        const canonicalDef = resolveCanonicalPath(defPath);
         const canonicalWs = resolveCanonicalPath(wsPath);
         if (
           !isSameOrParentPath(canonicalStrategies, canonicalWs) &&
-          !isSameOrParentPath(canonicalWs, canonicalStrategies)
+          !isSameOrParentPath(canonicalWs, canonicalStrategies) &&
+          !isSameOrParentPath(canonicalDef, canonicalWs) &&
+          !isSameOrParentPath(canonicalWs, canonicalDef)
         ) {
           workspaceSafe = true;
         }
@@ -203,15 +206,19 @@ export function ensureWorkspaceDir(
   if (wsRootStat && !wsRootStat.isDirectory()) {
     throw new Error(`Expected directory at strategy workspaces root ${workspacesRoot}`);
   }
+  const defPath = path.join(strategiesRoot, name);
   const wsPath = path.join(workspacesRoot, name);
   const canonicalStrategiesRoot = resolveCanonicalPath(strategiesRoot);
+  const canonicalDefPath = resolveCanonicalPath(defPath);
   const canonicalWsPath = resolveCanonicalPath(wsPath);
   if (
     isSameOrParentPath(canonicalStrategiesRoot, canonicalWsPath) ||
-    isSameOrParentPath(canonicalWsPath, canonicalStrategiesRoot)
+    isSameOrParentPath(canonicalWsPath, canonicalStrategiesRoot) ||
+    isSameOrParentPath(canonicalDefPath, canonicalWsPath) ||
+    isSameOrParentPath(canonicalWsPath, canonicalDefPath)
   ) {
     throw new Error(
-      `Refusing strategy workspace path ${wsPath} overlapping with strategies root ${strategiesRoot}`
+      `Refusing strategy workspace path ${wsPath} overlapping with strategy definitions under ${strategiesRoot}`
     );
   }
   const lstat = fs.lstatSync(wsPath, { throwIfNoEntry: false });
@@ -536,14 +543,17 @@ export function syncStrategyFiles(options: {
     }
     const wsLstat = assertSafeNonSymlinkPath(wsPath, "strategy workspace path");
     canonicalStrategiesRoot = resolveCanonicalPath(strategiesRoot);
+    const canonicalDefPath = resolveCanonicalPath(defPath);
     canonicalWorkspacesRoot = resolveCanonicalPath(workspacesRoot);
     const canonicalWsPath = resolveCanonicalPath(wsPath);
     if (
       isSameOrParentPath(canonicalStrategiesRoot, canonicalWsPath) ||
-      isSameOrParentPath(canonicalWsPath, canonicalStrategiesRoot)
+      isSameOrParentPath(canonicalWsPath, canonicalStrategiesRoot) ||
+      isSameOrParentPath(canonicalDefPath, canonicalWsPath) ||
+      isSameOrParentPath(canonicalWsPath, canonicalDefPath)
     ) {
       throw new Error(
-        `Refusing strategy workspace path ${wsPath} overlapping with strategies root ${strategiesRoot}`
+        `Refusing strategy workspace path ${wsPath} overlapping with strategy definitions under ${strategiesRoot}`
       );
     }
     if (!wsLstat) {

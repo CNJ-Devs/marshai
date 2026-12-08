@@ -276,7 +276,7 @@ describe("strategy & isolated workspace binding", () => {
     fs.writeFileSync(path.join(badWsHome, "workspaces", "custom"), "file", "utf8");
     expect(() => ensureWorkspaceDir("custom", badWsHome)).toThrow(/Expected directory/);
 
-    // Discovery does not advertise workspaces/edd when symlinked to strategies/edd
+    // Discovery does not advertise workspace_path in either symlink orientation
     const wsAliasHome = path.join(base, "ws-alias-home");
     fs.mkdirSync(path.join(wsAliasHome, "strategies", "edd"), { recursive: true });
     fs.writeFileSync(path.join(wsAliasHome, "strategies", "edd", "STRATEGY.md"), "# EDD\n");
@@ -287,6 +287,19 @@ describe("strategy & isolated workspace binding", () => {
       "dir"
     );
     expect(resolveStrategyInfo("edd", wsAliasHome).workspace_path).toBeNull();
+
+    const defAliasHome = path.join(base, "def-alias-home");
+    fs.mkdirSync(path.join(defAliasHome, "workspaces", "edd"), { recursive: true });
+    fs.mkdirSync(path.join(defAliasHome, "strategies"), { recursive: true });
+    fs.symlinkSync(
+      path.join(defAliasHome, "workspaces", "edd"),
+      path.join(defAliasHome, "strategies", "edd"),
+      "dir"
+    );
+    const defAliasInfo = resolveStrategyInfo("edd", defAliasHome);
+    expect(defAliasInfo.installed).toBe(false);
+    expect(defAliasInfo.workspace_path).toBeNull();
+
     expect(resolveStrategyInfo("edd", home).workspace_path).toBe(
       path.join(home, "workspaces", "edd")
     );
