@@ -193,6 +193,9 @@ describe("deterministic review_gate & monotonic ratchet", () => {
     }
     fs.mkdirSync(path.join(target, "sub"));
     expect(inspect(path.join(target, "sub")).policy_source).toBe("error:worktree_unavailable");
+    const symlinked = path.join(makeTempDir(), "linked-symlink");
+    fs.symlinkSync(target, symlinked, "dir");
+    expect(inspect(symlinked)).toMatchObject({required: true, policy_source: "error:worktree_unavailable"});
     expect(inspect(target)).toMatchObject({required: false, has_uncommitted_changes: false});
   });
 

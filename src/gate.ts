@@ -4,7 +4,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import { getMarshaiHome } from "./config.js";
-import { stripGitLocationEnv } from "./worktree.js";
+import { stripGitLocationEnv, validateManagedWorktree } from "./worktree.js";
 import type { GateWeakeningReport, ReviewGateDecision, StructuredTaskResult, TaskRecord } from "./types.js";
 
 export const GATE_CONFIG_FILENAME = ".marshai-gate.json";
@@ -544,15 +544,12 @@ export function evaluateMonotonicRatchet(repoDir: string, options: PolicyResolut
   catch (err) { return report(new Set([`policy_load_error: ${err}`])); }
 }
 
-function verifyReportedExecutionWorktree(record: TaskRecord): string {
+function verifyReportedExecutionWorktree(record: TaskRecord, baselineRepoRoot?: string): string {
   if (!record.worktreePath) throw new Error("missing execution worktree path");
-  const root = fs.realpathSync(record.worktreePath);
-  const top = rev(root, "--show-toplevel");
-  if (!top || fs.realpathSync(top) !== root) throw new Error(`invalid Git worktree: ${root}`);
-  const caller = rev(record.cwd, "--show-toplevel");
-  const common = (dir: string) => fs.realpathSync(git(dir, "rev-parse", "--path-format=absolute", "--git-common-dir").replace(/\r?\n$/, ""));
-  if (!caller || fs.realpathSync(caller) === root || common(root) !== common(caller)) {
-    throw new Error(`expected a separate worktree of the caller repository: ${root}`);
+  const root = validateManagedWorktree(record.worktreePath, record.cwd);
+  if (!root) throw new Error(`invalid managed worktree: ${record.worktreePath}`);
+  if (baselineRepoRoot && root !== fs.realpathSync.native(baselineRepoRoot)) {
+    throw new Error(`worktree path redirected from baseline checkout: ${record.worktreePath}`);
   }
   return root;
 }
@@ -562,7 +559,7 @@ export function evaluateReviewGate(input: { record: TaskRecord; repoDir?: string
   const { record, policyOptions: options = {} } = input;
   let root: string;
   try {
-    root = record.worktree ? verifyReportedExecutionWorktree(record)
+    root = record.worktree ? verifyReportedExecutionWorktree(record, options.baselineRepoRoot)
       : options.baselineRepoRoot ?? resolveGitWorktreeRoot(input.repoDir ?? record.cwd);
   } catch (err) {
     const gateWeakening = report(new Set(options.baselineLoadErrors));

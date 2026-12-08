@@ -384,4 +384,21 @@ describe("TaskRunner lifecycle and rollback", () => {
     for (const dir of ["tasks", "worktrees"]) expect(fs.readdirSync(path.join(home, dir))).toEqual([]);
     expect(spawns).toBe(0);
   });
+
+  it("GATE_PROPOSAL: rejects a recorded worktree symlinked to a sibling checkout during finalization", async () => {
+    let sibling = "";
+    const { repo, runner } = setupWorktreeRunner((cwd) => {
+      fs.rmSync(cwd, { recursive: true, force: true });
+      fs.symlinkSync(sibling, cwd, "dir");
+    });
+    initRepo(repo);
+    sibling = path.join(makeTempDir(), "sibling");
+    gitCmd(repo, "worktree", "add", "--detach", sibling);
+    const run = await runner.run({ cwd: repo, worktree: true, prompt: "Redirect", waitMs: 5000 });
+    expect(run).toMatchObject({
+      status: "completed",
+      worktreePathVerified: false,
+      reviewGate: { required: true, policy_source: "error:worktree_unavailable" },
+    });
+  });
 });
