@@ -139,14 +139,39 @@ export function resolveStrategyInfo(
   const workspacesRoot = getWorkspacesRoot(marshaiHome);
   const defPath = path.join(strategiesRoot, name);
   const wsPath = path.join(workspacesRoot, name);
+
+  let workspaceSafe = false;
+  try {
+    const wsRootLstat = assertSafeNonSymlinkPath(workspacesRoot, "workspaces root");
+    if (!wsRootLstat || wsRootLstat.isDirectory()) {
+      const wsLstat = assertSafeNonSymlinkPath(wsPath, "strategy workspace path");
+      if (!wsLstat || wsLstat.isDirectory()) {
+        const canonicalStrategies = resolveCanonicalPath(strategiesRoot);
+        const canonicalWs = resolveCanonicalPath(wsPath);
+        if (
+          !isSameOrParentPath(canonicalStrategies, canonicalWs) &&
+          !isSameOrParentPath(canonicalWs, canonicalStrategies)
+        ) {
+          workspaceSafe = true;
+        }
+      }
+    }
+  } catch {
+    workspaceSafe = false;
+  }
+
   let installed = false;
   if (isRealDirectory(strategiesRoot) && isRealDirectory(defPath)) {
     try {
       const canonicalDef = resolveCanonicalPath(defPath);
       const canonicalWsRoot = resolveCanonicalPath(workspacesRoot);
+      const canonicalWs = workspaceSafe ? resolveCanonicalPath(wsPath) : null;
       if (
         !isSameOrParentPath(canonicalWsRoot, canonicalDef) &&
-        !isSameOrParentPath(canonicalDef, canonicalWsRoot)
+        !isSameOrParentPath(canonicalDef, canonicalWsRoot) &&
+        (!canonicalWs ||
+          (!isSameOrParentPath(canonicalWs, canonicalDef) &&
+            !isSameOrParentPath(canonicalDef, canonicalWs)))
       ) {
         readDirectoryTree(defPath);
         installed = true;
@@ -158,7 +183,7 @@ export function resolveStrategyInfo(
   return {
     name,
     definition_path: defPath,
-    workspace_path: wsPath,
+    workspace_path: workspaceSafe ? wsPath : null,
     installed,
   };
 }
@@ -283,24 +308,30 @@ function convergeDirectoryTree(
   const sourceDirSet = new Set(sourceTree.dirs);
   const sourceFileSet = new Set(sourceTree.files.map((f) => f.relPath));
 
-  // Ensure every target directory exists (replacing conflicting files if needed).
-  for (const relDir of sourceTree.dirs) {
-    const absDir = path.join(targetDir, relDir);
-    if (targetFilesMap.has(relDir)) {
-      fs.unlinkSync(absDir);
-      targetFilesMap.delete(relDir);
+  // 1. Remove stale files first (safe for case-only renames on case-insensitive FS and dir->file transitions).
+  for (const relFile of targetFilesMap.keys()) {
+    if (!sourceFileSet.has(relFile)) {
+      fs.rmSync(path.join(targetDir, relFile), { force: true });
     }
-    fs.mkdirSync(absDir, { recursive: true });
   }
 
-  // Atomically replace or create each file via sibling temp file + renameSync.
+  // 2. Remove stale directories deepest-first before creating new directories/files.
+  const staleDirs = [...targetDirsSet]
+    .filter((d) => !sourceDirSet.has(d))
+    .sort((a, b) => b.length - a.length);
+  for (const relDir of staleDirs) {
+    fs.rmSync(path.join(targetDir, relDir), { recursive: true, force: true });
+  }
+
+  // 3. Ensure every target directory exists.
+  for (const relDir of sourceTree.dirs) {
+    fs.mkdirSync(path.join(targetDir, relDir), { recursive: true });
+  }
+
+  // 4. Atomically replace or create each file via sibling temp file + renameSync.
   const suffixBase = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   sourceTree.files.forEach((file, idx) => {
     const dest = path.join(targetDir, file.relPath);
-    if (targetDirsSet.has(file.relPath)) {
-      fs.rmSync(dest, { recursive: true, force: true });
-      targetDirsSet.delete(file.relPath);
-    }
     const existing = targetFilesMap.get(file.relPath);
     if (
       existing &&
@@ -325,19 +356,6 @@ function convergeDirectoryTree(
       throw err;
     }
   });
-
-  // Remove stale files and directories no longer present in the bundled strategy.
-  for (const relFile of targetFilesMap.keys()) {
-    if (!sourceFileSet.has(relFile)) {
-      fs.rmSync(path.join(targetDir, relFile), { force: true });
-    }
-  }
-  const staleDirs = [...targetDirsSet]
-    .filter((d) => !sourceDirSet.has(d))
-    .sort((a, b) => b.length - a.length);
-  for (const relDir of staleDirs) {
-    fs.rmSync(path.join(targetDir, relDir), { recursive: true, force: true });
-  }
 }
 
 function isSameOrParentPath(parentPath: string, childPath: string): boolean {

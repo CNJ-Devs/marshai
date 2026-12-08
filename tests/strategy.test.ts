@@ -275,6 +275,84 @@ describe("strategy & isolated workspace binding", () => {
     fs.mkdirSync(path.join(badWsHome, "workspaces"), { recursive: true });
     fs.writeFileSync(path.join(badWsHome, "workspaces", "custom"), "file", "utf8");
     expect(() => ensureWorkspaceDir("custom", badWsHome)).toThrow(/Expected directory/);
+
+    // Discovery does not advertise workspaces/edd when symlinked to strategies/edd
+    const wsAliasHome = path.join(base, "ws-alias-home");
+    fs.mkdirSync(path.join(wsAliasHome, "strategies", "edd"), { recursive: true });
+    fs.writeFileSync(path.join(wsAliasHome, "strategies", "edd", "STRATEGY.md"), "# EDD\n");
+    fs.mkdirSync(path.join(wsAliasHome, "workspaces"), { recursive: true });
+    fs.symlinkSync(
+      path.join(wsAliasHome, "strategies", "edd"),
+      path.join(wsAliasHome, "workspaces", "edd"),
+      "dir"
+    );
+    expect(resolveStrategyInfo("edd", wsAliasHome).workspace_path).toBeNull();
+    expect(resolveStrategyInfo("edd", home).workspace_path).toBe(
+      path.join(home, "workspaces", "edd")
+    );
+
+    // Case-only rename (strategy.md -> STRATEGY.md) and dir->file (templates/old.md -> templates) upgrades
+    const upgradePkg = path.join(base, "upgrade-pkg");
+    const upgradeHome = path.join(base, "upgrade-home");
+    fs.mkdirSync(path.join(upgradePkg, "strategies", "edd", "templates"), {
+      recursive: true,
+    });
+    fs.writeFileSync(
+      path.join(upgradePkg, "strategies", "edd", "strategy.md"),
+      "# Lower\n"
+    );
+    fs.writeFileSync(
+      path.join(upgradePkg, "strategies", "edd", "templates", "old.md"),
+      "old template\n"
+    );
+    expect(
+      syncStrategyFiles({
+        strategyName: "edd",
+        packageRoot: upgradePkg,
+        marshaiHome: upgradeHome,
+      }).definition_status
+    ).toBe("created");
+
+    fs.rmSync(path.join(upgradePkg, "strategies", "edd", "strategy.md"));
+    fs.writeFileSync(
+      path.join(upgradePkg, "strategies", "edd", "STRATEGY.md"),
+      "# Upper\n"
+    );
+    fs.rmSync(path.join(upgradePkg, "strategies", "edd", "templates"), {
+      recursive: true,
+      force: true,
+    });
+    fs.writeFileSync(
+      path.join(upgradePkg, "strategies", "edd", "templates"),
+      "now a file\n"
+    );
+
+    const upgraded = syncStrategyFiles({
+      strategyName: "edd",
+      packageRoot: upgradePkg,
+      marshaiHome: upgradeHome,
+    });
+    expect(upgraded.definition_status).toBe("updated");
+    const installedEntries = fs.readdirSync(
+      path.join(upgradeHome, "strategies", "edd")
+    );
+    expect(installedEntries).toContain("STRATEGY.md");
+    expect(
+      fs.readFileSync(
+        path.join(upgradeHome, "strategies", "edd", "STRATEGY.md"),
+        "utf8"
+      )
+    ).toBe("# Upper\n");
+    expect(
+      fs.statSync(path.join(upgradeHome, "strategies", "edd", "templates")).isFile()
+    ).toBe(true);
+    expect(
+      syncStrategyFiles({
+        strategyName: "edd",
+        packageRoot: upgradePkg,
+        marshaiHome: upgradeHome,
+      }).definition_status
+    ).toBe("unchanged");
   });
 
   it("runs `marshai strategy show | list | use` via CLI", () => {
