@@ -63,4 +63,14 @@ describe("managed worktrees", () => {
     expect(validateManagedWorktree(file)).toBeNull();
     expect(validateManagedWorktree(repo)).toBeNull();
   });
+
+  it("refuses a pre-existing destination without overwriting or removing it", () => {
+    execFileSync("git", ["init"], { cwd: repo });
+    execFileSync("git", ["-c", "user.name=Test", "-c", "user.email=t@e", "commit", "--allow-empty", "-m", "init"], { cwd: repo });
+    const existing = path.join(getWorktreesRoot(home), "task-existing");
+    fs.mkdirSync(existing, { recursive: true });
+    fs.writeFileSync(path.join(existing, "keep.txt"), "precious");
+    expect(() => createManagedWorktree(repo, "task-existing", home)).toThrow(/already exists/);
+    expect(fs.readFileSync(path.join(existing, "keep.txt"), "utf8")).toBe("precious");
+  });
 });

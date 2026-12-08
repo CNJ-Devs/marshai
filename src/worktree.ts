@@ -49,8 +49,16 @@ export function createManagedWorktree(
   const root = getWorktreesRoot(marshaiHome);
   fs.mkdirSync(root, { recursive: true });
   const target = path.resolve(root, taskId);
-  git(repoRoot, ["worktree", "add", "--detach", target, headCommit]);
-  return { repoRoot, worktreePath: fs.realpathSync.native(target), headCommit };
+  if (fs.lstatSync(target, { throwIfNoEntry: false })) {
+    throw new Error(`Worktree destination already exists: ${target}`);
+  }
+  try {
+    git(repoRoot, ["worktree", "add", "--detach", target, headCommit]);
+    return { repoRoot, worktreePath: fs.realpathSync.native(target), headCommit };
+  } catch (err) {
+    try { removeManagedWorktree(repoRoot, target); } catch { /* Keep the allocation error. */ }
+    throw err;
+  }
 }
 
 export function removeManagedWorktree(repoRoot: string, worktreePath: string): void {

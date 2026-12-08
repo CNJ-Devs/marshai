@@ -409,4 +409,18 @@ describe("TaskRunner lifecycle and rollback", () => {
       reviewGate: { required: true, policy_source: "error:worktree_unavailable" },
     });
   });
+
+  it("GATE_PROPOSAL: rolls back a failed post-checkout worktree allocation before spawn", async () => {
+    let spawns = 0;
+    const { repo, home, runner } = setupWorktreeRunner(() => { spawns++; });
+    initRepo(repo);
+    const before = gitCmd(repo, "worktree", "list", "--porcelain");
+    const hook = path.join(repo, ".git", "hooks", "post-checkout");
+    fs.writeFileSync(hook, "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+    await expect(runner.run({ cwd: repo, prompt: "Edit", worktree: true })).rejects.toThrow();
+    expect(spawns).toBe(0);
+    expect(fs.readdirSync(path.join(home, "worktrees"))).toEqual([]);
+    expect(fs.existsSync(path.join(home, "tasks")) ? fs.readdirSync(path.join(home, "tasks")) : []).toEqual([]);
+    expect(gitCmd(repo, "worktree", "list", "--porcelain")).toBe(before);
+  });
 });
