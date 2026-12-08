@@ -328,7 +328,8 @@ function userRelativePath(root: string, options: PolicyResolutionOptions) {
 
 export function captureGateBaseline(repoDir: string, options: Pick<PolicyResolutionOptions, "marshaiHome" | "env"> = {},
   _captureOptions: { isolatedWorktree?: boolean } = {}) {
-  const top = rev(repoDir, "--show-toplevel");
+  const rawTop = rev(repoDir, "--show-toplevel");
+  const top = rawTop ? fs.realpathSync.native(rawTop) : null;
   const root = top ?? path.resolve(repoDir);
   const baselineGitHead = top ? rev(root, "--verify", "HEAD") : undefined;
   const errors: string[] = [];
@@ -548,7 +549,7 @@ function verifyReportedExecutionWorktree(record: TaskRecord, baselineRepoRoot?: 
   if (!record.worktreePath) throw new Error("missing execution worktree path");
   const root = validateManagedWorktree(record.worktreePath, record.cwd);
   if (!root) throw new Error(`invalid managed worktree: ${record.worktreePath}`);
-  if (baselineRepoRoot && root !== fs.realpathSync.native(baselineRepoRoot)) {
+  if (baselineRepoRoot && root !== baselineRepoRoot) {
     throw new Error(`worktree path redirected from baseline checkout: ${record.worktreePath}`);
   }
   return root;

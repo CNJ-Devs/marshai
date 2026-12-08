@@ -385,15 +385,23 @@ describe("TaskRunner lifecycle and rollback", () => {
     expect(spawns).toBe(0);
   });
 
-  it("GATE_PROPOSAL: rejects a recorded worktree symlinked to a sibling checkout during finalization", async () => {
+  it.each(["leaf symlink", "parent redirect"])("GATE_PROPOSAL: rejects a %s replacing a recorded worktree during finalization", async (mode) => {
+    const parentRoot = makeTempDir("marshai-redirect-parent-");
     let sibling = "";
     const { repo, runner } = setupWorktreeRunner((cwd) => {
-      fs.rmSync(cwd, { recursive: true, force: true });
-      fs.symlinkSync(sibling, cwd, "dir");
+      if (mode === "leaf symlink") {
+        fs.rmSync(cwd, { recursive: true, force: true });
+        fs.symlinkSync(sibling, cwd, "dir");
+        return;
+      }
+      const target = path.join(parentRoot, path.basename(cwd));
+      gitCmd(repo, "worktree", "add", "--detach", target);
+      fs.renameSync(path.dirname(cwd), `${path.dirname(cwd)}.orig`);
+      fs.symlinkSync(parentRoot, path.dirname(cwd), "dir");
     });
     initRepo(repo);
     sibling = path.join(makeTempDir(), "sibling");
-    gitCmd(repo, "worktree", "add", "--detach", sibling);
+    if (mode === "leaf symlink") gitCmd(repo, "worktree", "add", "--detach", sibling);
     const run = await runner.run({ cwd: repo, worktree: true, prompt: "Redirect", waitMs: 5000 });
     expect(run).toMatchObject({
       status: "completed",
