@@ -55,7 +55,7 @@ function buildIsolatedEnv(
   const basePath = process.env.PATH ?? "/usr/bin:/bin";
   const result: Record<string, string> = {};
   for (const [key, val] of Object.entries(process.env)) {
-    if (typeof val === "string") {
+    if (typeof val === "string" && key !== "MARSHAI_GATE_POLICY") {
       result[key] = val;
     }
   }
@@ -370,6 +370,14 @@ describe("MarshAI built-artifact stdio MCP & CLI E2E", () => {
     const marshaiHome = makeTempDir("marshai-e2e-wt-home-");
     const codexHome = makeTempDir("marshai-e2e-wt-codex-");
     const targetRepo = makeTempDir("marshai-e2e-wt-repo-");
+    await execFileAsync("git", ["init"], { cwd: targetRepo });
+    fs.writeFileSync(path.join(targetRepo, "README.md"), "# temp\n", "utf8");
+    await execFileAsync("git", ["add", "README.md"], { cwd: targetRepo });
+    await execFileAsync(
+      "git",
+      ["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "init"],
+      { cwd: targetRepo }
+    );
     const binDir = createFakeBinDir();
     writeCodexOnlyConfig(marshaiHome);
 
@@ -382,6 +390,7 @@ describe("MarshAI built-artifact stdio MCP & CLI E2E", () => {
         status: string;
         worktree: boolean;
         worktree_path: string | null;
+        worktree_path_verified?: boolean;
       }>(
         await conn.client.callTool({
           name: "marshai_run",
@@ -394,8 +403,9 @@ describe("MarshAI built-artifact stdio MCP & CLI E2E", () => {
       );
       expect(runData.status).toBe("completed");
       expect(runData.worktree).toBe(true);
-      expect(runData.worktree_path).toBe(
-        path.resolve(
+      expect(runData.worktree_path_verified).toBe(true);
+      expect(fs.realpathSync(runData.worktree_path!)).toBe(
+        fs.realpathSync(
           path.join(codexHome, "worktrees", "wt-e2e", path.basename(targetRepo))
         )
       );
@@ -407,6 +417,9 @@ describe("MarshAI built-artifact stdio MCP & CLI E2E", () => {
   it("survives installation move/deletion while MCP server process is running (#12 regression)", async () => {
     const tmpInstall = makeTempDir("marshai-e2e-moved-install-");
     fs.cpSync(path.join(REPO_ROOT, "dist"), path.join(tmpInstall, "dist"), {
+      recursive: true,
+    });
+    fs.cpSync(path.join(REPO_ROOT, "policies"), path.join(tmpInstall, "policies"), {
       recursive: true,
     });
     fs.copyFileSync(

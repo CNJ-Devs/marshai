@@ -105,6 +105,8 @@ describe("ClaudeAdapter", () => {
     expect(reviewSpec.args).toContain("plan");
     expect(reviewSpec.stdin).toContain('base branch "main"');
     expect(reviewSpec.stdin).toContain("Check error handling");
+    expect(reviewSpec.stdin).toContain("Objective Blocking Gate:");
+    expect(reviewSpec.stdin).toContain("Scoped re-review (round 2+):");
   });
 
   it("parses Claude JSON envelope stdout with structured_output and usage", () => {

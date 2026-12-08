@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import {
   ensureRuntimeSchemaFile,
@@ -167,18 +168,76 @@ export function parseJsonEnvelopeOutput(stdout: string): ParsedFinalOutput {
     tokensUsed,
     worktreePath,
     result,
-    rawLastMessage: result ? undefined : rawLastMessage,
+    rawLastMessage,
     error,
   };
 }
 
-/** Builds a read-only code review prompt for executors without a native review subcommand. */
+/** Shared objective blocking gate and three-track convergence rules injected into marshai_review guidance. */
+export const REVIEW_CONVERGENCE_GUIDANCE = [
+  "Review convergence rules:",
+  "1. Objective Blocking Gate: mark a finding as Blocking (requiring rework) ONLY when it satisfies BOTH criteria: (a) violates an explicit contract/acceptance criterion OR provides a concrete input/failing test proving a real bug (never vague 'theoretically possible' claims), AND (b) falls within the system's realistic threat model (practical engineering safeguards, not speculative multi-rare-condition hypothetical chains). Log style preferences and non-blocking hypotheticals in notes/next_steps without blocking acceptance.",
+  "2. Scoped re-review (round 2+): focus by default on verifying whether prior Blocking findings are fixed and whether fixes introduced regressions. Reporting a newly spotted concrete, reproducible, in-contract hard bug that satisfies BOTH Blocking criteria is permitted; open-ended speculative edge-case hunting on the same code is prohibited.",
+  "3. Three-track gate evolution: during feature/fix tasks, run stable locked gates and emit recurring gate/test blind spots passively in next_steps prefixed with 'GATE_PROPOSAL: ' (proposed rule/target fault fixture) without modifying gate logic mid-task. Human-only gate authority applies to every gate change; new gates remain low-frequency, derive only from concrete fault fixtures (never coincidental patterns in existing code), and dedicated gate reviews verify target-fault coverage, false-positive/runtime (budget_ms) cost, justified complexity, and a false-positive check against legitimate future extensions.",
+].join("\n");
+
+function shellSingleQuote(value: string): string {
+  return `'${value.replace(/'/g, "'\\''")}'`;
+}
+
+function tryResolveGitReviewRef(
+  cwd: string,
+  args: readonly string[]
+): string | null {
+  if (!cwd || !fs.existsSync(cwd)) {
+    return null;
+  }
+  try {
+    const out = execFileSync("git", args, {
+      cwd,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    return /^[0-9a-f]{7,64}$/i.test(out) ? out : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Builds a read-only code review prompt for executors without a native review subcommand (or when honoring output schemas). */
 export function buildGitReviewPrompt(req: ReviewRequest): string {
   let targetClause: string;
   if (req.base) {
-    targetClause = `Review the git diff against base branch "${req.base}" (e.g. git diff ${req.base}...HEAD).`;
+    const baseCommit = tryResolveGitReviewRef(req.cwd, [
+      "rev-parse",
+      "--verify",
+      "--end-of-options",
+      `${req.base}^{commit}`,
+    ]);
+    const mergeBase = baseCommit
+      ? tryResolveGitReviewRef(req.cwd, ["merge-base", baseCommit, "HEAD"])
+      : null;
+    if (mergeBase) {
+      targetClause = `Review all changes relative to merge-base ${mergeBase} (base "${req.base}") by inspecting committed changes (git diff ${mergeBase}..HEAD), staged changes (git diff --cached), unstaged changes (git diff), and untracked files (git status) separately.`;
+    } else if (baseCommit) {
+      targetClause = `Review all changes relative to base commit ${baseCommit} (base "${req.base}"; no common merge-base was found — verify fetched history if shallow/diverged) by inspecting committed changes (git diff ${baseCommit}..HEAD), staged changes (git diff --cached), unstaged changes (git diff), and untracked files (git status) separately.`;
+    } else {
+      const quotedBase = shellSingleQuote(req.base);
+      targetClause = `Review all changes against base branch "${req.base}" by inspecting committed changes (git diff ${quotedBase}..HEAD), staged changes (git diff --cached), unstaged changes (git diff), and untracked files (git status) separately.`;
+    }
   } else if (req.commit) {
-    targetClause = `Review the changes introduced by commit "${req.commit}" (e.g. git show ${req.commit}).`;
+    const commitSha = tryResolveGitReviewRef(req.cwd, [
+      "rev-parse",
+      "--verify",
+      "--end-of-options",
+      `${req.commit}^{commit}`,
+    ]);
+    if (commitSha) {
+      targetClause = `Review the changes introduced by commit ${commitSha} (e.g. git show ${commitSha}).`;
+    } else {
+      const quotedCommit = shellSingleQuote(req.commit);
+      targetClause = `Review the changes introduced by commit "${req.commit}" (e.g. git show ${quotedCommit}).`;
+    }
   } else {
     targetClause =
       "Review all uncommitted changes (staged, unstaged, and untracked files via git status and git diff).";
@@ -200,11 +259,12 @@ export function buildGitReviewPrompt(req: ReviewRequest): string {
   if (req.instructions) {
     parts.push(`Additional review focus:\n${req.instructions}`);
   }
+  parts.push(REVIEW_CONVERGENCE_GUIDANCE);
   parts.push(
     "Perform a passive Gate Gap Audit: check whether newly added files, entrypoints, workflows, or rework failures expose blind spots in tests or review gates; emit any concrete tightening suggestions in next_steps prefixed with 'GATE_PROPOSAL: ' (emit none if existing gates cover the change) without modifying any files."
   );
   parts.push(
-    "Report concrete bugs, regressions, edge-case gaps, and missing verification in summary/blockers/next_steps."
+    "Report Blocking defects (concrete contract violations or reproducible bugs within the realistic threat model) in blockers, and non-blocking notes, style suggestions, or GATE_PROPOSAL items in next_steps."
   );
   return parts.join("\n\n");
 }

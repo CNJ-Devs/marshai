@@ -166,7 +166,7 @@ codex mcp add marshai -- "$(which node)" /ABS/PATH/TO/MarshAI/dist/index.js
 | :--- | :--- |
 | `marshai_list` | List configured executor profiles (`role`, `tags`, `model`, `effort`), persistent routing `policy`, default executor, and optional auth-aware CLI health checks (`ready`, `needs_auth`, `unavailable`) |
 | `marshai_run` | Dispatch a deterministic task spec (`cwd`, `prompt`, `executor`, `model`, `effort`, `worktree`, `sandbox`, `wait_ms`); returns `worktree_path` when reported |
-| `marshai_status` | Check a `task_id`'s status, structured result, and log tail — optionally waiting up to `wait_ms` for completion — or list recent tasks (omits redundant `log_tail` on clean structured completions unless `tail_lines` is set) |
+| `marshai_status` | Check a `task_id`'s status, structured result, and log tail — optionally waiting up to `wait_ms` for completion — or list recent tasks (omits `log_tail` and `raw_last_message` on clean structured completions unless `tail_lines` / `include_raw` is set) |
 | `marshai_resume` | Resume a prior session by `task_id` (or `session_id`) with rework instructions (`executor` overrides must match the parent adapter and session-isolation env) |
 | `marshai_review` | Run an independent executor code review (`--uncommitted`, `--base`, or `--commit`, optional `model` / `effort`) |
 | `marshai_cancel` | Terminate a running background task (`SIGTERM` → `SIGKILL`) |
@@ -195,7 +195,7 @@ node dist/index.js policy self-delegation on
 
 | Adapter | Status | Backing CLI | Notes |
 | :--- | :--- | :--- | :--- |
-| `codex` | Available (v0.3) | `codex` | `exec`, `resume`, `review`, `--worktree`, `--output-schema`, `effort` (`low`–`xhigh`) ([`schemas/task-result.schema.json`](./schemas/task-result.schema.json)) |
+| `codex` | Available (v0.3) | `codex` | `exec`, `resume`, `review` (`exec -s read-only`), `--worktree`, `--output-schema`, `effort` (`low`–`xhigh`) ([`schemas/task-result.schema.json`](./schemas/task-result.schema.json)) |
 | `claude` | Available (v0.3) | `claude` | `-p`, `--resume`, `--worktree`, `--no-session-persistence`, `--permission-mode`, `--effort` (`low`–`max`), `--json-schema`; `review` uses a read-only `plan` prompt; `skip_git_repo_check` is a no-op |
 | `antigravity` | Available (v0.3) | `agy` | `-p`, `--resume`, `--mode`, `--effort` (`low`–`max`), `--json-schema`, `--model`; `review` uses a read-only `plan` prompt; `worktree: true` and `ephemeral: true` are unsupported (rejected before spawn) |
 
@@ -293,7 +293,7 @@ MarshAI is a local developer MCP server designed for **trusted local hosts**, no
 - **Profile `env` and `extraArgs`**: Profiles in `~/.config/marshai/config.json` can supply arbitrary environment variables (`env`) and CLI arguments (`extraArgs`); treat `config.json` as trusted executable configuration.
 - **Recursion Guard**: MarshAI stamps spawned executor processes with `MARSHAI_ROLE=executor`, `MARSHAI_TASK_ID`, and `MARSHAI_DEPTH` (overriding profile `env` on those keys) and blocks nested delegation when `MARSHAI_DEPTH >= MARSHAI_MAX_DEPTH` (default `1`).
 - **Test / Gate Tamper Audit**: When an executor's `changed_files` touches tests, workflows, gate scripts, or schema contracts, `marshai_run`, `marshai_resume`, `marshai_review`, and `marshai_status` surface `touched_gate_or_test_files` alongside an `audit_warning` so Commanders verify diffs did not weaken checks.
-- **Deterministic `review_gate` & Monotonic Ratchet**: After `run` / `resume`, MarshAI inspects `git diff` plus optional repo [`.marshai-gate.json`](./.marshai-gate.json) to emit `review_gate: { required, human_approval_required, reasons }` (covering protected paths, new files, anti-bypass patterns like `use_output_schema: false` / `--no-verify` / `.skip(`, blast radius, and execution signals) and flags any `gate_weakening` relaxations for mandatory human approval. Read-only `marshai_review` also surfaces passive `gate_proposals` when diffs expose coverage blind spots.
+- **Externalized Governance Policy & Monotonic Ratchet**: MarshAI separates core execution mechanism from governance policy using precedence `repo .marshai-gate.json > $MARSHAI_GATE_POLICY / ~/.config/marshai/gate-policy.json > bundled policies/default-gate.json > explicit disable`. After `run` / `resume`, it emits `review_gate: { required, human_approval_required, policy_source, reasons }`, detects `gate_weakening` relaxations (including renamed tests/scripts and gate assertion shrinkage), and surfaces passive `gate_proposals` from `marshai_review` alongside per-gate `budget_ms` / `over_budget_gates` in `pnpm verify`. See [policies/README.md](./policies/README.md).
 
 ---
 

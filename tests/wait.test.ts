@@ -4,7 +4,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { saveTask } from "../src/store.js";
 import type { TaskRecord } from "../src/types.js";
-import { waitForTasks } from "../src/wait.js";
+import { formatCompactTaskOutcome, waitForTasks } from "../src/wait.js";
 
 const tempDirs: string[] = [];
 
@@ -164,5 +164,85 @@ describe("waitForTasks", () => {
     await expect(
       waitForTasks({ taskIds: ["tsk_missing"], marshaiHome: home })
     ).rejects.toThrow(/Task not found: tsk_missing/);
+  });
+
+  it("exposes worktree_path only when worktreePathVerified is true and keeps unverified paths diagnostic", () => {
+    const home = makeTempDir();
+    const base = makeRecord(home, "tsk_wt", "completed");
+
+    const rejected = formatCompactTaskOutcome({
+      ...base,
+      worktree: true,
+      worktreePath: "/tmp/rejected-wt",
+      worktreePathVerified: false,
+    });
+    expect(rejected.worktree_path).toBeNull();
+    expect(rejected.worktree_path_verified).toBe(false);
+    expect(rejected.reported_worktree_path).toBe("/tmp/rejected-wt");
+
+    const legacyOrRunning = formatCompactTaskOutcome({
+      ...base,
+      worktree: true,
+      worktreePath: "/tmp/unverified-wt",
+      worktreePathVerified: undefined,
+    });
+    expect(legacyOrRunning.worktree_path).toBeNull();
+    expect(legacyOrRunning.worktree_path_verified).toBe(false);
+    expect(legacyOrRunning.reported_worktree_path).toBe("/tmp/unverified-wt");
+
+    const verified = formatCompactTaskOutcome({
+      ...base,
+      worktree: true,
+      worktreePath: "/tmp/verified-wt",
+      worktreePathVerified: true,
+    });
+    expect(verified.worktree_path).toBe("/tmp/verified-wt");
+    expect(verified.worktree_path_verified).toBe(true);
+    expect(verified.reported_worktree_path).toBeUndefined();
+  });
+
+  it("isolates raw_last_message on clean structured completions and surfaces it when requested or non-clean", async () => {
+    const home = makeTempDir();
+    const clean = makeRecord(home, "tsk_fw_clean", "completed");
+    clean.rawLastMessage = "Verbose clean raw payload";
+    saveTask(clean, home);
+
+    const blocked = makeRecord(home, "tsk_fw_blocked", "completed");
+    blocked.result = {
+      status: "blocked",
+      summary: "Blocked on missing key.",
+      changed_files: [],
+      commands_run: [],
+      blockers: ["missing key"],
+      next_steps: [],
+    };
+    blocked.rawLastMessage = "Blocked raw payload";
+    saveTask(blocked, home);
+
+    const noRawFallback = makeRecord(home, "tsk_fw_disk", "completed");
+    fs.writeFileSync(noRawFallback.outputPath, "Disk fallback raw output", "utf8");
+    saveTask(noRawFallback, home);
+
+    const defaultWait = await waitForTasks({
+      taskIds: ["tsk_fw_clean"],
+      marshaiHome: home,
+    });
+    expect(defaultWait.tasks[0]?.raw_last_message).toBeUndefined();
+    expect(defaultWait.tasks[0]?.log_tail).toBeUndefined();
+
+    const optInWait = await waitForTasks({
+      taskIds: ["tsk_fw_clean", "tsk_fw_disk"],
+      marshaiHome: home,
+      includeRaw: true,
+    });
+    expect(optInWait.tasks[0]?.raw_last_message).toBe("Verbose clean raw payload");
+    expect(optInWait.tasks[1]?.raw_last_message).toBe("Disk fallback raw output");
+
+    const blockedWait = await waitForTasks({
+      taskIds: ["tsk_fw_blocked"],
+      marshaiHome: home,
+    });
+    expect(blockedWait.tasks[0]?.raw_last_message).toBe("Blocked raw payload");
+    expect(blockedWait.tasks[0]?.log_tail).toContain("line 3");
   });
 });

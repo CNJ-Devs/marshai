@@ -405,4 +405,201 @@ describe("MarshAI MCP Server", () => {
     await client.close();
     await server.close();
   });
+
+  it("redacts rejected unverified worktree_path in MCP responses while keeping reported_worktree_path for diagnostics", async () => {
+    const home = makeTempDir("marshai-home-");
+    const repo = makeTempDir("marshai-non-git-repo-");
+    const bogusWorktree = makeTempDir("marshai-bogus-wt-");
+    const configPath = path.join(home, "config.json");
+    saveConfig(getDefaultConfig(), configPath);
+
+    const fakeSpawn: SpawnFn = () => {
+      const child = new FakeChildProcess();
+      child.stdin.resume();
+      child.stdin.on("end", () => {
+        child.stdout.write(
+          JSON.stringify({
+            session_id: "cld_bad_wt_1",
+            worktree_path: bogusWorktree,
+            structured_output: {
+              status: "completed",
+              summary: "Reported non-git dir",
+              changed_files: [],
+              commands_run: [],
+              blockers: [],
+              next_steps: [],
+            },
+          }) + "\n"
+        );
+        child.stdout.end();
+        child.stderr.end();
+        child.emit("close", 0);
+      });
+      return child as unknown as ChildProcess;
+    };
+
+    const runner = new TaskRunner({
+      marshaiHome: home,
+      configPath,
+      spawnFn: fakeSpawn,
+      env: { ...process.env, HOME: home, XDG_CONFIG_HOME: home },
+    });
+    const server = createMarshaiServer({ marshaiHome: home, configPath, runner });
+    const client = new Client({ name: "test-client", version: "1.0.0" });
+
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await Promise.all([
+      server.connect(serverTransport),
+      client.connect(clientTransport),
+    ]);
+
+    const runRes = await client.callTool({
+      name: "marshai_run",
+      arguments: {
+        cwd: repo,
+        executor: "claude",
+        prompt: "Worktree request without git",
+        worktree: true,
+        wait_ms: 5000,
+      },
+    });
+    const runData = JSON.parse((runRes.content[0] as { text: string }).text) as {
+      worktree?: boolean;
+      worktree_path: string | null;
+      worktree_path_verified?: boolean;
+      reported_worktree_path?: string;
+      review_gate?: { required: boolean; policy_source?: string };
+    };
+    expect(runData.worktree).toBe(true);
+    expect(runData.worktree_path).toBeNull();
+    expect(runData.worktree_path_verified).toBe(false);
+    expect(runData.reported_worktree_path).toBe(bogusWorktree);
+    expect(runData.review_gate?.required).toBe(true);
+    expect(runData.review_gate?.policy_source).toBe("error:worktree_unavailable");
+
+    await client.close();
+    await server.close();
+  });
+
+  it("applies Context Firewall by omitting raw_last_message on clean completions unless include_raw is passed or task is blocked", async () => {
+    const home = makeTempDir("marshai-fw-home-");
+    const repo = makeTempDir("marshai-fw-repo-");
+    const configPath = path.join(home, "config.json");
+    saveConfig(getDefaultConfig(), configPath);
+
+    let mode: "completed" | "blocked" = "completed";
+    const fakeSpawn: SpawnFn = (_cmd, args) => {
+      const child = new FakeChildProcess();
+      const outputPath = args[args.indexOf("-o") + 1];
+      child.stdin.resume();
+      child.stdin.on("end", () => {
+        child.stdout.write(`{"thread_id":"ses_fw_${mode}"}\n`);
+        fs.writeFileSync(
+          outputPath,
+          JSON.stringify({
+            status: mode,
+            summary: mode === "completed" ? "Completed cleanly." : "Blocked on prerequisite.",
+            changed_files: [],
+            commands_run: [],
+            blockers: mode === "blocked" ? ["missing secret"] : [],
+            next_steps: [],
+          }),
+          "utf8"
+        );
+        child.stdout.end();
+        child.stderr.end();
+        child.emit("close", 0);
+      });
+      return child as unknown as ChildProcess;
+    };
+
+    const runner = new TaskRunner({
+      marshaiHome: home,
+      configPath,
+      spawnFn: fakeSpawn,
+      env: { ...process.env, HOME: home, XDG_CONFIG_HOME: home },
+    });
+    const server = createMarshaiServer({ marshaiHome: home, configPath, runner });
+    const client = new Client({ name: "test-client", version: "1.0.0" });
+
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await Promise.all([
+      server.connect(serverTransport),
+      client.connect(clientTransport),
+    ]);
+
+    const cleanRes = await client.callTool({
+      name: "marshai_run",
+      arguments: { cwd: repo, prompt: "Clean run", wait_ms: 5000 },
+    });
+    const cleanData = JSON.parse((cleanRes.content[0] as { text: string }).text) as {
+      task_id: string;
+      raw_last_message?: string;
+    };
+    expect(cleanData.raw_last_message).toBeUndefined();
+
+    const statusDefault = await client.callTool({
+      name: "marshai_status",
+      arguments: { task_id: cleanData.task_id },
+    });
+    const statusDefaultData = JSON.parse(
+      (statusDefault.content[0] as { text: string }).text
+    ) as { raw_last_message?: string; log_tail?: string };
+    expect(statusDefaultData.raw_last_message).toBeUndefined();
+    expect(statusDefaultData.log_tail).toBeUndefined();
+
+    const statusIncludeRaw = await client.callTool({
+      name: "marshai_status",
+      arguments: { task_id: cleanData.task_id, include_raw: true },
+    });
+    const statusIncludeRawData = JSON.parse(
+      (statusIncludeRaw.content[0] as { text: string }).text
+    ) as { raw_last_message?: string };
+    expect(statusIncludeRawData.raw_last_message).toContain("Completed cleanly.");
+
+    mode = "blocked";
+    const blockedRes = await client.callTool({
+      name: "marshai_run",
+      arguments: { cwd: repo, prompt: "Blocked run", wait_ms: 5000 },
+    });
+    const blockedData = JSON.parse(
+      (blockedRes.content[0] as { text: string }).text
+    ) as { raw_last_message?: string };
+    expect(blockedData.raw_last_message).toContain("Blocked on prerequisite.");
+
+    await client.close();
+    await server.close();
+  });
+
+  it("advertises severity-cutoff and scoped re-review convergence rules on marshai_review without a hard round cap", async () => {
+    const home = makeTempDir("marshai-review-meta-home-");
+    const configPath = path.join(home, "config.json");
+    saveConfig(getDefaultConfig(), configPath);
+
+    const runner = new TaskRunner({
+      marshaiHome: home,
+      configPath,
+      env: { ...process.env, HOME: home, XDG_CONFIG_HOME: home },
+    });
+    const server = createMarshaiServer({ marshaiHome: home, configPath, runner });
+    const client = new Client({ name: "test-client", version: "1.0.0" });
+
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await Promise.all([
+      server.connect(serverTransport),
+      client.connect(clientTransport),
+    ]);
+
+    const tools = await client.listTools();
+    const reviewTool = tools.tools.find((t) => t.name === "marshai_review");
+    expect(reviewTool?.description).toContain("Objective Blocking Gate");
+    expect(reviewTool?.description).toContain("scoped round-2+ re-reviews");
+    const props = (reviewTool?.inputSchema as { properties?: Record<string, { description?: string }> })
+      ?.properties;
+    expect(props?.instructions?.description).toContain("Blocking fixes");
+    expect(props).not.toHaveProperty("max_review_rounds");
+
+    await client.close();
+    await server.close();
+  });
 });

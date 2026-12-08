@@ -93,6 +93,8 @@ describe("AntigravityAdapter", () => {
     );
     expect(reviewSpec.args.slice(0, 2)).toEqual(["--mode", "plan"]);
     expect(reviewSpec.args.at(-1)).toContain('commit "deadbeef"');
+    expect(reviewSpec.args.at(-1)).toContain("Objective Blocking Gate:");
+    expect(reviewSpec.args.at(-1)).toContain("Scoped re-review (round 2+):");
   });
 
   it("rejects unsupported worktree and ephemeral flags cleanly", () => {

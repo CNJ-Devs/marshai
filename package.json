@@ -10,6 +10,7 @@
   "files": [
     "assets",
     "dist",
+    "policies",
     "schemas",
     "skills",
     "README.md",

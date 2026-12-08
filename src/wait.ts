@@ -28,6 +28,8 @@ export interface CompactTaskOutcome {
   parent_task_id?: string;
   worktree?: boolean;
   worktree_path: string | null;
+  worktree_path_verified?: boolean;
+  reported_worktree_path?: string;
   duration_ms?: number;
   exit_code?: number | null;
   tokens_used?: number;
@@ -48,6 +50,7 @@ export interface WaitTasksOptions {
   pollIntervalMs?: number;
   marshaiHome?: string;
   tailLines?: number;
+  includeRaw?: boolean;
 }
 
 export interface WaitTasksResult {
@@ -56,20 +59,91 @@ export interface WaitTasksResult {
   tasks: CompactTaskOutcome[];
 }
 
+export interface WorktreeVisibilitySummary {
+  worktree_path: string | null;
+  worktree_path_verified?: boolean;
+  reported_worktree_path?: string;
+}
+
+/** Formats worktree visibility across CLI and MCP surfaces, exposing worktree_path only when verified. */
+export function formatWorktreeVisibility(
+  record: Pick<TaskRecord, "worktree" | "worktreePath" | "worktreePathVerified">
+): WorktreeVisibilitySummary {
+  if (!record.worktree) {
+    return {
+      worktree_path: record.worktreePath ?? null,
+    };
+  }
+  const verified =
+    record.worktreePathVerified === true && Boolean(record.worktreePath);
+  return {
+    worktree_path: verified ? record.worktreePath! : null,
+    worktree_path_verified: verified,
+    ...(!verified && record.worktreePath
+      ? { reported_worktree_path: record.worktreePath }
+      : {}),
+  };
+}
+
 /** Returns true when a task is no longer running. */
 export function isTerminalStatus(status: TaskRecord["status"]): boolean {
   return status !== "running";
 }
 
-/** Formats a token-economical task summary, omitting log_tail when clean structured output is present unless requested. */
+/** Returns true when the task completed cleanly with a parsed completed structured result and no error. */
+export function isCleanStructuredCompletion(
+  record: Pick<TaskRecord, "status" | "result" | "error">
+): boolean {
+  return (
+    record.status === "completed" &&
+    Boolean(record.result) &&
+    record.result?.status === "completed" &&
+    !record.error
+  );
+}
+
+/**
+ * Resolves raw_last_message under MarshAI's Context Firewall:
+ * omitted on clean structured completions unless includeRaw is true,
+ * and automatically included when structured output is missing or non-completed/errored.
+ */
+export function resolveVisibleRawLastMessage(
+  record: Pick<
+    TaskRecord,
+    "status" | "result" | "error" | "rawLastMessage" | "outputPath"
+  >,
+  includeRaw?: boolean
+): string | undefined {
+  if (includeRaw === false) {
+    return undefined;
+  }
+  if (includeRaw !== true && isCleanStructuredCompletion(record)) {
+    return undefined;
+  }
+  if (record.rawLastMessage && record.rawLastMessage.trim().length > 0) {
+    return record.rawLastMessage;
+  }
+  if (includeRaw === true && record.outputPath) {
+    try {
+      const raw = fs.readFileSync(record.outputPath, "utf8").trim();
+      return raw.length > 0 ? raw : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+  return undefined;
+}
+
+/** Formats a token-economical task summary, omitting log_tail and raw_last_message on clean structured completions unless requested. */
 export function formatCompactTaskOutcome(
   record: TaskRecord,
-  tailLines?: number
+  tailLines?: number,
+  includeRaw?: boolean
 ): CompactTaskOutcome {
   let effectiveTailLines: number;
   if (tailLines !== undefined) {
     effectiveTailLines = tailLines;
-  } else if (record.status === "completed" && record.result) {
+  } else if (isCleanStructuredCompletion(record)) {
     effectiveTailLines = 0;
   } else {
     effectiveTailLines = 20;
@@ -79,6 +153,7 @@ export function formatCompactTaskOutcome(
     record.kind === "review" && record.status === "completed"
       ? extractGateProposals(record.result)
       : undefined;
+  const visibleRaw = resolveVisibleRawLastMessage(record, includeRaw);
 
   const outcome: CompactTaskOutcome = {
     task_id: record.taskId,
@@ -92,12 +167,12 @@ export function formatCompactTaskOutcome(
     session_id: record.sessionId,
     parent_task_id: record.parentTaskId,
     worktree: record.worktree,
-    worktree_path: record.worktreePath ?? null,
+    ...formatWorktreeVisibility(record),
     duration_ms: record.durationMs,
     exit_code: record.exitCode,
     tokens_used: record.tokensUsed,
     result: record.result,
-    raw_last_message: record.rawLastMessage,
+    ...(visibleRaw !== undefined ? { raw_last_message: visibleRaw } : {}),
     error: record.error,
     ...(record.reviewGate ? { review_gate: record.reviewGate } : {}),
     ...(record.gateWeakening?.detected
@@ -163,7 +238,11 @@ export async function waitForTasks(
     timedOut,
     mode,
     tasks: uniqueIds.map((id) =>
-      formatCompactTaskOutcome(records.get(id) as TaskRecord, options.tailLines)
+      formatCompactTaskOutcome(
+        records.get(id) as TaskRecord,
+        options.tailLines,
+        options.includeRaw
+      )
     ),
   });
 

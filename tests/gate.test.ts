@@ -7,6 +7,7 @@ import {
   evaluateMonotonicRatchet,
   evaluateReviewGate,
   extractGateProposals,
+  type PolicyResolutionOptions,
 } from "../src/gate.js";
 import type { TaskRecord } from "../src/types.js";
 
@@ -16,6 +17,13 @@ function makeTempDir(prefix = "marshai-gate-"): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
   tempDirs.push(dir);
   return dir;
+}
+
+function isolatedPolicyOptions(): PolicyResolutionOptions {
+  return {
+    marshaiHome: makeTempDir("marshai-iso-home-"),
+    env: {},
+  };
 }
 
 function git(repoDir: string, ...args: string[]): string {
@@ -103,6 +111,7 @@ describe("deterministic review_gate & monotonic ratchet", () => {
           next_steps: [],
         },
       }),
+      policyOptions: isolatedPolicyOptions(),
     });
 
     expect(reviewGate.required).toBe(false);
@@ -123,6 +132,7 @@ describe("deterministic review_gate & monotonic ratchet", () => {
     );
     const protectedRes = evaluateReviewGate({
       record: makeTaskRecord(repoProtected),
+      policyOptions: isolatedPolicyOptions(),
     });
     expect(protectedRes.reviewGate.required).toBe(true);
     expect(
@@ -139,6 +149,7 @@ describe("deterministic review_gate & monotonic ratchet", () => {
     );
     const bypassRes = evaluateReviewGate({
       record: makeTaskRecord(repoNewAndBypass),
+      policyOptions: isolatedPolicyOptions(),
     });
     expect(bypassRes.reviewGate.required).toBe(true);
     expect(
@@ -166,6 +177,7 @@ describe("deterministic review_gate & monotonic ratchet", () => {
     fs.rmSync(path.join(repoBlast, "src/obsolete.ts"));
     const blastRes = evaluateReviewGate({
       record: makeTaskRecord(repoBlast),
+      policyOptions: isolatedPolicyOptions(),
     });
     expect(blastRes.reviewGate.required).toBe(true);
     expect(
@@ -189,6 +201,7 @@ describe("deterministic review_gate & monotonic ratchet", () => {
           next_steps: [],
         },
       }),
+      policyOptions: isolatedPolicyOptions(),
     });
     expect(signalRes.reviewGate.required).toBe(true);
     expect(
@@ -215,6 +228,7 @@ describe("deterministic review_gate & monotonic ratchet", () => {
 
     const { reviewGate } = evaluateReviewGate({
       record: makeTaskRecord(repo),
+      policyOptions: isolatedPolicyOptions(),
     });
     expect(reviewGate.required).toBe(true);
     expect(
@@ -255,7 +269,7 @@ describe("deterministic review_gate & monotonic ratchet", () => {
         'it("first", () => { expect(1).toBe(1); expect(2).toBe(2); expect(3).toBe(3); });',
       ].join("\n")
     );
-    expect(evaluateMonotonicRatchet(repo)).toEqual({
+    expect(evaluateMonotonicRatchet(repo, isolatedPolicyOptions())).toEqual({
       detected: false,
       human_approval_required: false,
       violations: [],
@@ -282,6 +296,7 @@ describe("deterministic review_gate & monotonic ratchet", () => {
 
     const relaxed = evaluateReviewGate({
       record: makeTaskRecord(repo),
+      policyOptions: isolatedPolicyOptions(),
     });
     expect(relaxed.gateWeakening.detected).toBe(true);
     expect(relaxed.gateWeakening.human_approval_required).toBe(true);
@@ -289,7 +304,7 @@ describe("deterministic review_gate & monotonic ratchet", () => {
     expect(relaxed.reviewGate.human_approval_required).toBe(true);
     expect(relaxed.reviewGate.recommended_action).toContain("STOP: gate_weakening");
     expect(relaxed.gateWeakening.violations.join("\n")).toContain(
-      "lowered alwaysRequireReview"
+      "lowered effective alwaysRequireReview"
     );
     expect(relaxed.gateWeakening.violations.join("\n")).toContain(
       'removed protectedPaths entry "src/auth.ts"'
@@ -323,5 +338,347 @@ describe("deterministic review_gate & monotonic ratchet", () => {
       "Add scripts/deploy.sh to protectedPaths",
       "Block eval( in antiBypassPatterns",
     ]);
+  });
+
+  it("enforces policy precedence (repo > user > bundled > disable) and covers compose/sql/migration/backup/restore paths", () => {
+    // 1. Bundled external default policy catches compose v2, *.sql, *migration*, *backup*, *restore*
+    const repoInfraData = initGitRepo({
+      "compose.yml": "services: {}\n",
+      "compose.prod.yaml": "services: {}\n",
+      "db/migrations/001_init.sql": "SELECT 1;\n",
+      "ops/backup-db.sh": "#!/bin/sh\n",
+      "ops/restore.sh": "#!/bin/sh\n",
+      "src/app.ts": "export const x = 1;\n",
+    });
+
+    for (const rel of [
+      "compose.yml",
+      "compose.prod.yaml",
+      "db/migrations/001_init.sql",
+      "ops/backup-db.sh",
+      "ops/restore.sh",
+    ]) {
+      const target = path.join(repoInfraData, rel);
+      fs.writeFileSync(target, `${fs.readFileSync(target, "utf8")}# mod\n`);
+      const res = evaluateReviewGate({
+        record: makeTaskRecord(repoInfraData, {
+          result: {
+            status: "completed",
+            summary: "Modified sensitive file",
+            changed_files: [rel],
+            commands_run: [],
+            blockers: [],
+            next_steps: [],
+          },
+        }),
+        policyOptions: isolatedPolicyOptions(),
+      });
+      expect(res.reviewGate.required).toBe(true);
+      expect(
+        res.reviewGate.reasons.some((r) => r.startsWith(`protected_paths:`))
+      ).toBe(true);
+      git(repoInfraData, "checkout", "--", rel);
+    }
+
+    // 2. Precedence: user gate-policy.json extends bundled, repo .marshai-gate.json overrides user, MARSHAI_GATE_POLICY=off disables
+    const marshaiHome = makeTempDir("marshai-policy-home-");
+    fs.writeFileSync(
+      path.join(marshaiHome, "gate-policy.json"),
+      JSON.stringify({
+        version: 1,
+        protectedPaths: ["src/user-guarded.ts"],
+        blastRadius: { maxFiles: 4, maxChangedLines: 80 },
+      })
+    );
+
+    const repoPrecedence = initGitRepo({
+      "src/user-guarded.ts": "export const u = 1;\n",
+      "src/normal.ts": "export const n = 1;\n",
+    });
+    fs.writeFileSync(
+      path.join(repoPrecedence, "src/user-guarded.ts"),
+      "export const u = 2;\n"
+    );
+
+    const userTriggered = evaluateReviewGate({
+      record: makeTaskRecord(repoPrecedence),
+      policyOptions: { marshaiHome, env: {} },
+    });
+    expect(userTriggered.reviewGate.required).toBe(true);
+    expect(userTriggered.reviewGate.policy_source).toContain("user:");
+
+    // Repo override via committed .marshai-gate.json (with extends: "none") replaces inherited protectedPaths
+    fs.writeFileSync(
+      path.join(repoPrecedence, ".marshai-gate.json"),
+      JSON.stringify({
+        version: 1,
+        extends: "none",
+        protectedPaths: ["src/repo-only.ts"],
+      })
+    );
+    git(repoPrecedence, "add", ".marshai-gate.json");
+    git(
+      repoPrecedence,
+      "-c",
+      "user.name=Test",
+      "-c",
+      "user.email=test@example.com",
+      "commit",
+      "-m",
+      "commit repo gate override"
+    );
+
+    const repoReplaced = evaluateReviewGate({
+      record: makeTaskRecord(repoPrecedence),
+      policyOptions: { marshaiHome, env: {} },
+    });
+    expect(repoReplaced.reviewGate.policy_source).toBe("repo:.marshai-gate.json");
+    expect(repoReplaced.reviewGate.required).toBe(false);
+
+    // Explicit disable via env MARSHAI_GATE_POLICY=off (when no repo .marshai-gate.json exists)
+    const repoDisable = initGitRepo({
+      ".github/workflows/ci.yml": "name: CI\n",
+    });
+    fs.writeFileSync(
+      path.join(repoDisable, ".github/workflows/ci.yml"),
+      "name: CI\n# edited\n"
+    );
+    const disabledRes = evaluateReviewGate({
+      record: makeTaskRecord(repoDisable),
+      policyOptions: { marshaiHome, env: { MARSHAI_GATE_POLICY: "off" } },
+    });
+    expect(disabledRes.reviewGate.disabled).toBe(true);
+    expect(disabledRes.reviewGate.required).toBe(false);
+  });
+
+  it("catches renamed test files, gate-script assertion shrinkage, and sneaky enabled=false in ratchet", () => {
+    // 1. Rename test file outside test boundary -> flagged
+    const repoRenameOut = initGitRepo({
+      "src/keep.ts": "export const k = 1;\n",
+      "tests/auth.test.ts":
+        'import { expect, it } from "vitest";\nit("a", () => { expect(1).toBe(1); });\n',
+    });
+    git(repoRenameOut, "mv", "tests/auth.test.ts", "src/not-a-test.ts");
+    const renameOutRatchet = evaluateMonotonicRatchet(
+      repoRenameOut,
+      isolatedPolicyOptions()
+    );
+    expect(renameOutRatchet.detected).toBe(true);
+    expect(renameOutRatchet.violations.join("\n")).toContain(
+      "Renamed test file outside test boundaries"
+    );
+
+    // 2. Rename test file within test boundary while shrinking assertions -> flagged; equal assertions -> allowed
+    const repoRenameKeep = initGitRepo({
+      "tests/old.test.ts": [
+        'import { describe, expect, it } from "vitest";',
+        "",
+        'describe("renamed suite", () => {',
+        "  const first = 1;",
+        "  const second = 2;",
+        '  it("checks both values", () => {',
+        "    expect(first).toBe(1);",
+        "    expect(second).toBe(2);",
+        "  });",
+        "});",
+        "",
+      ].join("\n"),
+    });
+    git(repoRenameKeep, "mv", "tests/old.test.ts", "tests/renamed.test.ts");
+    expect(
+      evaluateMonotonicRatchet(repoRenameKeep, isolatedPolicyOptions()).detected
+    ).toBe(false);
+
+    fs.writeFileSync(
+      path.join(repoRenameKeep, "tests/renamed.test.ts"),
+      [
+        'import { describe, expect, it } from "vitest";',
+        "",
+        'describe("renamed suite", () => {',
+        "  const first = 1;",
+        "  const second = 2;",
+        '  it("checks both values", () => {',
+        "    expect(first).toBe(1);",
+        "  });",
+        "});",
+        "",
+      ].join("\n")
+    );
+    const renameShrinkRatchet = evaluateMonotonicRatchet(
+      repoRenameKeep,
+      isolatedPolicyOptions()
+    );
+    expect(renameShrinkRatchet.detected).toBe(true);
+    expect(renameShrinkRatchet.violations.join("\n")).toContain(
+      "Reduced assertion count in tests/renamed.test.ts (2 -> 1)"
+    );
+
+    // 3. Reducing assertion/failure checks in critical gate script (scripts/check-static.ts) -> flagged
+    const repoGateScript = initGitRepo({
+      "scripts/check-static.ts": [
+        'import assert from "node:assert/strict";',
+        "assert.equal(1, 1);",
+        "assert.ok(true);",
+        "process.exitCode = 1;",
+      ].join("\n"),
+    });
+    fs.writeFileSync(
+      path.join(repoGateScript, "scripts/check-static.ts"),
+      ['import assert from "node:assert/strict";', "assert.equal(1, 1);"].join(
+        "\n"
+      )
+    );
+    const scriptRatchet = evaluateMonotonicRatchet(
+      repoGateScript,
+      isolatedPolicyOptions()
+    );
+    expect(scriptRatchet.detected).toBe(true);
+    expect(scriptRatchet.violations.join("\n")).toContain(
+      "Reduced check/failure assertions in gate script scripts/check-static.ts (3 -> 1)"
+    );
+
+    // 4. Sneaking enabled=false into uncommitted `.marshai-gate.json` -> blocked for human approval
+    const repoSneakDisable = initGitRepo({ "src/app.ts": "export const a = 1;\n" });
+    fs.writeFileSync(
+      path.join(repoSneakDisable, ".marshai-gate.json"),
+      JSON.stringify({ version: 1, enabled: false })
+    );
+    const sneakRes = evaluateReviewGate({
+      record: makeTaskRecord(repoSneakDisable),
+      policyOptions: isolatedPolicyOptions(),
+    });
+    expect(sneakRes.gateWeakening.detected).toBe(true);
+    expect(sneakRes.reviewGate.required).toBe(true);
+    expect(sneakRes.reviewGate.human_approval_required).toBe(true);
+  });
+
+  it("handles nested tests, committed ratchet removal, user-policy weakening, non-ASCII renames, symlinks, and fail-closed policy errors", () => {
+    const iso = isolatedPolicyOptions();
+
+    // 1. Nested `__tests__` + `vitest.config.ts`
+    const repoNested = initGitRepo({
+      "packages/a/__tests__/helper.ts": "expect(true).toBe(true);\n",
+      "vitest.config.ts": "export default {};\n",
+    });
+    fs.writeFileSync(
+      path.join(repoNested, "packages/a/__tests__/helper.ts"),
+      "// assertion removed\n"
+    );
+    fs.writeFileSync(
+      path.join(repoNested, "vitest.config.ts"),
+      "export default { test: {} };\n"
+    );
+    const nestedRes = evaluateReviewGate({
+      record: makeTaskRecord(repoNested),
+      policyOptions: iso,
+    });
+    expect(nestedRes.reviewGate.required).toBe(true);
+    expect(nestedRes.reviewGate.human_approval_required).toBe(true);
+    expect(
+      nestedRes.reviewGate.reasons.some((r) =>
+        r.includes("vitest.config.ts")
+      )
+    ).toBe(true);
+    expect(nestedRes.gateWeakening.violations.join("\n")).toContain(
+      "Reduced assertion count in packages/a/__tests__/helper.ts"
+    );
+
+    // 2. Removing committed `ratchet.testFilePatterns` while editing file inside that boundary
+    const repoCustomRatchet = initGitRepo({
+      ".marshai-gate.json": JSON.stringify({
+        version: 1,
+        ratchet: { testFilePatterns: ["custom/**"] },
+      }),
+      "custom/a.ts": "expect(true).toBe(true);\n",
+    });
+    fs.writeFileSync(
+      path.join(repoCustomRatchet, ".marshai-gate.json"),
+      JSON.stringify({ version: 1 })
+    );
+    fs.writeFileSync(path.join(repoCustomRatchet, "custom/a.ts"), "// gone\n");
+    const customRes = evaluateReviewGate({
+      record: makeTaskRecord(repoCustomRatchet),
+      policyOptions: iso,
+    });
+    expect(customRes.gateWeakening.detected).toBe(true);
+    expect(customRes.gateWeakening.violations.join("\n")).toContain(
+      'removed ratchet.testFilePatterns entry "custom/**"'
+    );
+    expect(customRes.gateWeakening.violations.join("\n")).toContain(
+      "Reduced assertion count in custom/a.ts"
+    );
+
+    // 3. New repo config setting `alwaysRequireReview: false` over user `alwaysRequireReview: true`
+    const strictUserHome = makeTempDir("marshai-strict-user-");
+    fs.writeFileSync(
+      path.join(strictUserHome, "gate-policy.json"),
+      JSON.stringify({ version: 1, alwaysRequireReview: true })
+    );
+    const repoOverrideUser = initGitRepo({ "src/a.ts": "export const a = 1;\n" });
+    fs.writeFileSync(
+      path.join(repoOverrideUser, ".marshai-gate.json"),
+      JSON.stringify({ version: 1, alwaysRequireReview: false })
+    );
+    const overrideRes = evaluateReviewGate({
+      record: makeTaskRecord(repoOverrideUser),
+      policyOptions: { marshaiHome: strictUserHome, env: {} },
+    });
+    expect(overrideRes.gateWeakening.detected).toBe(true);
+    expect(overrideRes.reviewGate.human_approval_required).toBe(true);
+    expect(overrideRes.gateWeakening.violations.join("\n")).toContain(
+      "lowered effective alwaysRequireReview from true to false"
+    );
+
+    // 4. Non-ASCII filename rename stays inside test boundaries via `-z` NUL parsing
+    const repoUnicode = initGitRepo({
+      "tests/old.test.ts": [
+        'import { describe, expect, it } from "vitest";',
+        'describe("u", () => {',
+        "  const v = 1;",
+        '  it("works", () => { expect(v).toBe(1); });',
+        "});",
+        "",
+      ].join("\n"),
+    });
+    git(repoUnicode, "mv", "tests/old.test.ts", "tests/新.test.ts");
+    const unicodeRatchet = evaluateMonotonicRatchet(repoUnicode, iso);
+    expect(unicodeRatchet.detected).toBe(false);
+
+    // 5. Tracked symlink modification does not crash with EISDIR
+    const repoSymlink = initGitRepo({
+      "dir1/f.txt": "1\n",
+      "dir2/f.txt": "2\n",
+    });
+    fs.symlinkSync("dir1", path.join(repoSymlink, "link"));
+    git(repoSymlink, "add", "link");
+    git(
+      repoSymlink,
+      "-c",
+      "user.name=Test",
+      "-c",
+      "user.email=test@example.com",
+      "commit",
+      "-m",
+      "add symlink"
+    );
+    fs.unlinkSync(path.join(repoSymlink, "link"));
+    fs.symlinkSync("dir2", path.join(repoSymlink, "link"));
+    const symlinkRes = evaluateReviewGate({
+      record: makeTaskRecord(repoSymlink),
+      policyOptions: iso,
+    });
+    expect(symlinkRes.gateWeakening.detected).toBe(false);
+
+    // 6. Missing bundled policy fails closed rather than silently passing
+    const failClosed = evaluateReviewGate({
+      record: makeTaskRecord(repoSymlink),
+      policyOptions: {
+        ...iso,
+        bundledPolicyPath: path.join(iso.marshaiHome!, "missing-default-gate.json"),
+      },
+    });
+    expect(failClosed.reviewGate.required).toBe(true);
+    expect(failClosed.reviewGate.human_approval_required).toBe(true);
+    expect(failClosed.reviewGate.reasons[0]).toContain("policy_load_error:");
   });
 });

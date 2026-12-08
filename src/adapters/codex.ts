@@ -22,6 +22,7 @@ import {
   isTransientProbeError,
   runCliProbe,
 } from "./healthcheck.js";
+import { buildGitReviewPrompt } from "./parse.js";
 
 function buildCommonFlags(
   options: {
@@ -77,7 +78,11 @@ function buildEnv(profile: ExecutorProfileConfig): NodeJS.ProcessEnv {
   };
 }
 
-function findSessionFile(dir: string, sessionId: string, depth = 0): string | null {
+function findSessionMetaCwd(
+  dir: string,
+  sessionId: string,
+  depth = 0
+): string | null {
   if (depth > 4 || !fs.existsSync(dir)) {
     return null;
   }
@@ -86,11 +91,34 @@ function findSessionFile(dir: string, sessionId: string, depth = 0): string | nu
   entries.sort((a, b) => b.name.localeCompare(a.name));
   for (const entry of entries) {
     const full = path.join(dir, entry.name);
-    if (entry.isFile() && entry.name.includes(sessionId) && entry.name.endsWith(".jsonl")) {
-      return full;
+    if (
+      entry.isFile() &&
+      entry.name.includes(sessionId) &&
+      entry.name.endsWith(".jsonl")
+    ) {
+      try {
+        const firstLine = readFirstLine(full);
+        if (!firstLine) {
+          continue;
+        }
+        const meta = JSON.parse(firstLine) as {
+          type?: unknown;
+          payload?: { id?: unknown; cwd?: unknown };
+        };
+        if (
+          meta.type === "session_meta" &&
+          meta.payload?.id === sessionId &&
+          typeof meta.payload.cwd === "string"
+        ) {
+          return meta.payload.cwd;
+        }
+      } catch {
+        // Ignore unreadable or malformed session files and continue scanning.
+      }
+      continue;
     }
     if (entry.isDirectory()) {
-      const found = findSessionFile(full, sessionId, depth + 1);
+      const found = findSessionMetaCwd(full, sessionId, depth + 1);
       if (found) {
         return found;
       }
@@ -100,16 +128,36 @@ function findSessionFile(dir: string, sessionId: string, depth = 0): string | nu
 }
 
 function readFirstLine(filePath: string): string | null {
+  const maxLineBytes = 8 * 1024 * 1024;
+  const chunkSize = 16 * 1024;
   const fd = fs.openSync(filePath, "r");
   try {
-    const buf = Buffer.alloc(16 * 1024);
-    const bytesRead = fs.readSync(fd, buf, 0, buf.length, 0);
-    if (bytesRead <= 0) {
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
+    let offset = 0;
+    while (totalBytes < maxLineBytes) {
+      const toRead = Math.min(chunkSize, maxLineBytes - totalBytes);
+      const buf = Buffer.allocUnsafe(toRead);
+      const bytesRead = fs.readSync(fd, buf, 0, toRead, offset);
+      if (bytesRead <= 0) {
+        break;
+      }
+      const slice = buf.subarray(0, bytesRead);
+      const nlIdx = slice.indexOf(0x0a);
+      if (nlIdx >= 0) {
+        chunks.push(slice.subarray(0, nlIdx));
+        totalBytes += nlIdx;
+        break;
+      }
+      chunks.push(slice);
+      totalBytes += bytesRead;
+      offset += bytesRead;
+    }
+    if (chunks.length === 0) {
       return null;
     }
-    const text = buf.subarray(0, bytesRead).toString("utf8");
-    const newlineIdx = text.indexOf("\n");
-    return newlineIdx >= 0 ? text.slice(0, newlineIdx) : text;
+    const line = Buffer.concat(chunks, totalBytes).toString("utf8");
+    return line.endsWith("\r") ? line.slice(0, -1) : line;
   } finally {
     fs.closeSync(fd);
   }
@@ -247,7 +295,8 @@ export class CodexAdapter implements ExecutorAdapter {
     profile: ExecutorProfileConfig,
     paths: TaskPaths
   ): SpawnSpec {
-    // `codex exec review` does not accept `-s` or `-C`.
+    // Run reviews via read-only `codex exec` so `--output-schema` is honored
+    // and configured `developer_instructions` are never overwritten.
     const useOutputSchema =
       req.useOutputSchema ?? profile.useOutputSchema ?? true;
     const schemaPath = useOutputSchema ? this.resolveSchemaPath(paths) : "";
@@ -262,30 +311,12 @@ export class CodexAdapter implements ExecutorAdapter {
       paths.outputPath,
       schemaPath
     );
-    const args: string[] = ["exec", "review", ...common];
-
-    if (req.base) {
-      args.push("--base", req.base);
-    } else if (req.commit) {
-      args.push("--commit", req.commit);
-    } else {
-      args.push("--uncommitted");
-    }
-
-    if (req.title) {
-      args.push("--title", req.title);
-    }
-
-    if (req.instructions) {
-      args.push("-");
-    }
-
     return {
       command: profile.command,
-      args,
+      args: ["exec", ...common, "-s", "read-only", "-"],
       cwd: req.cwd,
       env: buildEnv(profile),
-      stdin: req.instructions,
+      stdin: buildGitReviewPrompt(req),
     };
   }
 
@@ -346,7 +377,7 @@ export class CodexAdapter implements ExecutorAdapter {
     cwd: string;
     sessionId?: string;
     profile: ExecutorProfileConfig;
-  }): string | undefined {
+  }): string | null | undefined {
     if (!input.sessionId) {
       return undefined;
     }
@@ -355,25 +386,23 @@ export class CodexAdapter implements ExecutorAdapter {
       process.env.CODEX_HOME ??
       path.join(os.homedir(), ".codex");
     const sessionsDir = path.join(codexHome, "sessions");
+    const normalizeCwd = (dirPath: string): string => {
+      const resolved = path.resolve(dirPath);
+      try {
+        return fs.realpathSync(resolved);
+      } catch {
+        return resolved;
+      }
+    };
     try {
-      const sessionFile = findSessionFile(sessionsDir, input.sessionId);
-      if (!sessionFile) {
+      const matchedCwd = findSessionMetaCwd(sessionsDir, input.sessionId);
+      if (!matchedCwd) {
         return undefined;
       }
-      const firstLine = readFirstLine(sessionFile);
-      if (!firstLine) {
-        return undefined;
-      }
-      const meta = JSON.parse(firstLine) as {
-        type?: unknown;
-        payload?: { cwd?: unknown };
-      };
-      if (meta.type !== "session_meta" || typeof meta.payload?.cwd !== "string") {
-        return undefined;
-      }
-      const sessionCwd = path.resolve(meta.payload.cwd);
-      const originalCwd = path.resolve(input.cwd);
-      return sessionCwd !== originalCwd ? sessionCwd : undefined;
+      const sessionCwd = path.resolve(matchedCwd);
+      return normalizeCwd(sessionCwd) !== normalizeCwd(input.cwd)
+        ? sessionCwd
+        : null;
     } catch {
       return undefined;
     }

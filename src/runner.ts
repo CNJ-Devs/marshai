@@ -4,7 +4,11 @@ import path from "node:path";
 import { getAdapter } from "./adapters/index.js";
 import { isStructuredTaskResult } from "./adapters/parse.js";
 import { getMarshaiHome, loadConfig, resolveExecutorProfile } from "./config.js";
-import { evaluateReviewGate } from "./gate.js";
+import {
+  captureGateBaseline,
+  evaluateReviewGate,
+  resolveGitWorktreeRoot,
+} from "./gate.js";
 import { ensureRuntimeSchemaFile } from "./schema.js";
 import {
   createTaskDir,
@@ -498,6 +502,14 @@ export class TaskRunner {
       paths
     );
 
+    const expectedWorktreePath =
+      parentTask &&
+      parentTask.worktreePath &&
+      parentTask.worktreePathVerified === true &&
+      parentTask.sessionId === sessionId
+        ? parentTask.worktreePath
+        : undefined;
+
     return this.executeSpec({
       taskId,
       kind: "resume",
@@ -510,6 +522,7 @@ export class TaskRunner {
       cwd,
       parentTaskId: parentTask?.taskId,
       initialSessionId: sessionId,
+      expectedWorktreePath,
       worktree: params.worktree,
       depth: nextDepth,
       spec,
@@ -731,6 +744,7 @@ export class TaskRunner {
     cwd: string;
     parentTaskId?: string;
     initialSessionId?: string;
+    expectedWorktreePath?: string | null;
     worktree?: boolean;
     depth: number;
     spec: SpawnSpec;
@@ -764,6 +778,98 @@ export class TaskRunner {
       outputPath: input.outputPath,
     };
     saveTask(record, home);
+
+    const normalizeCompareWorktree = (p: string): string => {
+      const root = resolveGitWorktreeRoot(p);
+      return fs.existsSync(root) ? fs.realpathSync(root) : path.resolve(root);
+    };
+
+    const adapterResumeResolution =
+      input.kind === "resume" && input.worktree
+        ? input.adapter.resolveWorktreePath?.({
+            cwd: input.cwd,
+            sessionId: input.initialSessionId,
+            profile: input.profile,
+          })
+        : undefined;
+
+    const adapterResumeWorktree =
+      typeof adapterResumeResolution === "string"
+        ? adapterResumeResolution
+        : undefined;
+
+    const preResolvedResumeWorktree =
+      input.kind === "resume" && input.worktree
+        ? adapterResumeResolution === null
+          ? undefined
+          : input.expectedWorktreePath &&
+              adapterResumeWorktree &&
+              normalizeCompareWorktree(input.expectedWorktreePath) !==
+                normalizeCompareWorktree(adapterResumeWorktree)
+            ? undefined
+            : input.expectedWorktreePath ?? adapterResumeWorktree ?? undefined
+        : undefined;
+
+    const capturedResumeWorktreeBaseline = Boolean(
+      input.kind === "resume" &&
+        input.worktree &&
+        preResolvedResumeWorktree &&
+        fs.existsSync(preResolvedResumeWorktree)
+    );
+
+    const baselineEnv = this.currentEnv();
+    let gateBaseline: ReturnType<typeof captureGateBaseline> & {
+      baselineCallerInGitRepo?: boolean;
+      baselineCallerRepoRoot?: string;
+    };
+    if (capturedResumeWorktreeBaseline && preResolvedResumeWorktree) {
+      const wtBase = captureGateBaseline(
+        preResolvedResumeWorktree,
+        { marshaiHome: home, env: baselineEnv },
+        { isolatedWorktree: false }
+      );
+      const callerBase = captureGateBaseline(
+        input.cwd,
+        { marshaiHome: home, env: baselineEnv },
+        { isolatedWorktree: true }
+      );
+      const mergedLoadErrors = [
+        ...new Set([
+          ...(wtBase.baselineLoadErrors ?? []),
+          ...(callerBase.baselineLoadErrors ?? []),
+        ]),
+      ];
+      gateBaseline = {
+        ...wtBase,
+        baselineCallerInGitRepo: callerBase.baselineInGitRepo,
+        ...(callerBase.baselineRepoRoot !== undefined
+          ? { baselineCallerRepoRoot: callerBase.baselineRepoRoot }
+          : {}),
+        ...(callerBase.baselineWorktreePaths !== undefined
+          ? { baselineWorktreePaths: callerBase.baselineWorktreePaths }
+          : {}),
+        ...(callerBase.baselineWorktreeHeads !== undefined
+          ? { baselineWorktreeHeads: callerBase.baselineWorktreeHeads }
+          : {}),
+        ...(wtBase.baselineUserPolicyRelPath === undefined &&
+        callerBase.baselineUserPolicyRelPath !== undefined
+          ? {
+              baselineUserPolicyRelPath: callerBase.baselineUserPolicyRelPath,
+              baselineCommittedUserPolicy:
+                callerBase.baselineCommittedUserPolicy,
+            }
+          : {}),
+        ...(mergedLoadErrors.length > 0
+          ? { baselineLoadErrors: mergedLoadErrors }
+          : {}),
+      };
+    } else {
+      gateBaseline = captureGateBaseline(
+        input.cwd,
+        { marshaiHome: home, env: baselineEnv },
+        { isolatedWorktree: Boolean(input.worktree) }
+      );
+    }
 
     const logStream = fs.createWriteStream(input.logPath, { flags: "a" });
     const childEnv: NodeJS.ProcessEnv = {
@@ -915,19 +1021,45 @@ export class TaskRunner {
         if (parsedFinal.tokensUsed !== undefined) {
           record.tokensUsed = parsedFinal.tokensUsed;
         }
+        const sessionResolvedWorktree =
+          input.worktree && input.adapter.resolveWorktreePath
+            ? input.adapter.resolveWorktreePath({
+                cwd: input.cwd,
+                sessionId: record.sessionId,
+                profile: input.profile,
+              })
+            : undefined;
         if (input.worktree && parsedFinal.worktreePath && !record.worktreePath) {
           record.worktreePath = parsedFinal.worktreePath;
         }
         if (
           input.worktree &&
           !record.worktreePath &&
-          input.adapter.resolveWorktreePath
+          typeof sessionResolvedWorktree === "string"
         ) {
-          record.worktreePath = input.adapter.resolveWorktreePath({
-            cwd: input.cwd,
-            sessionId: record.sessionId,
-            profile: input.profile,
-          });
+          record.worktreePath = sessionResolvedWorktree;
+        }
+        let sessionWorktreePath: string | null | undefined;
+        if (!input.worktree) {
+          sessionWorktreePath = undefined;
+        } else if (input.kind === "resume") {
+          if (!capturedResumeWorktreeBaseline) {
+            sessionWorktreePath =
+              sessionResolvedWorktree === null || gateBaseline.baselineInGitRepo
+                ? null
+                : undefined;
+          } else if (
+            sessionResolvedWorktree === null ||
+            (typeof sessionResolvedWorktree === "string" &&
+              normalizeCompareWorktree(sessionResolvedWorktree) !==
+                normalizeCompareWorktree(preResolvedResumeWorktree!))
+          ) {
+            sessionWorktreePath = null;
+          } else {
+            sessionWorktreePath = preResolvedResumeWorktree;
+          }
+        } else {
+          sessionWorktreePath = sessionResolvedWorktree;
         }
 
         let status: TaskRecord["status"];
@@ -961,9 +1093,7 @@ export class TaskRunner {
           exitCode,
           worktreePath: record.worktreePath ?? null,
           result: parsedFinal.result,
-          rawLastMessage: parsedFinal.result
-            ? undefined
-            : parsedFinal.rawLastMessage,
+          rawLastMessage: parsedFinal.rawLastMessage,
           error: errorMsg,
         };
 
@@ -972,11 +1102,40 @@ export class TaskRunner {
             const gateOutcome = evaluateReviewGate({
               record,
               repoDir: record.worktreePath ?? input.cwd,
+              policyOptions: {
+                marshaiHome: home,
+                env: this.currentEnv(),
+                ...gateBaseline,
+                ...(sessionWorktreePath !== undefined
+                  ? { sessionWorktreePath }
+                  : {}),
+              },
             });
             record.reviewGate = gateOutcome.reviewGate;
             record.gateWeakening = gateOutcome.gateWeakening;
-          } catch {
-            // Never fail task finalization on unexpected git inspection errors.
+            record.worktreePathVerified = Boolean(
+              input.worktree &&
+                record.worktreePath &&
+                gateOutcome.reviewGate.policy_source !==
+                  "error:worktree_unavailable"
+            );
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            const reason = `gate_evaluation_error: ${msg}`;
+            record.worktreePathVerified = false;
+            record.reviewGate = {
+              required: true,
+              human_approval_required: true,
+              policy_source: "error:gate_evaluation_failed",
+              reasons: [reason],
+              recommended_action:
+                "STOP: Gate evaluation failed unexpectedly. Escalate to human for explicit approval before finalizing.",
+            };
+            record.gateWeakening = {
+              detected: false,
+              human_approval_required: true,
+              violations: [reason],
+            };
           }
         }
 

@@ -1,10 +1,13 @@
 {
   "version": 1,
+  "enabled": true,
+  "extends": "default",
   "alwaysRequireReview": false,
   "protectedPaths": [
     "src/gate.ts",
     "src/audit.ts",
-    "src/schema.ts"
+    "src/schema.ts",
+    "policies/**"
   ],
   "antiBypassPatterns": [],
   "blastRadius": {

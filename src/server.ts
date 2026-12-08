@@ -14,6 +14,11 @@ import {
 } from "./runtime.js";
 import { readLogTail } from "./store.js";
 import type { TaskRecord } from "./types.js";
+import {
+  formatWorktreeVisibility,
+  isCleanStructuredCompletion,
+  resolveVisibleRawLastMessage,
+} from "./wait.js";
 
 type ToolExtra = RequestHandlerExtra<ServerRequest, ServerNotification>;
 
@@ -55,12 +60,16 @@ function jsonTextResult(payload: unknown, isError = false) {
   };
 }
 
-function formatTaskSummary(record: TaskRecord) {
+function formatTaskSummary(
+  record: TaskRecord,
+  options?: { includeRaw?: boolean }
+) {
   const touched = detectTouchedGateOrTestFiles(record.result?.changed_files);
   const gateProposals =
     record.kind === "review" && record.status === "completed"
       ? extractGateProposals(record.result)
       : undefined;
+  const visibleRaw = resolveVisibleRawLastMessage(record, options?.includeRaw);
   return {
     task_id: record.taskId,
     kind: record.kind,
@@ -73,12 +82,12 @@ function formatTaskSummary(record: TaskRecord) {
     session_id: record.sessionId,
     parent_task_id: record.parentTaskId,
     worktree: record.worktree,
-    worktree_path: record.worktreePath ?? null,
+    ...formatWorktreeVisibility(record),
     duration_ms: record.durationMs,
     exit_code: record.exitCode,
     tokens_used: record.tokensUsed,
     result: record.result,
-    raw_last_message: record.rawLastMessage,
+    ...(visibleRaw !== undefined ? { raw_last_message: visibleRaw } : {}),
     error: record.error,
     log_path: record.logPath,
     ...(record.reviewGate ? { review_gate: record.reviewGate } : {}),
@@ -343,7 +352,7 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
     {
       title: "Run Executor Code Review",
       description:
-        "Run an independent non-interactive code review via the configured executor against uncommitted changes, a base branch, or a specific commit.",
+        "Run an independent non-interactive code review via the configured executor against uncommitted changes, a base branch, or a specific commit. Converges via an Objective Blocking Gate (rework only findings that both violate an explicit contract / have concrete reproduction AND fall inside the realistic threat model, with no hard round cap), scoped round-2+ re-reviews (prior Blocking fixes + regressions, plus concrete reproducible in-contract hard bugs), and three-track gate evolution (passive GATE_PROPOSAL tagging only).",
       inputSchema: {
         cwd: z.string().min(1).describe("Absolute path to the target Git repository."),
         executor: z.string().optional().describe("Executor profile override."),
@@ -354,7 +363,12 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
           .optional()
           .describe("Review staged, unstaged, and untracked changes (default when no base/commit given)."),
         title: z.string().optional().describe("Optional title for the review summary."),
-        instructions: z.string().optional().describe("Custom review focus instructions."),
+        instructions: z
+          .string()
+          .optional()
+          .describe(
+            "Custom review focus instructions (from round 2+, scope re-reviews to verifying prior Blocking fixes and regressions, allowing newly spotted concrete reproducible hard bugs)."
+          ),
         model: z.string().optional().describe("Model override."),
         effort: EffortLevelSchema.optional().describe(
           "Reasoning/effort level override (low, medium, high, xhigh, max)."
@@ -425,6 +439,12 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
           .describe(
             "Number of log lines to include when inspecting a task (omitted on clean structured completion unless explicitly specified)."
           ),
+        include_raw: z
+          .boolean()
+          .optional()
+          .describe(
+            "Include raw_last_message even on clean structured completion (omitted by default to keep Commander context clean)."
+          ),
         limit: z
           .number()
           .int()
@@ -434,7 +454,7 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
           .describe("Maximum number of recent tasks to list when task_id is omitted."),
       },
     },
-    async ({ task_id, wait_ms, tail_lines, limit }, extra) => {
+    async ({ task_id, wait_ms, tail_lines, include_raw, limit }, extra) => {
       try {
         if (task_id) {
           let task: TaskRecord;
@@ -460,7 +480,7 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
           const effectiveTailLines =
             tail_lines !== undefined
               ? tail_lines
-              : task.status === "completed" && task.result
+              : isCleanStructuredCompletion(task)
                 ? 0
                 : 40;
           const logTail =
@@ -469,7 +489,7 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
               : "";
 
           return jsonTextResult({
-            ...formatTaskSummary(task),
+            ...formatTaskSummary(task, { includeRaw: include_raw }),
             is_active: isActive,
             ...(effectiveTailLines > 0 ? { log_tail: logTail } : {}),
           });
@@ -480,7 +500,9 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
           throw new Error("Expected task list payload.");
         }
         return jsonTextResult({
-          tasks: status.tasks.map((task) => formatTaskSummary(task)),
+          tasks: status.tasks.map((task) =>
+            formatTaskSummary(task, { includeRaw: include_raw })
+          ),
           ...(status.corrupt.length > 0
             ? { skipped_corrupt_tasks: status.corrupt }
             : {}),

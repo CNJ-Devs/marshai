@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -44,6 +45,16 @@ if (readsStdin) {
   promptText = fs.readFileSync(0, "utf8");
 }
 
+const sandboxIdx = args.indexOf("-s");
+const sandboxVal = sandboxIdx >= 0 ? args[sandboxIdx + 1] : undefined;
+if (
+  kind === "run" &&
+  sandboxVal === "read-only" &&
+  promptText.includes("Perform an independent read-only code review")
+) {
+  kind = "review";
+}
+
 if (schemaPath) {
   try {
     const raw = fs.readFileSync(schemaPath, "utf8");
@@ -69,7 +80,26 @@ if (useWorktree && process.env.CODEX_HOME) {
     "wt-e2e",
     path.basename(process.cwd())
   );
-  fs.mkdirSync(worktreeDir, { recursive: true });
+  let createdGitWorktree = false;
+  try {
+    execFileSync("git", ["rev-parse", "--verify", "HEAD"], {
+      cwd: process.cwd(),
+      stdio: "ignore",
+    });
+    fs.mkdirSync(path.dirname(worktreeDir), { recursive: true });
+    if (!fs.existsSync(worktreeDir)) {
+      execFileSync("git", ["worktree", "add", "--detach", worktreeDir, "HEAD"], {
+        cwd: process.cwd(),
+        stdio: "ignore",
+      });
+    }
+    createdGitWorktree = true;
+  } catch {
+    createdGitWorktree = false;
+  }
+  if (!createdGitWorktree) {
+    fs.mkdirSync(worktreeDir, { recursive: true });
+  }
   const sessionsDir = path.join(process.env.CODEX_HOME, "sessions", "2026", "12", "08");
   fs.mkdirSync(sessionsDir, { recursive: true });
   fs.writeFileSync(

@@ -315,18 +315,20 @@ async function cmdServe(): Promise<void> {
 async function cmdWait(args: string[]): Promise<void> {
   if (args.includes("--help") || args.includes("-h")) {
     console.log(`Usage:
-  marshai wait <task_id...> [--any] [--timeout-ms <ms>] [--tail-lines <n>]
+  marshai wait <task_id...> [--any] [--timeout-ms <ms>] [--tail-lines <n>] [--include-raw]
 
 Options:
   --any              Return as soon as any task_id reaches a terminal status (default: wait for all)
   --timeout-ms <ms>  Maximum milliseconds to wait before exiting with code 124 (default: 600000)
-  --tail-lines <n>   Log tail lines to include (default: omitted on structured completion, 20 otherwise)`);
+  --tail-lines <n>   Log tail lines to include (default: omitted on clean structured completion, 20 otherwise)
+  --include-raw      Include raw_last_message even on clean structured completion (omitted by default)`);
     return;
   }
 
   let any = false;
   let timeoutMs = 600_000;
   let tailLines: number | undefined;
+  let includeRaw: boolean | undefined;
   const taskIds: string[] = [];
 
   for (let i = 0; i < args.length; i += 1) {
@@ -336,6 +338,10 @@ Options:
     }
     if (arg === "--any") {
       any = true;
+      continue;
+    }
+    if (arg === "--include-raw") {
+      includeRaw = true;
       continue;
     }
     if (arg === "--timeout-ms" || arg.startsWith("--timeout-ms=")) {
@@ -372,7 +378,7 @@ Options:
 
   if (taskIds.length === 0) {
     console.error(
-      "Usage: marshai wait <task_id...> [--any] [--timeout-ms <ms>] [--tail-lines <n>]"
+      "Usage: marshai wait <task_id...> [--any] [--timeout-ms <ms>] [--tail-lines <n>] [--include-raw]"
     );
     process.exitCode = 1;
     return;
@@ -383,6 +389,7 @@ Options:
     mode: any ? "any" : "all",
     timeoutMs,
     tailLines,
+    includeRaw,
   });
 
   if (res.tasks.length === 1) {

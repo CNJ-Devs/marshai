@@ -34,6 +34,11 @@ const GateWeakeningReportSchema = z.object({
 const ReviewGateDecisionSchema = z.object({
   required: z.boolean(),
   human_approval_required: z.boolean(),
+  disabled: z.boolean().optional(),
+  policy_source: z.string().optional(),
+  base_commit: z.string().optional(),
+  head_commit: z.string().optional(),
+  has_uncommitted_changes: z.boolean().optional(),
   reasons: z.array(z.string()),
   recommended_action: z.string().optional(),
 });
@@ -57,6 +62,7 @@ export const TaskRecordSchema = z.object({
   parentTaskId: z.string().optional(),
   worktree: z.boolean().optional(),
   worktreePath: z.string().nullable().optional(),
+  worktreePathVerified: z.boolean().optional(),
   logPath: z.string().min(1),
   outputPath: z.string().min(1),
   result: StructuredTaskResultSchema.optional(),

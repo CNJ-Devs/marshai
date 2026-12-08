@@ -85,6 +85,11 @@ export interface GateWeakeningReport {
 export interface ReviewGateDecision {
   required: boolean;
   human_approval_required: boolean;
+  disabled?: boolean;
+  policy_source?: string;
+  base_commit?: string;
+  head_commit?: string;
+  has_uncommitted_changes?: boolean;
   reasons: string[];
   recommended_action?: string;
 }
@@ -108,6 +113,7 @@ export interface TaskRecord {
   parentTaskId?: string;
   worktree?: boolean;
   worktreePath?: string | null;
+  worktreePathVerified?: boolean;
   logPath: string;
   outputPath: string;
   result?: StructuredTaskResult;
@@ -220,11 +226,17 @@ export interface ExecutorAdapter {
     stderr: string;
     outputPath: string;
   }): ParsedFinalOutput;
+  /**
+   * Resolves the execution worktree for a session:
+   * - `string`: isolated worktree path distinct from caller checkout
+   * - `null`: session metadata confirms execution ran in caller checkout
+   * - `undefined`: no session metadata available
+   */
   resolveWorktreePath?(input: {
     cwd: string;
     sessionId?: string;
     profile: ExecutorProfileConfig;
-  }): string | undefined;
+  }): string | null | undefined;
 }
 
 export type SpawnFn = (

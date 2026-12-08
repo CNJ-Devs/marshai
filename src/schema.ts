@@ -26,7 +26,7 @@ export const TASK_RESULT_SCHEMA = {
     summary: {
       type: "string",
       description:
-        "Concise summary of what was accomplished or why execution stopped.",
+        "1-2 concise, objective factual sentences summarizing what was accomplished or why execution stopped. Avoid step-by-step narration or conversational prose.",
     },
     changed_files: {
       type: "array",

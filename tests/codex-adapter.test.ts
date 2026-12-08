@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -133,36 +134,93 @@ describe("CodexAdapter", () => {
     ]);
   });
 
-  it("builds codex exec review spec for uncommitted, base, and commit targets", () => {
+  it("builds read-only codex exec review spec honoring output schema, merge-base working-tree diffs, and safe ref quoting", () => {
     const uncommittedSpec = adapter.buildReviewSpec(
       { cwd: "/repo" },
       profile,
       paths
     );
-    expect(uncommittedSpec.args).toContain("--uncommitted");
-    expect(uncommittedSpec.args).not.toContain("-s");
-    expect(uncommittedSpec.args).not.toContain("-C");
-    expect(uncommittedSpec.stdin).toBeUndefined();
+    expect(uncommittedSpec.args).toContain("exec");
+    expect(uncommittedSpec.args).not.toContain("review");
+    expect(uncommittedSpec.args).toContain("-s");
+    expect(uncommittedSpec.args[uncommittedSpec.args.indexOf("-s") + 1]).toBe(
+      "read-only"
+    );
+    expect(uncommittedSpec.args.at(-1)).toBe("-");
+    expect(uncommittedSpec.args).toContain("--output-schema");
+    expect(
+      uncommittedSpec.args.some((arg) =>
+        arg.startsWith("developer_instructions=")
+      )
+    ).toBe(false);
+    expect(uncommittedSpec.stdin).toContain("staged, unstaged, and untracked");
+    expect(uncommittedSpec.stdin).toContain("Objective Blocking Gate:");
+    expect(uncommittedSpec.stdin).toContain("Human-only gate authority");
+    expect(uncommittedSpec.stdin).toContain("concrete fault fixtures");
+    expect(uncommittedSpec.stdin).toContain("false-positive check");
 
     const baseSpec = adapter.buildReviewSpec(
-      { cwd: "/repo", base: "main", title: "PR check", instructions: "Focus on auth" },
+      {
+        cwd: "/repo",
+        base: "release/$channel",
+        title: "PR check",
+        instructions: "Focus on auth",
+      },
       profile,
       paths
     );
-    expect(baseSpec.args).toContain("--base");
-    expect(baseSpec.args).toContain("main");
-    expect(baseSpec.args).toContain("--title");
-    expect(baseSpec.args).toContain("PR check");
+    expect(baseSpec.args).not.toContain("--base");
+    expect(baseSpec.args).not.toContain("--title");
     expect(baseSpec.args.at(-1)).toBe("-");
-    expect(baseSpec.stdin).toBe("Focus on auth");
+    expect(baseSpec.stdin).toContain("Review title: PR check");
+    expect(baseSpec.stdin).toContain("Focus on auth");
+    expect(baseSpec.stdin).toContain("git diff 'release/$channel'..HEAD");
+    expect(baseSpec.stdin).toContain("git diff --cached");
+    expect(baseSpec.stdin).toContain("untracked files (git status)");
 
     const commitSpec = adapter.buildReviewSpec(
       { cwd: "/repo", commit: "abc1234" },
       profile,
       paths
     );
-    expect(commitSpec.args).toContain("--commit");
-    expect(commitSpec.args).toContain("abc1234");
+    expect(commitSpec.args.at(-1)).toBe("-");
+    expect(commitSpec.stdin).toContain("git show 'abc1234'");
+
+    // Resolves special Git branch names to merge-base hex commit SHAs when cwd is a real Git repo
+    const gitRepo = makeTempDir();
+    execFileSync("git", ["init"], { cwd: gitRepo });
+    fs.writeFileSync(path.join(gitRepo, "a.ts"), "export const a = 1;\n");
+    execFileSync("git", ["add", "."], { cwd: gitRepo });
+    execFileSync(
+      "git",
+      [
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "commit",
+        "-m",
+        "base",
+      ],
+      { cwd: gitRepo }
+    );
+    execFileSync("git", ["branch", "release/$channel"], { cwd: gitRepo });
+    const baseSha = execFileSync(
+      "git",
+      ["rev-parse", "--verify", "release/$channel^{commit}"],
+      { cwd: gitRepo, encoding: "utf8" }
+    ).trim();
+
+    const resolvedBaseSpec = adapter.buildReviewSpec(
+      { cwd: gitRepo, base: "release/$channel", instructions: "Verify WT fix" },
+      profile,
+      paths
+    );
+    expect(resolvedBaseSpec.stdin).toContain(`merge-base ${baseSha}`);
+    expect(resolvedBaseSpec.stdin).toContain(`git diff ${baseSha}..HEAD`);
+    expect(resolvedBaseSpec.stdin).toContain("git diff --cached");
+    expect(resolvedBaseSpec.stdin).toContain("untracked files (git status)");
+    expect(resolvedBaseSpec.stdin).not.toContain(`git diff release/$channel`);
   });
 
   it("parses sessionId, token usage, and worktreePath from JSONL lines safely", () => {
@@ -208,13 +266,65 @@ describe("CodexAdapter", () => {
       })
     ).toBe(path.resolve(worktreeDir));
 
-    // When session cwd matches original cwd, no isolated worktree was created.
+    // When session cwd matches original cwd, return null (distinct from missing metadata).
     expect(
       adapter.resolveWorktreePath({
         cwd: worktreeDir,
         sessionId,
         profile: profileWithHome,
       })
+    ).toBeNull();
+
+    // Reads full >16 KiB session_meta first line without truncating JSON
+    const longSessionId = "01a25346-60d4-7871-af96-fc5bde571c00";
+    const longWorktree = path.join(codexHome, "worktrees", "long-meta", "repo");
+    const longInstructions = `${"x".repeat(16380)}中文${"y".repeat(6000)}`;
+    fs.writeFileSync(
+      path.join(sessionDir, `rollout-2026-12-08T04-30-00-${longSessionId}.jsonl`),
+      JSON.stringify({
+        type: "session_meta",
+        payload: {
+          id: longSessionId,
+          instructions: longInstructions,
+          cwd: longWorktree,
+        },
+      }) + "\n{\"type\":\"turn.started\"}\n",
+      "utf8"
+    );
+    expect(
+      adapter.resolveWorktreePath({
+        cwd: "/repo",
+        sessionId: longSessionId,
+        profile: profileWithHome,
+      })
+    ).toBe(path.resolve(longWorktree));
+
+    // Partial substring match on filename must NOT return another session's worktree
+    const exactPrefixId = "01a2522f";
+    expect(
+      adapter.resolveWorktreePath({
+        cwd: "/repo",
+        sessionId: exactPrefixId,
+        profile: profileWithHome,
+      })
     ).toBeUndefined();
+
+    // Exact payload.id match resolves even when other substring-matching rollout files exist
+    const targetWorktree = path.join(codexHome, "worktrees", "b123", "repo");
+    fs.writeFileSync(
+      path.join(sessionDir, `rollout-2026-12-08T04-20-00-${exactPrefixId}.jsonl`),
+      JSON.stringify({
+        type: "session_meta",
+        payload: { id: exactPrefixId, cwd: targetWorktree },
+      }) + "\n",
+      "utf8"
+    );
+    expect(
+      adapter.resolveWorktreePath({
+        cwd: "/repo",
+        sessionId: exactPrefixId,
+        profile: profileWithHome,
+      })
+    ).toBe(path.resolve(targetWorktree));
   });
 });
