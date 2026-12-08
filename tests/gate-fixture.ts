@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach } from "vitest";
+import { afterAll, afterEach } from "vitest";
 import type { PolicyResolutionOptions } from "../src/gate.js";
 import type { TaskRecord } from "../src/types.js";
 
@@ -29,9 +29,15 @@ export function git(repoDir: string, ...args: string[]): string {
   });
 }
 
+let emptyGitTemplate: string | undefined;
+
 export function initGitRepo(files: Record<string, string>): string {
   const repo = makeTempDir();
-  git(repo, "init");
+  if (!emptyGitTemplate) {
+    emptyGitTemplate = fs.mkdtempSync(path.join(os.tmpdir(), "marshai-gate-tmpl-"));
+    git(emptyGitTemplate, "init");
+  }
+  fs.cpSync(emptyGitTemplate, repo, { recursive: true });
   for (const [rel, content] of Object.entries(files)) {
     const abs = path.join(repo, rel);
     fs.mkdirSync(path.dirname(abs), { recursive: true });
@@ -74,4 +80,8 @@ afterEach(() => {
   for (const dir of tempDirs.splice(0)) {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+afterAll(() => {
+  if (emptyGitTemplate) fs.rmSync(emptyGitTemplate, { recursive: true, force: true });
 });
