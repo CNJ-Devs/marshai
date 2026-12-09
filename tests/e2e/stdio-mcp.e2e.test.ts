@@ -574,6 +574,20 @@ describe("MarshAI built-artifact stdio MCP & CLI E2E", () => {
     expect(verExtensionless.stdout).toBe(verExplicit.stdout);
     expect(verDir.stdout).toBe(verExplicit.stdout);
 
+    const importedViaEval = await execFileAsync(
+      process.execPath,
+      [
+        "--input-type=module",
+        "-e",
+        "const m = await import(process.argv[1]); console.log(typeof m[process.argv[2]]);",
+        "./dist/index.js",
+        "cmdSetup",
+      ],
+      { env, cwd: REPO_ROOT }
+    );
+    expect(importedViaEval.stdout).toBe("function\n");
+    expect(importedViaEval.stderr).toBe("");
+
     const helpRes = await execFileAsync(process.execPath, [DIST_ENTRY, "setup", "--help"], {
       env,
     });

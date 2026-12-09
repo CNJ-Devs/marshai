@@ -819,7 +819,23 @@ async function main(): Promise<void> {
   process.exitCode = 1;
 }
 
+function hasInlineEvalExecArg(): boolean {
+  for (const arg of process.execArgv) {
+    if (
+      arg === "--eval" ||
+      arg.startsWith("--eval=") ||
+      arg === "--print" ||
+      arg.startsWith("--print=") ||
+      (arg.startsWith("-") && !arg.startsWith("--") && /[ep]/.test(arg.slice(1)))
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function isDirectExecution(): boolean {
+  if (hasInlineEvalExecArg()) return false;
   const entryArg = process.argv[1];
   if (!entryArg) return false;
   try {
