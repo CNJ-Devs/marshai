@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
 import { execFileSync, type ChildProcess } from "node:child_process";
-import { vi } from "vitest";
+import { inject, vi } from "vitest";
 import { getDefaultConfig, saveConfig } from "../src/config.js";
 import { TaskRunner } from "../src/runner.js";
 import type { SpawnFn } from "../src/types.js";
@@ -61,6 +61,15 @@ export function gitCmd(dir: string, ...args: string[]): string {
 let repoTemplate: string | undefined;
 
 export function initRepo(repo: string): void {
+  try {
+    const sharedTemplate = inject("gitTemplateDir");
+    if (sharedTemplate && fs.existsSync(sharedTemplate)) {
+      fs.cpSync(sharedTemplate, repo, { recursive: true });
+      return;
+    }
+  } catch {
+    // Fall back to worker-local template when globalSetup context is absent.
+  }
   if (!repoTemplate) {
     repoTemplate = fs.mkdtempSync(path.join(os.tmpdir(), "marshai-runner-tmpl-"));
     gitCmd(repoTemplate, "init");

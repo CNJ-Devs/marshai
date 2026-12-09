@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
 import { execFileSync, type ChildProcess } from "node:child_process";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, inject, it, vi } from "vitest";
 import { getDefaultConfig, saveConfig } from "../src/config.js";
 import { TaskRunner } from "../src/runner.js";
 import { CorruptTaskMetadataError, createTaskDir, loadTask, saveTask } from "../src/store.js";
@@ -49,6 +49,15 @@ function gitCmd(dir: string, ...args: string[]): string {
 }
 
 function initRepo(repo: string): void {
+  try {
+    const sharedTemplate = inject("gitTemplateDir");
+    if (sharedTemplate && fs.existsSync(sharedTemplate)) {
+      fs.cpSync(sharedTemplate, repo, { recursive: true });
+      return;
+    }
+  } catch {
+    // Fall back when globalSetup context is absent.
+  }
   gitCmd(repo, "init");
   gitCmd(repo, "-c", "user.name=Test", "-c", "user.email=test@example.com",
     "commit", "--allow-empty", "-m", "init");

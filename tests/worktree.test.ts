@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, inject, it, vi } from "vitest";
 import {
   captureExecutionBaseline,
   createManagedWorktree,
@@ -10,6 +10,33 @@ import {
   getWorktreesRoot,
   validateManagedWorktree,
 } from "../src/worktree.js";
+
+function initCommittedRepo(repo: string): void {
+  try {
+    const sharedTemplate = inject("gitTemplateDir");
+    if (sharedTemplate && fs.existsSync(sharedTemplate)) {
+      fs.cpSync(sharedTemplate, repo, { recursive: true });
+      return;
+    }
+  } catch {
+    // Fall back when globalSetup context is absent.
+  }
+  execFileSync("git", ["init"], { cwd: repo });
+  execFileSync(
+    "git",
+    [
+      "-c",
+      "user.name=Test",
+      "-c",
+      "user.email=test@example.com",
+      "commit",
+      "--allow-empty",
+      "-m",
+      "init",
+    ],
+    { cwd: repo }
+  );
+}
 
 describe("managed worktrees", () => {
   let home: string;
@@ -27,11 +54,7 @@ describe("managed worktrees", () => {
   });
 
   it("creates a detached checkout from a repository subdirectory under a missing nested home", () => {
-    execFileSync("git", ["init"], { cwd: repo });
-    execFileSync("git", [
-      "-c", "user.name=Test", "-c", "user.email=test@example.com",
-      "commit", "--allow-empty", "-m", "init",
-    ], { cwd: repo });
+    initCommittedRepo(repo);
     const subdir = path.join(repo, "subdir");
     fs.mkdirSync(subdir);
     const nestedHome = path.join(home, "nested", "marshai-home");
@@ -71,8 +94,7 @@ describe("managed worktrees", () => {
   });
 
   it("refuses a pre-existing destination without overwriting or removing it", () => {
-    execFileSync("git", ["init"], { cwd: repo });
-    execFileSync("git", ["-c", "user.name=Test", "-c", "user.email=t@e", "commit", "--allow-empty", "-m", "init"], { cwd: repo });
+    initCommittedRepo(repo);
     const existing = path.join(getWorktreesRoot(home), "task-existing");
     fs.mkdirSync(existing, { recursive: true });
     fs.writeFileSync(path.join(existing, "keep.txt"), "precious");
@@ -81,12 +103,7 @@ describe("managed worktrees", () => {
   });
 
   it("reports untracked new files in gitSnapshot even when status.showUntrackedFiles=no", () => {
-    execFileSync("git", ["init"], { cwd: repo });
-    execFileSync(
-      "git",
-      ["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "--allow-empty", "-m", "init"],
-      { cwd: repo }
-    );
+    initCommittedRepo(repo);
     execFileSync("git", ["config", "status.showUntrackedFiles", "no"], { cwd: repo });
 
     const baseline = captureExecutionBaseline(repo);

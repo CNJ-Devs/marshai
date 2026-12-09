@@ -6,7 +6,7 @@ import { PassThrough } from "node:stream";
 import { execFileSync, type ChildProcess } from "node:child_process";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, inject, it } from "vitest";
 import { getDefaultConfig, saveConfig } from "../src/config.js";
 import { TaskRunner } from "../src/runner.js";
 import { createMarshaiServer } from "../src/server.js";
@@ -416,11 +416,33 @@ describe("MarshAI MCP Server", () => {
   it("redacts rejected unverified worktree_path in MCP responses while keeping reported_worktree_path for diagnostics", async () => {
     const home = makeTempDir("marshai-home-");
     const repo = makeTempDir("marshai-repo-");
-    execFileSync("git", ["init"], { cwd: repo });
-    execFileSync("git", [
-      "-c", "user.name=Test", "-c", "user.email=test@example.com",
-      "commit", "--allow-empty", "-m", "init",
-    ], { cwd: repo });
+    let copiedTemplate = false;
+    try {
+      const sharedTemplate = inject("gitTemplateDir");
+      if (sharedTemplate && fs.existsSync(sharedTemplate)) {
+        fs.cpSync(sharedTemplate, repo, { recursive: true });
+        copiedTemplate = true;
+      }
+    } catch {
+      // Fall back when globalSetup context is absent.
+    }
+    if (!copiedTemplate) {
+      execFileSync("git", ["init"], { cwd: repo });
+      execFileSync(
+        "git",
+        [
+          "-c",
+          "user.name=Test",
+          "-c",
+          "user.email=test@example.com",
+          "commit",
+          "--allow-empty",
+          "-m",
+          "init",
+        ],
+        { cwd: repo }
+      );
+    }
     const configPath = path.join(home, "config.json");
     saveConfig(getDefaultConfig(), configPath);
 
