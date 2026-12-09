@@ -574,6 +574,13 @@ describe("MarshAI built-artifact stdio MCP & CLI E2E", () => {
     expect(verExtensionless.stdout).toBe(verExplicit.stdout);
     expect(verDir.stdout).toBe(verExplicit.stdout);
 
+    const verV8Flag = await execFileAsync(
+      process.execPath,
+      ["-max-old-space-size=512", DIST_ENTRY, "--version"],
+      { env }
+    );
+    expect(verV8Flag.stdout).toBe(verExplicit.stdout);
+
     const importedViaEval = await execFileAsync(
       process.execPath,
       [

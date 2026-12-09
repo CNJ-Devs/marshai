@@ -826,7 +826,7 @@ function hasInlineEvalExecArg(): boolean {
       arg.startsWith("--eval=") ||
       arg === "--print" ||
       arg.startsWith("--print=") ||
-      (arg.startsWith("-") && !arg.startsWith("--") && /[ep]/.test(arg.slice(1)))
+      (/^-[epci]+$/.test(arg) && /[ep]/.test(arg))
     ) {
       return true;
     }
