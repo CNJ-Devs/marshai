@@ -9,6 +9,7 @@ import {
   createManagedWorktree,
   finalizeExecutionSnapshot,
   getWorktreesRoot,
+  stripGitLocationEnv,
   validateManagedWorktree,
 } from "../src/worktree.js";
 
@@ -22,7 +23,8 @@ function initCommittedRepo(repo: string): void {
   } catch {
     // Fall back when globalSetup context is absent.
   }
-  execFileSync("git", ["init"], { cwd: repo });
+  const cleanEnv = stripGitLocationEnv(process.env);
+  execFileSync("git", ["init"], { cwd: repo, env: cleanEnv });
   execFileSync(
     "git",
     [
@@ -35,7 +37,7 @@ function initCommittedRepo(repo: string): void {
       "-m",
       "init",
     ],
-    { cwd: repo }
+    { cwd: repo, env: cleanEnv }
   );
 }
 
@@ -114,11 +116,20 @@ describe("managed worktrees", () => {
   });
 
   it("GATE_PROPOSAL: isolates global git template creation from inherited GIT_DIR and GIT_INDEX_FILE", () => {
+    const cleanEnv = stripGitLocationEnv(process.env);
     initCommittedRepo(repo);
     fs.writeFileSync(path.join(repo, "staged.txt"), "keep-staged\n", "utf8");
-    execFileSync("git", ["add", "staged.txt"], { cwd: repo });
-    const headBefore = execFileSync("git", ["rev-parse", "HEAD"], { cwd: repo, encoding: "utf8" }).trim();
-    const statusBefore = execFileSync("git", ["status", "--porcelain"], { cwd: repo, encoding: "utf8" }).trim();
+    execFileSync("git", ["add", "staged.txt"], { cwd: repo, env: cleanEnv });
+    const headBefore = execFileSync("git", ["rev-parse", "HEAD"], {
+      cwd: repo,
+      env: cleanEnv,
+      encoding: "utf8",
+    }).trim();
+    const statusBefore = execFileSync("git", ["status", "--porcelain"], {
+      cwd: repo,
+      env: cleanEnv,
+      encoding: "utf8",
+    }).trim();
 
     let templateDir = "";
     let teardown: (() => void) | undefined;
@@ -133,10 +144,26 @@ describe("managed worktrees", () => {
       vi.unstubAllEnvs();
       expect(fs.existsSync(path.join(templateDir, ".git"))).toBe(true);
       expect(
-        execFileSync("git", ["rev-parse", "--verify", "HEAD"], { cwd: templateDir, encoding: "utf8" }).trim()
+        execFileSync("git", ["rev-parse", "--verify", "HEAD"], {
+          cwd: templateDir,
+          env: stripGitLocationEnv(process.env),
+          encoding: "utf8",
+        }).trim()
       ).toMatch(/^[0-9a-f]{40}$/);
-      expect(execFileSync("git", ["rev-parse", "HEAD"], { cwd: repo, encoding: "utf8" }).trim()).toBe(headBefore);
-      expect(execFileSync("git", ["status", "--porcelain"], { cwd: repo, encoding: "utf8" }).trim()).toBe(statusBefore);
+      expect(
+        execFileSync("git", ["rev-parse", "HEAD"], {
+          cwd: repo,
+          env: stripGitLocationEnv(process.env),
+          encoding: "utf8",
+        }).trim()
+      ).toBe(headBefore);
+      expect(
+        execFileSync("git", ["status", "--porcelain"], {
+          cwd: repo,
+          env: stripGitLocationEnv(process.env),
+          encoding: "utf8",
+        }).trim()
+      ).toBe(statusBefore);
     } finally {
       vi.unstubAllEnvs();
       teardown?.();
