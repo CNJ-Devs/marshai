@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, inject, it, vi } from "vitest";
+import globalSetup from "./global-setup.js";
 import {
   captureExecutionBaseline,
   createManagedWorktree,
@@ -110,5 +111,35 @@ describe("managed worktrees", () => {
     fs.writeFileSync(path.join(repo, "brand-new.txt"), "hello\n", "utf8");
     const snap = finalizeExecutionSnapshot({ callerCwd: repo, baseline });
     expect(snap.gitSnapshot?.has_uncommitted_changes).toBe(true);
+  });
+
+  it("GATE_PROPOSAL: isolates global git template creation from inherited GIT_DIR and GIT_INDEX_FILE", () => {
+    initCommittedRepo(repo);
+    fs.writeFileSync(path.join(repo, "staged.txt"), "keep-staged\n", "utf8");
+    execFileSync("git", ["add", "staged.txt"], { cwd: repo });
+    const headBefore = execFileSync("git", ["rev-parse", "HEAD"], { cwd: repo, encoding: "utf8" }).trim();
+    const statusBefore = execFileSync("git", ["status", "--porcelain"], { cwd: repo, encoding: "utf8" }).trim();
+
+    let templateDir = "";
+    let teardown: (() => void) | undefined;
+    vi.stubEnv("GIT_DIR", path.join(repo, ".git"));
+    vi.stubEnv("GIT_INDEX_FILE", path.join(repo, ".git", "index"));
+    try {
+      teardown = globalSetup({
+        provide: (key: string, value: string) => {
+          if (key === "gitTemplateDir") templateDir = value;
+        },
+      } as unknown as Parameters<typeof globalSetup>[0]);
+      vi.unstubAllEnvs();
+      expect(fs.existsSync(path.join(templateDir, ".git"))).toBe(true);
+      expect(
+        execFileSync("git", ["rev-parse", "--verify", "HEAD"], { cwd: templateDir, encoding: "utf8" }).trim()
+      ).toMatch(/^[0-9a-f]{40}$/);
+      expect(execFileSync("git", ["rev-parse", "HEAD"], { cwd: repo, encoding: "utf8" }).trim()).toBe(headBefore);
+      expect(execFileSync("git", ["status", "--porcelain"], { cwd: repo, encoding: "utf8" }).trim()).toBe(statusBefore);
+    } finally {
+      vi.unstubAllEnvs();
+      teardown?.();
+    }
   });
 });

@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { GlobalSetupContext } from "vitest/node";
+import { stripGitLocationEnv } from "../src/worktree.js";
 
 declare module "vitest" {
   export interface ProvidedContext {
@@ -15,7 +16,8 @@ export default function globalSetup(project: GlobalSetupContext): () => void {
   const templateDir = fs.mkdtempSync(
     path.join(os.tmpdir(), "marshai-git-template-")
   );
-  execFileSync("git", ["init"], { cwd: templateDir, stdio: "ignore" });
+  const cleanEnv = stripGitLocationEnv(process.env);
+  execFileSync("git", ["init"], { cwd: templateDir, env: cleanEnv, stdio: "ignore" });
   execFileSync(
     "git",
     [
@@ -28,7 +30,7 @@ export default function globalSetup(project: GlobalSetupContext): () => void {
       "-m",
       "init",
     ],
-    { cwd: templateDir, stdio: "ignore" }
+    { cwd: templateDir, env: cleanEnv, stdio: "ignore" }
   );
   project.provide("gitTemplateDir", templateDir);
   return () => {
