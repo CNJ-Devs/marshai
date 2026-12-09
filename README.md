@@ -200,7 +200,7 @@ MarshAI Core is 100% strategy-agnostic orchestration plumbing. Strategies are op
 ```
 
 - **Pure Core Mode (`none`)**: Switching to `"none"` omits any methodology opinion and exposes pure delegation (`marshai strategy use none`).
-- **Default Bundled Strategy ([`strategies/edd/STRATEGY.md`](./strategies/edd/STRATEGY.md))**: Ships Evaluation-Driven Development guidance and delegates deterministic diff gates, monotonic ratchets, and receipts to [`CNJ-Devs/trust-gates`](https://github.com/CNJ-Devs/trust-gates) rather than embedding domain gate code inside MarshAI Core.
+- **Default Bundled Strategy ([`strategies/edd/STRATEGY.md`](./strategies/edd/STRATEGY.md))**: Ships Evaluation-Driven Development guidance with signal-driven two-stage plateau stopping, stratified 3-layer verification, and [`CNJ-Devs/trust-gates`](https://github.com/CNJ-Devs/trust-gates) delegation rather than embedding domain gate code inside MarshAI Core.
 - Manage active strategy selection anytime via CLI:
 
 ```bash
