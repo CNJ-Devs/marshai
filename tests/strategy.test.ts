@@ -1,10 +1,10 @@
-import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { loadConfig } from "../src/config.js";
+import { cmdStrategy } from "../src/index.js";
 import {
   assertValidStrategyName,
   DEFAULT_STRATEGY_NAME,
@@ -30,6 +30,8 @@ function makeTempDir(prefix = "marshai-strategy-"): string {
 }
 
 afterEach(() => {
+  process.exitCode = undefined;
+  vi.restoreAllMocks();
   for (const dir of tempDirs.splice(0)) {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -395,72 +397,71 @@ describe("strategy & isolated workspace binding", () => {
     ).toBe("unchanged");
   });
 
-  it("runs `marshai strategy show | list | use` via CLI", () => {
+  it("runs `marshai strategy show | list | use` in-process with exact exit codes and config guards", () => {
     const base = makeTempDir();
-    const home = path.join(base, "home");
-    const env = {
-      ...process.env,
-      HOME: home,
-      MARSHAI_HOME: path.join(home, ".config", "marshai"),
-      PATH: path.dirname(process.execPath),
+    const marshaiHome = path.join(base, "marshai-home");
+    const runStrategyCli = (args: string[]) => {
+      const logs: string[] = [];
+      const errors: string[] = [];
+      const logSpy = vi
+        .spyOn(console, "log")
+        .mockImplementation((...parts: unknown[]) => {
+          logs.push(parts.map(String).join(" "));
+        });
+      const errSpy = vi
+        .spyOn(console, "error")
+        .mockImplementation((...parts: unknown[]) => {
+          errors.push(parts.map(String).join(" "));
+        });
+      process.exitCode = undefined;
+      try {
+        cmdStrategy(args, { marshaiHome, packageRoot: REPO_ROOT });
+        return {
+          exitCode: process.exitCode ?? 0,
+          stdout: logs.join("\n"),
+          stderr: errors.join("\n"),
+        };
+      } finally {
+        process.exitCode = undefined;
+        logSpy.mockRestore();
+        errSpy.mockRestore();
+      }
     };
 
-    const showDefault = JSON.parse(
-      execFileSync(
-        process.execPath,
-        ["--import", "tsx", "src/index.ts", "strategy", "show"],
-        { cwd: REPO_ROOT, encoding: "utf8", env }
-      )
-    ) as { name: string; installed: boolean; workspace_path: string };
+    const showDefault = JSON.parse(runStrategyCli(["show"]).stdout) as {
+      name: string;
+      installed: boolean;
+      workspace_path: string;
+    };
     expect(showDefault.name).toBe("edd");
     expect(showDefault.installed).toBe(false);
 
-    execFileSync(
-      process.execPath,
-      ["--import", "tsx", "src/index.ts", "strategy", "use", "rapid"],
-      { cwd: REPO_ROOT, encoding: "utf8", env }
-    );
-    expect(
-      fs.existsSync(path.join(home, ".config", "marshai", "workspaces", "rapid"))
-    ).toBe(true);
+    expect(runStrategyCli(["use", "rapid"]).exitCode).toBe(0);
+    expect(fs.existsSync(path.join(marshaiHome, "workspaces", "rapid"))).toBe(true);
 
-    const listRes = JSON.parse(
-      execFileSync(
-        process.execPath,
-        ["--import", "tsx", "src/index.ts", "strategy", "list"],
-        { cwd: REPO_ROOT, encoding: "utf8", env }
-      )
-    ) as { active: string; bundled: string[] };
+    const listRes = JSON.parse(runStrategyCli(["list"]).stdout) as {
+      active: string;
+      bundled: string[];
+    };
     expect(listRes.active).toBe("rapid");
     if (fs.existsSync(path.join(REPO_ROOT, "strategies", "edd"))) {
       expect(listRes.bundled).toContain("edd");
     }
 
     // Failed strategy switch due to non-directory workspace leaves config unchanged
-    const blockedWs = path.join(home, ".config", "marshai", "workspaces", "blocked");
+    const blockedWs = path.join(marshaiHome, "workspaces", "blocked");
     fs.writeFileSync(blockedWs, "not-a-dir", "utf8");
-    const blockedUse = spawnSync(
-      process.execPath,
-      ["--import", "tsx", "src/index.ts", "strategy", "use", "blocked"],
-      { cwd: REPO_ROOT, encoding: "utf8", env }
-    );
-    expect(blockedUse.status).toBe(1);
-    expect(
-      loadConfig(path.join(home, ".config", "marshai", "config.json")).strategy
-    ).toBe("rapid");
+    const blockedUse = runStrategyCli(["use", "blocked"]);
+    expect(blockedUse.exitCode).toBe(1);
+    expect(loadConfig(path.join(marshaiHome, "config.json")).strategy).toBe("rapid");
 
-    execFileSync(
-      process.execPath,
-      ["--import", "tsx", "src/index.ts", "strategy", "use", "none"],
-      { cwd: REPO_ROOT, encoding: "utf8", env }
-    );
-    const showNone = JSON.parse(
-      execFileSync(
-        process.execPath,
-        ["--import", "tsx", "src/index.ts", "strategy", "show"],
-        { cwd: REPO_ROOT, encoding: "utf8", env }
-      )
-    ) as { name: string; definition_path: null; workspace_path: null };
+    expect(runStrategyCli(["use", "none"]).exitCode).toBe(0);
+    const showNone = JSON.parse(runStrategyCli(["show"]).stdout) as {
+      name: string;
+      definition_path: null;
+      workspace_path: null;
+      installed: boolean;
+    };
     expect(showNone).toEqual({
       name: "none",
       definition_path: null,
@@ -468,11 +469,6 @@ describe("strategy & isolated workspace binding", () => {
       installed: false,
     });
 
-    const invalidUse = spawnSync(
-      process.execPath,
-      ["--import", "tsx", "src/index.ts", "strategy", "use", "../bad"],
-      { cwd: REPO_ROOT, encoding: "utf8", env }
-    );
-    expect(invalidUse.status).toBe(1);
-  }, 20000);
+    expect(runStrategyCli(["use", "../bad"]).exitCode).toBe(1);
+  });
 });

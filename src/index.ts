@@ -107,7 +107,15 @@ function cmdInit(args: string[]): void {
   console.log(JSON.stringify(snippet, null, 2));
 }
 
-async function cmdSetup(args: string[]): Promise<void> {
+export async function cmdSetup(
+  args: string[],
+  overrides?: {
+    homeDir?: string;
+    env?: NodeJS.ProcessEnv;
+    packageRoot?: string;
+    entrypoint?: string;
+  }
+): Promise<void> {
   if (args.includes("--help") || args.includes("-h")) {
     console.log(`Usage:
   marshai setup [options]
@@ -253,6 +261,7 @@ Options:
     skipSkill,
     skipStrategy,
     skipDoctor,
+    ...(overrides ?? {}),
   });
 
   if (json) {
@@ -448,11 +457,24 @@ function cmdConfig(args: string[]): void {
   process.exitCode = 1;
 }
 
-function cmdStrategy(args: string[]): void {
+export function cmdStrategy(
+  args: string[],
+  overrides?: {
+    marshaiHome?: string;
+    configPath?: string;
+    packageRoot?: string;
+  }
+): void {
   const sub = args[0];
-  const marshaiHome = getMarshaiHome();
-  const configPath = getConfigPath();
-  const packageRoot = path.resolve(path.dirname(getEntrypointPath()), "..");
+  const marshaiHome = overrides?.marshaiHome ?? getMarshaiHome();
+  const configPath =
+    overrides?.configPath ??
+    (overrides?.marshaiHome
+      ? path.join(marshaiHome, "config.json")
+      : getConfigPath());
+  const packageRoot =
+    overrides?.packageRoot ??
+    path.resolve(path.dirname(getEntrypointPath()), "..");
 
   if (!sub || sub === "show") {
     const cfg = loadConfig(configPath);
@@ -493,10 +515,16 @@ function cmdStrategy(args: string[]): void {
       process.exitCode = 1;
       return;
     }
-    if (validated !== STRATEGY_NONE) {
-      ensureWorkspaceDir(validated, marshaiHome);
+    try {
+      if (validated !== STRATEGY_NONE) {
+        ensureWorkspaceDir(validated, marshaiHome);
+      }
+      initConfig(false, configPath, undefined, validated);
+    } catch (err) {
+      console.error(err instanceof Error ? err.message : String(err));
+      process.exitCode = 1;
+      return;
     }
-    initConfig(false, configPath, undefined, validated);
     const info = resolveStrategyInfo(validated, marshaiHome);
     console.log(
       `Active strategy set to "${validated}" in ${configPath}${
@@ -791,7 +819,22 @@ async function main(): Promise<void> {
   process.exitCode = 1;
 }
 
-main().catch((err) => {
-  console.error("[marshai] fatal:", err);
-  process.exit(1);
-});
+function isDirectExecution(): boolean {
+  const entryArg = process.argv[1];
+  if (!entryArg) return false;
+  try {
+    return (
+      fs.realpathSync.native(path.resolve(entryArg)) ===
+      fs.realpathSync.native(fileURLToPath(import.meta.url))
+    );
+  } catch {
+    return false;
+  }
+}
+
+if (isDirectExecution()) {
+  main().catch((err) => {
+    console.error("[marshai] fatal:", err);
+    process.exit(1);
+  });
+}

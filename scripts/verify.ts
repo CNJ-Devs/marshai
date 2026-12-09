@@ -393,16 +393,21 @@ async function main(): Promise<void> {
     },
     {
       id: "test:unit-compat",
-      command: pnpmCmd,
-      args: ["test"],
-      budget_ms: 15000,
+      command: process.execPath,
+      args: [path.join(REPO_ROOT, "node_modules", "vitest", "vitest.mjs"), "run"],
+      budget_ms: 5000,
       description:
         "Unit, runtime schema, strategy, wait CLI, and legacy compatibility suite",
     },
     {
       id: "test:e2e",
-      command: pnpmCmd,
-      args: ["test:e2e"],
+      command: process.execPath,
+      args: [
+        path.join(REPO_ROOT, "node_modules", "vitest", "vitest.mjs"),
+        "run",
+        "--config",
+        "vitest.e2e.config.ts",
+      ],
       budget_ms: 30000,
       description: "Built-artifact stdio MCP & CLI E2E regression suite",
     },

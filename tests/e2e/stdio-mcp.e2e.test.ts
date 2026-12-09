@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -540,5 +540,106 @@ describe("MarshAI built-artifact stdio MCP & CLI E2E", () => {
     );
     expect(legacyDoctor.stdout).toContain("Default executor: codex");
     expect(legacyDoctor.stdout).toContain("health=ready");
+  });
+
+  it("runs built dist/index.js setup and strategy CLI commands end-to-end", async () => {
+    const cliHome = makeTempDir("marshai-e2e-cli-ss-home-root-");
+    const marshaiHome = path.join(cliHome, ".config", "marshai");
+    const env: Record<string, string> = {
+      ...process.env,
+      HOME: cliHome,
+      XDG_CONFIG_HOME: path.join(cliHome, ".config"),
+      MARSHAI_HOME: marshaiHome,
+      PATH: path.dirname(process.execPath),
+    };
+
+    const helpRes = await execFileAsync(process.execPath, [DIST_ENTRY, "setup", "--help"], {
+      env,
+    });
+    expect(helpRes.stdout).toContain("marshai setup [options]");
+    expect(helpRes.stdout).toContain("--dry-run");
+
+    const dryJsonRes = await execFileAsync(
+      process.execPath,
+      [DIST_ENTRY, "setup", "--dry-run", "--json", "--skip-doctor"],
+      { env }
+    );
+    const parsedSetup = JSON.parse(dryJsonRes.stdout) as {
+      ok: boolean;
+      dryRun: boolean;
+      config: { strategy?: string };
+    };
+    expect(parsedSetup.ok).toBe(true);
+    expect(parsedSetup.dryRun).toBe(true);
+    expect(parsedSetup.config.strategy).toBe("edd");
+
+    const badSetup = spawnSync(
+      process.execPath,
+      [DIST_ENTRY, "setup", "--strategy", "--dry-run"],
+      { env, encoding: "utf8" }
+    );
+    expect(badSetup.status).toBe(1);
+    expect(fs.existsSync(path.join(marshaiHome, "config.json"))).toBe(false);
+
+    const showDefault = await execFileAsync(
+      process.execPath,
+      [DIST_ENTRY, "strategy", "show"],
+      { env }
+    );
+    expect(JSON.parse(showDefault.stdout)).toMatchObject({
+      name: "edd",
+      installed: false,
+    });
+
+    await execFileAsync(
+      process.execPath,
+      [DIST_ENTRY, "strategy", "use", "rapid"],
+      { env }
+    );
+    const listRes = await execFileAsync(
+      process.execPath,
+      [DIST_ENTRY, "strategy", "list"],
+      { env }
+    );
+    expect(JSON.parse(listRes.stdout)).toMatchObject({ active: "rapid" });
+
+    const blockedWs = path.join(marshaiHome, "workspaces", "blocked");
+    fs.writeFileSync(blockedWs, "not-a-dir", "utf8");
+    const blockedUse = spawnSync(
+      process.execPath,
+      [DIST_ENTRY, "strategy", "use", "blocked"],
+      { env, encoding: "utf8" }
+    );
+    expect(blockedUse.status).toBe(1);
+    const showAfterBlocked = await execFileAsync(
+      process.execPath,
+      [DIST_ENTRY, "strategy", "show"],
+      { env }
+    );
+    expect(JSON.parse(showAfterBlocked.stdout)).toMatchObject({ name: "rapid" });
+
+    await execFileAsync(
+      process.execPath,
+      [DIST_ENTRY, "strategy", "use", "none"],
+      { env }
+    );
+    const showNone = await execFileAsync(
+      process.execPath,
+      [DIST_ENTRY, "strategy", "show"],
+      { env }
+    );
+    expect(JSON.parse(showNone.stdout)).toEqual({
+      name: "none",
+      definition_path: null,
+      workspace_path: null,
+      installed: false,
+    });
+
+    const invalidUse = spawnSync(
+      process.execPath,
+      [DIST_ENTRY, "strategy", "use", "../bad"],
+      { env, encoding: "utf8" }
+    );
+    expect(invalidUse.status).toBe(1);
   });
 });
