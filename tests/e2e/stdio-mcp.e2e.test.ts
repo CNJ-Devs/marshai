@@ -683,5 +683,57 @@ describe("MarshAI built-artifact stdio MCP & CLI E2E", () => {
       { env, encoding: "utf8" }
     );
     expect(invalidUse.status).toBe(1);
+
+    const wtHelp = await execFileAsync(
+      process.execPath,
+      [DIST_ENTRY, "worktree", "--help"],
+      { env }
+    );
+    expect(wtHelp.stdout).toContain("marshai worktree [list]");
+    expect(wtHelp.stdout).toContain("--older-than");
+
+    const wtRepo = makeTempDir("marshai-e2e-wt-repo-");
+    const wtEnv = { ...env, PATH: process.env.PATH ?? "" };
+    await execFileAsync("git", ["init"], { cwd: wtRepo, env: wtEnv });
+    await execFileAsync(
+      "git",
+      ["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "--allow-empty", "-m", "init"],
+      { cwd: wtRepo, env: wtEnv }
+    );
+    const managedWt = path.join(marshaiHome, "worktrees", "tsk_e2e_clean");
+    await execFileAsync("git", ["worktree", "add", "--detach", managedWt, "HEAD"], {
+      cwd: wtRepo,
+      env: wtEnv,
+    });
+    const listWt = await execFileAsync(
+      process.execPath,
+      [DIST_ENTRY, "worktree", "list", "--json"],
+      { env: wtEnv }
+    );
+    expect(JSON.parse(listWt.stdout).worktrees[0]).toMatchObject({
+      task_id: "tsk_e2e_clean",
+      kind: "worktree",
+      safe_to_clean: true,
+    });
+    const dryCleanWt = await execFileAsync(
+      process.execPath,
+      [DIST_ENTRY, "worktree", "clean", "--all", "--dry-run", "--json"],
+      { env: wtEnv }
+    );
+    expect(JSON.parse(dryCleanWt.stdout)).toMatchObject({
+      ok: true,
+      dry_run: true,
+      would_remove_count: 1,
+    });
+    const cleanWt = await execFileAsync(
+      process.execPath,
+      [DIST_ENTRY, "worktree", "clean", "tsk_e2e_clean", "--json"],
+      { env: wtEnv }
+    );
+    expect(JSON.parse(cleanWt.stdout)).toMatchObject({
+      ok: true,
+      removed_count: 1,
+    });
+    expect(fs.existsSync(managedWt)).toBe(false);
   });
 });

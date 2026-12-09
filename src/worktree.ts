@@ -2,7 +2,8 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { getMarshaiHome } from "./config.js";
-import type { GitSnapshot } from "./types.js";
+import { listTasksDetailed, type CorruptTaskEntry } from "./store.js";
+import type { GitSnapshot, TaskRecord, TaskStatus } from "./types.js";
 
 export const GIT_LOCATION_ENV_KEYS = [
   "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
@@ -25,14 +26,27 @@ function git(cwd: string, args: string[]): string {
   }).replace(/\r?\n$/, "");
 }
 
+/** Validates a single-segment managed worktree task ID, rejecting traversal and path separators. */
+export function assertSafeWorktreeTaskId(taskId: string): string {
+  if (
+    !taskId ||
+    taskId === "." ||
+    taskId === ".." ||
+    taskId.includes("/") ||
+    taskId.includes("\\") ||
+    path.basename(taskId) !== taskId
+  ) {
+    throw new Error(`Invalid worktree task ID "${taskId}".`);
+  }
+  return taskId;
+}
+
 export function createManagedWorktree(
   repoDir: string,
   taskId: string,
   marshaiHome = getMarshaiHome()
 ): { repoRoot: string; worktreePath: string; headCommit: string } {
-  if (!taskId || taskId === "." || taskId === ".." || path.basename(taskId) !== taskId) {
-    throw new Error(`Invalid worktree task ID "${taskId}".`);
-  }
+  assertSafeWorktreeTaskId(taskId);
   let repoRoot: string;
   try {
     repoRoot = fs.realpathSync.native(git(repoDir, ["rev-parse", "--show-toplevel"]));
@@ -167,4 +181,775 @@ export function validateManagedWorktree(worktreePath: string, callerCwd?: string
   } catch {
     return null;
   }
+}
+
+export type ManagedWorktreeKind = "worktree" | "orphan_dir" | "symlink" | "non_directory";
+
+export type ManagedWorktreeBlockReason =
+  | "symlink"
+  | "non_directory"
+  | "locked"
+  | "submodules"
+  | "task_running"
+  | "dirty"
+  | "unmerged_commits"
+  | "corrupt_task_meta"
+  | "unverified_git"
+  | "orphan_dir";
+
+export interface ManagedWorktreeEntry {
+  task_id: string;
+  path: string;
+  kind: ManagedWorktreeKind;
+  repo_root: string | null;
+  task_status: TaskStatus | "missing" | "corrupt";
+  active_task_ids: string[];
+  head_commit: string | null;
+  base_commit: string | null;
+  dirty: boolean | null;
+  unmerged_commits: boolean | null;
+  locked: boolean | null;
+  updated_at: string;
+  age_ms: number;
+  safe_to_clean: boolean;
+  blocked_reasons: ManagedWorktreeBlockReason[];
+}
+
+export type WorktreeCleanActionStatus =
+  | "removed"
+  | "would_remove"
+  | "skipped"
+  | "not_found"
+  | "error";
+
+export interface WorktreeCleanResultItem {
+  task_id: string;
+  path: string | null;
+  status: WorktreeCleanActionStatus;
+  reasons?: string[];
+  message?: string;
+}
+
+export interface WorktreeCleanReport {
+  ok: boolean;
+  dry_run: boolean;
+  force: boolean;
+  worktrees_root: string;
+  removed_count: number;
+  would_remove_count: number;
+  skipped_count: number;
+  error_count: number;
+  results: WorktreeCleanResultItem[];
+  error?: string;
+}
+
+const DURATION_UNITS_MS: Record<string, number> = {
+  ms: 1,
+  s: 1_000,
+  m: 60_000,
+  h: 3_600_000,
+  d: 86_400_000,
+};
+
+/** Parses a compact duration string like "24h" or "7d" into milliseconds. */
+export function parseDurationMs(raw: string): number {
+  const match = /^(\d+)(ms|s|m|h|d)$/.exec(raw.trim());
+  if (!match) {
+    throw new Error(
+      `Invalid duration "${raw}". Expected a non-negative integer with unit ms, s, m, h, or d (e.g. 24h, 7d).`
+    );
+  }
+  const amount = Number(match[1]);
+  const unitMs = DURATION_UNITS_MS[match[2]!]!;
+  const ms = amount * unitMs;
+  if (!Number.isSafeInteger(ms) || ms < 0) {
+    throw new Error(`Duration "${raw}" is out of safe integer range.`);
+  }
+  return ms;
+}
+
+/** Verifies the worktrees root is either absent or a real non-symlink directory. */
+export function assertSafeWorktreesRoot(marshaiHome = getMarshaiHome()): {
+  root: string;
+  exists: boolean;
+} {
+  const root = getWorktreesRoot(marshaiHome);
+  const stat = fs.lstatSync(root, { throwIfNoEntry: false });
+  if (!stat) {
+    return { root, exists: false };
+  }
+  if (stat.isSymbolicLink() || !stat.isDirectory()) {
+    throw new Error(`Refusing symlink or non-directory at worktrees root: ${root}`);
+  }
+  return { root, exists: true };
+}
+
+function safeCanonicalExistingPath(targetPath: string): string {
+  try {
+    return fs.realpathSync.native(targetPath);
+  } catch {
+    return path.resolve(targetPath);
+  }
+}
+
+function canonicalizeParentPreservingLeaf(targetPath: string): string {
+  const resolved = path.resolve(targetPath);
+  const parent = path.dirname(resolved);
+  const base = path.basename(resolved);
+  try {
+    return path.join(fs.realpathSync.native(parent), base);
+  } catch {
+    return resolved;
+  }
+}
+
+function resolveRepoRootFromCommonDir(commonDir: string): string {
+  const canonicalCommon = safeCanonicalExistingPath(commonDir);
+  if (path.basename(canonicalCommon) === ".git") {
+    return path.dirname(canonicalCommon);
+  }
+  return canonicalCommon;
+}
+
+interface TaskLookupIndex {
+  taskById: Map<string, TaskRecord>;
+  corruptById: Map<string, CorruptTaskEntry>;
+  tasksByParentId: Map<string, TaskRecord[]>;
+  tasksByCanonicalWtPath: Map<string, TaskRecord[]>;
+  tasksWithCwd: Array<{ leafCanonicalCwd: string; rawResolvedCwd: string; task: TaskRecord }>;
+}
+
+function isSameOrSubpath(parentDir: string, candidatePath: string): boolean {
+  const rel = path.relative(parentDir, candidatePath);
+  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+}
+
+function buildTaskLookupIndex(marshaiHome: string): TaskLookupIndex {
+  const { tasks, corrupt } = listTasksDetailed(Number.MAX_SAFE_INTEGER, marshaiHome);
+  const taskById = new Map<string, TaskRecord>();
+  const corruptById = new Map<string, CorruptTaskEntry>();
+  const tasksByParentId = new Map<string, TaskRecord[]>();
+  const tasksByCanonicalWtPath = new Map<string, TaskRecord[]>();
+  const tasksWithCwd: Array<{ leafCanonicalCwd: string; rawResolvedCwd: string; task: TaskRecord }> = [];
+
+  for (const c of corrupt) {
+    corruptById.set(c.taskId, c);
+  }
+  for (const task of tasks) {
+    taskById.set(task.taskId, task);
+    if (task.parentTaskId) {
+      const siblings = tasksByParentId.get(task.parentTaskId) ?? [];
+      siblings.push(task);
+      tasksByParentId.set(task.parentTaskId, siblings);
+    }
+    if (task.worktreePath) {
+      const canonical = canonicalizeParentPreservingLeaf(task.worktreePath);
+      const list = tasksByCanonicalWtPath.get(canonical) ?? [];
+      list.push(task);
+      tasksByCanonicalWtPath.set(canonical, list);
+    }
+    if (task.cwd) {
+      tasksWithCwd.push({
+        leafCanonicalCwd: canonicalizeParentPreservingLeaf(task.cwd),
+        rawResolvedCwd: path.resolve(task.cwd),
+        task,
+      });
+    }
+  }
+
+  return { taskById, corruptById, tasksByParentId, tasksByCanonicalWtPath, tasksWithCwd };
+}
+
+function collectAssociatedTasks(
+  entryName: string,
+  entryPath: string,
+  leafCanonicalEntryPath: string,
+  idx: TaskLookupIndex
+): TaskRecord[] {
+  const byId = new Map<string, TaskRecord>();
+  const add = (task?: TaskRecord) => {
+    if (task) byId.set(task.taskId, task);
+  };
+  add(idx.taskById.get(entryName));
+  for (const child of idx.tasksByParentId.get(entryName) ?? []) {
+    add(child);
+  }
+  const resolvedEntry = path.resolve(entryPath);
+  for (const matched of idx.tasksByCanonicalWtPath.get(resolvedEntry) ?? []) {
+    add(matched);
+  }
+  for (const matched of idx.tasksByCanonicalWtPath.get(leafCanonicalEntryPath) ?? []) {
+    add(matched);
+  }
+  for (const entry of idx.tasksWithCwd) {
+    if (
+      isSameOrSubpath(leafCanonicalEntryPath, entry.leafCanonicalCwd) ||
+      isSameOrSubpath(resolvedEntry, entry.rawResolvedCwd)
+    ) {
+      add(entry.task);
+    }
+  }
+  return [...byId.values()].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+}
+
+function inspectWorktreeGitState(canonicalEntry: string): {
+  kind: "worktree" | "orphan_dir";
+  repoRoot: string | null;
+  headCommit: string | null;
+  dirty: boolean | null;
+  unmergedCommits: boolean | null;
+  locked: boolean | null;
+  hasSubmodules: boolean;
+} {
+  // Batch top-level, git-dir, common-dir, and HEAD into one git rev-parse invocation.
+  const revParseOut = tryGit(canonicalEntry, [
+    "rev-parse",
+    "--path-format=absolute",
+    "--show-toplevel",
+    "--git-dir",
+    "--git-common-dir",
+    "--verify",
+    "HEAD",
+  ]);
+  let top: string | null = null;
+  let gitDir: string | null = null;
+  let commonDir: string | null = null;
+  let headCommit: string | null = null;
+
+  if (revParseOut !== null) {
+    const lines = revParseOut.split(/\r?\n/);
+    if (lines.length === 4) {
+      [top, gitDir, commonDir, headCommit] = lines as [string, string, string, string];
+    }
+  } else {
+    top = tryGit(canonicalEntry, ["rev-parse", "--show-toplevel"]);
+    gitDir = tryGit(canonicalEntry, ["rev-parse", "--path-format=absolute", "--git-dir"]);
+    commonDir = tryGit(canonicalEntry, ["rev-parse", "--path-format=absolute", "--git-common-dir"]);
+  }
+
+  if (
+    top === null ||
+    gitDir === null ||
+    commonDir === null ||
+    safeCanonicalExistingPath(top) !== canonicalEntry ||
+    safeCanonicalExistingPath(gitDir) === safeCanonicalExistingPath(commonDir)
+  ) {
+    return {
+      kind: "orphan_dir",
+      repoRoot: null,
+      headCommit: null,
+      dirty: null,
+      unmergedCommits: null,
+      locked: null,
+      hasSubmodules: false,
+    };
+  }
+
+  const repoRoot = resolveRepoRootFromCommonDir(commonDir);
+  if (headCommit === null) {
+    headCommit = tryGit(canonicalEntry, ["rev-parse", "--verify", "HEAD"]);
+  }
+  const locked = fs.existsSync(path.join(safeCanonicalExistingPath(gitDir), "locked"));
+  let hasSubmodules = false;
+  if (fs.existsSync(path.join(canonicalEntry, ".gitmodules"))) {
+    const subStatus = tryGit(canonicalEntry, ["submodule", "status"]);
+    hasSubmodules =
+      subStatus === null ||
+      subStatus
+        .split(/\r?\n/)
+        .some((line) => line.length > 0 && !line.startsWith("-"));
+  }
+  const statusOut = tryGit(canonicalEntry, [
+    "--no-optional-locks",
+    "status",
+    "--porcelain",
+    "-uall",
+    "--ignore-submodules=none",
+  ]);
+  const dirty = statusOut !== null ? statusOut.length > 0 : null;
+
+  let unmergedCommits: boolean | null = null;
+  if (headCommit && fs.existsSync(repoRoot)) {
+    const revListOut = tryGit(repoRoot, [
+      "rev-list",
+      "--count",
+      headCommit,
+      "--not",
+      "HEAD",
+      "--branches",
+      "--tags",
+      "--remotes",
+    ]);
+    if (revListOut !== null && /^\d+$/.test(revListOut)) {
+      unmergedCommits = Number(revListOut) > 0;
+    }
+  }
+
+  return {
+    kind: "worktree",
+    repoRoot,
+    headCommit,
+    dirty,
+    unmergedCommits,
+    locked,
+    hasSubmodules,
+  };
+}
+
+function computeLatestActivityMs(dirMtimeMs: number, tasks: TaskRecord[]): number {
+  let latest = Number.isFinite(dirMtimeMs) ? dirMtimeMs : 0;
+  for (const task of tasks) {
+    const parsed = Date.parse(task.completedAt ?? task.updatedAt ?? task.createdAt);
+    if (Number.isFinite(parsed) && parsed > latest) {
+      latest = parsed;
+    }
+  }
+  return latest;
+}
+
+/** Lists all managed worktree entries under MARSHAI_HOME/worktrees with safety & Git diagnostics. */
+export function listManagedWorktrees(
+  marshaiHome = getMarshaiHome(),
+  options?: { nowMs?: number; filterTaskIds?: ReadonlySet<string> }
+): ManagedWorktreeEntry[] {
+  const { root, exists } = assertSafeWorktreesRoot(marshaiHome);
+  if (!exists) {
+    return [];
+  }
+
+  const nowMs = options?.nowMs ?? Date.now();
+  const idx = buildTaskLookupIndex(marshaiHome);
+  const filter = options?.filterTaskIds;
+  const names = fs
+    .readdirSync(root)
+    .filter((name) => !filter || filter.has(name))
+    .sort((a, b) => a.localeCompare(b));
+  const entries: ManagedWorktreeEntry[] = [];
+
+  for (const entryName of names) {
+    const entryPath = path.join(root, entryName);
+    const lstat = fs.lstatSync(entryPath);
+    const leafCanonicalEntryPath = canonicalizeParentPreservingLeaf(entryPath);
+    const associated = collectAssociatedTasks(entryName, entryPath, leafCanonicalEntryPath, idx);
+    const owning = idx.taskById.get(entryName);
+    const corrupt = idx.corruptById.get(entryName);
+
+    const activeTaskIds = associated
+      .filter((t) => t.status === "running")
+      .map((t) => t.taskId)
+      .sort((a, b) => a.localeCompare(b));
+
+    let taskStatus: TaskStatus | "missing" | "corrupt" = "missing";
+    if (corrupt) {
+      taskStatus = "corrupt";
+    } else if (owning) {
+      taskStatus = owning.status;
+    } else if (activeTaskIds.length > 0) {
+      taskStatus = "running";
+    } else if (associated[0]) {
+      taskStatus = associated[0].status;
+    }
+
+    const latestMs = computeLatestActivityMs(lstat.mtimeMs, associated);
+    const updatedAt = new Date(latestMs).toISOString();
+    const ageMs = Math.max(0, nowMs - latestMs);
+    const baseCommit =
+      owning?.gitSnapshot?.base_commit ??
+      associated.find((t) => t.gitSnapshot?.base_commit)?.gitSnapshot?.base_commit ??
+      null;
+
+    if (lstat.isSymbolicLink()) {
+      entries.push({
+        task_id: entryName,
+        path: entryPath,
+        kind: "symlink",
+        repo_root: null,
+        task_status: taskStatus,
+        active_task_ids: activeTaskIds,
+        head_commit: null,
+        base_commit: baseCommit,
+        dirty: null,
+        unmerged_commits: null,
+        locked: null,
+        updated_at: updatedAt,
+        age_ms: ageMs,
+        safe_to_clean: false,
+        blocked_reasons: ["symlink"],
+      });
+      continue;
+    }
+
+    if (!lstat.isDirectory()) {
+      entries.push({
+        task_id: entryName,
+        path: entryPath,
+        kind: "non_directory",
+        repo_root: null,
+        task_status: taskStatus,
+        active_task_ids: activeTaskIds,
+        head_commit: null,
+        base_commit: baseCommit,
+        dirty: null,
+        unmerged_commits: null,
+        locked: null,
+        updated_at: updatedAt,
+        age_ms: ageMs,
+        safe_to_clean: false,
+        blocked_reasons: ["non_directory"],
+      });
+      continue;
+    }
+
+    const canonicalEntryPath = safeCanonicalExistingPath(entryPath);
+    const inspected = inspectWorktreeGitState(canonicalEntryPath);
+    const blockedReasons: ManagedWorktreeBlockReason[] = [];
+    if (inspected.kind === "orphan_dir") {
+      blockedReasons.push("orphan_dir");
+    }
+    if (activeTaskIds.length > 0) {
+      blockedReasons.push("task_running");
+    }
+    if (taskStatus === "corrupt") {
+      blockedReasons.push("corrupt_task_meta");
+    }
+    if (inspected.kind === "worktree") {
+      if (inspected.locked === true) {
+        blockedReasons.push("locked");
+      }
+      if (inspected.hasSubmodules) {
+        blockedReasons.push("submodules");
+      }
+      if (inspected.dirty === true) {
+        blockedReasons.push("dirty");
+      }
+      if (inspected.unmergedCommits === true) {
+        blockedReasons.push("unmerged_commits");
+      }
+      if (inspected.dirty === null || inspected.unmergedCommits === null) {
+        blockedReasons.push("unverified_git");
+      }
+    }
+
+    entries.push({
+      task_id: entryName,
+      path: entryPath,
+      kind: inspected.kind,
+      repo_root: inspected.repoRoot ?? owning?.cwd ?? null,
+      task_status: taskStatus,
+      active_task_ids: activeTaskIds,
+      head_commit: inspected.headCommit,
+      base_commit: baseCommit,
+      dirty: inspected.dirty,
+      unmerged_commits: inspected.unmergedCommits,
+      locked: inspected.locked,
+      updated_at: updatedAt,
+      age_ms: ageMs,
+      safe_to_clean: blockedReasons.length === 0,
+      blocked_reasons: blockedReasons,
+    });
+  }
+
+  return entries.sort((a, b) => {
+    const cmp = b.updated_at.localeCompare(a.updated_at);
+    return cmp !== 0 ? cmp : a.task_id.localeCompare(b.task_id);
+  });
+}
+
+function emptyCleanReport(params: {
+  ok: boolean;
+  dryRun: boolean;
+  force: boolean;
+  worktreesRoot: string;
+  error?: string;
+  results?: WorktreeCleanResultItem[];
+}): WorktreeCleanReport {
+  return {
+    ok: params.ok,
+    dry_run: params.dryRun,
+    force: params.force,
+    worktrees_root: params.worktreesRoot,
+    removed_count: 0,
+    would_remove_count: 0,
+    skipped_count: 0,
+    error_count: params.error ? 1 : 0,
+    results: params.results ?? [],
+    ...(params.error ? { error: params.error } : {}),
+  };
+}
+
+/** Safely cleans selected or stale managed worktrees with fail-closed symlink & unmerged guards. */
+export function cleanManagedWorktrees(options: {
+  taskIds?: string[];
+  all?: boolean;
+  olderThanMs?: number;
+  dryRun?: boolean;
+  force?: boolean;
+  marshaiHome?: string;
+  nowMs?: number;
+}): WorktreeCleanReport {
+  const marshaiHome = options.marshaiHome ?? getMarshaiHome();
+  const dryRun = options.dryRun ?? false;
+  const force = options.force ?? false;
+  const explicitIds = [...new Set((options.taskIds ?? []).filter((s) => s.length > 0))];
+  const hasExplicitIds = explicitIds.length > 0;
+  const hasBatchSelector = Boolean(options.all) || options.olderThanMs !== undefined;
+  const worktreesRoot = getWorktreesRoot(marshaiHome);
+
+  if (!hasExplicitIds && !hasBatchSelector) {
+    return emptyCleanReport({
+      ok: false,
+      dryRun,
+      force,
+      worktreesRoot,
+      error: "Specify at least one <task_id>, --all, or --older-than <duration>.",
+    });
+  }
+
+  let allEntries: ManagedWorktreeEntry[];
+  try {
+    for (const id of explicitIds) {
+      assertSafeWorktreeTaskId(id);
+    }
+    assertSafeWorktreesRoot(marshaiHome);
+    allEntries = listManagedWorktrees(marshaiHome, {
+      nowMs: options.nowMs,
+      ...(hasExplicitIds ? { filterTaskIds: new Set(explicitIds) } : {}),
+    });
+  } catch (err) {
+    return emptyCleanReport({
+      ok: false,
+      dryRun,
+      force,
+      worktreesRoot,
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+  const byId = new Map(allEntries.map((e) => [e.task_id, e]));
+
+  const selected: Array<{ id: string; entry?: ManagedWorktreeEntry }> = [];
+  if (hasExplicitIds) {
+    for (const id of explicitIds) {
+      const entry = byId.get(id);
+      if (
+        entry &&
+        options.olderThanMs !== undefined &&
+        entry.age_ms < options.olderThanMs
+      ) {
+        continue;
+      }
+      selected.push({ id, entry });
+    }
+  } else {
+    for (const entry of allEntries) {
+      if (options.olderThanMs !== undefined && entry.age_ms < options.olderThanMs) {
+        continue;
+      }
+      selected.push({ id: entry.task_id, entry });
+    }
+  }
+
+  const results: WorktreeCleanResultItem[] = [];
+  let removedCount = 0;
+  let wouldRemoveCount = 0;
+  let skippedCount = 0;
+  let notFoundCount = 0;
+  let errorCount = 0;
+
+  for (const item of selected) {
+    const entry = item.entry;
+    if (!entry) {
+      notFoundCount += 1;
+      results.push({
+        task_id: item.id,
+        path: null,
+        status: "not_found",
+        message: `Managed worktree "${item.id}" not found.`,
+      });
+      continue;
+    }
+
+    const recordNonDirOrEscape = (reason: "symlink" | "non_directory", msg: string) => {
+      if (!force && !hasExplicitIds) {
+        skippedCount += 1;
+        results.push({
+          task_id: entry.task_id,
+          path: entry.path,
+          status: "skipped",
+          reasons: [reason],
+        });
+      } else {
+        errorCount += 1;
+        results.push({
+          task_id: entry.task_id,
+          path: entry.path,
+          status: "error",
+          reasons: [reason],
+          message: msg,
+        });
+      }
+    };
+
+    if (entry.kind === "symlink" || entry.kind === "non_directory") {
+      recordNonDirOrEscape(entry.kind, `Refusing to remove ${entry.kind} at ${entry.path}`);
+      continue;
+    }
+
+    if (!force && !entry.safe_to_clean) {
+      skippedCount += 1;
+      results.push({
+        task_id: entry.task_id,
+        path: entry.path,
+        status: "skipped",
+        reasons: entry.blocked_reasons,
+      });
+      continue;
+    }
+
+    if (
+      force &&
+      entry.kind === "worktree" &&
+      entry.blocked_reasons.includes("locked") &&
+      entry.repo_root &&
+      fs.existsSync(entry.repo_root)
+    ) {
+      errorCount += 1;
+      results.push({
+        task_id: entry.task_id,
+        path: entry.path,
+        status: "error",
+        reasons: ["locked"],
+        message: `Worktree "${entry.task_id}" is locked in Git; unlock it with "git worktree unlock" before removing.`,
+      });
+      continue;
+    }
+
+    if (dryRun) {
+      wouldRemoveCount += 1;
+      results.push({
+        task_id: entry.task_id,
+        path: entry.path,
+        status: "would_remove",
+        ...(entry.blocked_reasons.length > 0 ? { reasons: entry.blocked_reasons } : {}),
+      });
+      continue;
+    }
+
+    try {
+      const { exists } = assertSafeWorktreesRoot(marshaiHome);
+      if (!exists) {
+        notFoundCount += 1;
+        results.push({
+          task_id: entry.task_id,
+          path: null,
+          status: "not_found",
+          message: `Worktrees root vanished before removal.`,
+        });
+        continue;
+      }
+      const entryLstat = fs.lstatSync(entry.path, { throwIfNoEntry: false });
+      if (!entryLstat) {
+        notFoundCount += 1;
+        results.push({
+          task_id: entry.task_id,
+          path: null,
+          status: "not_found",
+          message: `Managed worktree "${entry.task_id}" no longer exists.`,
+        });
+        continue;
+      }
+      if (entryLstat.isSymbolicLink() || !entryLstat.isDirectory()) {
+        const reason = entryLstat.isSymbolicLink() ? "symlink" : "non_directory";
+        recordNonDirOrEscape(reason, `Refusing to remove ${reason} at ${entry.path}`);
+        continue;
+      }
+
+      const canonicalRoot = fs.realpathSync.native(worktreesRoot);
+      const canonicalTarget = fs.realpathSync.native(entry.path);
+      if (path.dirname(canonicalTarget) !== canonicalRoot) {
+        recordNonDirOrEscape("symlink", `Refusing path escaping worktrees root: ${entry.path}`);
+        continue;
+      }
+
+      if (!force) {
+        const freshIdx = buildTaskLookupIndex(marshaiHome);
+        const freshAssociated = collectAssociatedTasks(
+          entry.task_id,
+          entry.path,
+          canonicalizeParentPreservingLeaf(entry.path),
+          freshIdx
+        );
+        const rechecked = inspectWorktreeGitState(canonicalTarget);
+        const freshReasons: ManagedWorktreeBlockReason[] = [];
+        if (rechecked.kind !== "worktree") {
+          freshReasons.push("orphan_dir");
+        }
+        if (freshAssociated.some((t) => t.status === "running")) {
+          freshReasons.push("task_running");
+        }
+        if (freshIdx.corruptById.has(entry.task_id)) {
+          freshReasons.push("corrupt_task_meta");
+        }
+        if (rechecked.kind === "worktree") {
+          if (rechecked.locked === true) freshReasons.push("locked");
+          if (rechecked.hasSubmodules) freshReasons.push("submodules");
+          if (rechecked.dirty === true) freshReasons.push("dirty");
+          if (rechecked.unmergedCommits === true) freshReasons.push("unmerged_commits");
+          if (rechecked.dirty === null || rechecked.unmergedCommits === null) {
+            freshReasons.push("unverified_git");
+          }
+        }
+        if (freshReasons.length > 0) {
+          skippedCount += 1;
+          results.push({
+            task_id: entry.task_id,
+            path: entry.path,
+            status: "skipped",
+            reasons: freshReasons,
+          });
+          continue;
+        }
+      }
+
+      if (entry.kind === "worktree" && entry.repo_root && fs.existsSync(entry.repo_root)) {
+        git(
+          entry.repo_root,
+          force
+            ? ["worktree", "remove", "--force", canonicalTarget]
+            : ["worktree", "remove", canonicalTarget]
+        );
+      } else {
+        fs.rmSync(canonicalTarget, { recursive: true, force: true });
+      }
+      removedCount += 1;
+      results.push({
+        task_id: entry.task_id,
+        path: entry.path,
+        status: "removed",
+      });
+    } catch (err) {
+      errorCount += 1;
+      results.push({
+        task_id: entry.task_id,
+        path: entry.path,
+        status: "error",
+        message: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  const ok = hasExplicitIds
+    ? errorCount === 0 && skippedCount === 0 && notFoundCount === 0
+    : errorCount === 0;
+
+  return {
+    ok,
+    dry_run: dryRun,
+    force,
+    worktrees_root: worktreesRoot,
+    removed_count: removedCount,
+    would_remove_count: wouldRemoveCount,
+    skipped_count: skippedCount,
+    error_count: errorCount,
+    results,
+  };
 }

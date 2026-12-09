@@ -28,6 +28,12 @@ import {
   STRATEGY_NONE,
 } from "./strategy.js";
 import { waitForTasks } from "./wait.js";
+import {
+  cleanManagedWorktrees,
+  getWorktreesRoot,
+  listManagedWorktrees,
+  parseDurationMs,
+} from "./worktree.js";
 
 const VERSION = MARSHAI_VERSION;
 
@@ -69,6 +75,8 @@ Usage:
   marshai strategy [show]                   Print active strategy and workspace paths
   marshai strategy list                     List installed and bundled strategies
   marshai strategy use <name|none>          Switch active strategy (or disable with none)
+  marshai worktree [list] [--json]          List managed worktrees and cleanup safety status
+  marshai worktree clean [options]          Safely remove completed/stale managed worktrees
   marshai --help | -h                       Show this help
   marshai --version | -v                    Show version
 `);
@@ -538,6 +546,186 @@ export function cmdStrategy(
   process.exitCode = 1;
 }
 
+const WORKTREE_USAGE_TEXT = `Usage:
+  marshai worktree [list] [--json]
+  marshai worktree clean [<task_id...>] [--all] [--older-than <dur>] [--dry-run] [--force] [--json]
+
+Options:
+  --all                 Target all managed worktrees under <MARSHAI_HOME>/worktrees
+  --older-than <dur>    Filter targets by age threshold (e.g. 30m, 24h, 7d)
+  --dry-run             Preview planned removals without modifying disk
+  --force               Override safety skips (dirty, unmerged, running, corrupt); symlinks remain blocked
+  --json                Output structured JSON report`;
+
+function failWorktreeCli(message: string, wantsJson: boolean, showUsage = false): void {
+  if (wantsJson) {
+    console.log(JSON.stringify({ ok: false, error: message }, null, 2));
+  } else {
+    console.error(message);
+    if (showUsage) {
+      console.error(WORKTREE_USAGE_TEXT);
+    }
+  }
+  process.exitCode = 1;
+}
+
+function formatAgeCompact(ageMs: number): string {
+  const sec = Math.floor(ageMs / 1_000);
+  if (sec < 60) return `${sec}s`;
+  const min = Math.floor(sec / 60);
+  if (min < 60) return `${min}m`;
+  const hr = Math.floor(min / 60);
+  if (hr < 48) return `${hr}h`;
+  return `${Math.floor(hr / 24)}d`;
+}
+
+/** CLI handler for `marshai worktree list | clean`. */
+export function cmdWorktree(
+  args: string[],
+  overrides?: { marshaiHome?: string; nowMs?: number }
+): void {
+  const marshaiHome = overrides?.marshaiHome ?? getMarshaiHome();
+  const wantsJson = args.includes("--json");
+  const first = args[0];
+
+  if (args.includes("--help") || args.includes("-h") || first === "help") {
+    console.log(WORKTREE_USAGE_TEXT);
+    return;
+  }
+
+  const sub = !first || first.startsWith("-") ? "list" : first;
+  const subArgs = sub === first ? args.slice(1) : args;
+
+  if (sub === "list") {
+    let json = false;
+    for (const arg of subArgs) {
+      if (arg === "--json") {
+        json = true;
+      } else {
+        failWorktreeCli(`Unknown worktree list option: ${arg}`, wantsJson);
+        return;
+      }
+    }
+    const worktreesRoot = getWorktreesRoot(marshaiHome);
+    try {
+      const worktrees = listManagedWorktrees(marshaiHome, {
+        nowMs: overrides?.nowMs,
+      });
+      if (json) {
+        console.log(JSON.stringify({ worktrees_root: worktreesRoot, worktrees }, null, 2));
+        return;
+      }
+      console.log(`Worktrees root: ${worktreesRoot}`);
+      if (worktrees.length === 0) {
+        console.log("No managed worktrees found.");
+        return;
+      }
+      for (const wt of worktrees) {
+        const safety = wt.safe_to_clean
+          ? "safe_to_clean"
+          : `blocked:${wt.blocked_reasons.join(",")}`;
+        console.log(
+          `- ${wt.task_id}: kind=${wt.kind} task=${wt.task_status} age=${formatAgeCompact(wt.age_ms)} ${safety}`
+        );
+      }
+      return;
+    } catch (err) {
+      failWorktreeCli(err instanceof Error ? err.message : String(err), json);
+      return;
+    }
+  }
+
+  if (sub === "clean") {
+    let all = false;
+    let dryRun = false;
+    let force = false;
+    let json = false;
+    let olderThanMs: number | undefined;
+    const taskIds: string[] = [];
+
+    for (let i = 0; i < subArgs.length; i += 1) {
+      const arg = subArgs[i];
+      if (!arg) continue;
+      if (arg === "--all") {
+        all = true;
+        continue;
+      }
+      if (arg === "--dry-run") {
+        dryRun = true;
+        continue;
+      }
+      if (arg === "--force") {
+        force = true;
+        continue;
+      }
+      if (arg === "--json") {
+        json = true;
+        continue;
+      }
+      if (arg === "--older-than" || arg.startsWith("--older-than=")) {
+        const raw =
+          arg === "--older-than"
+            ? subArgs[++i]
+            : arg.slice("--older-than=".length);
+        if (!raw || (arg === "--older-than" && raw.startsWith("-"))) {
+          failWorktreeCli(
+            "Missing --older-than value (expected e.g. 24h, 7d).",
+            wantsJson
+          );
+          return;
+        }
+        try {
+          olderThanMs = parseDurationMs(raw);
+        } catch (err) {
+          failWorktreeCli(err instanceof Error ? err.message : String(err), wantsJson);
+          return;
+        }
+        continue;
+      }
+      if (arg.startsWith("-")) {
+        failWorktreeCli(`Unknown worktree clean option: ${arg}`, wantsJson);
+        return;
+      }
+      taskIds.push(arg);
+    }
+
+    const report = cleanManagedWorktrees({
+      taskIds,
+      all,
+      olderThanMs,
+      dryRun,
+      force,
+      marshaiHome,
+      nowMs: overrides?.nowMs,
+    });
+
+    if (json) {
+      console.log(JSON.stringify(report, null, 2));
+    } else {
+      if (report.error) {
+        console.error(report.error);
+      }
+      for (const item of report.results) {
+        const suffix = item.reasons?.length ? ` (${item.reasons.join(", ")})` : "";
+        const msg = item.message ? ` — ${item.message}` : "";
+        console.log(`- [${item.status}] ${item.task_id}${suffix}${msg}`);
+      }
+      if (!report.error) {
+        console.log(
+          `Summary: removed=${report.removed_count}, would_remove=${report.would_remove_count}, skipped=${report.skipped_count}, errors=${report.error_count}`
+        );
+      }
+    }
+
+    if (!report.ok) {
+      process.exitCode = 1;
+    }
+    return;
+  }
+
+  failWorktreeCli(`Unknown worktree subcommand: ${sub}`, wantsJson, true);
+}
+
 function cmdPolicy(args: string[]): void {
   const sub = args[0];
   const configPath = getConfigPath();
@@ -811,6 +999,11 @@ async function main(): Promise<void> {
 
   if (command === "strategy") {
     cmdStrategy(rest);
+    return;
+  }
+
+  if (command === "worktree") {
+    cmdWorktree(rest);
     return;
   }
 
