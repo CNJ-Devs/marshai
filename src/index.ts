@@ -823,10 +823,27 @@ function isDirectExecution(): boolean {
   const entryArg = process.argv[1];
   if (!entryArg) return false;
   try {
-    return (
-      fs.realpathSync.native(path.resolve(entryArg)) ===
-      fs.realpathSync.native(fileURLToPath(import.meta.url))
-    );
+    const selfPath = fs.realpathSync.native(fileURLToPath(import.meta.url));
+    const resolvedArg = path.resolve(entryArg);
+    const candidates = [
+      resolvedArg,
+      `${resolvedArg}.js`,
+      `${resolvedArg}.mjs`,
+      `${resolvedArg}.cjs`,
+      `${resolvedArg}.ts`,
+      `${resolvedArg}.mts`,
+      path.join(resolvedArg, "index.js"),
+      path.join(resolvedArg, "index.mjs"),
+      path.join(resolvedArg, "index.cjs"),
+      path.join(resolvedArg, "index.ts"),
+    ];
+    return candidates.some((candidate) => {
+      try {
+        return fs.realpathSync.native(candidate) === selfPath;
+      } catch {
+        return false;
+      }
+    });
   } catch {
     return false;
   }

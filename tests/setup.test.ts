@@ -350,12 +350,16 @@ process.exit(2);
   it("runs `marshai setup --help` and `--dry-run --json` in-process via cmdSetup", async () => {
     const base = makeTempDir();
     const homeDir = path.join(base, "home");
+    const emptyBin = path.join(base, "empty-bin");
     fs.mkdirSync(homeDir, { recursive: true });
+    fs.mkdirSync(emptyBin, { recursive: true });
     const cliEnv = {
       ...process.env,
       HOME: homeDir,
       MARSHAI_HOME: path.join(homeDir, ".config", "marshai"),
-      PATH: path.dirname(process.execPath),
+      CODEX_HOME: path.join(homeDir, ".codex"),
+      CLAUDE_CONFIG_DIR: path.join(homeDir, ".claude"),
+      PATH: emptyBin,
     };
     const entrypoint = path.join(REPO_ROOT, "dist", "index.js");
     const invokeSetup = async (args: string[]) => {

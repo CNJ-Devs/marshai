@@ -545,13 +545,34 @@ describe("MarshAI built-artifact stdio MCP & CLI E2E", () => {
   it("runs built dist/index.js setup and strategy CLI commands end-to-end", async () => {
     const cliHome = makeTempDir("marshai-e2e-cli-ss-home-root-");
     const marshaiHome = path.join(cliHome, ".config", "marshai");
+    const emptyBin = path.join(cliHome, "empty-bin");
+    fs.mkdirSync(emptyBin, { recursive: true });
     const env: Record<string, string> = {
       ...process.env,
       HOME: cliHome,
       XDG_CONFIG_HOME: path.join(cliHome, ".config"),
       MARSHAI_HOME: marshaiHome,
-      PATH: path.dirname(process.execPath),
+      CODEX_HOME: path.join(cliHome, ".codex"),
+      CLAUDE_CONFIG_DIR: path.join(cliHome, ".claude"),
+      PATH: emptyBin,
     };
+
+    const verExplicit = await execFileAsync(process.execPath, [DIST_ENTRY, "--version"], {
+      env,
+    });
+    const verExtensionless = await execFileAsync(
+      process.execPath,
+      [path.join(REPO_ROOT, "dist", "index"), "--version"],
+      { env }
+    );
+    const verDir = await execFileAsync(
+      process.execPath,
+      [path.join(REPO_ROOT, "dist"), "--version"],
+      { env }
+    );
+    expect(verExplicit.stdout.trim().length).toBeGreaterThan(0);
+    expect(verExtensionless.stdout).toBe(verExplicit.stdout);
+    expect(verDir.stdout).toBe(verExplicit.stdout);
 
     const helpRes = await execFileAsync(process.execPath, [DIST_ENTRY, "setup", "--help"], {
       env,
