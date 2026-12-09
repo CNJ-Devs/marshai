@@ -13,6 +13,14 @@ import {
   validateManagedWorktree,
 } from "../src/worktree.js";
 
+function git(cwd: string, ...args: string[]): string {
+  return execFileSync("git", args, {
+    cwd,
+    env: stripGitLocationEnv(process.env),
+    encoding: "utf8",
+  }).trim();
+}
+
 function initCommittedRepo(repo: string): void {
   try {
     const sharedTemplate = inject("gitTemplateDir");
@@ -23,22 +31,8 @@ function initCommittedRepo(repo: string): void {
   } catch {
     // Fall back when globalSetup context is absent.
   }
-  const cleanEnv = stripGitLocationEnv(process.env);
-  execFileSync("git", ["init"], { cwd: repo, env: cleanEnv });
-  execFileSync(
-    "git",
-    [
-      "-c",
-      "user.name=Test",
-      "-c",
-      "user.email=test@example.com",
-      "commit",
-      "--allow-empty",
-      "-m",
-      "init",
-    ],
-    { cwd: repo, env: cleanEnv }
-  );
+  git(repo, "init");
+  git(repo, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "--allow-empty", "-m", "init");
 }
 
 describe("managed worktrees", () => {
@@ -69,21 +63,21 @@ describe("managed worktrees", () => {
     } finally { vi.unstubAllEnvs(); }
     const wt = path.join(fs.realpathSync(nestedHome), "worktrees", "task-one");
     expect(getWorktreesRoot(nestedHome)).toBe(path.join(nestedHome, "worktrees"));
-    const head = execFileSync("git", ["rev-parse", "HEAD"], { cwd: repo, encoding: "utf8" }).trim();
+    const head = git(repo, "rev-parse", "HEAD");
     expect(managed).toEqual({ repoRoot: fs.realpathSync(repo), worktreePath: wt, headCommit: head });
-    expect(execFileSync("git", ["rev-parse", "HEAD"], { cwd: wt, encoding: "utf8" }).trim()).toBe(head);
-    expect(execFileSync("git", ["branch", "--show-current"], { cwd: wt, encoding: "utf8" }).trim()).toBe("");
+    expect(git(wt, "rev-parse", "HEAD")).toBe(head);
+    expect(git(wt, "branch", "--show-current")).toBe("");
     expect(validateManagedWorktree(wt)).toBe(wt);
     const link = path.join(home, "caller-link");
     fs.symlinkSync(repo, link, "dir");
-    execFileSync("git", ["init", "-q"], { cwd: nestedHome });
+    git(nestedHome, "init", "-q");
     expect(validateManagedWorktree(link)).toBeNull();
     for (const invalid of [subdir, repo, nestedHome]) expect(validateManagedWorktree(invalid, repo)).toBeNull();
   });
 
   it("rejects a non-repository and an unborn HEAD before creating a worktree", () => {
     expect(() => createManagedWorktree(repo, "task", home)).toThrow(/not inside a Git/);
-    execFileSync("git", ["init"], { cwd: repo });
+    git(repo, "init");
     expect(() => createManagedWorktree(repo, "task", home)).toThrow(/no HEAD commit/);
     expect(fs.existsSync(getWorktreesRoot(home))).toBe(false);
   });
@@ -107,7 +101,7 @@ describe("managed worktrees", () => {
 
   it("reports untracked new files in gitSnapshot even when status.showUntrackedFiles=no", () => {
     initCommittedRepo(repo);
-    execFileSync("git", ["config", "status.showUntrackedFiles", "no"], { cwd: repo });
+    git(repo, "config", "status.showUntrackedFiles", "no");
 
     const baseline = captureExecutionBaseline(repo);
     fs.writeFileSync(path.join(repo, "brand-new.txt"), "hello\n", "utf8");
@@ -116,20 +110,11 @@ describe("managed worktrees", () => {
   });
 
   it("GATE_PROPOSAL: isolates global git template creation from inherited GIT_DIR and GIT_INDEX_FILE", () => {
-    const cleanEnv = stripGitLocationEnv(process.env);
     initCommittedRepo(repo);
     fs.writeFileSync(path.join(repo, "staged.txt"), "keep-staged\n", "utf8");
-    execFileSync("git", ["add", "staged.txt"], { cwd: repo, env: cleanEnv });
-    const headBefore = execFileSync("git", ["rev-parse", "HEAD"], {
-      cwd: repo,
-      env: cleanEnv,
-      encoding: "utf8",
-    }).trim();
-    const statusBefore = execFileSync("git", ["status", "--porcelain"], {
-      cwd: repo,
-      env: cleanEnv,
-      encoding: "utf8",
-    }).trim();
+    git(repo, "add", "staged.txt");
+    const headBefore = git(repo, "rev-parse", "HEAD");
+    const statusBefore = git(repo, "status", "--porcelain");
 
     let templateDir = "";
     let teardown: (() => void) | undefined;
@@ -143,27 +128,9 @@ describe("managed worktrees", () => {
       } as unknown as Parameters<typeof globalSetup>[0]);
       vi.unstubAllEnvs();
       expect(fs.existsSync(path.join(templateDir, ".git"))).toBe(true);
-      expect(
-        execFileSync("git", ["rev-parse", "--verify", "HEAD"], {
-          cwd: templateDir,
-          env: stripGitLocationEnv(process.env),
-          encoding: "utf8",
-        }).trim()
-      ).toMatch(/^[0-9a-f]{40}$/);
-      expect(
-        execFileSync("git", ["rev-parse", "HEAD"], {
-          cwd: repo,
-          env: stripGitLocationEnv(process.env),
-          encoding: "utf8",
-        }).trim()
-      ).toBe(headBefore);
-      expect(
-        execFileSync("git", ["status", "--porcelain"], {
-          cwd: repo,
-          env: stripGitLocationEnv(process.env),
-          encoding: "utf8",
-        }).trim()
-      ).toBe(statusBefore);
+      expect(git(templateDir, "rev-parse", "--verify", "HEAD")).toMatch(/^[0-9a-f]{40}$/);
+      expect(git(repo, "rev-parse", "HEAD")).toBe(headBefore);
+      expect(git(repo, "status", "--porcelain")).toBe(statusBefore);
     } finally {
       vi.unstubAllEnvs();
       teardown?.();
