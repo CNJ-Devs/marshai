@@ -218,4 +218,52 @@ describe("worktree list & clean operations", () => {
     expect(cleanManagedWorktrees({ all: true, force: true, marshaiHome: symHome }).ok).toBe(false);
     expect(fs.readFileSync(path.join(ext, "sentinel.txt"), "utf8")).toBe("precious");
   });
+
+  it("blocks explicit dirty targets unless --force, and keeps symlink entries/roots fail-closed", () => {
+    const dirty = createManagedWorktree(repo, "tsk_dirty", home);
+    fs.writeFileSync(path.join(dirty.worktreePath, "dirty.txt"), "keep", "utf8");
+
+    const ext = path.join(home, "external");
+    fs.mkdirSync(ext, { recursive: true });
+    fs.writeFileSync(path.join(ext, "sentinel.txt"), "precious", "utf8");
+    fs.symlinkSync(ext, path.join(getWorktreesRoot(home), "tsk_link"), "dir");
+
+    expect(runCli(["clean", "tsk_dirty", "--json"]).exitCode).toBe(1);
+    expect(fs.existsSync(dirty.worktreePath)).toBe(true);
+
+    expect(runCli(["clean", "tsk_dirty", "--force", "--json"]).exitCode).toBe(0);
+    expect(fs.existsSync(dirty.worktreePath)).toBe(false);
+
+    expect(runCli(["clean", "tsk_link", "--force", "--json"]).exitCode).toBe(1);
+    const forcedBatch = runCli(["clean", "--all", "--force", "--json"]);
+    expect(forcedBatch.exitCode).toBe(1);
+    expect(JSON.parse(forcedBatch.stdout)).toMatchObject({ ok: false, error_count: 1 });
+    expect(fs.readFileSync(path.join(ext, "sentinel.txt"), "utf8")).toBe("precious");
+
+    const symHome = path.join(home, "sym-home");
+    fs.mkdirSync(symHome, { recursive: true });
+    fs.symlinkSync(ext, path.join(symHome, "worktrees"), "dir");
+    expect(() => listManagedWorktrees(symHome)).toThrow(/symlink/i);
+    expect(cleanManagedWorktrees({ all: true, force: true, marshaiHome: symHome }).ok).toBe(false);
+    expect(fs.readFileSync(path.join(ext, "sentinel.txt"), "utf8")).toBe("precious");
+
+    // Injected enumeration error (EACCES) in `--json` dry-run still returns structured JSON & exit 1
+    const origReaddir = fs.readdirSync;
+    vi.spyOn(fs, "readdirSync").mockImplementation(((p: fs.PathLike, opts?: unknown) => {
+      if (String(p) === getWorktreesRoot(home)) {
+        const err = new Error("EACCES: permission denied") as NodeJS.ErrnoException;
+        err.code = "EACCES";
+        throw err;
+      }
+      return origReaddir(p, opts as never);
+    }) as typeof fs.readdirSync);
+    const enumFail = runCli(["clean", "--all", "--dry-run", "--json"]);
+    vi.restoreAllMocks();
+    expect(enumFail.exitCode).toBe(1);
+    expect(JSON.parse(enumFail.stdout)).toMatchObject({
+      ok: false,
+      error_count: 1,
+      error: expect.stringContaining("EACCES"),
+    });
+  });
 });
