@@ -56,8 +56,8 @@ describe("worktree submodule safety guards", () => {
     git(subRepo, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "sub");
 
     git(repo, "-c", "protocol.file.allow=always", "submodule", "add", subRepo, "sub");
-    git(repo, "config", "-f", ".gitmodules", "submodule.sub.ignore", "dirty");
-    git(repo, "add", "-A");
+    fs.appendFileSync(path.join(repo, ".gitmodules"), "\tignore = dirty\n", "utf8");
+    git(repo, "add", ".gitmodules");
     git(repo, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "add sub");
 
     const wtSub = createManagedWorktree(repo, "tsk_sub", home);

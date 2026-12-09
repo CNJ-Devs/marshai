@@ -324,6 +324,33 @@ function isSameOrSubpath(parentDir: string, candidatePath: string): boolean {
   return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
 }
 
+function readLiveCommonDirHead(commonDir: string): string | null {
+  try {
+    const canonicalCommon = safeCanonicalExistingPath(commonDir);
+    const raw = fs.readFileSync(path.join(canonicalCommon, "HEAD"), "utf8").trim();
+    if (/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i.test(raw)) {
+      return raw;
+    }
+    if (raw.startsWith("ref:")) {
+      const refRel = raw.slice(4).trim();
+      if (!refRel || path.isAbsolute(refRel)) {
+        return null;
+      }
+      const refAbs = path.resolve(canonicalCommon, refRel);
+      if (!isSameOrSubpath(canonicalCommon, refAbs) || !fs.existsSync(refAbs)) {
+        return null;
+      }
+      const refVal = fs.readFileSync(refAbs, "utf8").trim();
+      if (/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i.test(refVal)) {
+        return refVal;
+      }
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
 function buildTaskLookupIndex(marshaiHome: string): TaskLookupIndex {
   const { tasks, corrupt } = listTasksDetailed(Number.MAX_SAFE_INTEGER, marshaiHome);
   const taskById = new Map<string, TaskRecord>();
@@ -452,12 +479,41 @@ function inspectWorktreeGitState(canonicalEntry: string): {
   const locked = fs.existsSync(path.join(safeCanonicalExistingPath(gitDir), "locked"));
   let hasSubmodules = false;
   if (fs.existsSync(path.join(canonicalEntry, ".gitmodules"))) {
-    const subStatus = tryGit(canonicalEntry, ["submodule", "status"]);
-    hasSubmodules =
-      subStatus === null ||
-      subStatus
-        .split(/\r?\n/)
-        .some((line) => line.length > 0 && !line.startsWith("-"));
+    const lsFiles = tryGit(canonicalEntry, ["--no-optional-locks", "ls-files", "-s", "-z"]);
+    if (lsFiles === null) {
+      hasSubmodules = true;
+    } else {
+      for (const rec of lsFiles.split("\0")) {
+        if (!rec.startsWith("160000 ")) continue;
+        const tabIdx = rec.indexOf("\t");
+        if (tabIdx === -1) continue;
+        const subRelPath = rec.slice(tabIdx + 1);
+        const subAbs = path.resolve(canonicalEntry, subRelPath);
+        if (!isSameOrSubpath(canonicalEntry, subAbs)) {
+          hasSubmodules = true;
+          break;
+        }
+        const subStat = fs.lstatSync(subAbs, { throwIfNoEntry: false });
+        if (!subStat) continue;
+        if (
+          subStat.isSymbolicLink() ||
+          !subStat.isDirectory() ||
+          fs.existsSync(path.join(subAbs, ".git"))
+        ) {
+          hasSubmodules = true;
+          break;
+        }
+        try {
+          if (fs.readdirSync(subAbs).length > 0) {
+            hasSubmodules = true;
+            break;
+          }
+        } catch {
+          hasSubmodules = true;
+          break;
+        }
+      }
+    }
   }
   const statusOut = tryGit(canonicalEntry, [
     "--no-optional-locks",
@@ -469,7 +525,9 @@ function inspectWorktreeGitState(canonicalEntry: string): {
   const dirty = statusOut !== null ? statusOut.length > 0 : null;
 
   let unmergedCommits: boolean | null = null;
-  if (headCommit && fs.existsSync(repoRoot)) {
+  if (headCommit && readLiveCommonDirHead(commonDir) === headCommit) {
+    unmergedCommits = false;
+  } else if (headCommit && fs.existsSync(repoRoot)) {
     const revListOut = tryGit(repoRoot, [
       "rev-list",
       "--count",

@@ -2,7 +2,7 @@ import os from "node:os";
 import { defineConfig } from "vitest/config";
 
 const cpus = os.availableParallelism();
-const workerCount = cpus <= 2 ? cpus : Math.max(cpus - 1, 2);
+const workerCount = Math.min(Math.max(cpus, 2), 6);
 
 export default defineConfig({
   test: {
