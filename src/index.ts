@@ -19,6 +19,7 @@ import { TaskRunner } from "./runner.js";
 import { MARSHAI_VERSION } from "./runtime.js";
 import { createMarshaiServer } from "./server.js";
 import { runSetup, SUPPORTED_HOSTS, type SupportedHost } from "./setup.js";
+import { computeTaskStats, formatStatsReport } from "./stats.js";
 import {
   assertValidStrategyName,
   ensureWorkspaceDir,
@@ -34,6 +35,8 @@ import {
   listManagedWorktrees,
   parseDurationMs,
 } from "./worktree.js";
+
+import type { TaskKind } from "./types.js";
 
 const VERSION = MARSHAI_VERSION;
 
@@ -77,6 +80,7 @@ Usage:
   marshai strategy use <name|none>          Switch active strategy (or disable with none)
   marshai worktree [list] [--json]          List managed worktrees and cleanup safety status
   marshai worktree clean [options]          Safely remove completed/stale managed worktrees
+  marshai stats [options]                   Summarize task success rate, duration, tokens, and reviews
   marshai --help | -h                       Show this help
   marshai --version | -v                    Show version
 `);
@@ -726,6 +730,143 @@ export function cmdWorktree(
   failWorktreeCli(`Unknown worktree subcommand: ${sub}`, wantsJson, true);
 }
 
+const STATS_USAGE_TEXT = `Usage:
+  marshai stats [options]
+
+Options:
+  --since <duration>            Only include tasks created within <duration> (e.g. 24h, 7d)
+  --executor <name>             Filter by executor profile name
+  --kind <run|resume|review>    Filter by task kind
+  --cwd <path>                  Filter by canonical working directory path
+  --json                        Output structured JSON report`;
+
+function failStatsCli(message: string, wantsJson: boolean): void {
+  if (wantsJson) {
+    console.log(JSON.stringify({ ok: false, error: message }, null, 2));
+  } else {
+    console.error(message);
+  }
+  process.exitCode = 1;
+}
+
+/** CLI handler for `marshai stats`. */
+export function cmdStats(
+  args: string[],
+  overrides?: { marshaiHome?: string; nowMs?: number }
+): void {
+  const marshaiHome = overrides?.marshaiHome ?? getMarshaiHome();
+  const wantsJson = args.includes("--json");
+
+  if (args.includes("--help") || args.includes("-h")) {
+    console.log(STATS_USAGE_TEXT);
+    return;
+  }
+
+  let json = false;
+  let sinceMs: number | undefined;
+  let sinceRaw: string | undefined;
+  let executor: string | undefined;
+  let kind: TaskKind | undefined;
+  let cwd: string | undefined;
+
+  const readValue = (arg: string, flag: string, index: number): { value?: string; nextIdx: number } => {
+    if (arg === flag) {
+      const next = args[index + 1];
+      if (!next || next.startsWith("-")) {
+        return { nextIdx: index };
+      }
+      return { value: next, nextIdx: index + 1 };
+    }
+    const inline = arg.slice(flag.length + 1);
+    return inline ? { value: inline, nextIdx: index } : { nextIdx: index };
+  };
+
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (!arg) continue;
+
+    if (arg === "--json") {
+      json = true;
+      continue;
+    }
+    if (arg === "--since" || arg.startsWith("--since=")) {
+      const parsed = readValue(arg, "--since", i);
+      if (parsed.value === undefined) {
+        failStatsCli("Missing --since value (expected e.g. 24h, 7d).", wantsJson);
+        return;
+      }
+      i = parsed.nextIdx;
+      try {
+        sinceMs = parseDurationMs(parsed.value);
+        sinceRaw = parsed.value;
+      } catch (err) {
+        failStatsCli(err instanceof Error ? err.message : String(err), wantsJson);
+        return;
+      }
+      continue;
+    }
+    if (arg === "--executor" || arg.startsWith("--executor=")) {
+      const parsed = readValue(arg, "--executor", i);
+      if (parsed.value === undefined) {
+        failStatsCli("Missing --executor value.", wantsJson);
+        return;
+      }
+      i = parsed.nextIdx;
+      executor = parsed.value;
+      continue;
+    }
+    if (arg === "--kind" || arg.startsWith("--kind=")) {
+      const parsed = readValue(arg, "--kind", i);
+      if (parsed.value === undefined) {
+        failStatsCli("Missing --kind value (expected run, resume, or review).", wantsJson);
+        return;
+      }
+      i = parsed.nextIdx;
+      if (parsed.value !== "run" && parsed.value !== "resume" && parsed.value !== "review") {
+        failStatsCli(`Invalid --kind "${parsed.value}". Expected run, resume, or review.`, wantsJson);
+        return;
+      }
+      kind = parsed.value;
+      continue;
+    }
+    if (arg === "--cwd" || arg.startsWith("--cwd=")) {
+      const parsed = readValue(arg, "--cwd", i);
+      if (parsed.value === undefined) {
+        failStatsCli("Missing --cwd value.", wantsJson);
+        return;
+      }
+      i = parsed.nextIdx;
+      cwd = parsed.value;
+      continue;
+    }
+    if (arg.startsWith("-")) {
+      failStatsCli(`Unknown stats option: ${arg}`, wantsJson);
+      return;
+    }
+    failStatsCli(`Unexpected positional argument for stats: ${arg}`, wantsJson);
+    return;
+  }
+
+  try {
+    const report = computeTaskStats({
+      marshaiHome,
+      sinceMs,
+      sinceRaw,
+      executor,
+      kind,
+      cwd,
+      nowMs: overrides?.nowMs,
+    });
+    if (json) {
+      console.log(JSON.stringify(report, null, 2));
+    } else {
+      console.log(formatStatsReport(report));
+    }
+  } catch (err) {
+    failStatsCli(err instanceof Error ? err.message : String(err), wantsJson);
+  }
+}
+
 function cmdPolicy(args: string[]): void {
   const sub = args[0];
   const configPath = getConfigPath();
@@ -1004,6 +1145,11 @@ async function main(): Promise<void> {
 
   if (command === "worktree") {
     cmdWorktree(rest);
+    return;
+  }
+
+  if (command === "stats") {
+    cmdStats(rest);
     return;
   }
 

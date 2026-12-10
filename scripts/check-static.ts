@@ -159,6 +159,7 @@ function main(): void {
           path.join(REPO_ROOT, "src", "strategy.ts"),
           path.join(REPO_ROOT, "src", "worktree.ts"),
           path.join(REPO_ROOT, "src", "setup.ts"),
+          path.join(REPO_ROOT, "src", "stats.ts"),
           ...listTsFiles(path.join(REPO_ROOT, "src", "adapters")),
         ];
         for (const absPath of guardedFiles) {

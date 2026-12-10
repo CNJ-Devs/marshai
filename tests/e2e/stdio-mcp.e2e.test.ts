@@ -735,5 +735,51 @@ describe("MarshAI built-artifact stdio MCP & CLI E2E", () => {
       removed_count: 1,
     });
     expect(fs.existsSync(managedWt)).toBe(false);
+
+    const statsHelp = await execFileAsync(
+      process.execPath,
+      [DIST_ENTRY, "stats", "--help"],
+      { env }
+    );
+    expect(statsHelp.stdout).toContain("marshai stats [options]");
+
+    const statTaskDir = path.join(marshaiHome, "tasks", "tsk_e2e_stat");
+    fs.mkdirSync(statTaskDir, { recursive: true });
+    const statNow = new Date().toISOString();
+    fs.writeFileSync(
+      path.join(statTaskDir, "meta.json"),
+      JSON.stringify({
+        taskId: "tsk_e2e_stat",
+        kind: "run",
+        executor: "codex",
+        adapter: "codex",
+        cwd: wtRepo,
+        status: "completed",
+        createdAt: statNow,
+        updatedAt: statNow,
+        completedAt: statNow,
+        durationMs: 420,
+        tokensUsed: 88,
+        logPath: path.join(statTaskDir, "output.log"),
+        outputPath: path.join(statTaskDir, "last-message.txt"),
+      }),
+      "utf8"
+    );
+    const statsJson = await execFileAsync(
+      process.execPath,
+      [DIST_ENTRY, "stats", "--json"],
+      { env }
+    );
+    expect(JSON.parse(statsJson.stdout)).toMatchObject({
+      schema: "marshai-stats/v1",
+      ok: true,
+      summary: {
+        total_tasks: 1,
+        terminal_tasks: 1,
+        success_rate: 1,
+        duration_ms: { avg_ms: 420 },
+        tokens: { reported_tasks: 1, total: 88 },
+      },
+    });
   });
 });

@@ -1,0 +1,300 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { cmdStats } from "../src/index.js";
+import { computeTaskStats, formatStatsReport } from "../src/stats.js";
+import { saveTask } from "../src/store.js";
+import type { TaskRecord } from "../src/types.js";
+
+describe("task observability stats & CLI", () => {
+  let home: string;
+
+  beforeEach(() => {
+    home = fs.mkdtempSync(path.join(os.tmpdir(), "marshai-stats-"));
+  });
+
+  afterEach(() => {
+    process.exitCode = undefined;
+    vi.restoreAllMocks();
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+
+  function writeTask(overrides: Partial<TaskRecord> & { taskId: string }): void {
+    const nowIso = overrides.createdAt ?? new Date().toISOString();
+    const taskDir = path.join(home, "tasks", overrides.taskId);
+    saveTask(
+      {
+        kind: "run",
+        executor: "codex",
+        adapter: "codex",
+        cwd: home,
+        status: "completed",
+        createdAt: nowIso,
+        updatedAt: nowIso,
+        logPath: path.join(taskDir, "output.log"),
+        outputPath: path.join(taskDir, "last-message.txt"),
+        ...overrides,
+      },
+      home
+    );
+  }
+
+  function runStatsCli(args: string[], nowMs?: number) {
+    const logs: string[] = [];
+    const errors: string[] = [];
+    const logSpy = vi
+      .spyOn(console, "log")
+      .mockImplementation((...parts: unknown[]) => logs.push(parts.map(String).join(" ")));
+    const errSpy = vi
+      .spyOn(console, "error")
+      .mockImplementation((...parts: unknown[]) => errors.push(parts.map(String).join(" ")));
+    process.exitCode = undefined;
+    try {
+      cmdStats(args, { marshaiHome: home, nowMs });
+      return {
+        exitCode: process.exitCode ?? 0,
+        stdout: logs.join("\n"),
+        stderr: errors.join("\n"),
+      };
+    } finally {
+      process.exitCode = undefined;
+      logSpy.mockRestore();
+      errSpy.mockRestore();
+    }
+  }
+
+  it("aggregates empty and multi-executor task metrics accurately and fails closed on symlinks", () => {
+    const empty = computeTaskStats({ marshaiHome: home });
+    expect(empty.schema).toBe("marshai-stats/v1");
+    expect(empty.summary).toMatchObject({
+      total_tasks: 0,
+      corrupt_tasks: 0,
+      terminal_tasks: 0,
+      success_rate: null,
+      duration_ms: { count: 0, avg_ms: null, total_ms: 0 },
+      tokens: { reported_tasks: 0, total: 0, avg: null },
+    });
+    expect(empty.by_executor).toEqual([]);
+    expect(formatStatsReport(empty)).toContain("Executors:  (none)");
+
+    const nowMs = Date.UTC(2026, 11, 10, 12, 0, 0);
+    const iso = (deltaMs: number) => new Date(nowMs + deltaMs).toISOString();
+
+    writeTask({
+      taskId: "tsk_1",
+      kind: "run",
+      executor: "codex",
+      adapter: "codex",
+      status: "completed",
+      createdAt: iso(-60_000),
+      completedAt: iso(-59_000),
+      durationMs: 1000,
+      tokensUsed: 100,
+      worktree: true,
+      worktreePathVerified: true,
+    });
+    writeTask({
+      taskId: "tsk_2",
+      kind: "resume",
+      executor: "codex",
+      adapter: "codex",
+      status: "failed",
+      createdAt: iso(-50_000),
+      updatedAt: iso(-47_000),
+      completedAt: iso(-47_000),
+      tokensUsed: 300,
+    });
+    writeTask({
+      taskId: "tsk_3",
+      kind: "review",
+      executor: "codex-readonly",
+      adapter: "codex",
+      status: "completed",
+      createdAt: iso(-40_000),
+      completedAt: iso(-38_000),
+      durationMs: 2000,
+      result: {
+        status: "completed",
+        summary: "Found blockers",
+        changed_files: [],
+        commands_run: [],
+        blockers: ["b1", "b2"],
+        next_steps: [],
+      },
+    });
+    writeTask({
+      taskId: "tsk_4",
+      kind: "review",
+      executor: "codex-readonly",
+      adapter: "codex",
+      status: "completed",
+      createdAt: iso(-30_000),
+      completedAt: iso(-26_000),
+      durationMs: 4000,
+      result: {
+        status: "blocked",
+        summary: "Blocked",
+        changed_files: [],
+        commands_run: [],
+        blockers: [],
+        next_steps: [],
+      },
+    });
+    writeTask({
+      taskId: "tsk_5",
+      kind: "review",
+      executor: "codex-readonly",
+      adapter: "codex",
+      status: "running",
+      createdAt: iso(-10_000),
+      updatedAt: iso(-5_000),
+    });
+    writeTask({
+      taskId: "tsk_6",
+      kind: "run",
+      executor: "claude",
+      adapter: "claude",
+      status: "timed_out",
+      createdAt: iso(-20_000),
+      completedAt: iso(-15_000),
+      durationMs: 5000,
+      tokensUsed: 500,
+      worktree: true,
+      worktreePathVerified: false,
+    });
+
+    // Corrupt meta.json + symlink meta.json + symlink task dir + directory without meta.json
+    const corruptDir = path.join(home, "tasks", "tsk_corrupt");
+    fs.mkdirSync(corruptDir, { recursive: true });
+    fs.writeFileSync(path.join(corruptDir, "meta.json"), "{broken", "utf8");
+
+    const outsideMeta = path.join(home, "outside-meta.json");
+    fs.writeFileSync(outsideMeta, '{"taskId":"tsk_sym"}', "utf8");
+    const symMetaDir = path.join(home, "tasks", "tsk_sym_meta");
+    fs.mkdirSync(symMetaDir, { recursive: true });
+    fs.symlinkSync(outsideMeta, path.join(symMetaDir, "meta.json"));
+
+    const outsideDir = path.join(home, "outside-task-dir");
+    fs.mkdirSync(outsideDir, { recursive: true });
+    fs.symlinkSync(outsideDir, path.join(home, "tasks", "tsk_sym_dir"), "dir");
+    fs.mkdirSync(path.join(home, "tasks", "tsk_empty_dir"), { recursive: true });
+
+    const report = computeTaskStats({ marshaiHome: home, nowMs });
+    expect(report.summary).toMatchObject({
+      total_tasks: 6,
+      corrupt_tasks: 2,
+      by_status: { running: 1, completed: 3, failed: 1, cancelled: 0, timed_out: 1 },
+      by_kind: { run: 2, resume: 1, review: 3 },
+      terminal_tasks: 5,
+      success_rate: 0.6,
+      duration_ms: {
+        count: 5,
+        min_ms: 1000,
+        max_ms: 5000,
+        p50_ms: 3000,
+        p95_ms: 5000,
+        avg_ms: 3000,
+        total_ms: 15000,
+      },
+      tokens: { reported_tasks: 3, total: 900, avg: 300 },
+      reviews: { total: 3, completed: 2, with_blockers: 2, total_blockers: 2 },
+      worktrees: { total_used: 2, verified: 1 },
+    });
+    expect(report.by_executor.map((row) => [row.executor, row.total_tasks])).toEqual([
+      ["codex-readonly", 3],
+      ["codex", 2],
+      ["claude", 1],
+    ]);
+
+    const human = formatStatsReport(report);
+    expect(human).toContain("Tasks:      6 (terminal=5, running=1, corrupt=2)");
+    expect(human).toContain("By Executor:");
+    expect(human).toContain("codex-readonly (codex):");
+
+    const symHome = path.join(home, "sym-home");
+    fs.mkdirSync(symHome, { recursive: true });
+    fs.symlinkSync(outsideDir, path.join(symHome, "tasks"), "dir");
+    expect(() => computeTaskStats({ marshaiHome: symHome })).toThrow(/symlink/i);
+  });
+
+  it("supports CLI filters, help, text output, and strict JSON error paths", () => {
+    const nowMs = Date.UTC(2026, 11, 10, 12, 0, 0);
+    const recentIso = new Date(nowMs - 30 * 60_000).toISOString();
+    const oldIso = new Date(nowMs - 48 * 3_600_000).toISOString();
+    const repoA = path.join(home, "repo-a");
+    const repoB = path.join(home, "repo-b");
+    const repoAAlias = path.join(home, "repo-a-alias");
+    fs.mkdirSync(repoA, { recursive: true });
+    fs.mkdirSync(repoB, { recursive: true });
+    fs.symlinkSync(repoA, repoAAlias, "dir");
+
+    writeTask({
+      taskId: "tsk_recent",
+      kind: "review",
+      executor: "codex-readonly",
+      cwd: fs.realpathSync.native(repoA),
+      createdAt: recentIso,
+      completedAt: recentIso,
+      durationMs: 800,
+    });
+    writeTask({
+      taskId: "tsk_old",
+      kind: "review",
+      executor: "codex-readonly",
+      cwd: fs.realpathSync.native(repoA),
+      createdAt: oldIso,
+      completedAt: oldIso,
+      durationMs: 900,
+    });
+    writeTask({
+      taskId: "tsk_other",
+      kind: "run",
+      executor: "claude",
+      adapter: "claude",
+      cwd: fs.realpathSync.native(repoB),
+      createdAt: recentIso,
+      completedAt: recentIso,
+      durationMs: 1200,
+    });
+
+    const filtered = runStatsCli(
+      ["--since=24h", "--executor", "codex-readonly", "--kind=review", "--cwd", repoAAlias, "--json"],
+      nowMs
+    );
+    expect(filtered.exitCode).toBe(0);
+    expect(JSON.parse(filtered.stdout)).toMatchObject({
+      ok: true,
+      filters: { since: "24h", executor: "codex-readonly", kind: "review" },
+      summary: { total_tasks: 1 },
+    });
+
+    const helpRes = runStatsCli(["--help"], nowMs);
+    expect(helpRes.exitCode).toBe(0);
+    expect(helpRes.stdout).toContain("marshai stats [options]");
+
+    const textRes = runStatsCli(["--since", "24h"], nowMs);
+    expect(textRes.exitCode).toBe(0);
+    expect(textRes.stdout).toContain("Filters:    since=24h");
+
+    for (const badArgs of [
+      ["--since", "bad"],
+      ["--kind", "invalid"],
+      ["--unknown"],
+      ["--since"],
+      ["--executor"],
+      ["--kind"],
+      ["--cwd"],
+      ["extra-arg"],
+    ]) {
+      const jsonErr = runStatsCli([...badArgs, "--json"], nowMs);
+      expect(jsonErr.exitCode).toBe(1);
+      expect(jsonErr.stdout).not.toContain("Usage:");
+      expect(JSON.parse(jsonErr.stdout)).toMatchObject({ ok: false, error: expect.any(String) });
+
+      const textErr = runStatsCli(badArgs, nowMs);
+      expect(textErr.exitCode).toBe(1);
+      expect(textErr.stderr.length).toBeGreaterThan(0);
+    }
+  });
+});
