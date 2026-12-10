@@ -291,6 +291,7 @@ describe("task observability stats & CLI", () => {
     }) as typeof fs.openSync);
     vi.spyOn(fs, "fstatSync").mockImplementation(((fd: number, opts?: unknown) => {
       if (dirErrFd !== undefined && fd === dirErrFd) {
+        dirErrFd = undefined;
         const err = new Error("EACCES: fstat denied") as NodeJS.ErrnoException;
         err.code = "EACCES";
         throw err;
@@ -370,7 +371,7 @@ describe("task observability stats & CLI", () => {
     vi.spyOn(fs, "lstatSync").mockImplementation(((p: fs.PathLike, opts?: unknown) => {
       if (String(p) === rootErrTasks) {
         rootLstatCalls += 1;
-        if (rootLstatCalls >= 2) {
+        if (rootLstatCalls >= 3) {
           const err = new Error("EACCES: tasks root inaccessible") as NodeJS.ErrnoException;
           err.code = "EACCES";
           throw err;
@@ -379,6 +380,7 @@ describe("task observability stats & CLI", () => {
       return origRootLstat(p, opts as never);
     }) as typeof fs.lstatSync);
     expect(() => computeTaskStats({ marshaiHome: rootErrHome })).toThrow(/EACCES/);
+    expect(rootLstatCalls).toBe(3);
     vi.restoreAllMocks();
 
     // Concurrent atomic saveTask rename between metaPre lstat and openSync retries cleanly once
