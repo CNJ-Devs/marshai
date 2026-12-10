@@ -240,13 +240,17 @@ describe("task observability stats & CLI", () => {
       "utf8"
     );
 
-    // Per-record EACCES failure must skip only that record without aborting healthy totals
+    // Per-record EACCES failure (both meta lstat and taskDir fstat) must skip only that record without aborting healthy totals
     const eaccesDir = path.join(home, "tasks", "tsk_eacces");
     fs.mkdirSync(eaccesDir, { recursive: true });
     const eaccesMeta = path.join(eaccesDir, "meta.json");
     fs.writeFileSync(eaccesMeta, "{}", "utf8");
 
-    let expectedCorrupt = 5;
+    const eaccesDirFdTask = path.join(home, "tasks", "tsk_dir_fstat_err");
+    fs.mkdirSync(eaccesDirFdTask, { recursive: true });
+    fs.writeFileSync(path.join(eaccesDirFdTask, "meta.json"), "{}", "utf8");
+
+    let expectedCorrupt = 6;
     if (process.platform !== "win32") {
       const fifoDir = path.join(home, "tasks", "tsk_fifo");
       fs.mkdirSync(fifoDir, { recursive: true });
@@ -260,7 +264,10 @@ describe("task observability stats & CLI", () => {
     expectedCorrupt += 1;
     const origReaddir = fs.readdirSync;
     const origLstatErr = fs.lstatSync;
+    const origOpen = fs.openSync;
+    const origFstat = fs.fstatSync;
     let swappedToctou = false;
+    let dirErrFd: number | undefined;
     vi.spyOn(fs, "readdirSync").mockImplementation(((p: fs.PathLike, opts?: unknown) => {
       const res = origReaddir(p, opts as never);
       if (!swappedToctou && String(p) === path.join(home, "tasks")) {
@@ -275,6 +282,21 @@ describe("task observability stats & CLI", () => {
       }
       return res;
     }) as typeof fs.readdirSync);
+    vi.spyOn(fs, "openSync").mockImplementation(((p: fs.PathLike, flags: fs.OpenMode, mode?: fs.Mode) => {
+      const fd = origOpen(p, flags, mode as never);
+      if (String(p) === eaccesDirFdTask) {
+        dirErrFd = fd;
+      }
+      return fd;
+    }) as typeof fs.openSync);
+    vi.spyOn(fs, "fstatSync").mockImplementation(((fd: number, opts?: unknown) => {
+      if (dirErrFd !== undefined && fd === dirErrFd) {
+        const err = new Error("EACCES: fstat denied") as NodeJS.ErrnoException;
+        err.code = "EACCES";
+        throw err;
+      }
+      return origFstat(fd, opts as never);
+    }) as typeof fs.fstatSync);
     vi.spyOn(fs, "lstatSync").mockImplementation(((p: fs.PathLike, opts?: unknown) => {
       if (String(p) === eaccesMeta) {
         const err = new Error("EACCES: permission denied") as NodeJS.ErrnoException;
@@ -322,6 +344,42 @@ describe("task observability stats & CLI", () => {
     fs.mkdirSync(symHome, { recursive: true });
     fs.symlinkSync(outsideDir, path.join(symHome, "tasks"), "dir");
     expect(() => computeTaskStats({ marshaiHome: symHome })).toThrow(/symlink/i);
+
+    // Root-level EACCES injected during per-record pinning must propagate rather than turn into corrupt_tasks
+    const rootErrHome = path.join(home, "root-err-home");
+    const rootErrTasks = path.join(rootErrHome, "tasks");
+    saveTask(
+      {
+        taskId: "tsk_root_err",
+        kind: "run",
+        executor: "codex",
+        adapter: "codex",
+        cwd: rootErrHome,
+        status: "completed",
+        createdAt: iso(-5_000),
+        updatedAt: iso(-4_000),
+        completedAt: iso(-4_000),
+        durationMs: 1000,
+        logPath: path.join(rootErrTasks, "tsk_root_err", "output.log"),
+        outputPath: path.join(rootErrTasks, "tsk_root_err", "last-message.txt"),
+      },
+      rootErrHome
+    );
+    const origRootLstat = fs.lstatSync;
+    let rootLstatCalls = 0;
+    vi.spyOn(fs, "lstatSync").mockImplementation(((p: fs.PathLike, opts?: unknown) => {
+      if (String(p) === rootErrTasks) {
+        rootLstatCalls += 1;
+        if (rootLstatCalls >= 2) {
+          const err = new Error("EACCES: tasks root inaccessible") as NodeJS.ErrnoException;
+          err.code = "EACCES";
+          throw err;
+        }
+      }
+      return origRootLstat(p, opts as never);
+    }) as typeof fs.lstatSync);
+    expect(() => computeTaskStats({ marshaiHome: rootErrHome })).toThrow(/EACCES/);
+    vi.restoreAllMocks();
 
     // Concurrent atomic saveTask rename between metaPre lstat and openSync retries cleanly once
     const raceHome = path.join(home, "atomic-race-home");
@@ -458,7 +516,7 @@ describe("task observability stats & CLI", () => {
       summary: { total_tasks: 2 },
     });
 
-    // Deleted leaf checkout beneath a symlinked parent still canonicalizes through existing prefix
+    // Deleted leaf checkout beneath BOTH a plain symlink AND a literal `alias/../deleted-leaf` resolves via physical parent
     const deletedCheckout = path.join(fs.realpathSync.native(repoA), "gone-worktree");
     writeTask({
       taskId: "tsk_deleted_checkout",
@@ -477,6 +535,27 @@ describe("task observability stats & CLI", () => {
     expect(JSON.parse(missingLeafRes.stdout)).toMatchObject({
       ok: true,
       filters: { cwd: deletedCheckout },
+      summary: { total_tasks: 1 },
+    });
+
+    const deletedParentLeaf = path.join(fs.realpathSync.native(parentDir), "gone-parent-leaf");
+    writeTask({
+      taskId: "tsk_deleted_parent_leaf",
+      kind: "run",
+      executor: "codex",
+      cwd: deletedParentLeaf,
+      createdAt: recentIso,
+      completedAt: recentIso,
+      durationMs: 350,
+    });
+    const missingParentDotdotRes = runStatsCli(
+      ["--cwd", `${repoAAlias}${path.sep}..${path.sep}gone-parent-leaf`, "--json"],
+      nowMs
+    );
+    expect(missingParentDotdotRes.exitCode).toBe(0);
+    expect(JSON.parse(missingParentDotdotRes.stdout)).toMatchObject({
+      ok: true,
+      filters: { cwd: deletedParentLeaf },
       summary: { total_tasks: 1 },
     });
 

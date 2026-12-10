@@ -138,22 +138,56 @@ function canonicalizePath(targetPath: string): string {
     // Resolve OS symlinks before lexical `..` collapse so `/symlink/..` resolves from the physical target.
     return stripTrailingSeparators(fs.realpathSync.native(targetPath));
   } catch {
-    const resolved = path.resolve(targetPath);
+    const root = path.parse(targetPath).root;
     const suffix: string[] = [];
-    let current = resolved;
-    const root = path.parse(resolved).root;
+    let current = targetPath;
     while (current.length > root.length) {
-      const parent = path.dirname(current);
-      const base = path.basename(current);
-      suffix.unshift(base);
-      current = parent;
+      while (current.length > root.length && (current.endsWith("/") || current.endsWith(path.sep))) {
+        current = current.slice(0, -1);
+      }
+      const sepIdx = Math.max(current.lastIndexOf("/"), current.lastIndexOf(path.sep));
+      if (sepIdx === -1) {
+        if (current) suffix.unshift(current);
+        current = "";
+        break;
+      }
+      if (sepIdx < root.length) {
+        const tail = current.slice(root.length);
+        if (tail) suffix.unshift(tail);
+        current = root;
+      } else {
+        const tail = current.slice(sepIdx + 1);
+        if (tail) suffix.unshift(tail);
+        current = current.slice(0, sepIdx) || (root || ".");
+      }
       try {
-        return stripTrailingSeparators(path.join(fs.realpathSync.native(current), ...suffix));
+        const realPrefix = fs.realpathSync.native(current);
+        return stripTrailingSeparators(path.resolve(realPrefix, ...suffix));
       } catch {
-        // Walk up until an existing symlinked ancestor prefix is resolved.
+        // Continue walking raw segments without collapsing `..` before resolving existing symlinks.
       }
     }
-    return stripTrailingSeparators(resolved);
+    if (!root) {
+      try {
+        return stripTrailingSeparators(path.resolve(fs.realpathSync.native("."), ...suffix));
+      } catch {
+        // Fall back to lexical resolution when cwd itself cannot be resolved.
+      }
+    }
+    return stripTrailingSeparators(path.resolve(targetPath));
+  }
+}
+
+function assertPinnedRoot(tasksRoot: string, expected: fs.Stats): void {
+  const cur = fs.lstatSync(tasksRoot, { throwIfNoEntry: false });
+  if (
+    !cur ||
+    cur.isSymbolicLink() ||
+    !cur.isDirectory() ||
+    cur.dev !== expected.dev ||
+    cur.ino !== expected.ino
+  ) {
+    throw new Error(`Refusing symlink or non-directory at tasks root: ${tasksRoot}`);
   }
 }
 
@@ -191,11 +225,17 @@ function readTaskMetaOnce(
 
   let metaFd: number | undefined;
   try {
-    const dirFstat = fs.fstatSync(dirFd);
+    let dirFstat: fs.Stats;
+    try {
+      dirFstat = fs.fstatSync(dirFd);
+    } catch {
+      return { present: true, unsafe: true };
+    }
     if (!dirFstat.isDirectory()) {
       return { present: true, unsafe: true };
     }
-    if (!isPinnedDir(tasksRoot, rootFstat) || !isPinnedDir(taskDir, dirFstat)) {
+    assertPinnedRoot(tasksRoot, rootFstat);
+    if (!isPinnedDir(taskDir, dirFstat)) {
       return { present: true, unsafe: true };
     }
 
@@ -234,12 +274,12 @@ function readTaskMetaOnce(
     } catch {
       return { present: true, unsafe: true };
     }
+    assertPinnedRoot(tasksRoot, rootFstat);
     if (
       !metaFstat.isFile() ||
       !metaPost ||
       metaPost.isSymbolicLink() ||
       !metaPost.isFile() ||
-      !isPinnedDir(tasksRoot, rootFstat) ||
       !isPinnedDir(taskDir, dirFstat)
     ) {
       return { present: true, unsafe: true };
@@ -252,7 +292,11 @@ function readTaskMetaOnce(
     ) {
       return { present: true, unsafe: true, retryable: true };
     }
-    return { present: true, raw: fs.readFileSync(metaFd, "utf8") };
+    try {
+      return { present: true, raw: fs.readFileSync(metaFd, "utf8") };
+    } catch {
+      return { present: true, unsafe: true };
+    }
   } finally {
     if (metaFd !== undefined) fs.closeSync(metaFd);
     fs.closeSync(dirFd);
@@ -471,9 +515,7 @@ export function computeTaskStats(options?: {
       const nowMs = options?.nowMs ?? Date.now();
       const cutoffMs = options?.sinceMs !== undefined ? nowMs - options.sinceMs : null;
       const entries = fs.readdirSync(tasksRoot, { withFileTypes: true });
-      if (!isPinnedDir(tasksRoot, rootFstat)) {
-        throw new Error(`Refusing symlink or non-directory at tasks root: ${tasksRoot}`);
-      }
+      assertPinnedRoot(tasksRoot, rootFstat);
 
       for (const entry of entries) {
         // Dirent.isDirectory() stays false for symlinks, preventing symlink dir traversal under tasksRoot.
