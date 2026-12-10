@@ -284,6 +284,52 @@ describe("task observability stats & CLI", () => {
     fs.mkdirSync(symHome, { recursive: true });
     fs.symlinkSync(outsideDir, path.join(symHome, "tasks"), "dir");
     expect(() => computeTaskStats({ marshaiHome: symHome })).toThrow(/symlink/i);
+
+    // Concurrent atomic saveTask rename between metaPre lstat and openSync retries cleanly once
+    const raceHome = path.join(home, "atomic-race-home");
+    const raceTaskDir = path.join(raceHome, "tasks", "tsk_atomic");
+    const baseRecord: TaskRecord = {
+      taskId: "tsk_atomic",
+      kind: "run",
+      executor: "codex",
+      adapter: "codex",
+      cwd: raceHome,
+      status: "running",
+      createdAt: iso(-5_000),
+      updatedAt: iso(-4_000),
+      logPath: path.join(raceTaskDir, "output.log"),
+      outputPath: path.join(raceTaskDir, "last-message.txt"),
+    };
+    saveTask(baseRecord, raceHome);
+    const origLstat = fs.lstatSync;
+    const targetMeta = path.join(raceTaskDir, "meta.json");
+    let renamedOnce = false;
+    vi.spyOn(fs, "lstatSync").mockImplementation(((p: fs.PathLike, opts?: fs.StatOptions) => {
+      const stat = origLstat(p, opts as never);
+      if (!renamedOnce && String(p) === targetMeta) {
+        renamedOnce = true;
+        saveTask(
+          {
+            ...baseRecord,
+            status: "completed",
+            completedAt: iso(-1_000),
+            durationMs: 4000,
+            tokensUsed: 120,
+          },
+          raceHome
+        );
+      }
+      return stat;
+    }) as typeof fs.lstatSync);
+    const raceReport = computeTaskStats({ marshaiHome: raceHome, nowMs });
+    vi.restoreAllMocks();
+    expect(renamedOnce).toBe(true);
+    expect(raceReport.summary).toMatchObject({
+      total_tasks: 1,
+      corrupt_tasks: 0,
+      by_status: { completed: 1 },
+      tokens: { total: 120 },
+    });
   });
 
   it("supports CLI filters, help, text output, and strict JSON error paths", () => {

@@ -150,11 +150,11 @@ function isPinnedDir(dirPath: string, expected: fs.Stats): boolean {
   );
 }
 
-function readTaskMetaNoFollow(
+function readTaskMetaOnce(
   tasksRoot: string,
   rootFstat: fs.Stats,
   taskDir: string
-): { present: boolean; raw?: string; unsafe?: boolean } {
+): { present: boolean; raw?: string; unsafe?: boolean; retryable?: boolean } {
   const dirFlags =
     fs.constants.O_RDONLY |
     (fs.constants.O_NOFOLLOW ?? 0) |
@@ -203,23 +203,42 @@ function readTaskMetaNoFollow(
     const metaPost = fs.lstatSync(metaPath, { throwIfNoEntry: false });
     if (
       !metaFstat.isFile() ||
-      metaFstat.dev !== metaPre.dev ||
-      metaFstat.ino !== metaPre.ino ||
       !metaPost ||
       metaPost.isSymbolicLink() ||
       !metaPost.isFile() ||
-      metaPost.dev !== metaFstat.dev ||
-      metaPost.ino !== metaFstat.ino ||
       !isPinnedDir(tasksRoot, rootFstat) ||
       !isPinnedDir(taskDir, dirFstat)
     ) {
       return { present: true, unsafe: true };
+    }
+    if (
+      metaFstat.dev !== metaPre.dev ||
+      metaFstat.ino !== metaPre.ino ||
+      metaPost.dev !== metaFstat.dev ||
+      metaPost.ino !== metaFstat.ino
+    ) {
+      return { present: true, unsafe: true, retryable: true };
     }
     return { present: true, raw: fs.readFileSync(metaFd, "utf8") };
   } finally {
     if (metaFd !== undefined) fs.closeSync(metaFd);
     fs.closeSync(dirFd);
   }
+}
+
+function readTaskMetaNoFollow(
+  tasksRoot: string,
+  rootFstat: fs.Stats,
+  taskDir: string
+): { present: boolean; raw?: string; unsafe?: boolean } {
+  // Retry once on regular-file inode replacement so concurrent atomic saveTask renames stay visible.
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const res = readTaskMetaOnce(tasksRoot, rootFstat, taskDir);
+    if (!res.retryable) {
+      return res;
+    }
+  }
+  return { present: true, unsafe: true };
 }
 
 function resolveDurationMs(task: TaskRecord): number | null {
