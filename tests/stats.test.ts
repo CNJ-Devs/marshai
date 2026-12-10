@@ -217,7 +217,36 @@ describe("task observability stats & CLI", () => {
     fs.symlinkSync(outsideDir, path.join(home, "tasks", "tsk_sym_dir"), "dir");
     fs.mkdirSync(path.join(home, "tasks", "tsk_empty_dir"), { recursive: true });
 
-    let expectedCorrupt = 3;
+    // Copied backup directory with mismatched taskId must not double-count valid tasks/tokens
+    const copiedDir = path.join(home, "tasks", "tsk_copied_bak");
+    fs.mkdirSync(copiedDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(copiedDir, "meta.json"),
+      JSON.stringify({
+        taskId: "tsk_1",
+        kind: "run",
+        executor: "codex",
+        adapter: "codex",
+        cwd: home,
+        status: "completed",
+        createdAt: iso(-60_000),
+        updatedAt: iso(-59_000),
+        completedAt: iso(-59_000),
+        durationMs: 1000,
+        tokensUsed: 99999,
+        logPath: "output.log",
+        outputPath: "last-message.txt",
+      }),
+      "utf8"
+    );
+
+    // Per-record EACCES failure must skip only that record without aborting healthy totals
+    const eaccesDir = path.join(home, "tasks", "tsk_eacces");
+    fs.mkdirSync(eaccesDir, { recursive: true });
+    const eaccesMeta = path.join(eaccesDir, "meta.json");
+    fs.writeFileSync(eaccesMeta, "{}", "utf8");
+
+    let expectedCorrupt = 5;
     if (process.platform !== "win32") {
       const fifoDir = path.join(home, "tasks", "tsk_fifo");
       fs.mkdirSync(fifoDir, { recursive: true });
@@ -230,6 +259,7 @@ describe("task observability stats & CLI", () => {
     writeTask({ taskId: "tsk_toctou_dir", tokensUsed: 22222 });
     expectedCorrupt += 1;
     const origReaddir = fs.readdirSync;
+    const origLstatErr = fs.lstatSync;
     let swappedToctou = false;
     vi.spyOn(fs, "readdirSync").mockImplementation(((p: fs.PathLike, opts?: unknown) => {
       const res = origReaddir(p, opts as never);
@@ -245,6 +275,14 @@ describe("task observability stats & CLI", () => {
       }
       return res;
     }) as typeof fs.readdirSync);
+    vi.spyOn(fs, "lstatSync").mockImplementation(((p: fs.PathLike, opts?: unknown) => {
+      if (String(p) === eaccesMeta) {
+        const err = new Error("EACCES: permission denied") as NodeJS.ErrnoException;
+        err.code = "EACCES";
+        throw err;
+      }
+      return origLstatErr(p, opts as never);
+    }) as typeof fs.lstatSync);
 
     const report = computeTaskStats({ marshaiHome: home, nowMs });
     vi.restoreAllMocks();
@@ -419,6 +457,59 @@ describe("task observability stats & CLI", () => {
       filters: { cwd: fs.realpathSync.native(parentDir) },
       summary: { total_tasks: 2 },
     });
+
+    // Deleted leaf checkout beneath a symlinked parent still canonicalizes through existing prefix
+    const deletedCheckout = path.join(fs.realpathSync.native(repoA), "gone-worktree");
+    writeTask({
+      taskId: "tsk_deleted_checkout",
+      kind: "run",
+      executor: "codex",
+      cwd: deletedCheckout,
+      createdAt: recentIso,
+      completedAt: recentIso,
+      durationMs: 300,
+    });
+    const missingLeafRes = runStatsCli(
+      ["--cwd", path.join(repoAAlias, "gone-worktree"), "--json"],
+      nowMs
+    );
+    expect(missingLeafRes.exitCode).toBe(0);
+    expect(JSON.parse(missingLeafRes.stdout)).toMatchObject({
+      ok: true,
+      filters: { cwd: deletedCheckout },
+      summary: { total_tasks: 1 },
+    });
+
+    // `--since` window checks inclusive bounds [nowMs - sinceMs, nowMs] and excludes future-dated tasks
+    const windowHome = path.join(home, "window-home");
+    const saveWin = (taskId: string, deltaMs: number) => {
+      const ts = new Date(nowMs + deltaMs).toISOString();
+      const tdir = path.join(windowHome, "tasks", taskId);
+      saveTask(
+        {
+          taskId,
+          kind: "run",
+          executor: "codex",
+          adapter: "codex",
+          cwd: windowHome,
+          status: "completed",
+          createdAt: ts,
+          updatedAt: ts,
+          completedAt: ts,
+          durationMs: 100,
+          logPath: path.join(tdir, "output.log"),
+          outputPath: path.join(tdir, "last-message.txt"),
+        },
+        windowHome
+      );
+    };
+    saveWin("tsk_cutoff_ok", -3_600_000);
+    saveWin("tsk_now_ok", 0);
+    saveWin("tsk_too_old", -3_600_001);
+    saveWin("tsk_future", 1_000);
+    expect(
+      computeTaskStats({ marshaiHome: windowHome, sinceMs: 3_600_000, nowMs }).summary.total_tasks
+    ).toBe(2);
 
     const helpRes = runStatsCli(["--help"], nowMs);
     expect(helpRes.exitCode).toBe(0);

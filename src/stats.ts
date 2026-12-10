@@ -124,30 +124,52 @@ function createBucket(): StatsBucket {
   };
 }
 
+function stripTrailingSeparators(targetPath: string): string {
+  const root = path.parse(targetPath).root;
+  let result = targetPath;
+  while (result.length > root.length && result.endsWith(path.sep)) {
+    result = result.slice(0, -1);
+  }
+  return result;
+}
+
 function canonicalizePath(targetPath: string): string {
-  let canonical: string;
   try {
     // Resolve OS symlinks before lexical `..` collapse so `/symlink/..` resolves from the physical target.
-    canonical = fs.realpathSync.native(targetPath);
+    return stripTrailingSeparators(fs.realpathSync.native(targetPath));
   } catch {
-    canonical = path.resolve(targetPath);
+    const resolved = path.resolve(targetPath);
+    const suffix: string[] = [];
+    let current = resolved;
+    const root = path.parse(resolved).root;
+    while (current.length > root.length) {
+      const parent = path.dirname(current);
+      const base = path.basename(current);
+      suffix.unshift(base);
+      current = parent;
+      try {
+        return stripTrailingSeparators(path.join(fs.realpathSync.native(current), ...suffix));
+      } catch {
+        // Walk up until an existing symlinked ancestor prefix is resolved.
+      }
+    }
+    return stripTrailingSeparators(resolved);
   }
-  const root = path.parse(canonical).root;
-  while (canonical.length > root.length && canonical.endsWith(path.sep)) {
-    canonical = canonical.slice(0, -1);
-  }
-  return canonical;
 }
 
 function isPinnedDir(dirPath: string, expected: fs.Stats): boolean {
-  const cur = fs.lstatSync(dirPath, { throwIfNoEntry: false });
-  return Boolean(
-    cur &&
-      !cur.isSymbolicLink() &&
-      cur.isDirectory() &&
-      cur.dev === expected.dev &&
-      cur.ino === expected.ino
-  );
+  try {
+    const cur = fs.lstatSync(dirPath, { throwIfNoEntry: false });
+    return Boolean(
+      cur &&
+        !cur.isSymbolicLink() &&
+        cur.isDirectory() &&
+        cur.dev === expected.dev &&
+        cur.ino === expected.ino
+    );
+  } catch {
+    return false;
+  }
 }
 
 function readTaskMetaOnce(
@@ -178,7 +200,12 @@ function readTaskMetaOnce(
     }
 
     const metaPath = path.join(taskDir, "meta.json");
-    const metaPre = fs.lstatSync(metaPath, { throwIfNoEntry: false });
+    let metaPre: fs.Stats | undefined;
+    try {
+      metaPre = fs.lstatSync(metaPath, { throwIfNoEntry: false });
+    } catch {
+      return { present: true, unsafe: true };
+    }
     if (!metaPre) {
       return { present: false };
     }
@@ -199,8 +226,14 @@ function readTaskMetaOnce(
       return code === "ENOENT" ? { present: false } : { present: true, unsafe: true };
     }
 
-    const metaFstat = fs.fstatSync(metaFd);
-    const metaPost = fs.lstatSync(metaPath, { throwIfNoEntry: false });
+    let metaFstat: fs.Stats;
+    let metaPost: fs.Stats | undefined;
+    try {
+      metaFstat = fs.fstatSync(metaFd);
+      metaPost = fs.lstatSync(metaPath, { throwIfNoEntry: false });
+    } catch {
+      return { present: true, unsafe: true };
+    }
     if (
       !metaFstat.isFile() ||
       !metaPost ||
@@ -461,7 +494,7 @@ export function computeTaskStats(options?: {
         try {
           const parsed = JSON.parse(metaRead.raw) as unknown;
           const validated = TaskRecordSchema.safeParse(parsed);
-          if (!validated.success) {
+          if (!validated.success || validated.data.taskId !== entry.name) {
             corruptTasks += 1;
             continue;
           }
@@ -476,7 +509,7 @@ export function computeTaskStats(options?: {
           const effectiveMs = Number.isFinite(createdMs)
             ? createdMs
             : Date.parse(record.updatedAt);
-          if (!Number.isFinite(effectiveMs) || effectiveMs < cutoffMs) {
+          if (!Number.isFinite(effectiveMs) || effectiveMs < cutoffMs || effectiveMs > nowMs) {
             continue;
           }
         }
