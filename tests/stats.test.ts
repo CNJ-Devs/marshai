@@ -164,26 +164,79 @@ describe("task observability stats & CLI", () => {
       worktreePathVerified: false,
     });
 
-    // Corrupt meta.json + symlink meta.json + symlink task dir + directory without meta.json
     const corruptDir = path.join(home, "tasks", "tsk_corrupt");
     fs.mkdirSync(corruptDir, { recursive: true });
     fs.writeFileSync(path.join(corruptDir, "meta.json"), "{broken", "utf8");
 
-    const outsideMeta = path.join(home, "outside-meta.json");
-    fs.writeFileSync(outsideMeta, '{"taskId":"tsk_sym"}', "utf8");
+    const externalValidMeta = path.join(home, "outside-meta.json");
+    fs.writeFileSync(
+      externalValidMeta,
+      JSON.stringify({
+        taskId: "tsk_sym_meta",
+        kind: "run",
+        executor: "codex",
+        adapter: "codex",
+        cwd: home,
+        status: "completed",
+        createdAt: iso(-1_000),
+        updatedAt: iso(-1_000),
+        completedAt: iso(-1_000),
+        durationMs: 9999,
+        tokensUsed: 77777,
+        logPath: "output.log",
+        outputPath: "last-message.txt",
+      }),
+      "utf8"
+    );
     const symMetaDir = path.join(home, "tasks", "tsk_sym_meta");
     fs.mkdirSync(symMetaDir, { recursive: true });
-    fs.symlinkSync(outsideMeta, path.join(symMetaDir, "meta.json"));
+    fs.symlinkSync(externalValidMeta, path.join(symMetaDir, "meta.json"));
 
     const outsideDir = path.join(home, "outside-task-dir");
     fs.mkdirSync(outsideDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(outsideDir, "meta.json"),
+      JSON.stringify({
+        taskId: "tsk_sym_dir",
+        kind: "run",
+        executor: "codex",
+        adapter: "codex",
+        cwd: home,
+        status: "completed",
+        createdAt: iso(-1_000),
+        updatedAt: iso(-1_000),
+        completedAt: iso(-1_000),
+        durationMs: 8888,
+        tokensUsed: 66666,
+        logPath: "output.log",
+        outputPath: "last-message.txt",
+      }),
+      "utf8"
+    );
     fs.symlinkSync(outsideDir, path.join(home, "tasks", "tsk_sym_dir"), "dir");
     fs.mkdirSync(path.join(home, "tasks", "tsk_empty_dir"), { recursive: true });
 
+    // Swap a real task's meta.json to a valid external symlink AFTER directory enumeration
+    writeTask({ taskId: "tsk_toctou_swap", tokensUsed: 11111 });
+    const origReaddir = fs.readdirSync;
+    let swappedToctou = false;
+    vi.spyOn(fs, "readdirSync").mockImplementation(((p: fs.PathLike, opts?: unknown) => {
+      const res = origReaddir(p, opts as never);
+      if (!swappedToctou && String(p) === path.join(home, "tasks")) {
+        swappedToctou = true;
+        const swapMeta = path.join(home, "tasks", "tsk_toctou_swap", "meta.json");
+        fs.rmSync(swapMeta, { force: true });
+        fs.symlinkSync(externalValidMeta, swapMeta);
+      }
+      return res;
+    }) as typeof fs.readdirSync);
+
     const report = computeTaskStats({ marshaiHome: home, nowMs });
+    vi.restoreAllMocks();
+    expect(swappedToctou).toBe(true);
     expect(report.summary).toMatchObject({
       total_tasks: 6,
-      corrupt_tasks: 2,
+      corrupt_tasks: 3,
       by_status: { running: 1, completed: 3, failed: 1, cancelled: 0, timed_out: 1 },
       by_kind: { run: 2, resume: 1, review: 3 },
       terminal_tasks: 5,
@@ -208,7 +261,7 @@ describe("task observability stats & CLI", () => {
     ]);
 
     const human = formatStatsReport(report);
-    expect(human).toContain("Tasks:      6 (terminal=5, running=1, corrupt=2)");
+    expect(human).toContain("Tasks:      6 (terminal=5, running=1, corrupt=3)");
     expect(human).toContain("By Executor:");
     expect(human).toContain("codex-readonly (codex):");
 
@@ -222,7 +275,8 @@ describe("task observability stats & CLI", () => {
     const nowMs = Date.UTC(2026, 11, 10, 12, 0, 0);
     const recentIso = new Date(nowMs - 30 * 60_000).toISOString();
     const oldIso = new Date(nowMs - 48 * 3_600_000).toISOString();
-    const repoA = path.join(home, "repo-a");
+    const parentDir = path.join(home, "physical-parent");
+    const repoA = path.join(parentDir, "repo-a");
     const repoB = path.join(home, "repo-b");
     const repoAAlias = path.join(home, "repo-a-alias");
     fs.mkdirSync(repoA, { recursive: true });
@@ -237,6 +291,33 @@ describe("task observability stats & CLI", () => {
       createdAt: recentIso,
       completedAt: recentIso,
       durationMs: 800,
+    });
+    writeTask({
+      taskId: "tsk_physical_parent_1",
+      kind: "run",
+      executor: "codex",
+      cwd: fs.realpathSync.native(parentDir),
+      createdAt: recentIso,
+      completedAt: recentIso,
+      durationMs: 500,
+    });
+    writeTask({
+      taskId: "tsk_physical_parent_2",
+      kind: "run",
+      executor: "codex",
+      cwd: fs.realpathSync.native(parentDir),
+      createdAt: recentIso,
+      completedAt: recentIso,
+      durationMs: 600,
+    });
+    writeTask({
+      taskId: "tsk_lexical_home",
+      kind: "run",
+      executor: "codex",
+      cwd: fs.realpathSync.native(home),
+      createdAt: recentIso,
+      completedAt: recentIso,
+      durationMs: 700,
     });
     writeTask({
       taskId: "tsk_old",
@@ -269,6 +350,15 @@ describe("task observability stats & CLI", () => {
       summary: { total_tasks: 1 },
     });
 
+    // `<symlink>/..` must resolve to the symlink target's physical parent (2 tasks), NOT lexical `dirname(alias)` (`home`, 1 task)
+    const dotdotRes = runStatsCli(["--cwd", `${repoAAlias}${path.sep}..`, "--json"], nowMs);
+    expect(dotdotRes.exitCode).toBe(0);
+    expect(JSON.parse(dotdotRes.stdout)).toMatchObject({
+      ok: true,
+      filters: { cwd: fs.realpathSync.native(parentDir) },
+      summary: { total_tasks: 2 },
+    });
+
     const helpRes = runStatsCli(["--help"], nowMs);
     expect(helpRes.exitCode).toBe(0);
     expect(helpRes.stdout).toContain("marshai stats [options]");
@@ -281,10 +371,12 @@ describe("task observability stats & CLI", () => {
       ["--since", "bad"],
       ["--kind", "invalid"],
       ["--unknown"],
+      ["--unknown", "--help"],
       ["--since"],
       ["--executor"],
       ["--kind"],
       ["--cwd"],
+      [""],
       ["extra-arg"],
     ]) {
       const jsonErr = runStatsCli([...badArgs, "--json"], nowMs);

@@ -749,7 +749,6 @@ function failStatsCli(message: string, wantsJson: boolean): void {
   process.exitCode = 1;
 }
 
-/** CLI handler for `marshai stats`. */
 export function cmdStats(
   args: string[],
   overrides?: { marshaiHome?: string; nowMs?: number }
@@ -757,12 +756,8 @@ export function cmdStats(
   const marshaiHome = overrides?.marshaiHome ?? getMarshaiHome();
   const wantsJson = args.includes("--json");
 
-  if (args.includes("--help") || args.includes("-h")) {
-    console.log(STATS_USAGE_TEXT);
-    return;
-  }
-
   let json = false;
+  let help = false;
   let sinceMs: number | undefined;
   let sinceRaw: string | undefined;
   let executor: string | undefined;
@@ -783,8 +778,12 @@ export function cmdStats(
 
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i];
-    if (!arg) continue;
+    if (arg === undefined) continue;
 
+    if (arg === "--help" || arg === "-h") {
+      help = true;
+      continue;
+    }
     if (arg === "--json") {
       json = true;
       continue;
@@ -843,7 +842,12 @@ export function cmdStats(
       failStatsCli(`Unknown stats option: ${arg}`, wantsJson);
       return;
     }
-    failStatsCli(`Unexpected positional argument for stats: ${arg}`, wantsJson);
+    failStatsCli(`Unexpected positional argument for stats: ${JSON.stringify(arg)}`, wantsJson);
+    return;
+  }
+
+  if (help) {
+    console.log(STATS_USAGE_TEXT);
     return;
   }
 

@@ -125,18 +125,79 @@ function createBucket(): StatsBucket {
 }
 
 function canonicalizePath(targetPath: string): string {
-  const resolved = path.resolve(targetPath);
-  let canonical = resolved;
+  let canonical: string;
   try {
-    canonical = fs.realpathSync.native(resolved);
+    // Resolve OS symlinks before lexical `..` collapse so `/symlink/..` resolves from the physical target.
+    canonical = fs.realpathSync.native(targetPath);
   } catch {
-    canonical = resolved;
+    canonical = path.resolve(targetPath);
   }
   const root = path.parse(canonical).root;
   while (canonical.length > root.length && canonical.endsWith(path.sep)) {
     canonical = canonical.slice(0, -1);
   }
   return canonical;
+}
+
+function readTaskMetaNoFollow(
+  tasksRoot: string,
+  rootFstat: fs.Stats,
+  taskDir: string
+): { present: boolean; raw?: string; unsafe?: boolean } {
+  const dirFlags =
+    fs.constants.O_RDONLY |
+    (fs.constants.O_NOFOLLOW ?? 0) |
+    (fs.constants.O_DIRECTORY ?? 0);
+  let dirFd: number;
+  try {
+    dirFd = fs.openSync(taskDir, dirFlags);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    return code === "ENOENT" ? { present: false } : { present: true, unsafe: true };
+  }
+
+  let metaFd: number | undefined;
+  try {
+    const dirFstat = fs.fstatSync(dirFd);
+    if (!dirFstat.isDirectory()) {
+      return { present: true, unsafe: true };
+    }
+    const metaPath = path.join(taskDir, "meta.json");
+    try {
+      metaFd = fs.openSync(
+        metaPath,
+        fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0)
+      );
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      return code === "ENOENT" ? { present: false } : { present: true, unsafe: true };
+    }
+    const metaFstat = fs.fstatSync(metaFd);
+    if (!metaFstat.isFile()) {
+      return { present: true, unsafe: true };
+    }
+    // Recheck both root and taskDir after opening metaFd so mid-traversal symlink swaps fail closed before read.
+    const rootNow = fs.lstatSync(tasksRoot, { throwIfNoEntry: false });
+    const dirNow = fs.lstatSync(taskDir, { throwIfNoEntry: false });
+    if (
+      !rootNow ||
+      rootNow.isSymbolicLink() ||
+      !rootNow.isDirectory() ||
+      rootNow.dev !== rootFstat.dev ||
+      rootNow.ino !== rootFstat.ino ||
+      !dirNow ||
+      dirNow.isSymbolicLink() ||
+      !dirNow.isDirectory() ||
+      dirNow.dev !== dirFstat.dev ||
+      dirNow.ino !== dirFstat.ino
+    ) {
+      return { present: true, unsafe: true };
+    }
+    return { present: true, raw: fs.readFileSync(metaFd, "utf8") };
+  } finally {
+    if (metaFd !== undefined) fs.closeSync(metaFd);
+    fs.closeSync(dirFd);
+  }
 }
 
 function resolveDurationMs(task: TaskRecord): number | null {
@@ -301,74 +362,99 @@ export function computeTaskStats(options?: {
     ...(canonicalCwd !== undefined ? { cwd: canonicalCwd } : {}),
   };
 
+  let rootFd: number | undefined;
+  let rootFstat: fs.Stats | undefined;
   const rootStat = fs.lstatSync(tasksRoot, { throwIfNoEntry: false });
-  if (rootStat && (rootStat.isSymbolicLink() || !rootStat.isDirectory())) {
-    throw new Error(`Refusing symlink or non-directory at tasks root: ${tasksRoot}`);
+  if (rootStat) {
+    if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+      throw new Error(`Refusing symlink or non-directory at tasks root: ${tasksRoot}`);
+    }
+    try {
+      rootFd = fs.openSync(
+        tasksRoot,
+        fs.constants.O_RDONLY |
+          (fs.constants.O_NOFOLLOW ?? 0) |
+          (fs.constants.O_DIRECTORY ?? 0)
+      );
+      rootFstat = fs.fstatSync(rootFd);
+      if (!rootFstat.isDirectory()) {
+        throw new Error(`Refusing non-directory at tasks root: ${tasksRoot}`);
+      }
+    } catch (err) {
+      if (rootFd !== undefined) fs.closeSync(rootFd);
+      throw err instanceof Error && err.message.includes("tasks root")
+        ? err
+        : new Error(`Refusing symlink or non-directory at tasks root: ${tasksRoot}`);
+    }
   }
 
   const totalBucket = createBucket();
   const executorBuckets = new Map<string, StatsBucket>();
   let corruptTasks = 0;
 
-  if (rootStat) {
-    const nowMs = options?.nowMs ?? Date.now();
-    const cutoffMs = options?.sinceMs !== undefined ? nowMs - options.sinceMs : null;
+  if (rootFd !== undefined && rootFstat) {
+    try {
+      const nowMs = options?.nowMs ?? Date.now();
+      const cutoffMs = options?.sinceMs !== undefined ? nowMs - options.sinceMs : null;
 
-    for (const entry of fs.readdirSync(tasksRoot, { withFileTypes: true })) {
-      // Dirent.isDirectory() stays false for symlinks, preventing symlink dir traversal under tasksRoot.
-      if (!entry.isDirectory()) {
-        continue;
-      }
-      const metaPath = path.join(tasksRoot, entry.name, "meta.json");
-      const metaStat = fs.lstatSync(metaPath, { throwIfNoEntry: false });
-      if (!metaStat) {
-        continue;
-      }
-      if (metaStat.isSymbolicLink() || !metaStat.isFile()) {
-        corruptTasks += 1;
-        continue;
-      }
-
-      let record: TaskRecord;
-      try {
-        const parsed = JSON.parse(fs.readFileSync(metaPath, "utf8")) as unknown;
-        const validated = TaskRecordSchema.safeParse(parsed);
-        if (!validated.success) {
+      for (const entry of fs.readdirSync(tasksRoot, { withFileTypes: true })) {
+        // Dirent.isDirectory() stays false for symlinks, preventing symlink dir traversal under tasksRoot.
+        if (!entry.isDirectory()) {
+          continue;
+        }
+        const taskDir = path.join(tasksRoot, entry.name);
+        const metaRead = readTaskMetaNoFollow(tasksRoot, rootFstat, taskDir);
+        if (!metaRead.present) {
+          continue;
+        }
+        if (metaRead.unsafe || metaRead.raw === undefined) {
           corruptTasks += 1;
           continue;
         }
-        record = validated.data;
-      } catch {
-        corruptTasks += 1;
-        continue;
-      }
 
-      if (cutoffMs !== null) {
-        const createdMs = Date.parse(record.createdAt);
-        const effectiveMs = Number.isFinite(createdMs)
-          ? createdMs
-          : Date.parse(record.updatedAt);
-        if (!Number.isFinite(effectiveMs) || effectiveMs < cutoffMs) {
+        let record: TaskRecord;
+        try {
+          const parsed = JSON.parse(metaRead.raw) as unknown;
+          const validated = TaskRecordSchema.safeParse(parsed);
+          if (!validated.success) {
+            corruptTasks += 1;
+            continue;
+          }
+          record = validated.data;
+        } catch {
+          corruptTasks += 1;
           continue;
         }
-      }
-      if (options?.executor !== undefined && record.executor !== options.executor) {
-        continue;
-      }
-      if (options?.kind !== undefined && record.kind !== options.kind) {
-        continue;
-      }
-      if (canonicalCwd !== undefined && canonicalizePath(record.cwd) !== canonicalCwd) {
-        continue;
-      }
 
-      recordTaskInBucket(totalBucket, record);
-      let execBucket = executorBuckets.get(record.executor);
-      if (!execBucket) {
-        execBucket = createBucket();
-        executorBuckets.set(record.executor, execBucket);
+        if (cutoffMs !== null) {
+          const createdMs = Date.parse(record.createdAt);
+          const effectiveMs = Number.isFinite(createdMs)
+            ? createdMs
+            : Date.parse(record.updatedAt);
+          if (!Number.isFinite(effectiveMs) || effectiveMs < cutoffMs) {
+            continue;
+          }
+        }
+        if (options?.executor !== undefined && record.executor !== options.executor) {
+          continue;
+        }
+        if (options?.kind !== undefined && record.kind !== options.kind) {
+          continue;
+        }
+        if (canonicalCwd !== undefined && canonicalizePath(record.cwd) !== canonicalCwd) {
+          continue;
+        }
+
+        recordTaskInBucket(totalBucket, record);
+        let execBucket = executorBuckets.get(record.executor);
+        if (!execBucket) {
+          execBucket = createBucket();
+          executorBuckets.set(record.executor, execBucket);
+        }
+        recordTaskInBucket(execBucket, record);
       }
-      recordTaskInBucket(execBucket, record);
+    } finally {
+      fs.closeSync(rootFd);
     }
   }
 
