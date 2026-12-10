@@ -139,6 +139,17 @@ function canonicalizePath(targetPath: string): string {
   return canonical;
 }
 
+function isPinnedDir(dirPath: string, expected: fs.Stats): boolean {
+  const cur = fs.lstatSync(dirPath, { throwIfNoEntry: false });
+  return Boolean(
+    cur &&
+      !cur.isSymbolicLink() &&
+      cur.isDirectory() &&
+      cur.dev === expected.dev &&
+      cur.ino === expected.ino
+  );
+}
+
 function readTaskMetaNoFollow(
   tasksRoot: string,
   rootFstat: fs.Stats,
@@ -162,34 +173,45 @@ function readTaskMetaNoFollow(
     if (!dirFstat.isDirectory()) {
       return { present: true, unsafe: true };
     }
+    if (!isPinnedDir(tasksRoot, rootFstat) || !isPinnedDir(taskDir, dirFstat)) {
+      return { present: true, unsafe: true };
+    }
+
     const metaPath = path.join(taskDir, "meta.json");
+    const metaPre = fs.lstatSync(metaPath, { throwIfNoEntry: false });
+    if (!metaPre) {
+      return { present: false };
+    }
+    // Check lstat before open so platforms without O_NOFOLLOW (e.g. 0 on Windows) and FIFOs fail closed early.
+    if (metaPre.isSymbolicLink() || !metaPre.isFile()) {
+      return { present: true, unsafe: true };
+    }
+
     try {
       metaFd = fs.openSync(
         metaPath,
-        fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0)
+        fs.constants.O_RDONLY |
+          (fs.constants.O_NOFOLLOW ?? 0) |
+          (fs.constants.O_NONBLOCK ?? 0)
       );
     } catch (err) {
       const code = (err as NodeJS.ErrnoException).code;
       return code === "ENOENT" ? { present: false } : { present: true, unsafe: true };
     }
+
     const metaFstat = fs.fstatSync(metaFd);
-    if (!metaFstat.isFile()) {
-      return { present: true, unsafe: true };
-    }
-    // Recheck both root and taskDir after opening metaFd so mid-traversal symlink swaps fail closed before read.
-    const rootNow = fs.lstatSync(tasksRoot, { throwIfNoEntry: false });
-    const dirNow = fs.lstatSync(taskDir, { throwIfNoEntry: false });
+    const metaPost = fs.lstatSync(metaPath, { throwIfNoEntry: false });
     if (
-      !rootNow ||
-      rootNow.isSymbolicLink() ||
-      !rootNow.isDirectory() ||
-      rootNow.dev !== rootFstat.dev ||
-      rootNow.ino !== rootFstat.ino ||
-      !dirNow ||
-      dirNow.isSymbolicLink() ||
-      !dirNow.isDirectory() ||
-      dirNow.dev !== dirFstat.dev ||
-      dirNow.ino !== dirFstat.ino
+      !metaFstat.isFile() ||
+      metaFstat.dev !== metaPre.dev ||
+      metaFstat.ino !== metaPre.ino ||
+      !metaPost ||
+      metaPost.isSymbolicLink() ||
+      !metaPost.isFile() ||
+      metaPost.dev !== metaFstat.dev ||
+      metaPost.ino !== metaFstat.ino ||
+      !isPinnedDir(tasksRoot, rootFstat) ||
+      !isPinnedDir(taskDir, dirFstat)
     ) {
       return { present: true, unsafe: true };
     }
@@ -396,8 +418,12 @@ export function computeTaskStats(options?: {
     try {
       const nowMs = options?.nowMs ?? Date.now();
       const cutoffMs = options?.sinceMs !== undefined ? nowMs - options.sinceMs : null;
+      const entries = fs.readdirSync(tasksRoot, { withFileTypes: true });
+      if (!isPinnedDir(tasksRoot, rootFstat)) {
+        throw new Error(`Refusing symlink or non-directory at tasks root: ${tasksRoot}`);
+      }
 
-      for (const entry of fs.readdirSync(tasksRoot, { withFileTypes: true })) {
+      for (const entry of entries) {
         // Dirent.isDirectory() stays false for symlinks, preventing symlink dir traversal under tasksRoot.
         if (!entry.isDirectory()) {
           continue;

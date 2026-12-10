@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -216,8 +217,18 @@ describe("task observability stats & CLI", () => {
     fs.symlinkSync(outsideDir, path.join(home, "tasks", "tsk_sym_dir"), "dir");
     fs.mkdirSync(path.join(home, "tasks", "tsk_empty_dir"), { recursive: true });
 
-    // Swap a real task's meta.json to a valid external symlink AFTER directory enumeration
+    let expectedCorrupt = 3;
+    if (process.platform !== "win32") {
+      const fifoDir = path.join(home, "tasks", "tsk_fifo");
+      fs.mkdirSync(fifoDir, { recursive: true });
+      execFileSync("mkfifo", [path.join(fifoDir, "meta.json")]);
+      expectedCorrupt += 1;
+    }
+
+    // Swap a real task's meta.json AND another task's directory to external symlinks after enumeration
     writeTask({ taskId: "tsk_toctou_swap", tokensUsed: 11111 });
+    writeTask({ taskId: "tsk_toctou_dir", tokensUsed: 22222 });
+    expectedCorrupt += 1;
     const origReaddir = fs.readdirSync;
     let swappedToctou = false;
     vi.spyOn(fs, "readdirSync").mockImplementation(((p: fs.PathLike, opts?: unknown) => {
@@ -227,6 +238,10 @@ describe("task observability stats & CLI", () => {
         const swapMeta = path.join(home, "tasks", "tsk_toctou_swap", "meta.json");
         fs.rmSync(swapMeta, { force: true });
         fs.symlinkSync(externalValidMeta, swapMeta);
+
+        const swapDir = path.join(home, "tasks", "tsk_toctou_dir");
+        fs.rmSync(swapDir, { recursive: true, force: true });
+        fs.symlinkSync(outsideDir, swapDir, "dir");
       }
       return res;
     }) as typeof fs.readdirSync);
@@ -236,7 +251,7 @@ describe("task observability stats & CLI", () => {
     expect(swappedToctou).toBe(true);
     expect(report.summary).toMatchObject({
       total_tasks: 6,
-      corrupt_tasks: 3,
+      corrupt_tasks: expectedCorrupt,
       by_status: { running: 1, completed: 3, failed: 1, cancelled: 0, timed_out: 1 },
       by_kind: { run: 2, resume: 1, review: 3 },
       terminal_tasks: 5,
@@ -261,7 +276,7 @@ describe("task observability stats & CLI", () => {
     ]);
 
     const human = formatStatsReport(report);
-    expect(human).toContain("Tasks:      6 (terminal=5, running=1, corrupt=3)");
+    expect(human).toContain(`Tasks:      6 (terminal=5, running=1, corrupt=${expectedCorrupt})`);
     expect(human).toContain("By Executor:");
     expect(human).toContain("codex-readonly (codex):");
 
