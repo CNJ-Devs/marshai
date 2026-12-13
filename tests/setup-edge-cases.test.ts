@@ -20,6 +20,7 @@ describe("setup from package runner caches", () => {
   it.each([
     [cachedRoot, true],
     [String.raw`C:\Users\me\pnpm\dlx\abc\node_modules\marshai`, true],
+    [String.raw`C:\Users\me\AppData\Local\pnpm-cache\dlx\abc\pkg\node_modules\@cnj-devs\marshai`, true],
     ["/tmp/dlx-cache/abc", true],
     ["/tmp/.pnpm-store/v3/pkg", true],
     ["/usr/local/lib/node_modules/@cnj-devs/marshai/dist/index.js", false],

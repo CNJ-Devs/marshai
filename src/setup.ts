@@ -244,9 +244,13 @@ export function findExecutableInPath(
 
 export function isEphemeralPackagePath(targetPath: string): boolean {
   const normalized = targetPath.replaceAll("\\", "/");
-  return ["/_npx/", "/pnpm/dlx/", "/dlx-cache/", "/.pnpm-store/"].some(
-    (cache) => normalized.includes(cache)
-  );
+  return [
+    "/_npx/",
+    "/pnpm/dlx/",
+    "/pnpm-cache/dlx/",
+    "/dlx-cache/",
+    "/.pnpm-store/",
+  ].some((cache) => normalized.includes(cache));
 }
 
 function resolveDefaultEntrypoint(
