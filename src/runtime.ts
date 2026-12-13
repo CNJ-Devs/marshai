@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-export const MARSHAI_VERSION = "0.3.0";
+export const MARSHAI_VERSION = "0.4.0";
 
 export interface ServerRuntimeInfo {
   version: string;
