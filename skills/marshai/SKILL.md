@@ -60,9 +60,9 @@ At session start or before routing a new task, call `marshai_list` (passing `che
 ### 2. Compile a Deterministic 5-Part Task Specification
 Never forward raw conversational fragments. Always structure prompts using the 5-section format in [references/task-spec.md](./references/task-spec.md):
 1. **Goal** (observable outcome)
-2. **Target Files & Symbols** (exact verified paths)
+2. **Target Files & References** (exact verified paths)
 3. **Constraints & Non-goals** (what NOT to modify)
-4. **Verification Commands** (exact checks the executor must run)
+4. **Verification** (exact checks the executor must run)
 5. **Escalation Rule** (stop with `status: "blocked"` or `"partial"` when an assumption fails instead of guessing)
 
 ### 3. Dispatch & Wait Economically

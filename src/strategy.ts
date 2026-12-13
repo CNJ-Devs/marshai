@@ -47,12 +47,10 @@ export function assertValidStrategyName(name: string): string {
   return name;
 }
 
-/** Returns the static strategy definitions root directory under MARSHAI_HOME. */
 export function getStrategiesRoot(marshaiHome = getMarshaiHome()): string {
   return path.join(marshaiHome, "strategies");
 }
 
-/** Returns the isolated per-strategy workspaces root directory under MARSHAI_HOME. */
 export function getWorkspacesRoot(marshaiHome = getMarshaiHome()): string {
   return path.join(marshaiHome, "workspaces");
 }
@@ -73,9 +71,7 @@ function resolveCanonicalPath(targetPath: string): string {
   while (true) {
     const lstat = fs.lstatSync(cur, { throwIfNoEntry: false });
     if (lstat) {
-      const base = lstat.isSymbolicLink()
-        ? fs.realpathSync.native(cur)
-        : fs.realpathSync.native(cur);
+      const base = fs.realpathSync.native(cur);
       return pending.length > 0 ? path.join(base, ...pending.reverse()) : base;
     }
     const parent = path.dirname(cur);
@@ -111,12 +107,10 @@ function listMatchingSubdirs(rootDir: string): string[] {
   return names.sort();
 }
 
-/** Lists user/installed strategy directories under MARSHAI_HOME/strategies/. */
 export function listInstalledStrategies(marshaiHome = getMarshaiHome()): string[] {
   return listMatchingSubdirs(getStrategiesRoot(marshaiHome));
 }
 
-/** Lists optional bundled strategy directories packaged under <packageRoot>/strategies/. */
 export function listBundledStrategies(packageRoot: string): string[] {
   return listMatchingSubdirs(path.join(path.resolve(packageRoot), "strategies"));
 }

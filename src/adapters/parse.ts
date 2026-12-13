@@ -24,7 +24,6 @@ export function loadTaskResultSchemaText(schemaPath?: string): string {
   return JSON.stringify(JSON.parse(raw));
 }
 
-/** Type guard checking whether a parsed value matches StructuredTaskResult. */
 export function isStructuredTaskResult(
   value: unknown
 ): value is StructuredTaskResult {
@@ -40,7 +39,6 @@ export function isStructuredTaskResult(
   );
 }
 
-/** Extracts total token count from common CLI usage objects. */
 export function extractTokensUsed(usage: unknown): number | undefined {
   if (!usage || typeof usage !== "object") {
     return undefined;

@@ -110,7 +110,6 @@ export function isAuthFailureText(text: string): boolean {
   );
 }
 
-/** Returns the first non-empty line of a string for concise status messages. */
 export function firstNonEmptyLine(text: string): string | undefined {
   for (const line of text.split(/\r?\n/)) {
     const trimmed = line.trim();

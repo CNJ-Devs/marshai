@@ -9,7 +9,6 @@ const adapters: Record<AdapterKind, ExecutorAdapter> = {
   antigravity: new AntigravityAdapter(),
 };
 
-/** Returns the registered adapter implementation for an adapter kind. */
 export function getAdapter(kind: AdapterKind): ExecutorAdapter {
   const adapter = adapters[kind];
   if (!adapter) {

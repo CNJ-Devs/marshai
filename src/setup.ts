@@ -242,6 +242,13 @@ export function findExecutableInPath(
   return null;
 }
 
+export function isEphemeralPackagePath(targetPath: string): boolean {
+  const normalized = targetPath.replaceAll("\\", "/");
+  return ["/_npx/", "/pnpm/dlx/", "/dlx-cache/", "/.pnpm-store/"].some(
+    (cache) => normalized.includes(cache)
+  );
+}
+
 function resolveDefaultEntrypoint(
   explicitEntrypoint?: string,
   explicitPackageRoot?: string
@@ -1572,6 +1579,23 @@ export async function runSetup(
   const requestedHosts: SupportedHost[] = explicitlyRequested
     ? Array.from(new Set(options.hosts))
     : [...SUPPORTED_HOSTS];
+
+  if (
+    !options.entrypoint &&
+    (!options.skipMcp || !options.skipSkill) &&
+    (isEphemeralPackagePath(packageRoot) || isEphemeralPackagePath(entrypoint))
+  ) {
+    return {
+      ok: false,
+      dryRun,
+      entrypoint,
+      nodePath,
+      error: `Refusing to register ephemeral npx/dlx cache path (${packageRoot}) into host MCP configs or skill symlinks. Install persistently first ("npm install -g @cnj-devs/marshai && marshai setup") or build from a local clone.`,
+      config: { path: configPath, status: "skipped" },
+      hosts: [],
+      skills: [],
+    };
+  }
 
   if (!options.skipMcp && !options.entrypoint && !resolvedEntry.builtExists) {
     return {

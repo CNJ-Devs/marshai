@@ -615,7 +615,6 @@ function formatRate(rate: number | null): string {
   return rate === null ? "-" : `${(rate * 100).toFixed(1)}%`;
 }
 
-/** Formats a computed stats report as a concise terminal summary. */
 export function formatStatsReport(report: TaskStatsReport): string {
   const { summary, by_executor: executors, filters } = report;
   const lines: string[] = [`Tasks root: ${report.tasks_root}`];

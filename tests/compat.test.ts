@@ -139,7 +139,7 @@ describe("backward compatibility", () => {
           adapter: "antigravity",
           enabled: true,
           command: "agy",
-          model: "gemini-4-neon-high",
+          model: "example-model",
           sandbox: "workspace-write",
         },
       },
@@ -149,7 +149,7 @@ describe("backward compatibility", () => {
     const loaded = loadConfig(configPath);
     expect(resolveExecutorProfile(loaded).name).toBe("claude");
     expect(resolveExecutorProfile(loaded, "antigravity").profile.model).toBe(
-      "gemini-4-neon-high"
+      "example-model"
     );
   });
 

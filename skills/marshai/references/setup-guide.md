@@ -4,17 +4,27 @@ MarshAI is packaged as a standard **stdio MCP Server** plus a **portable Agent S
 
 ---
 
-## 1. Build MarshAI Locally
+## 1. Install & Initialize MarshAI
 
 Prerequisites:
 - Node.js `>= 20`
 - `pnpm` (or `npm`)
 - At least one executor CLI installed and authenticated (see Section 3 below)
 
-Build MarshAI and run one-command setup (recommended):
+### Global npm Install
 
 ```bash
-git clone git@github.com:CNJ-Devs/marshai.git
+npm install -g @cnj-devs/marshai
+marshai setup --dry-run
+marshai setup
+```
+
+> `marshai setup` writes host MCP paths and skill symlinks pointing to the installed package, so it requires a persistent installation (global `npm install -g` or a local clone) and refuses ephemeral `npx`/`dlx` cache paths.
+
+### Build from Source (Recommended for Local Development)
+
+```bash
+git clone https://github.com/CNJ-Devs/marshai.git
 cd marshai
 pnpm install
 pnpm build
@@ -114,6 +124,14 @@ claude mcp add -s user marshai -- "$(which node)" /ABS/PATH/TO/marshai/dist/inde
 }
 ```
 
+### Verify registration
+
+In the host, call `marshai_list` with `check_health: true` to confirm the connection and check which executors are ready. The registered server also provides these task tools:
+
+- `marshai_run` takes a repository path (`cwd`) and a task specification (`prompt`). Use `executor`, `model`, or `effort` to override profile defaults, `worktree` for an isolated checkout, and `wait_ms` to set the wait time.
+- `marshai_status` reports progress for a `task_id`. Use `marshai_resume` with that ID and a follow-up `prompt` to continue the session, or `marshai_cancel` to stop a running task.
+- `marshai_review` requests an independent review of changes in `cwd`.
+
 ---
 
 ## 3. Executor CLI Install & Auth (Help User Provision Missing Executors)
@@ -144,7 +162,7 @@ If `node dist/index.js doctor` shows that a desired executor CLI is missing or u
 ### Antigravity CLI (`agy`)
 - **Install**: Install the Antigravity app/CLI and make sure `agy` is linked into `PATH` (typically via Antigravity IDE's **Install 'agy' command in PATH** or `~/.gemini/antigravity/bin`).
 - **Authenticate**: Sign in via the Antigravity desktop app or `agy` login flow.
-- **Model requirement**: `agy -p` requires `--model <id>` (see `agy models`). MarshAI's default `antigravity` and `antigravity-readonly` profiles pre-set `model: "gemini-4-neon-high"`.
+- **Model selection is optional.** Both Antigravity profiles use the `agy` default. To choose a model, run `agy models` and set `model` on the profile in `~/.config/marshai/config.json`, or pass `model` for a single call.
 - **Verify**: `agy --version` and `agy models`.
 
 ---
@@ -200,7 +218,6 @@ ln -s /ABS/PATH/TO/marshai/skills/marshai ~/.agents/skills/marshai
       "adapter": "antigravity",
       "enabled": true,
       "command": "agy",
-      "model": "gemini-4-neon-high",
       "effort": "high",
       "role": "Multimodal & fast repository execution",
       "tags": ["implementation", "ui", "fast"],

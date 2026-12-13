@@ -3,6 +3,29 @@
   "version": "0.3.0",
   "description": "Command swappable CLI coding agents (Codex, Claude Code, Antigravity) through one MCP server and companion Agent Skill",
   "license": "MIT",
+  "author": "CNJ-Devs",
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "ai-agent",
+    "codex",
+    "claude-code",
+    "antigravity",
+    "agent-skills",
+    "cli",
+    "orchestrator"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/CNJ-Devs/marshai.git"
+  },
+  "homepage": "https://github.com/CNJ-Devs/marshai#readme",
+  "bugs": {
+    "url": "https://github.com/CNJ-Devs/marshai/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
   "type": "module",
   "bin": {
     "marshai": "./dist/index.js"
@@ -22,10 +45,11 @@
   "scripts": {
     "build": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\" && tsc && chmod +x dist/index.js",
     "typecheck": "tsc --noEmit",
-    "check:static": "tsx scripts/check-static.ts",
+    "check:static": "node --import tsx scripts/check-static.ts",
     "test": "vitest run",
     "test:e2e": "vitest run --config vitest.e2e.config.ts",
     "verify": "node --import tsx scripts/verify.ts",
+    "prepublishOnly": "pnpm verify",
     "dev": "tsx src/index.ts"
   },
   "dependencies": {

@@ -150,6 +150,61 @@ afterEach(() => {
 });
 
 describe("MarshAI built-artifact stdio MCP & CLI E2E", () => {
+  it("runs the CLI from an offline npm pack tarball", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "marshai-e2e-pack-"));
+    try {
+      const npmCacheDir = path.join(tmpDir, "npm-cache");
+      const packed = await execFileAsync(
+        "npm",
+        ["pack", "--pack-destination", tmpDir, "--cache", npmCacheDir],
+        {
+          cwd: REPO_ROOT,
+          env: { ...process.env, npm_config_cache: npmCacheDir, npm_config_offline: "true" },
+        }
+      );
+      const tgzName =
+        packed.stdout
+          .trim()
+          .split(/\r?\n/)
+          .filter(Boolean)
+          .at(-1) ?? "";
+      expect(tgzName.endsWith(".tgz")).toBe(true);
+      const tgzPath = path.join(tmpDir, tgzName);
+      const extractDir = path.join(tmpDir, "extracted");
+      fs.mkdirSync(extractDir);
+      await execFileAsync("tar", ["-xzf", tgzPath, "-C", extractDir]);
+
+      const packageDir = path.join(extractDir, "package");
+      const entrypoint = path.join(packageDir, "dist", "index.js");
+      fs.accessSync(entrypoint, fs.constants.X_OK);
+      for (const file of [
+        "skills/marshai/SKILL.md", "strategies/edd/STRATEGY.md",
+        "schemas/task-result.schema.json", "LICENSE", "README.md",
+      ]) {
+        expect(fs.statSync(path.join(packageDir, file)).isFile()).toBe(true);
+      }
+      fs.symlinkSync(path.join(REPO_ROOT, "node_modules"), path.join(packageDir, "node_modules"), "dir");
+
+      const homeDir = path.join(tmpDir, "home");
+      fs.mkdirSync(homeDir);
+      const env = { HOME: homeDir, MARSHAI_HOME: path.join(homeDir, ".config", "marshai"), PATH: "" };
+      const runCli = (...args: string[]) =>
+        execFileAsync(process.execPath, [entrypoint, ...args], { cwd: homeDir, env });
+      const help = await runCli("--help");
+      expect(help.stdout).toContain("marshai setup");
+      const strategies = await runCli("strategy", "list");
+      expect(JSON.parse(strategies.stdout).bundled).toContain("edd");
+      const stats = await runCli("stats", "--json");
+      expect(JSON.parse(stats.stdout).schema).toBe("marshai-stats/v1");
+      const setup = await runCli("setup", "--dry-run", "--json", "--skip-mcp");
+      expect(JSON.parse(setup.stdout)).toMatchObject({
+        ok: true, skills: [{ status: "would_create" }],
+      });
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
   it("runs the full MCP main path (list -> run -> status -> resume -> review) with schema enforcement and strategy metadata", async () => {
     const marshaiHome = makeTempDir("marshai-e2e-home-");
     const codexHome = makeTempDir("marshai-e2e-codex-");

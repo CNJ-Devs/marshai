@@ -81,7 +81,6 @@ export const TASK_RESULT_SCHEMA_HASH = crypto
   .digest("hex")
   .slice(0, 12);
 
-/** Returns the runtime file path where MarshAI materializes the embedded task-result schema. */
 export function getRuntimeSchemaPath(marshaiHome = getMarshaiHome()): string {
   return path.join(
     marshaiHome,

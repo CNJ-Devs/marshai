@@ -103,7 +103,6 @@ function readReviewModel(env: NodeJS.ProcessEnv): string | undefined {
   return undefined;
 }
 
-/** Adapter for OpenAI Codex CLI (`codex exec`, `resume`, `review`). */
 export class CodexAdapter implements ExecutorAdapter {
   readonly kind = "codex" as const;
   readonly supported = true;

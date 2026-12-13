@@ -78,7 +78,6 @@ export function formatWorktreeVisibility(
   };
 }
 
-/** Returns true when a task is no longer running. */
 export function isTerminalStatus(status: TaskRecord["status"]): boolean {
   return status !== "running";
 }

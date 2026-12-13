@@ -77,12 +77,10 @@ export const MarshaiConfigSchema = z.object({
   policy: RoutingPolicyConfigSchema.optional(),
 });
 
-/** Returns the MarshAI state and configuration root directory. */
 export function getMarshaiHome(): string {
   return process.env.MARSHAI_HOME || path.join(os.homedir(), ".config", "marshai");
 }
 
-/** Returns the path to the MarshAI config.json file. */
 export function getConfigPath(): string {
   return path.join(getMarshaiHome(), "config.json");
 }
@@ -123,7 +121,6 @@ export function getDefaultPolicy(): RoutingPolicyConfig {
   };
 }
 
-/** Builds the default MarshAI configuration. */
 export function getDefaultConfig(): MarshaiConfig {
   return {
     version: 1,
@@ -186,7 +183,6 @@ export function getDefaultConfig(): MarshaiConfig {
         adapter: "antigravity",
         enabled: true,
         command: "agy",
-        model: "gemini-4-neon-high",
         effort: "high",
         role: "Multimodal & fast repository execution",
         tags: ["implementation", "ui", "fast"],
@@ -199,7 +195,6 @@ export function getDefaultConfig(): MarshaiConfig {
         adapter: "antigravity",
         enabled: true,
         command: "agy",
-        model: "gemini-4-neon-high",
         effort: "high",
         role: "Read-only large-context explorer & auditor",
         tags: ["audit", "research", "readonly"],
@@ -213,7 +208,6 @@ export function getDefaultConfig(): MarshaiConfig {
   };
 }
 
-/** Loads and validates MarshAI configuration, falling back to defaults if absent. */
 export function loadConfig(configPath = getConfigPath()): MarshaiConfig {
   if (!fs.existsSync(configPath)) {
     return getDefaultConfig();
@@ -223,7 +217,6 @@ export function loadConfig(configPath = getConfigPath()): MarshaiConfig {
   return MarshaiConfigSchema.parse(parsed);
 }
 
-/** Persists a validated MarshAI configuration to disk. */
 export function saveConfig(
   config: MarshaiConfig,
   configPath = getConfigPath()
@@ -340,7 +333,6 @@ export function upsertRoutingRule(
   };
 }
 
-/** Removes a routing rule by ID and reports whether a rule was removed. */
 export function removeRoutingRule(
   config: MarshaiConfig,
   id: string

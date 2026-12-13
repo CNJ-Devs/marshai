@@ -83,12 +83,10 @@ export class CorruptTaskMetadataError extends Error {
   }
 }
 
-/** Returns the directory where task metadata and logs are stored. */
 export function getTasksRoot(marshaiHome = getMarshaiHome()): string {
   return path.join(marshaiHome, "tasks");
 }
 
-/** Generates a sortable unique task identifier. */
 export function createTaskId(): string {
   const stamp = new Date()
     .toISOString()
@@ -98,7 +96,6 @@ export function createTaskId(): string {
   return `tsk_${stamp}_${suffix}`;
 }
 
-/** Computes file paths for a task directory. */
 export function getTaskPaths(
   taskId: string,
   marshaiHome = getMarshaiHome()
@@ -112,7 +109,6 @@ export function getTaskPaths(
   };
 }
 
-/** Creates the task directory on disk and returns its paths. */
 export function createTaskDir(
   taskId: string,
   marshaiHome = getMarshaiHome()
@@ -216,7 +212,6 @@ export function listTasks(
   return listTasksDetailed(limit, marshaiHome).tasks;
 }
 
-/** Reads the last N lines of a task log file safely. */
 export function readLogTail(logPath: string, lines = 40): string {
   if (!fs.existsSync(logPath) || lines <= 0) {
     return "";

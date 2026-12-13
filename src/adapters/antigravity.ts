@@ -42,7 +42,6 @@ function buildEnv(profile: ExecutorProfileConfig): NodeJS.ProcessEnv {
   };
 }
 
-/** Adapter for Antigravity CLI (`agy -p`). */
 export class AntigravityAdapter implements ExecutorAdapter {
   readonly kind = "antigravity" as const;
   readonly supported = true;

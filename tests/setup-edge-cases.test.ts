@@ -5,6 +5,7 @@ import { describe, expect, it } from "vitest";
 import {
   buildHostCliInvocation,
   findExecutableInPath,
+  isEphemeralPackagePath,
   runSetup,
 } from "../src/setup.js";
 import {
@@ -12,6 +13,71 @@ import {
   createFakePackageRoot,
   makeExecutable,
 } from "./setup-fixture.js";
+
+describe("setup from package runner caches", () => {
+  const cachedRoot = "/tmp/home/.npm/_npx/abc123/node_modules/@cnj-devs/marshai";
+
+  it.each([
+    [cachedRoot, true],
+    [String.raw`C:\Users\me\pnpm\dlx\abc\node_modules\marshai`, true],
+    ["/tmp/dlx-cache/abc", true],
+    ["/tmp/.pnpm-store/v3/pkg", true],
+    ["/usr/local/lib/node_modules/@cnj-devs/marshai/dist/index.js", false],
+    ["/tmp/_npx-clone/pnpm/dlx-tools/marshai", false],
+  ] as const)("classifies %s", (target, expected) => {
+    expect(isEphemeralPackagePath(target)).toBe(expected);
+  });
+
+  it("rejects cached MCP and skill registrations before writing any files", async () => {
+    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "marshai-cache-guard-"));
+    try {
+      for (const flags of [{}, { skipMcp: true }, { skipSkill: true }]) {
+        const result = await runSetup({
+          ...flags, homeDir, packageRoot: cachedRoot, hosts: ["cursor"],
+          env: { PATH: "" }, skipDoctor: true,
+        });
+        expect(result).toMatchObject({
+          ok: false, dryRun: false, entrypoint: path.join(cachedRoot, "dist", "index.js"),
+          error: expect.stringContaining(`Refusing to register ephemeral npx/dlx cache path (${cachedRoot})`),
+          config: { path: path.join(homeDir, ".config", "marshai", "config.json"), status: "skipped" },
+          hosts: [], skills: [],
+        });
+        expect(fs.readdirSync(homeDir)).toEqual([]);
+      }
+    } finally {
+      fs.rmSync(homeDir, { recursive: true, force: true });
+    }
+  });
+
+  it("allows persistent registration, an explicit entrypoint, and config-only setup", async () => {
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), "marshai-global-install-"));
+    try {
+      const packageRoot = path.join(base, "lib", "node_modules", "@cnj-devs", "marshai");
+      fs.mkdirSync(path.dirname(packageRoot), { recursive: true });
+      fs.renameSync(createFakePackageRoot(base).packageRoot, packageRoot);
+      const options = {
+        homeDir: path.join(base, "home"), env: { PATH: "" }, dryRun: true, skipStrategy: true,
+      };
+      const persistent = await runSetup({ ...options, packageRoot, hosts: ["cursor"] });
+      expect(persistent).toMatchObject({
+        ok: true, hosts: [{ status: "would_create" }], skills: [{ status: "would_create" }],
+      });
+      const explicit = await runSetup({
+        ...options, packageRoot: cachedRoot, entrypoint: persistent.entrypoint,
+        hosts: ["cursor"], skipSkill: true,
+      });
+      expect(explicit).toMatchObject({ ok: true, hosts: [{ status: "would_create" }] });
+      const configOnly = await runSetup({
+        ...options, packageRoot: cachedRoot, skipMcp: true, skipSkill: true,
+      });
+      expect(configOnly).toMatchObject({
+        ok: true, config: { status: "would_create" }, hosts: [], skills: [],
+      });
+    } finally {
+      fs.rmSync(base, { recursive: true, force: true });
+    }
+  });
+});
 
 describe("setup inspection errors, env propagation, and Windows PATHEXT", () => {
   it("distinguishes inspection errors, supports CLAUDE_CONFIG_DIR, preserves env/envFile, rolls back Claude failures, propagates MARSHAI_HOME, checks dist, and resolves PATHEXT", async () => {

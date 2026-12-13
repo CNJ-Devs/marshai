@@ -19,6 +19,8 @@
 
 **MarshAI** (*Marshal* + *AI*) turns any coding agent into a **Commander** that plans, writes deterministic specs, and audits diffs while delegating implementation, tests, and reviews to swappable CLI **Executors** (**Codex CLI**, **Claude Code**, **Antigravity CLI**) — symmetric in both directions.
 
+Both sides are interchangeable: your **Commander** is whichever MCP host you register MarshAI into (`marshai setup --host <antigravity|codex|claude|cursor>`), and your **Executor** is whichever CLI profile you select via `defaultExecutor`, routing `policy.rules`, or per-call `executor` in `~/.config/marshai/config.json` — for example, running **Antigravity** as Commander while delegating implementation and tests to **Codex**, or vice versa.
+
 > [!TIP]
 > **Fastest way to install — copy and paste this prompt directly to your AI coding agent:**
 >
@@ -66,10 +68,18 @@ ln -s /ABS/PATH/TO/marshai/skills/marshai ~/.agents/skills/marshai
 
 Once the skill is installed, ask your agent to set up MarshAI — it reads [`skills/marshai/SKILL.md`](./skills/marshai/SKILL.md) and [`skills/marshai/references/setup-guide.md`](./skills/marshai/references/setup-guide.md) to handle building, `init`, `doctor`, and MCP registration.
 
-### Option B: Build & One-Command Setup
+### Option B: Global npm Install
 
 ```bash
-git clone git@github.com:CNJ-Devs/marshai.git
+npm install -g @cnj-devs/marshai
+marshai setup --dry-run
+marshai setup
+```
+
+### Option C: Build & One-Command Setup
+
+```bash
+git clone https://github.com/CNJ-Devs/marshai.git
 cd marshai
 pnpm install
 pnpm build
@@ -83,68 +93,7 @@ node dist/index.js setup
 
 Useful flags: `--host <antigravity,codex,claude,cursor>`, `--executor <profile>`, `--strategy <edd|custom|none>`, `--force`, `--json`, `--skip-mcp`, `--skip-skill`, `--skip-strategy`, `--skip-doctor`.
 
-<details>
-<summary><strong>Manual Host Registration Reference</strong> (if you prefer configuring individual hosts by hand)</summary>
-
-Replace `/ABS/PATH/TO/marshai` with your clone path (and run `node dist/index.js init` + `node dist/index.js doctor` if skipping `setup`):
-
-<details>
-<summary><strong>Antigravity</strong> (<code>~/.gemini/config/mcp_config.json</code>)</summary>
-
-```bash
-agy mcp add marshai "$(which node)" /ABS/PATH/TO/marshai/dist/index.js
-```
-
-Or edit `~/.gemini/config/mcp_config.json`:
-
-```json
-{
-  "mcpServers": {
-    "marshai": {
-      "command": "node",
-      "args": ["/ABS/PATH/TO/marshai/dist/index.js"]
-    }
-  }
-}
-```
-
-</details>
-
-<details>
-<summary><strong>Claude Code</strong></summary>
-
-```bash
-claude mcp add -s user marshai -- "$(which node)" /ABS/PATH/TO/marshai/dist/index.js
-```
-
-</details>
-
-<details>
-<summary><strong>Codex CLI</strong></summary>
-
-```bash
-codex mcp add marshai -- "$(which node)" /ABS/PATH/TO/marshai/dist/index.js
-```
-
-</details>
-
-<details>
-<summary><strong>Cursor</strong> (<code>~/.cursor/mcp.json</code> or <code>.cursor/mcp.json</code>)</summary>
-
-```json
-{
-  "mcpServers": {
-    "marshai": {
-      "command": "node",
-      "args": ["/ABS/PATH/TO/marshai/dist/index.js"]
-    }
-  }
-}
-```
-
-</details>
-
-</details>
+For manual registration, follow the [host-specific commands and configuration examples](./skills/marshai/references/setup-guide.md#2-register-marshai-mcp-in-your-commander-host).
 
 ---
 
@@ -164,7 +113,7 @@ codex mcp add marshai -- "$(which node)" /ABS/PATH/TO/marshai/dist/index.js
               └── antigravity  agy -p / --resume / --json-schema
 ```
 
-1. **Spec**: Commander investigates the repo and compiles Goal, Target Files, Constraints, Verification Commands, and Escalation Rules.
+1. **Spec**: Commander inspects the repository and uses the five headings in the [task spec template](./skills/marshai/references/task-spec.md) — **Goal**, **Target Files & References**, **Constraints & Non-goals**, **Verification**, and **Escalation Rule**.
 2. **Dispatch**: Calls `marshai_run`. With `worktree: true`, MarshAI creates a detached Git checkout of the caller’s HEAD under `<MARSHAI_HOME>/worktrees/<task_id>` for Codex, Claude Code, or Antigravity. Resume reuses the recorded checkout.
 3. **Audit**: Commander inspects `git status`, `git diff`, and objective `git_snapshot` facts in the verified `worktree_path` for isolated tasks and in `cwd` for ordinary tasks (applying the active strategy's checks such as `edd` + `CNJ-Devs/trust-gates` when enabled). A `worktree_path_verified: false` signal requires locating the execution checkout manually before accepting edits.
 4. **Iterate / Review**: Calls `marshai_resume` with `task_id` for targeted fixes, and `marshai_review` for a second-pass diff check.
@@ -234,58 +183,11 @@ node dist/index.js policy self-delegation on
 
 | Adapter | Status | Backing CLI | Notes |
 | :--- | :--- | :--- | :--- |
-| `codex` | Available (v0.3) | `codex` | `exec`, `resume`, `review` (`exec -s read-only`), `--output-schema`, `effort` (`low`–`xhigh`) ([`schemas/task-result.schema.json`](./schemas/task-result.schema.json)). `worktree: true` uses the orchestrator-managed checkout |
-| `claude` | Available (v0.3) | `claude` | `-p`, `--resume`, `--no-session-persistence`, `--permission-mode`, `--effort` (`low`–`max`), `--json-schema`; `review` uses a read-only `plan` prompt; `skip_git_repo_check` is a no-op |
-| `antigravity` | Available (v0.3) | `agy` | `-p`, `--resume`, `--mode`, `--effort` (`low`–`max`), `--json-schema`, `--model`; `review` uses a read-only `plan` prompt; `worktree: true` uses the orchestrator-managed checkout. The adapter rejects `ephemeral: true` |
+| `codex` | Available | `codex` | `exec`, `resume`, `review` (`exec -s read-only`), `--output-schema`, `effort` (`low`–`xhigh`) ([`schemas/task-result.schema.json`](./schemas/task-result.schema.json)). `worktree: true` uses the orchestrator-managed checkout |
+| `claude` | Available | `claude` | `-p`, `--resume`, `--no-session-persistence`, `--permission-mode`, `--effort` (`low`–`max`), `--json-schema`; `review` uses a read-only `plan` prompt; `skip_git_repo_check` is a no-op |
+| `antigravity` | Available | `agy` | `-p`, `--resume`, `--mode`, `--effort` (`low`–`max`), `--json-schema`, `--model`; `review` uses a read-only `plan` prompt; `worktree: true` uses the orchestrator-managed checkout. The adapter rejects `ephemeral: true` |
 
-<details>
-<summary><strong>Example <code>~/.config/marshai/config.json</code> with Codex, Claude &amp; Antigravity profiles</strong></summary>
-
-```json
-{
-  "version": 1,
-  "defaultExecutor": "codex",
-  "defaultWaitMs": 30000,
-  "defaultTimeoutMs": 600000,
-  "strategy": "edd",
-  "executors": {
-    "codex": {
-      "adapter": "codex",
-      "enabled": true,
-      "command": "codex",
-      "sandbox": "workspace-write",
-      "useOutputSchema": true,
-      "skipGitRepoCheck": false
-    },
-    "claude": {
-      "adapter": "claude",
-      "enabled": true,
-      "command": "claude",
-      "sandbox": "workspace-write",
-      "useOutputSchema": true
-    },
-    "antigravity": {
-      "adapter": "antigravity",
-      "enabled": true,
-      "command": "agy",
-      "model": "gemini-4-neon-high",
-      "sandbox": "workspace-write",
-      "useOutputSchema": true
-    },
-    "codex-alt-home": {
-      "adapter": "codex",
-      "enabled": true,
-      "command": "codex",
-      "sandbox": "workspace-write",
-      "env": {
-        "CODEX_HOME": "/Users/you/.codex-secondary"
-      }
-    }
-  }
-}
-```
-
-</details>
+To configure executor profiles and routing rules in `~/.config/marshai/config.json`, see the [multi-profile configuration example](./skills/marshai/references/setup-guide.md#5-customizing-multi-executor-profiles--routing-policy-configmarshaiconfigjson).
 
 ---
 

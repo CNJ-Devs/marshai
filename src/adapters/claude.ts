@@ -42,7 +42,6 @@ function buildEnv(profile: ExecutorProfileConfig): NodeJS.ProcessEnv {
   };
 }
 
-/** Adapter for Claude Code CLI (`claude -p`). */
 export class ClaudeAdapter implements ExecutorAdapter {
   readonly kind = "claude" as const;
   readonly supported = true;

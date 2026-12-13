@@ -100,7 +100,6 @@ function formatTaskSummary(
   };
 }
 
-/** Creates and configures the MarshAI MCP server instance. */
 export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServer {
   const resolvedConfigPath =
     options.configPath ??

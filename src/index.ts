@@ -583,7 +583,6 @@ function formatAgeCompact(ageMs: number): string {
   return `${Math.floor(hr / 24)}d`;
 }
 
-/** CLI handler for `marshai worktree list | clean`. */
 export function cmdWorktree(
   args: string[],
   overrides?: { marshaiHome?: string; nowMs?: number }

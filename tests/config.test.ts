@@ -38,7 +38,8 @@ describe("config", () => {
     expect(cfg.executors["codex-readonly"]?.sandbox).toBe("read-only");
     expect(cfg.executors.claude?.enabled).toBe(true);
     expect(cfg.executors.antigravity?.enabled).toBe(true);
-    expect(cfg.executors.antigravity?.model).toBe("gemini-4-neon-high");
+    expect(cfg.executors.antigravity?.model).toBeUndefined();
+    expect(cfg.executors["antigravity-readonly"]?.model).toBeUndefined();
     expect(cfg.executors.codex?.role).toBeTruthy();
     expect(cfg.policy?.allowSelfDelegation).toBe(true);
     expect(cfg.policy?.rules.length).toBeGreaterThan(0);

@@ -14,6 +14,11 @@ const REPO_ROOT = path.resolve(
 interface PackageManifest {
   name: string;
   version: string;
+  license?: string;
+  publishConfig?: { access?: string };
+  repository?: { url?: string };
+  engines?: { node?: string };
+  scripts?: { prepublishOnly?: string };
   bin?: Record<string, string>;
   files?: string[];
 }
@@ -181,10 +186,24 @@ function main(): void {
           "./dist/index.js",
           'package.json bin.marshai must be "./dist/index.js"'
         );
+        assert.equal(pkg.license, "MIT", "package.json license must be MIT");
+        assert.equal(pkg.publishConfig?.access, "public", "publishConfig.access must be public");
+        assert.ok(
+          typeof pkg.repository?.url === "string" && pkg.repository.url.includes("CNJ-Devs/marshai"),
+          "repository.url must reference CNJ-Devs/marshai"
+        );
+        assert.ok(
+          typeof pkg.engines?.node === "string" && pkg.engines.node.length > 0,
+          "engines.node must specify a Node.js version range"
+        );
+        assert.ok(
+          typeof pkg.scripts?.prepublishOnly === "string" && pkg.scripts.prepublishOnly.length > 0,
+          "scripts.prepublishOnly must specify a command"
+        );
         const files = pkg.files ?? [];
-        assert.ok(files.includes("dist"), 'package.json files must include "dist"');
-        assert.ok(files.includes("skills"), 'package.json files must include "skills"');
-        assert.ok(files.includes("schemas"), 'package.json files must include "schemas"');
+        for (const required of ["dist", "skills", "schemas", "LICENSE", "README.md"]) {
+          assert.ok(files.includes(required), `package.json files must include "${required}"`);
+        }
 
         for (const entry of files) {
           if (entry === "dist" && !checkDist) {

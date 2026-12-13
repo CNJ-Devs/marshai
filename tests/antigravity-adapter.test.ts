@@ -6,7 +6,7 @@ const profile: ExecutorProfileConfig = {
   adapter: "antigravity",
   enabled: true,
   command: "agy",
-  model: "gemini-4-neon-high",
+  model: "example-model",
   sandbox: "workspace-write",
   useOutputSchema: true,
 };
@@ -44,7 +44,7 @@ describe("AntigravityAdapter", () => {
       "--json-schema",
       "/abs/schemas/task-result.schema.json",
       "--model",
-      "gemini-4-neon-high",
+      "example-model",
       "-p",
       "Implement feature C",
     ]);
