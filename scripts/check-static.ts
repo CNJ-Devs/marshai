@@ -183,8 +183,8 @@ function main(): void {
         const pkg = JSON.parse(readRepoFile("package.json")) as PackageManifest;
         assert.equal(
           pkg.bin?.marshai,
-          "./dist/index.js",
-          'package.json bin.marshai must be "./dist/index.js"'
+          "dist/index.js",
+          'package.json bin.marshai must be "dist/index.js"'
         );
         assert.equal(pkg.license, "MIT", "package.json license must be MIT");
         assert.equal(pkg.publishConfig?.access, "public", "publishConfig.access must be public");

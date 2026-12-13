@@ -15,15 +15,15 @@ import {
 } from "./setup-fixture.js";
 
 describe("setup from package runner caches", () => {
-  const cachedRoot = "/tmp/home/.npm/_npx/abc123/node_modules/@cnj-devs/marshai";
+  const cachedRoot = "/tmp/home/.npm/_npx/abc123/node_modules/marshai";
 
   it.each([
     [cachedRoot, true],
     [String.raw`C:\Users\me\pnpm\dlx\abc\node_modules\marshai`, true],
-    [String.raw`C:\Users\me\AppData\Local\pnpm-cache\dlx\abc\pkg\node_modules\@cnj-devs\marshai`, true],
+    [String.raw`C:\Users\me\AppData\Local\pnpm-cache\dlx\abc\pkg\node_modules\marshai`, true],
     ["/tmp/dlx-cache/abc", true],
     ["/tmp/.pnpm-store/v3/pkg", true],
-    ["/usr/local/lib/node_modules/@cnj-devs/marshai/dist/index.js", false],
+    ["/usr/local/lib/node_modules/marshai/dist/index.js", false],
     ["/tmp/_npx-clone/pnpm/dlx-tools/marshai", false],
   ] as const)("classifies %s", (target, expected) => {
     expect(isEphemeralPackagePath(target)).toBe(expected);
@@ -53,7 +53,7 @@ describe("setup from package runner caches", () => {
   it("allows persistent registration, an explicit entrypoint, and config-only setup", async () => {
     const base = fs.mkdtempSync(path.join(os.tmpdir(), "marshai-global-install-"));
     try {
-      const packageRoot = path.join(base, "lib", "node_modules", "@cnj-devs", "marshai");
+      const packageRoot = path.join(base, "lib", "node_modules", "marshai");
       fs.mkdirSync(path.dirname(packageRoot), { recursive: true });
       fs.renameSync(createFakePackageRoot(base).packageRoot, packageRoot);
       const options = {

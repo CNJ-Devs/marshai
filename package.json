@@ -1,5 +1,5 @@
 {
-  "name": "@cnj-devs/marshai",
+  "name": "marshai",
   "version": "0.4.0",
   "description": "Command swappable CLI coding agents (Codex, Claude Code, Antigravity) through one MCP server and companion Agent Skill",
   "license": "MIT",
@@ -28,7 +28,7 @@
   },
   "type": "module",
   "bin": {
-    "marshai": "./dist/index.js"
+    "marshai": "dist/index.js"
   },
   "files": [
     "assets",

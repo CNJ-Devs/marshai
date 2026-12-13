@@ -1594,7 +1594,7 @@ export async function runSetup(
       dryRun,
       entrypoint,
       nodePath,
-      error: `Refusing to register ephemeral npx/dlx cache path (${packageRoot}) into host MCP configs or skill symlinks. Install persistently first ("npm install -g @cnj-devs/marshai && marshai setup") or build from a local clone.`,
+      error: `Refusing to register ephemeral npx/dlx cache path (${packageRoot}) into host MCP configs or skill symlinks. Install persistently first ("npm install -g marshai && marshai setup") or build from a local clone.`,
       config: { path: configPath, status: "skipped" },
       hosts: [],
       skills: [],

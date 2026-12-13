@@ -14,7 +14,7 @@ Prerequisites:
 ### Global npm Install
 
 ```bash
-npm install -g @cnj-devs/marshai
+npm install -g marshai
 marshai setup --dry-run
 marshai setup
 ```
