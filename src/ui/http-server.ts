@@ -52,38 +52,42 @@ function sendJson(res: http.ServerResponse, status: number, payload: unknown): v
   res.end(body);
 }
 
+function isValidPort(raw: string): boolean {
+  if (!/^\d{1,5}$/.test(raw)) return false;
+  const n = Number.parseInt(raw, 10);
+  return n >= 1 && n <= 65535;
+}
+
 function isAllowedHostHeader(hostHeader: string | undefined): boolean {
   if (!hostHeader) return false;
   const trimmed = hostHeader.trim().toLowerCase();
   if (trimmed.startsWith("[")) {
-    const endBracket = trimmed.indexOf("]");
-    if (endBracket === -1) return false;
-    const hostPart = trimmed.slice(0, endBracket + 1);
-    return ALLOWED_LOOPBACK_HOSTS.has(hostPart);
+    const match = /^(\[::1\])(?::(\d{1,5}))?$/.exec(trimmed);
+    if (!match) return false;
+    return match[2] === undefined || isValidPort(match[2]);
   }
-  const hostPart = trimmed.split(":")[0] ?? "";
-  return ALLOWED_LOOPBACK_HOSTS.has(hostPart);
+  const match = /^(127\.0\.0\.1|localhost)(?::(\d{1,5}))?$/.exec(trimmed);
+  if (!match) return false;
+  return match[2] === undefined || isValidPort(match[2]);
 }
 
-function isAllowedLoopbackOrigin(req: http.IncomingMessage): boolean {
+function isAllowedSameOriginPost(req: http.IncomingMessage, listeningPort: number): boolean {
+  const expectedPort = String(listeningPort);
+  const checkUrl = (raw: string): boolean => {
+    try {
+      const parsed = new URL(raw);
+      if (parsed.protocol !== "http:") return false;
+      if (!ALLOWED_LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase())) return false;
+      const effectivePort = parsed.port || "80";
+      return effectivePort === expectedPort;
+    } catch {
+      return false;
+    }
+  };
   const origin = req.headers.origin;
-  if (origin) {
-    try {
-      const parsed = new URL(origin);
-      return ALLOWED_LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase());
-    } catch {
-      return false;
-    }
-  }
+  if (origin) return checkUrl(origin);
   const referer = req.headers.referer;
-  if (referer) {
-    try {
-      const parsed = new URL(referer);
-      return ALLOWED_LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase());
-    } catch {
-      return false;
-    }
-  }
+  if (referer) return checkUrl(referer);
   return true;
 }
 
@@ -91,16 +95,22 @@ function readJsonBody(req: http.IncomingMessage): Promise<unknown> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
     let total = 0;
+    let overflowed = false;
     req.on("data", (chunk: Buffer) => {
+      if (overflowed) return;
       total += chunk.length;
       if (total > MAX_POST_BODY_BYTES) {
-        reject(new Error("Invalid request body: payload exceeds 256 KB limit."));
-        req.destroy();
+        overflowed = true;
+        chunks.length = 0;
         return;
       }
       chunks.push(chunk);
     });
     req.on("end", () => {
+      if (overflowed) {
+        reject(new Error("Payload too large: body exceeds 256 KB limit."));
+        return;
+      }
       const raw = Buffer.concat(chunks).toString("utf8").trim();
       if (!raw) {
         resolve({});
@@ -144,6 +154,13 @@ export async function startDashboardHttpServer(
       }
 
       const method = req.method ?? "GET";
+      if (method === "POST") {
+        const boundPort = (server.address() as AddressInfo | null)?.port ?? port;
+        if (!isAllowedSameOriginPost(req, boundPort)) {
+          sendJson(res, 403, { error: "Forbidden cross-origin POST request." });
+          return;
+        }
+      }
       const parsedUrl = new URL(req.url ?? "/", `http://${req.headers.host}`);
       const pathname = parsedUrl.pathname;
 
@@ -249,11 +266,6 @@ export async function startDashboardHttpServer(
         return;
       }
 
-      if (method === "POST" && !isAllowedLoopbackOrigin(req)) {
-        sendJson(res, 403, { error: "Forbidden cross-origin POST request." });
-        return;
-      }
-
       if (method === "GET" && pathname === "/api/swarms") {
         const data = options.service.listSwarms(
           parseIntParam(parsedUrl.searchParams.get("limit"))
@@ -263,6 +275,11 @@ export async function startDashboardHttpServer(
       }
 
       if (method === "POST" && pathname === "/api/swarms/action") {
+        const ct = (req.headers["content-type"] ?? "").toLowerCase();
+        if (!ct.includes("application/json")) {
+          sendJson(res, 415, { error: "Expected Content-Type: application/json." });
+          return;
+        }
         const body = (await readJsonBody(req)) as Record<string, unknown>;
         if (!body || typeof body.action !== "string") {
           sendJson(res, 400, { error: "Invalid swarm action payload: missing action." });
@@ -336,9 +353,11 @@ export async function startDashboardHttpServer(
       const status =
         message.startsWith("Task not found:") || message.startsWith("Swarm not found:")
           ? 404
-          : message.startsWith("Invalid ") || message.startsWith("Refusing ")
-            ? 400
-            : 500;
+          : message.startsWith("Payload too large:")
+            ? 413
+            : message.startsWith("Invalid ") || message.startsWith("Refusing ")
+              ? 400
+              : 500;
       sendJson(res, status, { error: message });
     }
   });

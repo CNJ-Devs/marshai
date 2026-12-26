@@ -122,15 +122,23 @@ export const SwarmView: React.FC<SwarmViewProps> = ({
 
   useEffect(() => {
     if (!selectedId) return;
+    let cancelled = false;
     void Promise.all([
       client.getSwarmOverview(selectedId),
       client.getSwarmBoard({ swarmId: selectedId, limit: 300 }),
     ])
       .then(([ovRes, bdRes]) => {
+        if (cancelled) return;
         setOverview(ovRes);
         setBoard(bdRes);
       })
-      .catch((err) => setError(err instanceof Error ? err.message : String(err)));
+      .catch((err) => {
+        if (cancelled) return;
+        setError(err instanceof Error ? err.message : String(err));
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [client, selectedId]);
 
   // Adaptive polling: 2.5s when any worker working, 10s otherwise

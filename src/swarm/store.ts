@@ -81,12 +81,29 @@ export function getSwarmPaths(
   };
 }
 
+export function assertSafeSwarmDir(
+  swarmId: string,
+  marshaiHome = getMarshaiHome()
+): SwarmPaths {
+  const root = getSwarmsRoot(marshaiHome);
+  assertSafeDir(root, "swarms root");
+  const paths = getSwarmPaths(swarmId, marshaiHome);
+  assertSafeDir(paths.swarmDir, `swarm directory "${swarmId}"`);
+  if (fs.existsSync(root) && fs.existsSync(paths.swarmDir)) {
+    const realRoot = fs.realpathSync.native(root);
+    const realDir = fs.realpathSync.native(paths.swarmDir);
+    if (!isContained(realRoot, realDir) || realRoot === realDir) {
+      throw new Error(`Swarm directory escapes MARSHAI_HOME: ${swarmId}`);
+    }
+  }
+  return paths;
+}
+
 function ensureSwarmDir(swarmId: string, marshaiHome = getMarshaiHome()): SwarmPaths {
   const root = getSwarmsRoot(marshaiHome);
   assertSafeDir(root, "swarms root");
   fs.mkdirSync(root, { recursive: true });
-  const paths = getSwarmPaths(swarmId, marshaiHome);
-  assertSafeDir(paths.swarmDir, `swarm directory "${swarmId}"`);
+  const paths = assertSafeSwarmDir(swarmId, marshaiHome);
   fs.mkdirSync(paths.swarmDir, { recursive: true });
   return paths;
 }
@@ -122,10 +139,7 @@ export function loadSwarm(
   swarmId: string,
   marshaiHome = getMarshaiHome()
 ): SwarmRecord | null {
-  const root = getSwarmsRoot(marshaiHome);
-  assertSafeDir(root, "swarms root");
-  const paths = getSwarmPaths(swarmId, marshaiHome);
-  assertSafeDir(paths.swarmDir, `swarm directory "${swarmId}"`);
+  const paths = assertSafeSwarmDir(swarmId, marshaiHome);
   return readJsonSafe<SwarmRecord>(paths.metaPath, "swarm meta");
 }
 
@@ -166,8 +180,7 @@ export function loadMembers(
   swarmId: string,
   marshaiHome = getMarshaiHome()
 ): SwarmMember[] {
-  const paths = getSwarmPaths(swarmId, marshaiHome);
-  assertSafeDir(paths.swarmDir, `swarm directory "${swarmId}"`);
+  const paths = assertSafeSwarmDir(swarmId, marshaiHome);
   return readJsonSafe<SwarmMember[]>(paths.membersPath, "swarm members") ?? [];
 }
 
@@ -184,8 +197,7 @@ export function loadPlan(
   swarmId: string,
   marshaiHome = getMarshaiHome()
 ): SwarmPlan | null {
-  const paths = getSwarmPaths(swarmId, marshaiHome);
-  assertSafeDir(paths.swarmDir, `swarm directory "${swarmId}"`);
+  const paths = assertSafeSwarmDir(swarmId, marshaiHome);
   return readJsonSafe<SwarmPlan>(paths.planPath, "swarm plan");
 }
 
@@ -202,8 +214,7 @@ export function loadView(
   swarmId: string,
   marshaiHome = getMarshaiHome()
 ): SwarmView | null {
-  const paths = getSwarmPaths(swarmId, marshaiHome);
-  assertSafeDir(paths.swarmDir, `swarm directory "${swarmId}"`);
+  const paths = assertSafeSwarmDir(swarmId, marshaiHome);
   return readJsonSafe<SwarmView>(paths.viewPath, "swarm view");
 }
 
@@ -217,8 +228,7 @@ export function readBoardMessages(
   },
   marshaiHome = getMarshaiHome()
 ): SwarmBoardMessage[] {
-  const paths = getSwarmPaths(swarmId, marshaiHome);
-  assertSafeDir(paths.swarmDir, `swarm directory "${swarmId}"`);
+  const paths = assertSafeSwarmDir(swarmId, marshaiHome);
   assertNotSymlinkIfExists(paths.boardPath, "swarm board");
   if (!fs.existsSync(paths.boardPath)) {
     return [];
@@ -279,6 +289,19 @@ export function appendBoardMessage(
     seq: nextSeq,
     swarmId,
   };
-  fs.appendFileSync(paths.boardPath, `${JSON.stringify(entry)}\n`, "utf8");
+  const flags =
+    fs.constants.O_WRONLY |
+    fs.constants.O_CREAT |
+    fs.constants.O_APPEND |
+    (fs.constants.O_NOFOLLOW ?? 0);
+  const fd = fs.openSync(paths.boardPath, flags, 0o600);
+  try {
+    if (!fs.fstatSync(fd).isFile()) {
+      throw new Error(`Expected regular file for swarm board: ${paths.boardPath}`);
+    }
+    fs.writeFileSync(fd, `${JSON.stringify(entry)}\n`, "utf8");
+  } finally {
+    fs.closeSync(fd);
+  }
   return entry;
 }

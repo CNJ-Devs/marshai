@@ -67,6 +67,13 @@ describe("SwarmEngine & store safety", () => {
     const engine = new SwarmEngine({ marshaiHome: home, configPath, runner });
     expect(() => engine.getStatus("swm_sym")).toThrow(/symlink/i);
     expect(getSwarmPaths("swm_ok", home).swarmDir).toContain(path.join("swarms", "swm_ok"));
+
+    // Symlinked swarms root itself must be rejected
+    const homeSymRoot = makeTempDir("marshai-swarm-root-sym-");
+    fs.symlinkSync(outside, path.join(homeSymRoot, "swarms"));
+    const runner2 = new TaskRunner({ marshaiHome: homeSymRoot, configPath });
+    const engine2 = new SwarmEngine({ marshaiHome: homeSymRoot, configPath, runner: runner2 });
+    expect(() => engine2.getStatus("swm_any")).toThrow(/symlink/i);
   });
 
   it("supports create, sharded add, warm resume post, switchModel, channels, plan, fork, overview, and finish", async () => {

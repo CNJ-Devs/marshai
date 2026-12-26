@@ -492,7 +492,6 @@ export class SwarmEngine {
     }
 
     for (const spec of specs) {
-      const existingIdx = members.findIndex((m) => m.name === spec.name);
       const member: SwarmMember = {
         name: spec.name,
         role,
@@ -558,11 +557,14 @@ export class SwarmEngine {
         member.status = task.status === "completed" && task.sessionId ? "waiting" : "stopped";
       }
 
-      if (existingIdx >= 0) {
-        members[existingIdx] = member;
+      const freshMembers = loadMembers(params.swarmId, home);
+      const freshIdx = freshMembers.findIndex((m) => m.name === spec.name);
+      if (freshIdx >= 0) {
+        freshMembers[freshIdx] = member;
       } else {
-        members.push(member);
+        freshMembers.push(member);
       }
+      saveMembers(params.swarmId, freshMembers, home);
       added.push(member);
       tasks.push(task);
 
@@ -596,7 +598,6 @@ export class SwarmEngine {
       }
     }
 
-    saveMembers(params.swarmId, members, home);
     const updatedSwarm = this.touchSwarm({ ...swarm, channels: nextChannels });
     return { swarm: updatedSwarm, added, briefMessages, tasks };
   }

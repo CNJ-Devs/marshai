@@ -14,8 +14,8 @@ import { resolveStrategyInfo } from "../strategy.js";
 import type { SwarmEngine } from "../swarm/engine.js";
 import { detectSwarmStall } from "../swarm/monitor.js";
 import {
+  assertSafeSwarmDir,
   assertSafeSwarmId,
-  getSwarmPaths,
   listSwarms as listStoredSwarms,
   loadMembers,
   loadPlan,
@@ -435,9 +435,13 @@ export class MarshaiDashboardService {
 
     const worktreeVis = formatWorktreeVisibility(record);
     const lastActivityMs = Math.max(logStat?.mtimeMs ?? 0, updatedMs);
-    const hasRawOutput =
-      Boolean(record.rawLastMessage?.trim()) ||
-      Boolean(resolveSafeTaskFile(record.taskId, "last-message.txt", home));
+    let safeOutputFile: string | null = null;
+    try {
+      safeOutputFile = resolveSafeTaskFile(record.taskId, "last-message.txt", home);
+    } catch {
+      safeOutputFile = null;
+    }
+    const hasRawOutput = Boolean(record.rawLastMessage?.trim()) || Boolean(safeOutputFile);
 
     return {
       task_id: record.taskId,
@@ -996,7 +1000,7 @@ export class MarshaiDashboardService {
   getSwarmRaw(swarmId: string, file: SwarmRawFileKind): DashboardSwarmRawResponse {
     const safeId = assertSafeSwarmId(swarmId);
     const home = this.resolveHome();
-    const paths = getSwarmPaths(safeId, home);
+    const paths = assertSafeSwarmDir(safeId, home);
     const targetMap: Record<SwarmRawFileKind, string> = {
       meta: paths.metaPath,
       members: paths.membersPath,
@@ -1004,10 +1008,10 @@ export class MarshaiDashboardService {
       plan: paths.planPath,
       view: paths.viewPath,
     };
-    const filePath = targetMap[file];
-    if (!filePath) {
+    if (!Object.hasOwn(targetMap, file)) {
       throw new Error(`Invalid swarm raw file kind: ${String(file)}`);
     }
+    const filePath = targetMap[file];
     const stat = statSafeRegularFile(filePath);
     if (!stat) {
       return {

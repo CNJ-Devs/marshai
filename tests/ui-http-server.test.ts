@@ -159,6 +159,21 @@ describe("MarshAI HTTP UI server", () => {
         body: { action: "create", title: "Evil", cwd: home },
       });
       expect(badOrigin.status).toBe(403);
+
+      const crossPortOrigin = await requestWithHost(running.port, "/api/swarms/action", {
+        method: "POST",
+        origin: `http://localhost:${running.port + 1}`,
+        body: { action: "create", title: "CrossPort", cwd: home },
+      });
+      expect(crossPortOrigin.status).toBe(403);
+
+      const badHostPort = await requestWithHost(running.port, "/api/tasks", {
+        host: "127.0.0.1:notaport",
+      });
+      expect(badHostPort.status).toBe(403);
+
+      const badRaw = await requestWithHost(running.port, `/api/swarms/swm_x/raw?file=secret`);
+      expect(badRaw.status).toBe(400);
     } finally {
       await running.close();
     }
