@@ -382,7 +382,7 @@ export const SwarmView: React.FC<SwarmViewProps> = ({
                       icon: <UsersIcon size={12} />,
                       count: overview.members.length,
                     },
-                    { id: "graph", label: "Chess", icon: <NetworkIcon size={12} /> },
+                    { id: "graph", label: "Arena", icon: <NetworkIcon size={12} /> },
                     { id: "raw", label: "Raw", icon: <CodeIcon size={12} /> },
                   ] as Array<{ id: SwarmTab; label: string; icon: React.ReactNode; count?: number }>
                 ).map((item) => (

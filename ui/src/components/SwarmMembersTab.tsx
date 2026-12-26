@@ -1,5 +1,5 @@
-import React, { useEffect, useState } from "react";
-import { ChessPieceIcon, resolveMemberPiece } from "../chess-pieces";
+import React, { useEffect, useMemo, useState } from "react";
+import { ChessPieceTile } from "../chess-pieces";
 import type { DashboardClient } from "../client";
 import type {
   DashboardExecutorEntry,
@@ -47,7 +47,6 @@ export const SwarmMembersTab: React.FC<SwarmMembersTabProps> = ({
   const [executors, setExecutors] = useState<DashboardExecutorEntry[]>([]);
   const [showAdd, setShowAdd] = useState(false);
 
-  // Add worker form state
   const [name, setName] = useState("");
   const [role, setRole] = useState<SwarmMemberRole>("worker");
   const [executor, setExecutor] = useState("");
@@ -61,13 +60,11 @@ export const SwarmMembersTab: React.FC<SwarmMembersTabProps> = ({
   const [brief, setBrief] = useState("");
   const [adding, setAdding] = useState(false);
 
-  // Switch model popover state
   const [switchingName, setSwitchingName] = useState<string | null>(null);
   const [swExecutor, setSwExecutor] = useState("");
   const [swModel, setSwModel] = useState("");
   const [swEffort, setSwEffort] = useState<"" | EffortLevel>("");
 
-  // Kill confirmation state
   const [confirmKillName, setConfirmKillName] = useState<string | null>(null);
   const [forceKill, setForceKill] = useState(false);
 
@@ -80,6 +77,15 @@ export const SwarmMembersTab: React.FC<SwarmMembersTabProps> = ({
       })
       .catch(() => undefined);
   }, [client]);
+
+  const coordinator = useMemo(
+    () => members.find((m) => m.role === "coordinator" || m.name === "coordinator") ?? null,
+    [members]
+  );
+  const workers = useMemo(
+    () => members.filter((m) => m !== coordinator),
+    [coordinator, members]
+  );
 
   const handleAddWorker = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -163,11 +169,184 @@ export const SwarmMembersTab: React.FC<SwarmMembersTabProps> = ({
     }
   };
 
+  const renderMemberCard = (m: SwarmMember, isCoord: boolean) => {
+    const isHighlighted = highlightedMember === m.name;
+    const activeTask = m.currentTaskId ?? m.lastTaskId;
+    const specParts = [
+      m.executor,
+      m.model,
+      m.effort,
+      m.workspaceMode !== "inherit" ? m.workspaceMode : undefined,
+      m.forkedFrom ? `fork:@${m.forkedFrom}` : undefined,
+      m.taskIds.length > 0 ? `${m.taskIds.length} ${m.taskIds.length === 1 ? "run" : "runs"}` : undefined,
+    ].filter(Boolean);
+
+    return (
+      <div
+        key={m.name}
+        className={`member-card ${isCoord ? "is-commander" : ""} status-${m.status} ${isHighlighted ? "highlighted" : ""}`}
+      >
+        {m.status === "working" && <div className="shimmer-strip thin" aria-hidden="true" />}
+
+        <div className="member-card-row">
+          <ChessPieceTile member={m} size={isCoord ? "lg" : "md"} />
+
+          <div className="member-card-body">
+            <div className="member-card-top">
+              <span className={`member-name mono ${isCoord ? "is-king-name" : ""}`}>@{m.name}</span>
+              {isCoord ? (
+                <span className="lead-role-tag">Commander</span>
+              ) : (
+                <span className={`member-status-label status-${m.status}`}>{m.status}</span>
+              )}
+              <span className="meta-spacer" />
+              <span className="mono muted xs">
+                {formatRelativeAge(m.lastSeenAt ?? m.updatedAt, nowMs)}
+              </span>
+            </div>
+
+            {specParts.length > 0 && (
+              <div className="member-spec-line xs muted mono truncate">
+                {specParts.join(" · ")}
+              </div>
+            )}
+
+            {m.brief && <div className="member-brief sm muted">{m.brief}</div>}
+
+            {m.worktreePath && (
+              <div className="member-wt xs mono muted" title={m.worktreePath}>
+                <GitBranchIcon size={10} /> <span>{m.worktreePath}</span>
+              </div>
+            )}
+
+            <div className="member-actions">
+              {activeTask && (
+                <button
+                  type="button"
+                  className="btn xs ghost"
+                  onClick={() => onJumpToTask(activeTask)}
+                >
+                  <TerminalIcon size={11} /> Log
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn xs ghost"
+                onClick={() => onPingMember(m.name)}
+              >
+                <MessageIcon size={11} /> Ping
+              </button>
+              {canMutate && m.status !== "killed" && !isCoord && (
+                <>
+                  <button
+                    type="button"
+                    className="btn xs ghost"
+                    onClick={() =>
+                      switchingName === m.name ? setSwitchingName(null) : openSwitchModel(m)
+                    }
+                  >
+                    Switch Model
+                  </button>
+                  <button
+                    type="button"
+                    className="btn xs danger-outline"
+                    onClick={() => setConfirmKillName(m.name)}
+                  >
+                    <StopIcon size={10} /> Kill
+                  </button>
+                </>
+              )}
+            </div>
+          </div>
+        </div>
+
+        {switchingName === m.name && (
+          <div className="inline-popover">
+            <div className="form-grid compact">
+              <select
+                className="select xs full"
+                value={swExecutor}
+                onChange={(e) => setSwExecutor(e.target.value)}
+              >
+                {executors.map((ex) => (
+                  <option key={ex.name} value={ex.name}>
+                    {ex.name}
+                  </option>
+                ))}
+              </select>
+              <input
+                type="text"
+                className="input xs"
+                placeholder="Model override"
+                value={swModel}
+                onChange={(e) => setSwModel(e.target.value)}
+              />
+              <select
+                className="select xs full"
+                value={swEffort}
+                onChange={(e) => setSwEffort(e.target.value as "" | EffortLevel)}
+              >
+                {EFFORTS.map((ef) => (
+                  <option key={ef || "default"} value={ef}>
+                    {ef || "default"}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="form-actions">
+              <button type="button" className="btn xs ghost" onClick={() => setSwitchingName(null)}>
+                Cancel
+              </button>
+              <button type="button" className="btn xs primary" onClick={() => void submitSwitchModel(m.name)}>
+                Apply (keeps session)
+              </button>
+            </div>
+          </div>
+        )}
+
+        {confirmKillName === m.name && (
+          <div className="inline-popover danger">
+            <div className="xs">
+              Kill <strong>@{m.name}</strong>? Active task (if any) will be cancelled.
+            </div>
+            <label className="inline-toggle xs">
+              <input
+                type="checkbox"
+                checked={forceKill}
+                onChange={(e) => setForceKill(e.target.checked)}
+              />
+              <span>Force even if worktree has uncommitted changes</span>
+            </label>
+            <div className="form-actions">
+              <button
+                type="button"
+                className="btn xs ghost"
+                onClick={() => {
+                  setConfirmKillName(null);
+                  setForceKill(false);
+                }}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="btn xs danger"
+                onClick={() => void submitKill(m.name)}
+              >
+                Confirm Kill
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+    );
+  };
+
   return (
     <div className="swarm-members-pane">
       <div className="members-toolbar">
         <span className="sm muted">
-          {members.length} members ({members.filter((m) => m.status === "working").length} working)
+          {members.length} members · {members.filter((m) => m.status === "working").length} active
         </span>
         <span className="meta-spacer" />
         {canMutate && (
@@ -176,7 +355,7 @@ export const SwarmMembersTab: React.FC<SwarmMembersTabProps> = ({
             className="btn xs primary"
             onClick={() => setShowAdd((s) => !s)}
           >
-            <PlusIcon size={12} /> {showAdd ? "Close Form" : "Add Worker / Shard"}
+            <PlusIcon size={12} /> {showAdd ? "Close Form" : "Add Worker"}
           </button>
         )}
       </div>
@@ -185,11 +364,11 @@ export const SwarmMembersTab: React.FC<SwarmMembersTabProps> = ({
         <form className="add-worker-form card" onSubmit={(e) => void handleAddWorker(e)}>
           <div className="form-grid">
             <label className="form-field">
-              <span className="xs muted">Worker Name</span>
+              <span className="xs muted">Worker Name (what it owns)</span>
               <input
                 type="text"
                 className="input sm"
-                placeholder="e.g. coder"
+                placeholder="e.g. parser, verifier, ui"
                 value={name}
                 onChange={(e) => setName(e.target.value)}
                 required
@@ -336,178 +515,21 @@ export const SwarmMembersTab: React.FC<SwarmMembersTabProps> = ({
         </form>
       )}
 
-      <div className="members-grid">
-        {members.map((m) => {
-          const isHighlighted = highlightedMember === m.name;
-          const activeTask = m.currentTaskId ?? m.lastTaskId;
-          const piece = resolveMemberPiece(m);
-          return (
-            <div
-              key={m.name}
-              className={`member-card status-${m.status} ${isHighlighted ? "highlighted" : ""}`}
-            >
-              {m.status === "working" && <div className="shimmer-strip thin" aria-hidden="true" />}
+      {coordinator && (
+        <div className="members-command-section">
+          <div className="members-section-kicker xs muted">Command</div>
+          {renderMemberCard(coordinator, true)}
+        </div>
+      )}
 
-              <div className="member-card-top">
-                <span className="piece-badge-circle" style={{ color: piece.accent }} title={`${piece.label} (${piece.zhChar})`}>
-                  <ChessPieceIcon kind={piece.kind} size={13} />
-                </span>
-                <span className="member-name mono">@{m.name}</span>
-                <span className="chip xs piece-rank-chip" style={{ color: piece.accent }}>
-                  {piece.label} · {piece.zhChar}
-                </span>
-                <span className={`chip xs ${m.status === "working" ? "running" : m.status === "waiting" ? "ok" : m.status === "stopped" ? "warn" : "subtle"}`}>
-                  <span className={`status-dot ${m.status === "working" ? "pulse" : ""}`} /> {m.status}
-                </span>
-                <span className="meta-spacer" />
-                <span className="mono muted xs">{formatRelativeAge(m.lastSeenAt ?? m.updatedAt, nowMs)}</span>
-              </div>
-
-              <div className="member-chips">
-                {m.executor && <span className="chip xs strong">{m.executor}</span>}
-                {m.adapter && <span className="chip xs subtle">{m.adapter}</span>}
-                {m.model && <span className="chip xs subtle mono">{m.model}</span>}
-                {m.effort && <span className="chip xs subtle">{m.effort}</span>}
-                <span className="chip xs subtle">
-                  <GitBranchIcon size={10} /> {m.workspaceMode}
-                </span>
-                {m.forkedFrom && (
-                  <span className="chip xs accent-soft mono">fork:@{m.forkedFrom}</span>
-                )}
-                {m.taskIds.length > 0 && (
-                  <span className="chip xs subtle mono">{m.taskIds.length} runs</span>
-                )}
-              </div>
-
-              {m.brief && <div className="member-brief sm muted">{m.brief}</div>}
-
-              {m.worktreePath && (
-                <div className="member-wt xs mono muted truncate" title={m.worktreePath}>
-                  wt: {m.worktreePath}
-                </div>
-              )}
-
-              <div className="member-actions">
-                {activeTask && (
-                  <button
-                    type="button"
-                    className="btn xs ghost"
-                    onClick={() => onJumpToTask(activeTask)}
-                  >
-                    <TerminalIcon size={11} /> View Log
-                  </button>
-                )}
-                <button
-                  type="button"
-                  className="btn xs ghost"
-                  onClick={() => onPingMember(m.name)}
-                >
-                  <MessageIcon size={11} /> Ping
-                </button>
-                {canMutate && m.status !== "killed" && m.role !== "coordinator" && (
-                  <>
-                    <button
-                      type="button"
-                      className="btn xs ghost"
-                      onClick={() =>
-                        switchingName === m.name ? setSwitchingName(null) : openSwitchModel(m)
-                      }
-                    >
-                      Switch Model
-                    </button>
-                    <button
-                      type="button"
-                      className="btn xs danger-outline"
-                      onClick={() => setConfirmKillName(m.name)}
-                    >
-                      <StopIcon size={10} /> Kill
-                    </button>
-                  </>
-                )}
-              </div>
-
-              {switchingName === m.name && (
-                <div className="inline-popover">
-                  <div className="form-grid compact">
-                    <select
-                      className="select xs full"
-                      value={swExecutor}
-                      onChange={(e) => setSwExecutor(e.target.value)}
-                    >
-                      {executors.map((ex) => (
-                        <option key={ex.name} value={ex.name}>
-                          {ex.name}
-                        </option>
-                      ))}
-                    </select>
-                    <input
-                      type="text"
-                      className="input xs"
-                      placeholder="Model override"
-                      value={swModel}
-                      onChange={(e) => setSwModel(e.target.value)}
-                    />
-                    <select
-                      className="select xs full"
-                      value={swEffort}
-                      onChange={(e) => setSwEffort(e.target.value as "" | EffortLevel)}
-                    >
-                      {EFFORTS.map((ef) => (
-                        <option key={ef || "default"} value={ef}>
-                          {ef || "default"}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                  <div className="form-actions">
-                    <button type="button" className="btn xs ghost" onClick={() => setSwitchingName(null)}>
-                      Cancel
-                    </button>
-                    <button type="button" className="btn xs primary" onClick={() => void submitSwitchModel(m.name)}>
-                      Apply (keeps session)
-                    </button>
-                  </div>
-                </div>
-              )}
-
-              {confirmKillName === m.name && (
-                <div className="inline-popover danger">
-                  <div className="xs">
-                    Kill <strong>@{m.name}</strong>? Active task (if any) will be cancelled.
-                  </div>
-                  <label className="inline-toggle xs">
-                    <input
-                      type="checkbox"
-                      checked={forceKill}
-                      onChange={(e) => setForceKill(e.target.checked)}
-                    />
-                    <span>Force even if worktree has uncommitted changes</span>
-                  </label>
-                  <div className="form-actions">
-                    <button
-                      type="button"
-                      className="btn xs ghost"
-                      onClick={() => {
-                        setConfirmKillName(null);
-                        setForceKill(false);
-                      }}
-                    >
-                      Cancel
-                    </button>
-                    <button
-                      type="button"
-                      className="btn xs danger"
-                      onClick={() => void submitKill(m.name)}
-                    >
-                      Confirm Kill
-                    </button>
-                  </div>
-                </div>
-              )}
-            </div>
-          );
-        })}
-      </div>
+      {workers.length > 0 && (
+        <div className="members-crew-section">
+          <div className="members-section-kicker xs muted">Crew · {workers.length}</div>
+          <div className="members-grid">
+            {workers.map((w) => renderMemberCard(w, false))}
+          </div>
+        </div>
+      )}
     </div>
   );
 };

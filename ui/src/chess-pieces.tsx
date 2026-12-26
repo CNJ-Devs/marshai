@@ -1,51 +1,169 @@
 import React from "react";
+import type { SwarmMemberStatus } from "./types";
 
 export type ChessPieceKind = "king" | "queen" | "rook" | "knight" | "bishop" | "pawn";
 
 export interface ChessPieceMeta {
   kind: ChessPieceKind;
-  label: string;
-  zhChar: string;
-  accent: string;
+  isKing: boolean;
+  /** Quiet tonal hue (degrees) for subtle surface washes — never neon. */
+  hue: number;
 }
 
 const PIECE_META: Record<ChessPieceKind, ChessPieceMeta> = {
-  king: { kind: "king", label: "King", zhChar: "帅", accent: "#818cf8" },
-  queen: { kind: "queen", label: "Queen", zhChar: "后", accent: "#a78bfa" },
-  rook: { kind: "rook", label: "Rook", zhChar: "车", accent: "#38bdf8" },
-  knight: { kind: "knight", label: "Knight", zhChar: "马", accent: "#60a5fa" },
-  bishop: { kind: "bishop", label: "Bishop", zhChar: "象", accent: "#34d399" },
-  pawn: { kind: "pawn", label: "Pawn", zhChar: "兵", accent: "#fbbf24" },
+  king: { kind: "king", isKing: true, hue: 42 },
+  queen: { kind: "queen", isKing: false, hue: 256 },
+  rook: { kind: "rook", isKing: false, hue: 214 },
+  knight: { kind: "knight", isKing: false, hue: 196 },
+  bishop: { kind: "bishop", isKing: false, hue: 158 },
+  pawn: { kind: "pawn", isKing: false, hue: 222 },
 };
 
-/** Maps a swarm member deterministically to a chess / xiangqi piece rank. */
+const BISHOP_TOKENS = new Set([
+  "review",
+  "reviewer",
+  "audit",
+  "auditor",
+  "verify",
+  "verifier",
+  "qa",
+  "test",
+  "tester",
+  "tests",
+  "sec",
+  "security",
+  "guard",
+  "check",
+  "checker",
+  "monitor",
+  "lint",
+  "readonly",
+]);
+
+const QUEEN_TOKENS = new Set([
+  "arch",
+  "architect",
+  "architecture",
+  "plan",
+  "planner",
+  "spec",
+  "design",
+  "designer",
+  "lead",
+  "strategy",
+  "strategist",
+  "synth",
+  "synthesizer",
+  "overview",
+]);
+
+const KNIGHT_TOKENS = new Set([
+  "ui",
+  "ux",
+  "front",
+  "frontend",
+  "visual",
+  "explore",
+  "explorer",
+  "research",
+  "researcher",
+  "proto",
+  "prototype",
+  "perf",
+  "demo",
+  "graph",
+  "canvas",
+  "arena",
+  "board",
+  "hive",
+  "css",
+  "layout",
+  "console",
+]);
+
+const ROOK_TOKENS = new Set([
+  "cod",
+  "code",
+  "coder",
+  "impl",
+  "implement",
+  "build",
+  "builder",
+  "back",
+  "backend",
+  "api",
+  "core",
+  "infra",
+  "db",
+  "engine",
+  "server",
+  "refactor",
+  "fix",
+  "migrate",
+  "migration",
+  "parser",
+  "runtime",
+]);
+
+function tokenize(text: string | undefined): string[] {
+  if (!text) return [];
+  return text
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter(Boolean);
+}
+
+function matchResponsibility(tokens: readonly string[]): ChessPieceKind | null {
+  if (tokens.some((t) => BISHOP_TOKENS.has(t))) return "bishop";
+  if (tokens.some((t) => QUEEN_TOKENS.has(t))) return "queen";
+  if (tokens.some((t) => KNIGHT_TOKENS.has(t))) return "knight";
+  if (tokens.some((t) => ROOK_TOKENS.has(t))) return "rook";
+  return null;
+}
+
+/**
+ * Maps a swarm member cleanly by responsibility (never by CLI brand):
+ * - King: exclusively the coordinator (command & routing)
+ * - Bishop: review, audit, verification, QA, monitor, or read-only inspection
+ * - Queen: architecture, planning, spec, design, narrator
+ * - Knight: UI, visual craft, exploration, research, prototyping
+ * - Rook: core engineering, backend, API, build, refactoring
+ * - Pawn: general frontline / sharded / ad-hoc worker
+ */
 export function resolveMemberPiece(member: {
   name: string;
   role?: string;
+  brief?: string;
+  sandbox?: string;
   executor?: string;
-  adapter?: string;
 }): ChessPieceMeta {
   const name = member.name.toLowerCase();
   const role = (member.role ?? "").toLowerCase();
-  const exec = (member.executor ?? "").toLowerCase();
-  const adapter = (member.adapter ?? "").toLowerCase();
-  const combined = `${name} ${exec}`;
+  const sandbox = (member.sandbox ?? "").toLowerCase();
 
   if (role === "coordinator" || name === "coordinator") {
     return PIECE_META.king;
   }
-  if (role === "monitor" || /review|audit|readonly/.test(combined)) {
+  if (role === "monitor" || sandbox === "read-only") {
     return PIECE_META.bishop;
   }
-  if (/arch|plan|spec/.test(name) || adapter === "claude") {
+  if (role === "narrator") {
     return PIECE_META.queen;
   }
-  if (role === "narrator" || /ui|hive|front|design|chess/.test(name) || adapter === "antigravity") {
-    return PIECE_META.knight;
+
+  // Stage 1: match explicit job name tokens (highest signal)
+  const fromName = matchResponsibility(tokenize(member.name));
+  if (fromName) return PIECE_META[fromName];
+
+  // Stage 2: read-only executor profile hint
+  if (tokenize(member.executor).includes("readonly")) {
+    return PIECE_META.bishop;
   }
-  if (adapter === "codex" || /cod|impl|build|back|api/.test(name)) {
-    return PIECE_META.rook;
-  }
+
+  // Stage 3: fallback to brief intent if worker name is generic
+  const fromBrief = matchResponsibility(tokenize(member.brief));
+  if (fromBrief) return PIECE_META[fromBrief];
+
   return PIECE_META.pawn;
 }
 
@@ -56,10 +174,10 @@ interface ChessPieceIconProps {
   style?: React.CSSProperties;
 }
 
-/** Crisp minimalist vector silhouette for all 6 chess pieces (zero OS emoji variance). */
+/** Sculptural minimalist Staunton-inspired vector silhouettes for all 6 chess pieces. */
 export const ChessPieceIcon: React.FC<ChessPieceIconProps> = ({
   kind,
-  size = 14,
+  size = 16,
   className,
   style,
 }) => {
@@ -75,46 +193,99 @@ export const ChessPieceIcon: React.FC<ChessPieceIconProps> = ({
     >
       {kind === "king" && (
         <>
-          <path d="M11 2h2v3h3v2h-3v2.1c2.4.5 4.2 2.4 4.2 4.9 0 2-.9 3.6-2.2 4.5H9c-1.3-.9-2.2-2.5-2.2-4.5 0-2.5 1.8-4.4 4.2-4.9V7H8V5h3V2z" />
-          <rect x="6" y="19.5" width="12" height="2.5" rx="1.2" />
+          {/* Regal cross finial */}
+          <path d="M11.1 1.5h1.8v2.2h2.2v1.7h-2.2v1.8h-1.8V5.4H8.9V3.7h2.2V1.5z" />
+          {/* Crown lobes & tapered waist */}
+          <path d="M12 7.2c3.5 0 5.8 2 5.8 4.7 0 1.8-.9 3.2-2.2 4.1l.7 2H7.7l.7-2c-1.3-.9-2.2-2.3-2.2-4.1 0-2.7 2.3-4.7 5.8-4.7z" />
+          {/* Dual-tier royal pedestal */}
+          <rect x="6.2" y="18.3" width="11.6" height="1.6" rx="0.8" />
+          <rect x="4.8" y="20.4" width="14.4" height="2.1" rx="1" />
         </>
       )}
       {kind === "queen" && (
         <>
-          <circle cx="5" cy="7" r="1.8" />
-          <circle cx="12" cy="5" r="2" />
-          <circle cx="19" cy="7" r="1.8" />
-          <path d="M5.2 9.2 8.2 13 12 7.5 15.8 13l3-3.8L17.2 18H6.8L5.2 9.2z" />
-          <rect x="6" y="19.2" width="12" height="2.6" rx="1.2" />
+          <circle cx="4.6" cy="7.2" r="1.45" />
+          <circle cx="8.4" cy="5.4" r="1.45" />
+          <circle cx="12" cy="4.4" r="1.65" />
+          <circle cx="15.6" cy="5.4" r="1.45" />
+          <circle cx="19.4" cy="7.2" r="1.45" />
+          <path d="M5.2 9.1 8.1 13.4 9.1 7.6 12 12.6 14.9 7.6 15.9 13.4 18.8 9.1 17 18.2H7L5.2 9.1z" />
+          <rect x="5.8" y="19.3" width="12.4" height="2.6" rx="1.2" />
         </>
       )}
       {kind === "rook" && (
         <>
-          <path d="M6 3h3v3h1.5V3h3v3H15V3h3v5.5l-2 2V18H8v-7.5l-2-2V3z" />
-          <rect x="5.5" y="19.2" width="13" height="2.6" rx="1.2" />
+          <path d="M6.2 3.2h2.6v2.7h1.9V3.2h2.6v2.7h1.9V3.2h2.6v5.2l-1.9 1.9V18H8.1v-7.7L6.2 8.4V3.2z" />
+          <rect x="5.6" y="19.3" width="12.8" height="2.6" rx="1.2" />
         </>
       )}
       {kind === "knight" && (
         <>
-          <path d="M16.5 4.5c1.8 1.5 2.5 4 2.5 7.2 0 2.9-.8 5.2-2.2 6.8H7.2c.4-1.8 1.4-3.3 2.8-4.4.9-.7 1.1-1.9.3-2.6-.7-.6-1.8-.3-2.4.3l-1.7-1.6C7 8.4 8.2 6.3 10.6 5.2c1.1-.5 2.4-.8 3.6-.8l.7-1.4 1.6 1.5z" />
-          <rect x="5.5" y="19.2" width="13" height="2.6" rx="1.2" />
+          <path d="M15.8 3.6c2.1 1.7 3 4.5 3 8.1 0 2.7-.8 4.9-2.1 6.5H7.2c.4-1.9 1.4-3.5 2.9-4.6.9-.7 1-1.9.1-2.5-.7-.5-1.7-.2-2.4.4L6 10c1-2.2 2.4-4.2 4.9-5.3l2.6-1.1.8-1.4 1.5 1.4z" />
+          <rect x="5.6" y="19.3" width="12.8" height="2.6" rx="1.2" />
         </>
       )}
       {kind === "bishop" && (
         <>
-          <circle cx="12" cy="4.2" r="1.8" />
-          <path d="M12 6.2c3.2 2 5 5.1 5 8.1 0 1.8-.8 3.3-2.1 4.2H9.1c-1.3-.9-2.1-2.4-2.1-4.2 0-3 1.8-6.1 5-8.1zm1 3.4-1.9 2.6 1.4 1 1.9-2.6-1.4-1z" />
-          <rect x="6" y="19.2" width="12" height="2.6" rx="1.2" />
+          <circle cx="12" cy="3.8" r="1.6" />
+          <path d="M12 6c3.2 2 5 5.1 5 8.1 0 1.7-.7 3.2-2 4.1H9c-1.3-.9-2-2.4-2-4.1 0-3 1.8-6.1 5-8.1zm1.2 3.3-2.2 2.9 1.2.9 2.2-2.9-1.2-.9z" />
+          <rect x="5.8" y="19.3" width="12.4" height="2.6" rx="1.2" />
         </>
       )}
       {kind === "pawn" && (
         <>
-          <circle cx="12" cy="7.5" r="3.5" />
-          <path d="M9.6 11.4h4.8c1.4 1.4 2.2 3.8 2.4 7.1H7.2c.2-3.3 1-5.7 2.4-7.1z" />
-          <rect x="5.8" y="19.2" width="12.4" height="2.6" rx="1.2" />
+          <circle cx="12" cy="7.2" r="3.4" />
+          <rect x="8.8" y="11" width="6.4" height="1.5" rx="0.75" />
+          <path d="M9.4 12.9h5.2c1.2 1.3 1.9 3.1 2.1 5.3H7.3c.2-2.2.9-4 2.1-5.3z" />
+          <rect x="5.8" y="19.3" width="12.4" height="2.6" rx="1.2" />
         </>
       )}
     </svg>
+  );
+};
+
+interface ChessPieceTileProps {
+  member: {
+    name: string;
+    role?: string;
+    brief?: string;
+    sandbox?: string;
+    executor?: string;
+    status?: SwarmMemberStatus;
+  };
+  size?: "sm" | "md" | "lg";
+  showStatusDot?: boolean;
+  className?: string;
+}
+
+/**
+ * Quiet tonal piece avatar tile inspired by native Swarm tiles:
+ * - King gets an unmistakable dark-etched command square with warm champagne-gold crown silhouette.
+ * - Workers get quiet subtly-tinted tonal tiles with monochrome sculptural silhouettes and optional status dot.
+ */
+export const ChessPieceTile: React.FC<ChessPieceTileProps> = ({
+  member,
+  size = "md",
+  showStatusDot = true,
+  className = "",
+}) => {
+  const piece = resolveMemberPiece(member);
+  const iconSize = size === "lg" ? 26 : size === "md" ? 21 : 14;
+  const status = member.status;
+  const showDot =
+    showStatusDot && (status === "working" || status === "stopped");
+
+  return (
+    <span
+      className={`piece-tile size-${size} ${piece.isKing ? "is-king" : "is-worker"} ${status ? `status-${status}` : ""} ${className}`}
+      style={{ ["--piece-hue" as string]: String(piece.hue) }}
+      aria-hidden="true"
+    >
+      <ChessPieceIcon kind={piece.kind} size={iconSize} />
+      {showDot && (
+        <span className={`tile-status-dot status-${status} ${status === "working" ? "pulse" : ""}`} />
+      )}
+    </span>
   );
 };
 
@@ -127,7 +298,7 @@ export function drawChessPieceGlyph(
   radius: number,
   color: string
 ): void {
-  const s = (radius * 1.38) / 24;
+  const s = (radius * 1.44) / 24;
   ctx.save();
   ctx.translate(cx - 12 * s, cy - 12 * s);
   ctx.scale(s, s);
@@ -135,106 +306,122 @@ export function drawChessPieceGlyph(
 
   const base = () => {
     ctx.beginPath();
-    ctx.roundRect(5.8, 19.2, 12.4, 2.6, 1.2);
+    ctx.roundRect(5.8, 19.3, 12.4, 2.6, 1.2);
     ctx.fill();
   };
 
   if (kind === "king") {
+    // Regal cross finial
     ctx.beginPath();
-    ctx.rect(10.9, 2.2, 2.2, 6.2);
-    ctx.rect(8.2, 4.4, 7.6, 2.2);
+    ctx.rect(11.1, 1.5, 1.8, 5.7);
+    ctx.rect(8.9, 3.7, 6.2, 1.7);
     ctx.fill();
+    // Crown lobes & waist
     ctx.beginPath();
-    ctx.moveTo(12, 8.6);
-    ctx.bezierCurveTo(15.6, 8.6, 17.4, 11.1, 17.4, 14);
-    ctx.bezierCurveTo(17.4, 16, 16.5, 17.5, 15.1, 18.4);
-    ctx.lineTo(8.9, 18.4);
-    ctx.bezierCurveTo(7.5, 17.5, 6.6, 16, 6.6, 14);
-    ctx.bezierCurveTo(6.6, 11.1, 8.4, 8.6, 12, 8.6);
+    ctx.moveTo(12, 7.2);
+    ctx.bezierCurveTo(15.5, 7.2, 17.8, 9.2, 17.8, 11.9);
+    ctx.bezierCurveTo(17.8, 13.7, 16.9, 15.1, 15.6, 16.0);
+    ctx.lineTo(16.3, 18.0);
+    ctx.lineTo(7.7, 18.0);
+    ctx.lineTo(8.4, 16.0);
+    ctx.bezierCurveTo(7.1, 15.1, 6.2, 13.7, 6.2, 11.9);
+    ctx.bezierCurveTo(6.2, 9.2, 8.5, 7.2, 12, 7.2);
     ctx.closePath();
     ctx.fill();
-    base();
+    // Dual-tier royal pedestal
+    ctx.beginPath();
+    ctx.roundRect(6.2, 18.3, 11.6, 1.6, 0.8);
+    ctx.roundRect(4.8, 20.4, 14.4, 2.1, 1.0);
+    ctx.fill();
   } else if (kind === "queen") {
     for (const [px, py, pr] of [
-      [5, 7, 1.8],
-      [12, 4.8, 2.0],
-      [19, 7, 1.8],
+      [4.6, 7.2, 1.45],
+      [8.4, 5.4, 1.45],
+      [12, 4.4, 1.65],
+      [15.6, 5.4, 1.45],
+      [19.4, 7.2, 1.45],
     ] as const) {
       ctx.beginPath();
       ctx.arc(px, py, pr, 0, Math.PI * 2);
       ctx.fill();
     }
     ctx.beginPath();
-    ctx.moveTo(5.2, 9.2);
-    ctx.lineTo(8.2, 13.0);
-    ctx.lineTo(12, 7.5);
-    ctx.lineTo(15.8, 13.0);
-    ctx.lineTo(18.8, 9.2);
-    ctx.lineTo(17.2, 18.2);
-    ctx.lineTo(6.8, 18.2);
+    ctx.moveTo(5.2, 9.1);
+    ctx.lineTo(8.1, 13.4);
+    ctx.lineTo(9.1, 7.6);
+    ctx.lineTo(12, 12.6);
+    ctx.lineTo(14.9, 7.6);
+    ctx.lineTo(15.9, 13.4);
+    ctx.lineTo(18.8, 9.1);
+    ctx.lineTo(17, 18.2);
+    ctx.lineTo(7, 18.2);
     ctx.closePath();
     ctx.fill();
     base();
   } else if (kind === "rook") {
     ctx.beginPath();
-    ctx.moveTo(6, 3.2);
-    ctx.lineTo(9, 3.2);
-    ctx.lineTo(9, 6);
-    ctx.lineTo(10.5, 6);
-    ctx.lineTo(10.5, 3.2);
-    ctx.lineTo(13.5, 3.2);
-    ctx.lineTo(13.5, 6);
-    ctx.lineTo(15, 6);
-    ctx.lineTo(15, 3.2);
-    ctx.lineTo(18, 3.2);
-    ctx.lineTo(18, 8.6);
-    ctx.lineTo(16, 10.6);
-    ctx.lineTo(16, 18.2);
-    ctx.lineTo(8, 18.2);
-    ctx.lineTo(8, 10.6);
-    ctx.lineTo(6, 8.6);
+    ctx.moveTo(6.2, 3.2);
+    ctx.lineTo(8.8, 3.2);
+    ctx.lineTo(8.8, 5.9);
+    ctx.lineTo(10.7, 5.9);
+    ctx.lineTo(10.7, 3.2);
+    ctx.lineTo(13.3, 3.2);
+    ctx.lineTo(13.3, 5.9);
+    ctx.lineTo(15.2, 5.9);
+    ctx.lineTo(15.2, 3.2);
+    ctx.lineTo(17.8, 3.2);
+    ctx.lineTo(17.8, 8.4);
+    ctx.lineTo(15.9, 10.3);
+    ctx.lineTo(15.9, 18.0);
+    ctx.lineTo(8.1, 18.0);
+    ctx.lineTo(8.1, 10.3);
+    ctx.lineTo(6.2, 8.4);
     ctx.closePath();
     ctx.fill();
     base();
   } else if (kind === "knight") {
     ctx.beginPath();
-    ctx.moveTo(16.4, 4.4);
-    ctx.bezierCurveTo(18.4, 6.0, 19.0, 8.7, 19.0, 11.7);
-    ctx.bezierCurveTo(19.0, 14.6, 18.1, 16.8, 16.7, 18.4);
-    ctx.lineTo(7.2, 18.4);
-    ctx.bezierCurveTo(7.6, 16.4, 8.6, 14.9, 10.0, 13.8);
-    ctx.bezierCurveTo(10.9, 13.1, 11.0, 11.9, 10.1, 11.2);
-    ctx.lineTo(7.7, 11.6);
-    ctx.lineTo(6.1, 9.9);
-    ctx.bezierCurveTo(7.1, 7.9, 8.5, 6.1, 10.8, 5.1);
-    ctx.lineTo(14.5, 3.1);
+    ctx.moveTo(15.8, 3.6);
+    ctx.bezierCurveTo(17.9, 5.3, 18.8, 8.1, 18.8, 11.7);
+    ctx.bezierCurveTo(18.8, 14.4, 18.0, 16.6, 16.7, 18.2);
+    ctx.lineTo(7.2, 18.2);
+    ctx.bezierCurveTo(7.6, 16.3, 8.6, 14.7, 10.1, 13.6);
+    ctx.bezierCurveTo(11.0, 12.9, 11.1, 11.7, 10.2, 11.1);
+    ctx.lineTo(7.8, 11.5);
+    ctx.lineTo(6.0, 10.0);
+    ctx.bezierCurveTo(7.0, 7.8, 8.4, 5.8, 10.9, 4.7);
+    ctx.lineTo(13.5, 3.6);
+    ctx.lineTo(14.3, 2.2);
     ctx.closePath();
     ctx.fill();
     base();
   } else if (kind === "bishop") {
     ctx.beginPath();
-    ctx.arc(12, 4.2, 1.8, 0, Math.PI * 2);
+    ctx.arc(12, 3.8, 1.6, 0, Math.PI * 2);
     ctx.fill();
     ctx.beginPath();
-    ctx.moveTo(12, 6.3);
-    ctx.bezierCurveTo(15.2, 8.3, 17, 11.3, 17, 14.2);
-    ctx.bezierCurveTo(17, 16.0, 16.2, 17.5, 14.9, 18.4);
-    ctx.lineTo(9.1, 18.4);
-    ctx.bezierCurveTo(7.8, 17.5, 7, 16.0, 7, 14.2);
-    ctx.bezierCurveTo(7, 11.3, 8.8, 8.3, 12, 6.3);
+    ctx.moveTo(12, 6.0);
+    ctx.bezierCurveTo(15.2, 8.0, 17, 11.1, 17, 14.1);
+    ctx.bezierCurveTo(17, 15.8, 16.3, 17.3, 15.0, 18.2);
+    ctx.lineTo(9.0, 18.2);
+    ctx.bezierCurveTo(7.7, 17.3, 7, 15.8, 7, 14.1);
+    ctx.bezierCurveTo(7, 11.1, 8.8, 8.0, 12, 6.0);
     ctx.closePath();
     ctx.fill();
     base();
   } else {
     ctx.beginPath();
-    ctx.arc(12, 7.5, 3.5, 0, Math.PI * 2);
+    ctx.arc(12, 7.2, 3.4, 0, Math.PI * 2);
     ctx.fill();
     ctx.beginPath();
-    ctx.moveTo(9.6, 11.5);
-    ctx.lineTo(14.4, 11.5);
-    ctx.bezierCurveTo(15.8, 13.0, 16.6, 15.2, 16.8, 18.4);
-    ctx.lineTo(7.2, 18.4);
-    ctx.bezierCurveTo(7.4, 15.2, 8.2, 13.0, 9.6, 11.5);
+    ctx.roundRect(8.8, 11, 6.4, 1.5, 0.75);
+    ctx.fill();
+    ctx.beginPath();
+    ctx.moveTo(9.4, 12.9);
+    ctx.lineTo(14.6, 12.9);
+    ctx.bezierCurveTo(15.8, 14.2, 16.5, 16.0, 16.7, 18.2);
+    ctx.lineTo(7.3, 18.2);
+    ctx.bezierCurveTo(7.5, 16.0, 8.2, 14.2, 9.4, 12.9);
     ctx.closePath();
     ctx.fill();
     base();

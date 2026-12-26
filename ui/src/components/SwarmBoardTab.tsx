@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { ChessPieceIcon, resolveMemberPiece } from "../chess-pieces";
+import { ChessPieceTile } from "../chess-pieces";
 import type { DashboardClient } from "../client";
 import type {
   SwarmBoardMessage,
@@ -24,26 +24,6 @@ interface SwarmBoardTabProps {
   onRefresh: () => Promise<void> | void;
   onJumpToTask: (taskId: string) => void;
   onToast: (msg: string, tone?: "info" | "success" | "error") => void;
-}
-
-const AUTHOR_COLORS = [
-  "#818cf8",
-  "#34d399",
-  "#fbbf24",
-  "#60a5fa",
-  "#f472b6",
-  "#a78bfa",
-  "#2dd4bf",
-  "#fb923c",
-];
-
-function authorColor(name: string): string {
-  if (name === "coordinator") return "#818cf8";
-  let h = 0;
-  for (let i = 0; i < name.length; i += 1) {
-    h = (h * 31 + name.charCodeAt(i)) >>> 0;
-  }
-  return AUTHOR_COLORS[h % AUTHOR_COLORS.length]!;
 }
 
 export const SwarmBoardTab: React.FC<SwarmBoardTabProps> = ({
@@ -148,7 +128,7 @@ export const SwarmBoardTab: React.FC<SwarmBoardTabProps> = ({
             <input
               type="text"
               className="search-input"
-              placeholder="Search board messages, @mentions, #seq…"
+              placeholder="Search messages, @mentions, #seq…"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
             />
@@ -243,78 +223,80 @@ export const SwarmBoardTab: React.FC<SwarmBoardTabProps> = ({
         ) : (
           filtered.map((msg) => {
             const authorMember = members.find((m) => m.name === msg.author);
-            const authorPiece = resolveMemberPiece(authorMember ?? { name: msg.author });
+            const isCoord = authorMember?.role === "coordinator" || msg.author === "coordinator";
             return (
-            <article
-              key={msg.seq}
-              className={`board-msg kind-${msg.kind ?? "message"}`}
-            >
-              <div className="board-msg-head">
-                <span className="chip xs subtle mono">#{msg.seq}</span>
-                <span
-                  className="board-author mono"
-                  style={{ color: authorColor(msg.author) }}
-                >
-                  <ChessPieceIcon kind={authorPiece.kind} size={12} style={{ color: authorPiece.accent }} />
-                  @{msg.author}
-                </span>
-                <span className="chip xs subtle">#{msg.channel}</span>
-                {msg.kind && msg.kind !== "message" && (
-                  <span className="chip xs accent-soft">{msg.kind.replace("_", " ")}</span>
-                )}
-                {msg.tags.map((tag) => (
-                  <span
-                    key={tag}
-                    className={`chip xs ${tag === "done" ? "ok" : tag === "stall" || tag === "quota" ? "err" : "warn"}`}
-                  >
-                    [{tag}]
-                  </span>
-                ))}
-                <span className="meta-spacer" />
-                {msg.taskId && (
-                  <button
-                    type="button"
-                    className="link-btn xs mono"
-                    onClick={() => onJumpToTask(msg.taskId!)}
-                  >
-                    {msg.taskId.slice(-6)}
-                  </button>
-                )}
-                <span className="mono muted xs">{formatRelativeAge(msg.timestamp, nowMs)}</span>
-              </div>
+              <article
+                key={msg.seq}
+                className={`board-msg kind-${msg.kind ?? "message"} ${isCoord ? "from-king" : ""}`}
+              >
+                <div className="board-msg-grid">
+                  <ChessPieceTile
+                    member={authorMember ?? { name: msg.author }}
+                    size="sm"
+                    showStatusDot={false}
+                  />
+                  <div className="board-msg-main">
+                    <div className="board-msg-head">
+                      <span className={`board-author mono ${isCoord ? "is-king-name" : ""}`}>
+                        @{msg.author}
+                      </span>
+                      <span className="xs muted mono">#{msg.channel}</span>
+                      <span className="xs muted mono">#{msg.seq}</span>
+                      {msg.tags.map((tag) => (
+                        <span
+                          key={tag}
+                          className={`milestone-tag xs ${tag === "done" ? "ok" : tag === "stall" || tag === "quota" ? "err" : "warn"}`}
+                        >
+                          {tag}
+                        </span>
+                      ))}
+                      <span className="meta-spacer" />
+                      {msg.taskId && (
+                        <button
+                          type="button"
+                          className="link-btn xs mono"
+                          onClick={() => onJumpToTask(msg.taskId!)}
+                        >
+                          {msg.taskId.slice(-6)}
+                        </button>
+                      )}
+                      <span className="mono muted xs">{formatRelativeAge(msg.timestamp, nowMs)}</span>
+                    </div>
 
-              <div className="board-msg-body">
-                <MarkdownView source={msg.text} onOpenLink={(url) => void client.openExternalLink(url)} />
-              </div>
+                    <div className="board-msg-body">
+                      <MarkdownView source={msg.text} onOpenLink={(url) => void client.openExternalLink(url)} />
+                    </div>
 
-              {(msg.mentions.length > 0 ||
-                msg.channelMentions.length > 0 ||
-                msg.citations.length > 0 ||
-                msg.screenshots.length > 0) && (
-                <div className="board-msg-foot">
-                  {msg.mentions.map((m) => (
-                    <span key={m} className="chip xs accent-soft mono">
-                      @{m}
-                    </span>
-                  ))}
-                  {msg.channelMentions.map((c) => (
-                    <span key={c} className="chip xs running mono">
-                      @#{c}
-                    </span>
-                  ))}
-                  {msg.citations.map((seq) => (
-                    <span key={seq} className="chip xs subtle mono">
-                      ref #{seq}
-                    </span>
-                  ))}
-                  {msg.screenshots.map((shot, i) => (
-                    <span key={`${shot.path}-${i}`} className="chip xs ok">
-                      <ImageIcon size={10} /> {shot.caption || shot.path.split(/[\\/]/).pop()}
-                    </span>
-                  ))}
+                    {(msg.mentions.length > 0 ||
+                      msg.channelMentions.length > 0 ||
+                      msg.citations.length > 0 ||
+                      msg.screenshots.length > 0) && (
+                      <div className="board-msg-foot">
+                        {msg.mentions.map((m) => (
+                          <span key={m} className="chip xs subtle mono">
+                            @{m}
+                          </span>
+                        ))}
+                        {msg.channelMentions.map((c) => (
+                          <span key={c} className="chip xs subtle mono">
+                            @#{c}
+                          </span>
+                        ))}
+                        {msg.citations.map((seq) => (
+                          <span key={seq} className="chip xs subtle mono">
+                            ref #{seq}
+                          </span>
+                        ))}
+                        {msg.screenshots.map((shot, i) => (
+                          <span key={`${shot.path}-${i}`} className="chip xs ok">
+                            <ImageIcon size={10} /> {shot.caption || shot.path.split(/[\\/]/).pop()}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                  </div>
                 </div>
-              )}
-            </article>
+              </article>
             );
           })
         )}
@@ -376,7 +358,7 @@ export const SwarmBoardTab: React.FC<SwarmBoardTabProps> = ({
             <textarea
               className="composer-textarea"
               rows={2}
-              placeholder="Post message to swarm board (Cmd/Ctrl+Enter to send)…"
+              placeholder="Post to swarm board (Cmd/Ctrl+Enter to send)…"
               value={draftText}
               onChange={(e) => setDraftText(e.target.value)}
               onKeyDown={(e) => {

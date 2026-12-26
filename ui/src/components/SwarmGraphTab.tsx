@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
+  ChessPieceIcon,
   drawChessPieceGlyph,
   resolveMemberPiece,
   type ChessPieceMeta,
@@ -39,10 +40,10 @@ interface MentionEdge {
   viaAll: boolean;
 }
 
-const STATUS_RING: Record<SwarmMember["status"], string> = {
+const STATUS_DOT: Record<SwarmMember["status"], string> = {
   working: "#60a5fa",
   waiting: "#34d399",
-  stopped: "#fbbf24",
+  stopped: "#e5a93c",
   killed: "#64748b",
 };
 
@@ -61,13 +62,12 @@ function layoutChessPieces(
   const boardH = height - padY * 2;
   const cellW = boardW / cols;
   const cellH = boardH / rows;
-  const discR = Math.max(17, Math.min(27, Math.min(cellW, cellH) * 0.34));
+  const discR = Math.max(16, Math.min(24, Math.min(cellW, cellH) * 0.31));
 
-  const centerCol = Math.floor(cols / 2) - (cols % 2 === 0 ? 1 : 0);
+  const centerCol = cols === 8 ? 3 : Math.floor(cols / 2) - 1;
   const coord = members.find((m) => m.role === "coordinator" || m.name === "coordinator");
   const workers = members.filter((m) => m !== coord);
 
-  // Balanced tactical formation slots around the central command square.
   const wideSlots: Array<[number, number]> = [
     [1, 1], [6, 1],
     [1, 3], [6, 3],
@@ -94,20 +94,22 @@ function layoutChessPieces(
   const used = new Set<string>();
   const toNode = (member: SwarmMember, col: number, row: number): ChessNode => {
     used.add(`${col},${row}`);
+    const piece = resolveMemberPiece(member);
     return {
       member,
-      piece: resolveMemberPiece(member),
+      piece,
       col,
       row,
       x: padX + (col + 0.5) * cellW,
-      y: padY + (row + 0.44) * cellH,
-      r: member === coord ? discR + 3 : discR,
+      y: padY + (row + 0.43) * cellH,
+      // Give the King noticeably larger, unmistakable royal presence
+      r: piece.isKing ? discR + 6 : discR,
     };
   };
 
   const nodes: ChessNode[] = [];
   if (coord) {
-    nodes.push(toNode(coord, cols === 8 ? 3 : centerCol, 2));
+    nodes.push(toNode(coord, centerCol, 2));
   }
 
   workers.forEach((w, i) => {
@@ -195,13 +197,12 @@ function renderChessboardFrame(
   const { nodes, cols, rows, padX, padY, cellW, cellH } = layout;
 
   ctx.clearRect(0, 0, width, height);
-  // Calm outer frame fill
-  ctx.fillStyle = isLight ? "#e9ecf3" : "#0e111a";
+  ctx.fillStyle = isLight ? "#eaeef5" : "#0b0d14";
   ctx.fillRect(0, 0, width, height);
 
-  // Alternating tonal chessboard squares (zero harsh gridlines)
-  const sqLight = isLight ? "#f8f9fc" : "#181d2c";
-  const sqDark = isLight ? "#eceff6" : "#121622";
+  // Quiet alternating obsidian/ivory tonal squares (zero gridlines)
+  const sqLight = isLight ? "#f8f9fc" : "#161a26";
+  const sqDark = isLight ? "#edf0f7" : "#11141e";
   ctx.save();
   ctx.beginPath();
   ctx.roundRect(padX, padY, cols * cellW, rows * cellH, 10);
@@ -212,18 +213,27 @@ function renderChessboardFrame(
       ctx.fillRect(padX + c * cellW, padY + r * cellH, cellW + 0.5, cellH + 0.5);
     }
   }
-  // Subtle tactical glow over center command zone
-  const cx = padX + (cols * cellW) / 2;
-  const cy = padY + (rows * cellH) / 2;
-  const glow = ctx.createRadialGradient(cx, cy, 10, cx, cy, Math.max(cellW, cellH) * 2.4);
-  glow.addColorStop(0, isLight ? "rgba(79,70,229,0.09)" : "rgba(129,140,248,0.13)");
-  glow.addColorStop(1, "rgba(0,0,0,0)");
-  ctx.fillStyle = glow;
-  ctx.fillRect(padX, padY, cols * cellW, rows * cellH);
+
+  // Dedicated subtle royal golden command spotlight strictly under the King's square
+  const kingNode = nodes.find((n) => n.piece.isKing);
+  if (kingNode) {
+    const kGrad = ctx.createRadialGradient(
+      kingNode.x,
+      kingNode.y,
+      6,
+      kingNode.x,
+      kingNode.y,
+      Math.max(cellW, cellH) * 1.45
+    );
+    kGrad.addColorStop(0, isLight ? "rgba(180,128,36,0.16)" : "rgba(229,192,123,0.16)");
+    kGrad.addColorStop(1, "rgba(0,0,0,0)");
+    ctx.fillStyle = kGrad;
+    ctx.fillRect(padX, padY, cols * cellW, rows * cellH);
+  }
   ctx.restore();
 
-  // Subtle rank/file coordinates along board edges
-  ctx.fillStyle = isLight ? "rgba(20,24,33,0.34)" : "rgba(237,240,247,0.28)";
+  // Whisper-quiet algebraic board coordinates along the frame margin
+  ctx.fillStyle = isLight ? "rgba(20,24,33,0.28)" : "rgba(237,240,247,0.22)";
   ctx.font = `500 9px ui-monospace, SFMono-Regular, Menlo, monospace`;
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
@@ -236,7 +246,7 @@ function renderChessboardFrame(
 
   const byName = new Map(nodes.map((n) => [n.member.name, n]));
 
-  // Draw countermove arcs
+  // Subtle countermove arcs
   for (const edge of edges) {
     const a = byName.get(edge.from);
     const b = byName.get(edge.to);
@@ -251,9 +261,18 @@ function renderChessboardFrame(
     const dx = b.x - a.x;
     const dy = b.y - a.y;
     const len = Math.hypot(dx, dy) || 1;
-    const arcLift = Math.min(34, Math.max(18, len * 0.16));
+    const arcLift = Math.min(34, Math.max(16, len * 0.16));
     const ctrlX = mx - (dy / len) * arcLift;
     const ctrlY = my + (dx / len) * arcLift;
+
+    const fromKing = a.piece.isKing;
+    const activeStroke = fromKing
+      ? isLight
+        ? "#b47d1e"
+        : "#e5c07b"
+      : isLight
+        ? "#4f46e5"
+        : "#93c5fd";
 
     ctx.save();
     ctx.beginPath();
@@ -261,11 +280,11 @@ function renderChessboardFrame(
     ctx.quadraticCurveTo(ctrlX, ctrlY, b.x, b.y);
     if (edge.viaAll) ctx.setLineDash([4, 5]);
     ctx.strokeStyle = isHighlighted
-      ? "#818cf8"
+      ? activeStroke
       : isLight
-        ? "rgba(79,70,229,0.22)"
-        : "rgba(129,140,248,0.26)";
-    ctx.lineWidth = isHighlighted ? 2.6 : Math.min(3.5, 1 + edge.count * 0.45);
+        ? "rgba(30,41,59,0.16)"
+        : "rgba(226,232,244,0.16)";
+    ctx.lineWidth = isHighlighted ? 2.2 : Math.min(2.6, 0.9 + edge.count * 0.35);
     ctx.stroke();
     ctx.restore();
 
@@ -275,111 +294,148 @@ function renderChessboardFrame(
       const sy = (1 - t) * (1 - t) * a.y + 2 * (1 - t) * t * ctrlY + t * t * b.y;
       ctx.save();
       ctx.beginPath();
-      ctx.arc(sx, sy, 4.5, 0, Math.PI * 2);
-      ctx.fillStyle = "#e0e7ff";
-      ctx.shadowColor = "#818cf8";
-      ctx.shadowBlur = 10;
+      ctx.arc(sx, sy, 4, 0, Math.PI * 2);
+      ctx.fillStyle = fromKing ? "#fef3c7" : "#eff6ff";
+      ctx.shadowColor = activeStroke;
+      ctx.shadowBlur = 9;
       ctx.fill();
       ctx.restore();
 
-      // Target ripple ring
-      const rippleR = b.r + 4 + ((pulseT * 1.4) % 1) * 14;
+      const rippleR = b.r + 3 + ((pulseT * 1.4) % 1) * 13;
       ctx.save();
       ctx.beginPath();
       ctx.arc(b.x, b.y, rippleR, 0, Math.PI * 2);
-      ctx.strokeStyle = "#818cf8";
-      ctx.globalAlpha = Math.max(0, 0.55 * (1 - ((pulseT * 1.4) % 1)));
-      ctx.lineWidth = 1.6;
+      ctx.strokeStyle = activeStroke;
+      ctx.globalAlpha = Math.max(0, 0.48 * (1 - ((pulseT * 1.4) % 1)));
+      ctx.lineWidth = 1.4;
       ctx.stroke();
       ctx.restore();
     }
   }
 
-  // Draw Xiangqi / Chess circular piece tokens
+  // Sculptural chess tokens (unmistakable royal King + calm monochrome worker medallions)
   for (const node of nodes) {
     const isSender = activeMsg?.author === node.member.name;
     const isWorking = node.member.status === "working";
     const isKilled = node.member.status === "killed";
-    const isKing = node.piece.kind === "king";
+    const isKing = node.piece.isKing;
     const isHovered = hoveredName === node.member.name;
 
     ctx.save();
-    if (isKilled) ctx.globalAlpha = 0.52;
+    if (isKilled) ctx.globalAlpha = 0.46;
 
-    // Breathing active halo
-    if (isWorking || isSender || isHovered) {
-      const pulseR = node.r + 5 + Math.sin(pulseT * Math.PI * 2) * 2.5;
+    // Gentle living aura for working pieces, active sender, or King command presence
+    if (isWorking || isSender || isHovered || isKing) {
+      const pulseR =
+        node.r + (isKing ? 5.5 : 4.5) + Math.sin(pulseT * Math.PI * 2) * (isWorking || isSender ? 2.2 : 0.9);
       ctx.beginPath();
       ctx.arc(node.x, node.y, pulseR, 0, Math.PI * 2);
-      ctx.fillStyle = isSender
-        ? "rgba(129,140,248,0.18)"
+      ctx.fillStyle = isKing
+        ? isLight
+          ? "rgba(180,125,30,0.14)"
+          : "rgba(229,192,123,0.14)"
         : isWorking
-          ? "rgba(96,165,250,0.16)"
-          : "rgba(129,140,248,0.14)";
+          ? "rgba(96,165,250,0.15)"
+          : "rgba(148,163,184,0.12)";
       ctx.fill();
     }
 
-    // Soft token elevation shadow
+    // Soft elevation drop shadow
     ctx.beginPath();
-    ctx.arc(node.x, node.y + 2, node.r, 0, Math.PI * 2);
-    ctx.fillStyle = isLight ? "rgba(15,23,42,0.12)" : "rgba(0,0,0,0.38)";
+    ctx.arc(node.x, node.y + 2.2, node.r, 0, Math.PI * 2);
+    ctx.fillStyle = isLight ? "rgba(15,23,42,0.12)" : "rgba(0,0,0,0.44)";
     ctx.fill();
 
-    // Tactile circular disc
+    // Base medallion disc
     ctx.beginPath();
     ctx.arc(node.x, node.y, node.r, 0, Math.PI * 2);
-    ctx.fillStyle = isKing
-      ? isLight
-        ? "#e0e7ff"
-        : "#252252"
-      : isLight
-        ? "#ffffff"
-        : "#22283a";
+    if (isKing) {
+      ctx.fillStyle = isLight ? "#1b1922" : "#181620";
+    } else {
+      ctx.fillStyle = isLight ? "#ffffff" : "#1e2332";
+    }
     ctx.fill();
 
-    // Inner engraved xiangqi ring
-    ctx.beginPath();
-    ctx.arc(node.x, node.y, node.r - 3.2, 0, Math.PI * 2);
-    ctx.strokeStyle = isSender ? "#818cf8" : STATUS_RING[node.member.status];
-    ctx.lineWidth = isSender || isKing ? 2 : 1.5;
-    ctx.stroke();
+    // Royal double gold rim for King; quiet architectural hairline for workers
+    if (isKing) {
+      ctx.beginPath();
+      ctx.arc(node.x, node.y, node.r - 0.9, 0, Math.PI * 2);
+      ctx.strokeStyle = isLight ? "#c6922c" : "#e5c07b";
+      ctx.lineWidth = 2;
+      ctx.stroke();
 
-    // Vector chess silhouette inside token
+      ctx.beginPath();
+      ctx.arc(node.x, node.y, node.r - 4.2, 0, Math.PI * 2);
+      ctx.strokeStyle = isLight ? "rgba(229,192,123,0.38)" : "rgba(229,192,123,0.34)";
+      ctx.lineWidth = 0.9;
+      ctx.stroke();
+    } else {
+      ctx.beginPath();
+      ctx.arc(node.x, node.y, node.r - 1.2, 0, Math.PI * 2);
+      ctx.strokeStyle = isSender
+        ? isLight
+          ? "#4f46e5"
+          : "#93c5fd"
+        : isWorking
+          ? "rgba(96,165,250,0.58)"
+          : isLight
+            ? "rgba(15,23,42,0.12)"
+            : "rgba(255,255,255,0.10)";
+      ctx.lineWidth = isSender || isWorking ? 1.6 : 1.1;
+      ctx.stroke();
+    }
+
+    // Pure vector silhouette — zero kanji stamps!
     const glyphColor = isKing
-      ? isLight
-        ? "#3730a3"
-        : "#e0e7ff"
+      ? "#f3d595"
       : isLight
         ? "#1e293b"
-        : node.piece.accent;
-    drawChessPieceGlyph(ctx, node.piece.kind, node.x, node.y - 0.5, node.r * 0.78, glyphColor);
+        : "#e2e8f4";
+    drawChessPieceGlyph(
+      ctx,
+      node.piece.kind,
+      node.x,
+      node.y - 0.5,
+      node.r * (isKing ? 0.80 : 0.78),
+      glyphColor
+    );
 
-    // Corner xiangqi kanji rank badge (帅/后/车/马/象/兵)
-    const badgeX = node.x + node.r * 0.68;
-    const badgeY = node.y - node.r * 0.68;
-    const badgeR = Math.max(7.5, node.r * 0.34);
-    ctx.beginPath();
-    ctx.arc(badgeX, badgeY, badgeR, 0, Math.PI * 2);
-    ctx.fillStyle = isLight ? "#1e293b" : node.piece.accent;
-    ctx.fill();
-    ctx.fillStyle = isLight ? "#ffffff" : "#0b0e16";
-    ctx.font = `700 ${Math.round(badgeR * 1.15)}px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif`;
-    ctx.textAlign = "center";
-    ctx.textBaseline = "middle";
-    ctx.fillText(node.piece.zhChar, badgeX, badgeY + 0.5);
+    // Quiet semantic status dot at top-right edge (working / stopped / waiting)
+    if (!isKing || isWorking) {
+      const dotX = node.x + node.r * 0.72;
+      const dotY = node.y - node.r * 0.72;
+      ctx.beginPath();
+      ctx.arc(dotX, dotY, 4.4, 0, Math.PI * 2);
+      ctx.fillStyle = isLight ? "#f8f9fc" : "#11141e";
+      ctx.fill();
+      ctx.beginPath();
+      ctx.arc(dotX, dotY, 3.0, 0, Math.PI * 2);
+      ctx.fillStyle = STATUS_DOT[node.member.status];
+      ctx.fill();
+    }
 
-    // Crisp name pill rendered BELOW the disc (zero overlap with borders!)
+    // Clean translucent job name pill beneath medallion
     const displayName =
       node.member.name.length > 14 ? `${node.member.name.slice(0, 13)}…` : node.member.name;
-    ctx.font = `600 9.5px ui-monospace, SFMono-Regular, Menlo, monospace`;
+    ctx.font = `${isKing ? 700 : 600} ${isKing ? 10 : 9.5}px ui-monospace, SFMono-Regular, Menlo, monospace`;
     const pillW = Math.min(cellW - 4, ctx.measureText(displayName).width + 12);
     const pillH = 15;
     const pillY = node.y + node.r + 4;
     ctx.beginPath();
     ctx.roundRect(node.x - pillW / 2, pillY, pillW, pillH, 999);
-    ctx.fillStyle = isLight ? "rgba(255,255,255,0.9)" : "rgba(12,14,20,0.88)";
+    ctx.fillStyle = isKing
+      ? isLight
+        ? "rgba(27,25,34,0.92)"
+        : "rgba(28,24,18,0.92)"
+      : isLight
+        ? "rgba(255,255,255,0.92)"
+        : "rgba(11,13,20,0.86)";
     ctx.fill();
-    ctx.fillStyle = isLight ? "#141821" : "#edf0f7";
+    ctx.fillStyle = isKing
+      ? "#f3d595"
+      : isLight
+        ? "#141821"
+        : "#e2e8f4";
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
     ctx.fillText(displayName, node.x, pillY + pillH / 2 + 0.3);
@@ -389,7 +445,7 @@ function renderChessboardFrame(
 }
 
 export const SwarmGraphTab: React.FC<SwarmGraphTabProps> = ({ members, messages, onToast }) => {
-  const [graphMode, setGraphMode] = useState<"chess" | "mentions">("chess");
+  const [graphMode, setGraphMode] = useState<"tactical" | "mentions">("tactical");
   const [hideInactive, setHideInactive] = useState(false);
   const [expandAll, setExpandAll] = useState(true);
   const [showOptions, setShowOptions] = useState(false);
@@ -443,11 +499,11 @@ export const SwarmGraphTab: React.FC<SwarmGraphTabProps> = ({ members, messages,
   }, [messages.length, playing, speed]);
 
   useEffect(() => {
-    if (graphMode !== "chess") return;
+    if (graphMode !== "tactical") return;
     let raf = 0;
     const start = performance.now();
     const tick = (now: number) => {
-      setPulseT(((now - start) / 1450) % 1000);
+      setPulseT(((now - start) / 1600) % 1000);
       raf = window.requestAnimationFrame(tick);
     };
     raf = window.requestAnimationFrame(tick);
@@ -489,7 +545,7 @@ export const SwarmGraphTab: React.FC<SwarmGraphTabProps> = ({ members, messages,
   const nodes = layout.nodes;
 
   useEffect(() => {
-    if (graphMode !== "chess") return;
+    if (graphMode !== "tactical") return;
     const canvas = canvasRef.current;
     if (!canvas) return;
     const dpr = Math.min(2, window.devicePixelRatio || 1);
@@ -667,10 +723,10 @@ export const SwarmGraphTab: React.FC<SwarmGraphTabProps> = ({ members, messages,
           <div className="segmented xs">
             <button
               type="button"
-              className={graphMode === "chess" ? "active" : ""}
-              onClick={() => setGraphMode("chess")}
+              className={graphMode === "tactical" ? "active" : ""}
+              onClick={() => setGraphMode("tactical")}
             >
-              Chess
+              Tactical
             </button>
             <button
               type="button"
@@ -708,7 +764,7 @@ export const SwarmGraphTab: React.FC<SwarmGraphTabProps> = ({ members, messages,
             className="btn xs ghost"
             disabled={exporting || messages.length === 0}
             onClick={handleExportGif}
-            title="Export Chessboard replay as animated GIF"
+            title="Export replay as animated GIF"
           >
             <DownloadIcon size={12} /> {exporting ? "…" : "GIF"}
           </button>
@@ -738,7 +794,7 @@ export const SwarmGraphTab: React.FC<SwarmGraphTabProps> = ({ members, messages,
 
       {/* Visualization Surface */}
       <div className="graph-stage" ref={stageRef}>
-        {graphMode === "chess" ? (
+        {graphMode === "tactical" ? (
           <div className="chess-canvas-wrap">
             <canvas
               ref={canvasRef}
@@ -753,18 +809,21 @@ export const SwarmGraphTab: React.FC<SwarmGraphTabProps> = ({ members, messages,
               <div
                 className="chess-tooltip"
                 style={{
-                  left: Math.min(svgWidth - 170, Math.max(8, hovered.clientX + 12)),
-                  top: Math.max(8, hovered.clientY - 58),
+                  left: Math.min(svgWidth - 195, Math.max(8, hovered.clientX + 12)),
+                  top: Math.max(8, hovered.clientY - 62),
                 }}
               >
-                <div className="mono strong xs">
-                  @{hovered.node.member.name} · {hovered.node.piece.label} {hovered.node.piece.zhChar}
-                </div>
+                <div className="mono strong xs">@{hovered.node.member.name}</div>
                 <div className="xs muted">
                   {hovered.node.member.status}
                   {hovered.node.member.executor ? ` · ${hovered.node.member.executor}` : ""}
                   {hovered.node.member.model ? ` (${hovered.node.member.model})` : ""}
                 </div>
+                {hovered.node.member.brief && (
+                  <div className="xs muted truncate" style={{ marginTop: 2 }}>
+                    {hovered.node.member.brief}
+                  </div>
+                )}
               </div>
             )}
           </div>
@@ -786,7 +845,7 @@ export const SwarmGraphTab: React.FC<SwarmGraphTabProps> = ({ members, messages,
                 markerHeight="6"
                 orient="auto-start-reverse"
               >
-                <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--marsh-accent)" />
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--marsh-text-muted)" />
               </marker>
             </defs>
             {edges.map((edge) => {
@@ -807,10 +866,10 @@ export const SwarmGraphTab: React.FC<SwarmGraphTabProps> = ({ members, messages,
                   key={`${edge.from}-${edge.to}-${edge.viaAll ? "a" : "d"}`}
                   d={`M ${a.x} ${a.y} Q ${cx} ${cy} ${endX} ${endY}`}
                   fill="none"
-                  stroke="var(--marsh-accent)"
-                  strokeOpacity={edge.viaAll ? 0.45 : 0.78}
-                  strokeDasharray={edge.viaAll ? "5 5" : undefined}
-                  strokeWidth={Math.min(4, 1.2 + edge.count * 0.5)}
+                  stroke={a.piece.isKing ? "var(--marsh-king)" : "var(--marsh-text-muted)"}
+                  strokeOpacity={edge.viaAll ? 0.34 : 0.65}
+                  strokeDasharray={edge.viaAll ? "4 5" : undefined}
+                  strokeWidth={Math.min(3.2, 1.1 + edge.count * 0.4)}
                   markerEnd="url(#marsh-arrow)"
                 />
               );
@@ -818,11 +877,13 @@ export const SwarmGraphTab: React.FC<SwarmGraphTabProps> = ({ members, messages,
             {nodes.map((node) => {
               const selfCount = selfPosts.get(node.member.name) ?? 0;
               const bcast = allBroadcasts.get(node.member.name) ?? 0;
+              const isKing = node.piece.isKing;
+              const iconBox = Math.round(node.r * 1.12);
               return (
                 <g key={node.member.name} transform={`translate(${node.x},${node.y})`}>
                   {selfCount > 0 && (
                     <circle
-                      r={node.r + 6}
+                      r={node.r + 5}
                       fill="none"
                       stroke="var(--marsh-border-strong)"
                       strokeDasharray="3 3"
@@ -830,29 +891,34 @@ export const SwarmGraphTab: React.FC<SwarmGraphTabProps> = ({ members, messages,
                   )}
                   <circle
                     r={node.r}
-                    fill="var(--marsh-surface)"
-                    stroke={
-                      node.piece.kind === "king"
-                        ? "var(--marsh-accent)"
-                        : STATUS_RING[node.member.status]
-                    }
-                    strokeWidth={2}
+                    fill={isKing ? "#181620" : "var(--marsh-surface-2)"}
+                    stroke={isKing ? "var(--marsh-king)" : "var(--marsh-border-strong)"}
+                    strokeWidth={isKing ? 2 : 1.2}
                   />
-                  <text
-                    textAnchor="middle"
-                    y={4}
-                    fill={node.piece.accent}
-                    fontSize={13}
-                    fontWeight={700}
+                  <g
+                    transform={`translate(${-iconBox / 2}, ${-iconBox / 2})`}
+                    style={{
+                      color: isKing ? "var(--marsh-king-bright)" : "var(--marsh-text-primary)",
+                    }}
                   >
-                    {node.piece.zhChar}
-                  </text>
+                    <ChessPieceIcon kind={node.piece.kind} size={iconBox} />
+                  </g>
+                  {!isKing && (
+                    <circle
+                      cx={node.r * 0.72}
+                      cy={-node.r * 0.72}
+                      r={3.2}
+                      fill={STATUS_DOT[node.member.status]}
+                      stroke="var(--marsh-surface)"
+                      strokeWidth={1.5}
+                    />
+                  )}
                   <text
                     textAnchor="middle"
-                    y={node.r + 12}
-                    fill="var(--marsh-text-primary)"
-                    fontSize={9.5}
-                    fontWeight={600}
+                    y={node.r + 13}
+                    fill={isKing ? "var(--marsh-king)" : "var(--marsh-text-primary)"}
+                    fontSize={isKing ? 10 : 9.5}
+                    fontWeight={isKing ? 700 : 600}
                     fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
                   >
                     {node.member.name.length > 13 ? `${node.member.name.slice(0, 12)}…` : node.member.name}
@@ -861,7 +927,7 @@ export const SwarmGraphTab: React.FC<SwarmGraphTabProps> = ({ members, messages,
                     <text
                       textAnchor="middle"
                       y={-node.r - 6}
-                      fill="var(--marsh-accent)"
+                      fill="var(--marsh-text-muted)"
                       fontSize={9}
                       fontWeight={600}
                     >
@@ -878,9 +944,9 @@ export const SwarmGraphTab: React.FC<SwarmGraphTabProps> = ({ members, messages,
       {/* Caption */}
       {activeMsg && (
         <div className="replay-caption">
-          <span className="chip xs subtle mono">#{activeMsg.seq}</span>
+          <span className="mono muted xs">#{activeMsg.seq}</span>
           <span className="mono xs strong">@{activeMsg.author}</span>
-          <span className="chip xs subtle">#{activeMsg.channel}</span>
+          <span className="xs muted mono">#{activeMsg.channel}</span>
           <span className="sm truncate">{activeMsg.text.split("\n")[0]}</span>
           <span className="meta-spacer" />
           <span className="mono muted xs">
@@ -895,7 +961,7 @@ export const SwarmGraphTab: React.FC<SwarmGraphTabProps> = ({ members, messages,
           <div className="modal-card">
             <div className="modal-head">
               <div>
-                <div className="strong">MarshAI Countermove Replay GIF</div>
+                <div className="strong">MarshAI Arena Replay GIF</div>
                 <div className="xs muted mono">
                   {gifModal.frames} frames · {Math.round(gifModal.bytes / 1024)} KB · GIF89a
                 </div>
@@ -910,14 +976,14 @@ export const SwarmGraphTab: React.FC<SwarmGraphTabProps> = ({ members, messages,
               </button>
             </div>
             <div className="modal-body center">
-              <img src={gifModal.url} alt="MarshAI Chessboard replay GIF" className="gif-preview-img" />
+              <img src={gifModal.url} alt="MarshAI Arena replay GIF" className="gif-preview-img" />
             </div>
             <div className="modal-foot">
               <span className="xs muted">Zero-dependency client-side GIF89a export</span>
               <span className="meta-spacer" />
               <a
                 href={gifModal.url}
-                download="marshai-chess-replay.gif"
+                download="marshai-arena-replay.gif"
                 className="btn xs primary"
               >
                 <DownloadIcon size={12} /> Download GIF
