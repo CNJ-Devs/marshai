@@ -10,14 +10,9 @@ import {
   AlertIcon,
   CheckIcon,
   CloseIcon,
-  CodeIcon,
   HexagonIcon,
-  LayoutIcon,
-  MessageIcon,
-  NetworkIcon,
   PlusIcon,
   RefreshIcon,
-  UsersIcon,
 } from "./Icons";
 import { SwarmBoardTab } from "./SwarmBoardTab";
 import { SwarmGraphTab } from "./SwarmGraphTab";
@@ -27,11 +22,17 @@ import { SwarmRawTab } from "./SwarmRawTab";
 
 type SwarmTab = "overview" | "board" | "members" | "graph" | "raw";
 
+export type LiveTaskSummaryMap = Record<
+  string,
+  { headline?: string; liveness?: string; startedAt?: string }
+>;
+
 interface SwarmViewProps {
   client: DashboardClient;
   initialSwarmId?: string | null;
   isNarrow: boolean;
   nowMs: number;
+  liveByTaskId: LiveTaskSummaryMap;
   onJumpToTask: (taskId: string) => void;
   onSwarmsMeta?: (activeCount: number, workingCount: number) => void;
   onToast: (msg: string, tone?: "info" | "success" | "error") => void;
@@ -42,6 +43,7 @@ export const SwarmView: React.FC<SwarmViewProps> = ({
   initialSwarmId,
   isNarrow,
   nowMs,
+  liveByTaskId,
   onJumpToTask,
   onSwarmsMeta,
   onToast,
@@ -191,21 +193,26 @@ export const SwarmView: React.FC<SwarmViewProps> = ({
     }
   };
 
+  const jumpToMember = useCallback((name: string) => {
+    setHighlightedMember(name);
+    setTab("members");
+  }, []);
+
   return (
     <main className={`workspace swarm-workspace ${isNarrow ? "narrow" : "split"}`}>
       {!isNarrow && (
         <aside className="list-pane swarm-sidebar">
           <div className="swarm-sidebar-head">
             <span className="strong sm">Swarms</span>
-            <span className="chip xs subtle mono">{swarms.length}</span>
+            <span className="mono muted xs">{swarms.length}</span>
             <span className="meta-spacer" />
             {canMutate && (
               <button
                 type="button"
-                className="btn xs primary"
+                className="btn xs ghost"
                 onClick={() => setShowCreate(true)}
               >
-                <PlusIcon size={12} /> New
+                <PlusIcon size={11} /> New
               </button>
             )}
           </div>
@@ -217,7 +224,7 @@ export const SwarmView: React.FC<SwarmViewProps> = ({
               </div>
             ) : swarms.length === 0 ? (
               <div className="empty-state">
-                <HexagonIcon size={24} />
+                <HexagonIcon size={22} />
                 <div>No swarms yet.</div>
                 {canMutate && (
                   <button
@@ -248,7 +255,7 @@ export const SwarmView: React.FC<SwarmViewProps> = ({
                                 ? "var(--marsh-info)"
                                 : s.status === "finished"
                                   ? "var(--marsh-ok)"
-                                  : "var(--marsh-accent)",
+                                  : "var(--marsh-text-muted)",
                           }}
                         />
                         <span className="task-card-title">{s.title}</span>
@@ -256,20 +263,17 @@ export const SwarmView: React.FC<SwarmViewProps> = ({
                       <span className="mono xs muted">{s.progress_pct}%</span>
                     </div>
                     {s.goal && <div className="task-card-snippet">{s.goal}</div>}
-                    <div className="task-card-badges">
-                      <span className={`chip xs ${s.counts.working > 0 ? "running" : s.status === "finished" ? "ok" : "subtle"}`}>
-                        {s.counts.working > 0 ? `${s.counts.working} working` : s.status}
+                    <div className="task-card-foot">
+                      <span className="xs muted">
+                        {s.counts.working > 0 ? `${s.counts.working} active` : s.status}
+                        {" · "}
+                        {s.counts.total} members
                       </span>
-                      <span className="chip xs subtle mono">{s.counts.total}w</span>
-                      <span className="chip xs subtle mono">{s.counts.messages}m</span>
                       {s.stalls_count > 0 && (
-                        <span className="chip xs warn">
+                        <span className="xs warn inline-flex-gap">
                           <AlertIcon size={10} /> {s.stalls_count}
                         </span>
                       )}
-                    </div>
-                    <div className="task-card-foot">
-                      <span className="muted xs truncate">{s.cwd_name}</span>
                       <span className="meta-spacer" />
                       <span className="mono muted xs">{formatRelativeAge(s.updated_at, nowMs)}</span>
                     </div>
@@ -286,12 +290,12 @@ export const SwarmView: React.FC<SwarmViewProps> = ({
 
         {!overview ? (
           <div className="detail-empty">
-            <HexagonIcon size={32} />
+            <HexagonIcon size={28} />
             <div className="detail-empty-title">
-              {loading ? "Loading Super-Swarm…" : "No active swarm selected"}
+              {loading ? "Loading swarm…" : "No active swarm"}
             </div>
             <div className="muted sm">
-              Launch a multi-agent swarm with <code>marshai_swarm</code> or click New Swarm.
+              Start a multi-agent swarm with <code>marshai_swarm</code> or create one here.
             </div>
             {canMutate && (
               <button
@@ -305,52 +309,46 @@ export const SwarmView: React.FC<SwarmViewProps> = ({
           </div>
         ) : (
           <>
-            <header className="detail-header swarm-header">
-              <div className="detail-nav-row">
-                <div className="detail-nav-left">
-                  {isNarrow && swarms.length > 0 ? (
-                    <select
-                      className="select xs"
-                      value={selectedId ?? ""}
-                      onChange={(e) => setSelectedId(e.target.value)}
-                      aria-label="Select swarm"
-                    >
-                      {swarms.map((s) => (
-                        <option key={s.swarm_id} value={s.swarm_id}>
-                          {s.title}
-                        </option>
-                      ))}
-                    </select>
-                  ) : (
-                    <h2 className="swarm-title">{overview.swarm.title}</h2>
-                  )}
-                  <span
-                    className={`live-indicator ${overview.counts.working > 0 ? "active" : "idle"}`}
+            {/* Compact Swarm-parity header (~66px total including underline tabs) */}
+            <header className="swarm-compact-header">
+              <div className="swarm-compact-row">
+                {isNarrow && swarms.length > 1 ? (
+                  <select
+                    className="select xs swarm-title-select"
+                    value={selectedId ?? ""}
+                    onChange={(e) => setSelectedId(e.target.value)}
+                    aria-label="Select swarm"
                   >
-                    <span
-                      className={`ind-dot ${overview.counts.working > 0 ? "pulse" : ""}`}
-                    />
-                    {overview.counts.working > 0
-                      ? `${overview.counts.working} live`
-                      : overview.swarm.status}
-                  </span>
-                </div>
-                <div className="detail-nav-right">
-                  {!isNarrow && canMutate && overview.swarm.status === "active" && (
+                    {swarms.map((s) => (
+                      <option key={s.swarm_id} value={s.swarm_id}>
+                        {s.title}
+                      </option>
+                    ))}
+                  </select>
+                ) : (
+                  <h2 className="swarm-title">{overview.swarm.title}</h2>
+                )}
+
+                <span className="meta-spacer" />
+
+                <div className="swarm-head-actions">
+                  {canMutate && overview.swarm.status === "active" && (
                     <button
                       type="button"
                       className="btn xs ghost"
                       onClick={() => void handleFinish()}
+                      title="Mark swarm finished"
                     >
-                      <CheckIcon size={12} /> Finish
+                      <CheckIcon size={11} /> Finish
                     </button>
                   )}
                   {isNarrow && canMutate && (
                     <button
                       type="button"
-                      className="icon-btn primary xs"
+                      className="icon-btn ghost xs"
                       onClick={() => setShowCreate(true)}
                       title="New Swarm"
+                      aria-label="New Swarm"
                     >
                       <PlusIcon size={13} />
                     </button>
@@ -360,112 +358,116 @@ export const SwarmView: React.FC<SwarmViewProps> = ({
                     className="icon-btn ghost xs"
                     onClick={() => void refreshAll()}
                     title="Refresh swarm"
+                    aria-label="Refresh swarm"
                   >
-                    <RefreshIcon size={13} className={refreshing ? "spin" : ""} />
+                    <RefreshIcon size={12} className={refreshing ? "spin" : ""} />
                   </button>
                 </div>
               </div>
 
-              <div className="detail-tabs swarm-tabs">
+              <nav className="swarm-underline-tabs" role="tablist" aria-label="Swarm views">
                 {(
                   [
-                    { id: "overview", label: "Overview", icon: <LayoutIcon size={12} /> },
+                    { id: "overview", label: "Overview" },
                     {
                       id: "board",
                       label: "Board",
-                      icon: <MessageIcon size={12} />,
                       count: board?.messages.length ?? overview.counts.messages,
                     },
                     {
                       id: "members",
                       label: "Members",
-                      icon: <UsersIcon size={12} />,
                       count: overview.members.length,
                     },
-                    { id: "graph", label: "Arena", icon: <NetworkIcon size={12} /> },
-                    { id: "raw", label: "Raw", icon: <CodeIcon size={12} /> },
-                  ] as Array<{ id: SwarmTab; label: string; icon: React.ReactNode; count?: number }>
+                    { id: "graph", label: "Graph" },
+                    { id: "raw", label: "Raw" },
+                  ] as Array<{ id: SwarmTab; label: string; count?: number }>
                 ).map((item) => (
                   <button
                     key={item.id}
                     type="button"
-                    className={`tab-btn ${tab === item.id ? "active" : ""}`}
+                    role="tab"
+                    aria-selected={tab === item.id}
+                    className={`sw-utab ${tab === item.id ? "active" : ""}`}
                     onClick={() => setTab(item.id)}
                   >
-                    {item.icon}
                     <span>{item.label}</span>
-                    {item.count !== undefined && <span className="chip-count">{item.count}</span>}
+                    {item.count !== undefined && <span className="sw-utab-count">{item.count}</span>}
                   </button>
                 ))}
-              </div>
+              </nav>
             </header>
 
             <div className="swarm-tab-content">
-              {tab === "overview" && (
-                <SwarmOverviewTab
-                  overview={overview}
-                  nowMs={nowMs}
-                  canFinish={isNarrow && canMutate}
-                  onFinish={() => void handleFinish()}
-                  onJumpToBoard={(ch) => {
-                    setBoardChannel(ch);
-                    setTab("board");
-                  }}
-                  onJumpToMember={(name) => {
-                    setHighlightedMember(name);
-                    setTab("members");
-                  }}
-                  onJumpToTask={onJumpToTask}
-                  onToast={onToast}
-                />
-              )}
-              {tab === "board" && (
-                <SwarmBoardTab
-                  client={client}
-                  swarmId={overview.swarm.swarmId}
-                  channels={board?.channels ?? overview.swarm.channels}
-                  members={overview.members}
-                  messages={board?.messages ?? overview.latestMessages}
-                  initialChannel={boardChannel}
-                  composerPrefill={composerPrefill}
-                  canMutate={canMutate}
-                  nowMs={nowMs}
-                  onRefresh={() => refreshAll({ silent: true })}
-                  onJumpToTask={onJumpToTask}
-                  onToast={onToast}
-                />
-              )}
-              {tab === "members" && (
-                <SwarmMembersTab
-                  client={client}
-                  swarmId={overview.swarm.swarmId}
-                  members={overview.members}
-                  highlightedMember={highlightedMember}
-                  canMutate={canMutate}
-                  nowMs={nowMs}
-                  onRefresh={() => refreshAll({ silent: true })}
-                  onPingMember={(name) => {
-                    setComposerPrefill(`@${name} `);
-                    setTab("board");
-                  }}
-                  onJumpToTask={onJumpToTask}
-                  onToast={onToast}
-                />
-              )}
-              {tab === "graph" && (
-                <SwarmGraphTab
-                  members={overview.members}
-                  messages={board?.messages ?? overview.latestMessages}
-                  onToast={onToast}
-                />
-              )}
-              {tab === "raw" && (
-                <SwarmRawTab
-                  client={client}
-                  swarmId={overview.swarm.swarmId}
-                  onToast={onToast}
-                />
-              )}
+              <div key={tab} className="tab-transition-panel">
+                {tab === "overview" && (
+                  <SwarmOverviewTab
+                    overview={overview}
+                    nowMs={nowMs}
+                    liveByTaskId={liveByTaskId}
+                    onJumpToBoard={(ch) => {
+                      setBoardChannel(ch);
+                      setTab("board");
+                    }}
+                    onJumpToMember={jumpToMember}
+                    onJumpToTask={onJumpToTask}
+                    onToast={onToast}
+                  />
+                )}
+                {tab === "board" && (
+                  <SwarmBoardTab
+                    client={client}
+                    swarmId={overview.swarm.swarmId}
+                    channels={board?.channels ?? overview.swarm.channels}
+                    members={overview.members}
+                    messages={board?.messages ?? overview.latestMessages}
+                    initialChannel={boardChannel}
+                    composerPrefill={composerPrefill}
+                    canMutate={canMutate}
+                    nowMs={nowMs}
+                    onRefresh={() => refreshAll({ silent: true })}
+                    onJumpToTask={onJumpToTask}
+                    onToast={onToast}
+                  />
+                )}
+                {tab === "members" && (
+                  <SwarmMembersTab
+                    client={client}
+                    swarmId={overview.swarm.swarmId}
+                    members={overview.members}
+                    messages={board?.messages ?? overview.latestMessages}
+                    liveByTaskId={liveByTaskId}
+                    highlightedMember={highlightedMember}
+                    canMutate={canMutate}
+                    nowMs={nowMs}
+                    onRefresh={() => refreshAll({ silent: true })}
+                    onPingMember={(name) => {
+                      setComposerPrefill(`@${name} `);
+                      setTab("board");
+                    }}
+                    onJumpToTask={onJumpToTask}
+                    onToast={onToast}
+                  />
+                )}
+                {tab === "graph" && (
+                  <SwarmGraphTab
+                    overview={overview}
+                    members={overview.members}
+                    messages={board?.messages ?? overview.latestMessages}
+                    liveByTaskId={liveByTaskId}
+                    onJumpToMember={jumpToMember}
+                    onJumpToTask={onJumpToTask}
+                    onToast={onToast}
+                  />
+                )}
+                {tab === "raw" && (
+                  <SwarmRawTab
+                    client={client}
+                    swarmId={overview.swarm.swarmId}
+                    onToast={onToast}
+                  />
+                )}
+              </div>
             </div>
           </>
         )}

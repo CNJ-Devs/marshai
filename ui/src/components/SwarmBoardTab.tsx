@@ -120,128 +120,141 @@ export const SwarmBoardTab: React.FC<SwarmBoardTabProps> = ({
 
   return (
     <div className="swarm-board-pane">
-      {/* Toolbar */}
+      {/* Compact Swarm-style Toolbar */}
       <div className="board-toolbar">
-        <div className="board-search-row">
-          <div className="search-wrap">
-            <SearchIcon size={13} className="search-icon" />
-            <input
-              type="text"
-              className="search-input"
-              placeholder="Search messages, @mentions, #seq…"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-            />
-          </div>
-          <button
-            type="button"
-            className={`btn xs ghost ${showFilters ? "active" : ""}`}
-            onClick={() => setShowFilters((s) => !s)}
-          >
-            Filters
-          </button>
-          <label className="inline-toggle xs">
-            <input type="checkbox" checked={follow} onChange={(e) => setFollow(e.target.checked)} />
-            <span>Follow</span>
-          </label>
-        </div>
-
-        {/* Channel tabs */}
-        <div className="channel-pills">
-          <button
-            type="button"
-            className={`filter-chip xs ${activeChannel === "" ? "active" : ""}`}
-            onClick={() => setActiveChannel("")}
-          >
-            All <span className="chip-count">{messages.length}</span>
-          </button>
-          {channels.map((ch) => (
+        <div className="swarm-col board-toolbar-inner">
+          <div className="board-search-row">
+            <div className="search-wrap">
+              <SearchIcon size={13} className="search-icon" />
+              <input
+                type="text"
+                className="search-input"
+                placeholder="Search posts, @mentions, #seq…"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+              />
+            </div>
             <button
-              key={ch.name}
               type="button"
-              className={`filter-chip xs ${activeChannel === ch.name ? "active" : ""}`}
-              onClick={() => {
-                setActiveChannel(ch.name);
-                setDraftChannel(ch.name);
-              }}
+              className={`btn xs ghost ${showFilters ? "active" : ""}`}
+              onClick={() => setShowFilters((s) => !s)}
             >
-              #{ch.name} <span className="chip-count">{channelCounts.get(ch.name) ?? 0}</span>
+              Filters
             </button>
-          ))}
-        </div>
+            <label className="inline-toggle xs">
+              <input type="checkbox" checked={follow} onChange={(e) => setFollow(e.target.checked)} />
+              <span>Follow</span>
+            </label>
+          </div>
 
-        {showFilters && (
-          <div className="board-filter-row">
-            <select
-              className="select xs"
-              value={authorFilter}
-              onChange={(e) => setAuthorFilter(e.target.value)}
-              aria-label="Filter by author"
+          {/* Channel tabs */}
+          <div className="channel-pills">
+            <button
+              type="button"
+              className={`filter-chip xs ${activeChannel === "" ? "active" : ""}`}
+              onClick={() => setActiveChannel("")}
             >
-              <option value="">From anyone</option>
-              {members.map((m) => (
-                <option key={m.name} value={m.name}>
-                  @{m.name}
-                </option>
-              ))}
-            </select>
-            <select
-              className="select xs"
-              value={tagFilter}
-              onChange={(e) => setTagFilter(e.target.value as "" | SwarmTag)}
-              aria-label="Filter by tag"
-            >
-              <option value="">Any tag</option>
-              <option value="done">[done]</option>
-              <option value="checkpoint">[checkpoint]</option>
-              <option value="stall">[stall]</option>
-              <option value="quota">[quota]</option>
-            </select>
-            {(authorFilter || tagFilter || search) && (
+              All <span className="chip-count">{messages.length}</span>
+            </button>
+            {channels.map((ch) => (
               <button
+                key={ch.name}
                 type="button"
-                className="link-btn xs"
+                className={`filter-chip xs ${activeChannel === ch.name ? "active" : ""}`}
                 onClick={() => {
-                  setAuthorFilter("");
-                  setTagFilter("");
-                  setSearch("");
+                  setActiveChannel(ch.name);
+                  setDraftChannel(ch.name);
                 }}
               >
-                Clear
+                #{ch.name} <span className="chip-count">{channelCounts.get(ch.name) ?? 0}</span>
               </button>
-            )}
+            ))}
           </div>
-        )}
+
+          <div className={`collapse-wrap ${showFilters ? "open" : ""}`}>
+            <div className="collapse-inner">
+              <div className="board-filter-row">
+                <select
+                  className="select xs"
+                  value={authorFilter}
+                  onChange={(e) => setAuthorFilter(e.target.value)}
+                  aria-label="Filter by author"
+                >
+                  <option value="">From anyone</option>
+                  {members.map((m) => (
+                    <option key={m.name} value={m.name}>
+                      @{m.name}
+                    </option>
+                  ))}
+                </select>
+                <select
+                  className="select xs"
+                  value={tagFilter}
+                  onChange={(e) => setTagFilter(e.target.value as "" | SwarmTag)}
+                  aria-label="Filter by tag"
+                >
+                  <option value="">Any tag</option>
+                  <option value="done">[done]</option>
+                  <option value="checkpoint">[checkpoint]</option>
+                  <option value="stall">[stall]</option>
+                  <option value="quota">[quota]</option>
+                </select>
+                {(authorFilter || tagFilter || search) && (
+                  <button
+                    type="button"
+                    className="link-btn xs"
+                    onClick={() => {
+                      setAuthorFilter("");
+                      setTagFilter("");
+                      setSearch("");
+                    }}
+                  >
+                    Clear
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
       </div>
 
-      {/* Messages Feed */}
+      {/* Dense Swarm-style Messages Feed */}
       <div className="board-feed">
-        {filtered.length === 0 ? (
-          <div className="empty-state">
-            <div>No board messages match current filters.</div>
-          </div>
-        ) : (
-          filtered.map((msg) => {
-            const authorMember = members.find((m) => m.name === msg.author);
-            const isCoord = authorMember?.role === "coordinator" || msg.author === "coordinator";
-            return (
-              <article
-                key={msg.seq}
-                className={`board-msg kind-${msg.kind ?? "message"} ${isCoord ? "from-king" : ""}`}
-              >
-                <div className="board-msg-grid">
+        <div className="swarm-col board-feed-list">
+          {filtered.length === 0 ? (
+            <div className="empty-state">
+              <div>No board messages match current filters.</div>
+            </div>
+          ) : (
+            filtered.map((msg) => {
+              const authorMember = members.find((m) => m.name === msg.author);
+              const isCoord = authorMember?.role === "coordinator" || msg.author === "coordinator";
+              const recipients = [
+                ...msg.mentions.map((m) => `@${m}`),
+                ...msg.channelMentions.map((c) => `@#${c}`),
+              ].slice(0, 3);
+              return (
+                <article
+                  key={msg.seq}
+                  className={`board-row kind-${msg.kind ?? "message"} ${isCoord ? "from-king" : ""}`}
+                >
                   <ChessPieceTile
                     member={authorMember ?? { name: msg.author }}
                     size="sm"
                     showStatusDot={false}
+                    animate={false}
                   />
                   <div className="board-msg-main">
                     <div className="board-msg-head">
                       <span className={`board-author mono ${isCoord ? "is-king-name" : ""}`}>
                         @{msg.author}
                       </span>
-                      <span className="xs muted mono">#{msg.channel}</span>
-                      <span className="xs muted mono">#{msg.seq}</span>
+                      {recipients.length > 0 && (
+                        <span className="xs muted mono truncate">→ {recipients.join(" ")}</span>
+                      )}
+                      {msg.channel !== "main" && (
+                        <span className="xs muted mono">#{msg.channel}</span>
+                      )}
                       {msg.tags.map((tag) => (
                         <span
                           key={tag}
@@ -254,34 +267,26 @@ export const SwarmBoardTab: React.FC<SwarmBoardTabProps> = ({
                       {msg.taskId && (
                         <button
                           type="button"
-                          className="link-btn xs mono"
+                          className="link-btn xs mono muted"
                           onClick={() => onJumpToTask(msg.taskId!)}
                         >
                           {msg.taskId.slice(-6)}
                         </button>
                       )}
-                      <span className="mono muted xs">{formatRelativeAge(msg.timestamp, nowMs)}</span>
+                      <span className="mono muted xs">
+                        #{msg.seq} · {formatRelativeAge(msg.timestamp, nowMs)}
+                      </span>
                     </div>
 
                     <div className="board-msg-body">
-                      <MarkdownView source={msg.text} onOpenLink={(url) => void client.openExternalLink(url)} />
+                      <MarkdownView
+                        source={msg.text}
+                        onOpenLink={(url) => void client.openExternalLink(url)}
+                      />
                     </div>
 
-                    {(msg.mentions.length > 0 ||
-                      msg.channelMentions.length > 0 ||
-                      msg.citations.length > 0 ||
-                      msg.screenshots.length > 0) && (
+                    {(msg.citations.length > 0 || msg.screenshots.length > 0) && (
                       <div className="board-msg-foot">
-                        {msg.mentions.map((m) => (
-                          <span key={m} className="chip xs subtle mono">
-                            @{m}
-                          </span>
-                        ))}
-                        {msg.channelMentions.map((c) => (
-                          <span key={c} className="chip xs subtle mono">
-                            @#{c}
-                          </span>
-                        ))}
                         {msg.citations.map((seq) => (
                           <span key={seq} className="chip xs subtle mono">
                             ref #{seq}
@@ -295,96 +300,98 @@ export const SwarmBoardTab: React.FC<SwarmBoardTabProps> = ({
                       </div>
                     )}
                   </div>
-                </div>
-              </article>
-            );
-          })
-        )}
-        <div ref={feedEndRef} />
+                </article>
+              );
+            })
+          )}
+          <div ref={feedEndRef} />
+        </div>
       </div>
 
       {/* Interactive Composer */}
       {canMutate && (
         <div className="board-composer">
-          <div className="composer-chips">
-            <select
-              className="select xs"
-              value={draftChannel}
-              onChange={(e) => setDraftChannel(e.target.value)}
-              aria-label="Target channel"
-            >
-              {channels.filter((c) => !c.archived).map((c) => (
-                <option key={c.name} value={c.name}>
-                  #{c.name}
-                </option>
-              ))}
-            </select>
-            {members
-              .filter((m) => m.role !== "coordinator" && m.status !== "killed")
-              .slice(0, 6)
-              .map((m) => (
-                <button
-                  key={m.name}
-                  type="button"
-                  className="chip xs clickable mono"
-                  onClick={() => insertToken(`@${m.name}`)}
-                >
-                  @{m.name}
-                </button>
-              ))}
-            <button
-              type="button"
-              className="chip xs clickable mono"
-              onClick={() => insertToken("@all")}
-            >
-              @all
-            </button>
-            <button
-              type="button"
-              className="chip xs clickable"
-              onClick={() => insertToken("[checkpoint]")}
-            >
-              [checkpoint]
-            </button>
-            <button
-              type="button"
-              className="chip xs clickable"
-              onClick={() => insertToken("[done]")}
-            >
-              [done]
-            </button>
-          </div>
-          <div className="composer-input-row">
-            <textarea
-              className="composer-textarea"
-              rows={2}
-              placeholder="Post to swarm board (Cmd/Ctrl+Enter to send)…"
-              value={draftText}
-              onChange={(e) => setDraftText(e.target.value)}
-              onKeyDown={(e) => {
-                if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
-                  e.preventDefault();
-                  void handleSend();
-                }
-              }}
-            />
-            <div className="composer-actions">
-              <label className="inline-toggle xs" title="Wake mentioned waiting/stopped workers">
-                <input
-                  type="checkbox"
-                  checked={wakeOnPost}
-                  onChange={(e) => setWakeOnPost(e.target.checked)}
-                />
-                <span>Wake</span>
-              </label>
+          <div className="swarm-col board-composer-inner">
+            <div className="composer-chips">
+              <select
+                className="select xs"
+                value={draftChannel}
+                onChange={(e) => setDraftChannel(e.target.value)}
+                aria-label="Target channel"
+              >
+                {channels.filter((c) => !c.archived).map((c) => (
+                  <option key={c.name} value={c.name}>
+                    #{c.name}
+                  </option>
+                ))}
+              </select>
+              {members
+                .filter((m) => m.role !== "coordinator" && m.status !== "killed")
+                .slice(0, 6)
+                .map((m) => (
+                  <button
+                    key={m.name}
+                    type="button"
+                    className="chip xs clickable mono"
+                    onClick={() => insertToken(`@${m.name}`)}
+                  >
+                    @{m.name}
+                  </button>
+                ))}
               <button
                 type="button"
-                className="btn sm primary"
-                disabled={sending || !draftText.trim()}
-                onClick={() => void handleSend()}
+                className="chip xs clickable mono"
+                onClick={() => insertToken("@all")}
               >
-                <SendIcon size={12} /> {sending ? "Sending…" : "Send"}
+                @all
               </button>
+              <button
+                type="button"
+                className="chip xs clickable"
+                onClick={() => insertToken("[checkpoint]")}
+              >
+                [checkpoint]
+              </button>
+              <button
+                type="button"
+                className="chip xs clickable"
+                onClick={() => insertToken("[done]")}
+              >
+                [done]
+              </button>
+            </div>
+            <div className="composer-input-row">
+              <textarea
+                className="composer-textarea"
+                rows={2}
+                placeholder="Post to swarm board (Cmd/Ctrl+Enter to send)…"
+                value={draftText}
+                onChange={(e) => setDraftText(e.target.value)}
+                onKeyDown={(e) => {
+                  if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+                    e.preventDefault();
+                    void handleSend();
+                  }
+                }}
+              />
+              <div className="composer-actions">
+                <label className="inline-toggle xs" title="Wake mentioned waiting/stopped workers">
+                  <input
+                    type="checkbox"
+                    checked={wakeOnPost}
+                    onChange={(e) => setWakeOnPost(e.target.checked)}
+                  />
+                  <span>Wake</span>
+                </label>
+                <button
+                  type="button"
+                  className="btn sm primary"
+                  disabled={sending || !draftText.trim()}
+                  onClick={() => void handleSend()}
+                >
+                  <SendIcon size={12} /> {sending ? "Sending…" : "Send"}
+                </button>
+              </div>
             </div>
           </div>
         </div>

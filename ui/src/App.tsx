@@ -351,25 +351,29 @@ export const App: React.FC = () => {
     );
   };
 
+  const liveByTaskId = useMemo(() => {
+    const map: Record<string, { headline?: string; liveness?: string; startedAt?: string }> = {};
+    for (const t of tasks) {
+      map[t.task_id] = {
+        headline: t.live_headline || t.result_summary || t.error,
+        liveness: t.liveness,
+        startedAt: t.created_at,
+      };
+    }
+    return map;
+  }, [tasks]);
+
   const showListColumn = !isNarrow || !mobileShowDetail || view !== "tasks";
   const showDetailColumn = view === "tasks" && (!isNarrow || mobileShowDetail);
 
   return (
     <div className="app-shell">
-      {/* Top Global Bar */}
+      {/* Compact Top Global Bar (38px — minimal chrome, high density) */}
       <header className="topbar">
         <div className="topbar-brand">
-          <MarshLogo size={20} />
+          <MarshLogo size={17} />
           <span className="brand-name">
             Marsh<span className="brand-accent">AI</span>
-          </span>
-          <span className={`live-indicator ${hasRunning || swarmWorkingCount > 0 ? "active" : "idle"}`}>
-            <span className={`ind-dot ${hasRunning || swarmWorkingCount > 0 ? "pulse" : ""}`} />
-            {swarmWorkingCount > 0
-              ? `${swarmWorkingCount} working`
-              : hasRunning
-                ? `${counts.running} running`
-                : "Idle"}
           </span>
         </div>
 
@@ -380,7 +384,7 @@ export const App: React.FC = () => {
               className={view === "swarms" ? "active" : ""}
               onClick={() => setView("swarms")}
             >
-              <HexagonIcon size={12} />
+              <HexagonIcon size={11} />
               <span>Swarms</span>
               {swarmActiveCount > 0 && <span className="chip-count">{swarmActiveCount}</span>}
             </button>
@@ -389,7 +393,7 @@ export const App: React.FC = () => {
               className={view === "tasks" ? "active" : ""}
               onClick={() => setView("tasks")}
             >
-              <LayersIcon size={12} />
+              <LayersIcon size={11} />
               <span>Tasks</span>
             </button>
             <button
@@ -397,48 +401,74 @@ export const App: React.FC = () => {
               className={view === "stats" ? "active" : ""}
               onClick={() => setView("stats")}
             >
-              <BarChartIcon size={12} />
+              <BarChartIcon size={11} />
               <span>Stats</span>
             </button>
           </div>
-          <button
-            type="button"
-            className="icon-btn ghost sm"
-            onClick={() => void fetchTasks()}
-            title="Refresh (r)"
+          <span
+            className={`live-ping-pill ${hasRunning || swarmWorkingCount > 0 ? "is-live" : "is-idle"}`}
+            title={
+              swarmWorkingCount > 0
+                ? `${swarmWorkingCount} active workers`
+                : hasRunning
+                  ? `${counts.running} running tasks`
+                  : "Idle — watching automatically"
+            }
           >
-            <RefreshIcon size={14} className={listRefreshing ? "spin" : ""} />
-          </button>
+            <span className="ping-dot" aria-hidden="true" />
+            <span className="ping-text">
+              {swarmWorkingCount > 0
+                ? `${swarmWorkingCount} live`
+                : hasRunning
+                  ? `${counts.running} live`
+                  : "Idle"}
+            </span>
+          </span>
+          {view !== "swarms" && (
+            <button
+              type="button"
+              className="icon-btn ghost xs"
+              onClick={() => void fetchTasks()}
+              title="Refresh (r)"
+            >
+              <RefreshIcon size={13} className={listRefreshing ? "spin" : ""} />
+            </button>
+          )}
         </nav>
       </header>
 
-      {/* Main Content */}
+      {/* Main Content with smooth view enter transitions */}
       {view === "swarms" && client ? (
-        <SwarmView
-          client={client}
-          initialSwarmId={initialSwarmId}
-          isNarrow={isNarrow}
-          nowMs={nowMs}
-          onSwarmsMeta={(act, wrk) => {
-            setSwarmActiveCount(act);
-            setSwarmWorkingCount(wrk);
-          }}
-          onJumpToTask={(taskId) => {
-            setView("tasks");
-            setSelectedTaskId(taskId);
-            setMobileShowDetail(true);
-            void fetchTasks({ silent: true });
-          }}
-          onToast={showToast}
-        />
+        <div key="view-swarms" className="view-stage">
+          <SwarmView
+            client={client}
+            initialSwarmId={initialSwarmId}
+            isNarrow={isNarrow}
+            nowMs={nowMs}
+            liveByTaskId={liveByTaskId}
+            onSwarmsMeta={(act, wrk) => {
+              setSwarmActiveCount(act);
+              setSwarmWorkingCount(wrk);
+            }}
+            onJumpToTask={(taskId) => {
+              setView("tasks");
+              setSelectedTaskId(taskId);
+              setMobileShowDetail(true);
+              void fetchTasks({ silent: true });
+            }}
+            onToast={showToast}
+          />
+        </div>
       ) : view === "stats" && client ? (
-        <StatsHealthView
-          client={client}
-          cwds={snapshot?.facets.cwds ?? []}
-          onToast={showToast}
-        />
+        <div key="view-stats" className="view-stage">
+          <StatsHealthView
+            client={client}
+            cwds={snapshot?.facets.cwds ?? []}
+            onToast={showToast}
+          />
+        </div>
       ) : (
-        <main className={`workspace ${isNarrow ? "narrow" : "split"}`}>
+        <main key="view-tasks" className={`workspace view-stage ${isNarrow ? "narrow" : "split"}`}>
           {showListColumn && (
             <aside className="list-pane">
               {/* Macro Progress Bar when running */}

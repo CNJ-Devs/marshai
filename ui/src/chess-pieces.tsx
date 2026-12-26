@@ -253,8 +253,10 @@ interface ChessPieceTileProps {
     executor?: string;
     status?: SwarmMemberStatus;
   };
-  size?: "sm" | "md" | "lg";
+  size?: "xs" | "sm" | "md" | "lg";
   showStatusDot?: boolean;
+  /** Animate working pieces with a gentle living levitation & glow. */
+  animate?: boolean;
   className?: string;
 }
 
@@ -262,26 +264,30 @@ interface ChessPieceTileProps {
  * Quiet tonal piece avatar tile inspired by native Swarm tiles:
  * - King gets an unmistakable dark-etched command square with warm champagne-gold crown silhouette.
  * - Workers get quiet subtly-tinted tonal tiles with monochrome sculptural silhouettes and optional status dot.
+ * - Active (`working`) pieces gently levitate so running work is immediately recognizable at a glance.
  */
 export const ChessPieceTile: React.FC<ChessPieceTileProps> = ({
   member,
   size = "md",
   showStatusDot = true,
+  animate = true,
   className = "",
 }) => {
   const piece = resolveMemberPiece(member);
-  const iconSize = size === "lg" ? 26 : size === "md" ? 21 : 14;
+  const iconSize = size === "lg" ? 23 : size === "md" ? 19 : size === "sm" ? 14 : 11;
   const status = member.status;
-  const showDot =
-    showStatusDot && (status === "working" || status === "stopped");
+  const showDot = showStatusDot && (status === "working" || status === "stopped");
+  const isAlive = animate && status === "working";
 
   return (
     <span
-      className={`piece-tile size-${size} ${piece.isKing ? "is-king" : "is-worker"} ${status ? `status-${status}` : ""} ${className}`}
+      className={`piece-tile size-${size} ${piece.isKing ? "is-king" : "is-worker"} ${status ? `status-${status}` : ""} ${isAlive ? "is-alive" : ""} ${className}`}
       style={{ ["--piece-hue" as string]: String(piece.hue) }}
       aria-hidden="true"
     >
-      <ChessPieceIcon kind={piece.kind} size={iconSize} />
+      <span className="piece-glyph-wrap">
+        <ChessPieceIcon kind={piece.kind} size={iconSize} />
+      </span>
       {showDot && (
         <span className={`tile-status-dot status-${status} ${status === "working" ? "pulse" : ""}`} />
       )}
