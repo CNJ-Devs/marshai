@@ -1,0 +1,31 @@
+name: Bug Report
+description: Report a defect using orthogonal Type × Status governance (quick capture or ready-to-fix snapshot).
+title: "[Bug]: "
+labels: ["type:bug", "status:unconfirmed"]
+body:
+  - type: input
+    id: env
+    attributes:
+      label: Version / Environment
+      description: Commit SHA, tag/build, OS, or runtime where observed.
+      placeholder: "e.g. commit a1b2c3d / macOS 15 / Node 22"
+    validations:
+      required: true
+  - type: textarea
+    id: symptom
+    attributes:
+      label: Observable Symptom & Context
+      description: What happened, where you noticed it, and any initial trigger context.
+    validations:
+      required: true
+  - type: input
+    id: anchor
+    attributes:
+      label: Commit-Locked Source Anchor (status:ready)
+      description: "Lock to a default-branch commit: `<commit-sha>:path/to/file#<target>` (symbol/section, `#L<line>`, or `#L<start>-L<end>`). Required for agent-filed confirmed bugs and `status:ready`."
+      placeholder: "a1b2c3d:src/auth/session.ts#refreshAccessToken"
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal Repro & Expected vs. Actual (status:ready)
+      description: Consolidated minimal steps, expected behavior, actual behavior, and logs/screenshots (when UI/runtime applies). Agent-filed confirmed bugs also require observed error/log proof.

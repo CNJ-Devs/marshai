@@ -1,0 +1,4 @@
+# Managed by OFIDD — local overrides, prep materials, and tool runtime artifacts
+*.local.*
+prep/
+runtime/

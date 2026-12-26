@@ -1,0 +1,21 @@
+# MarshAI Agent Instructions
+
+Command swappable CLI coding agents (Codex, Claude Code, Antigravity) through one MCP server and companion Agent Skill.
+
+## Documentation & Governance Rules (`ofidd`)
+
+This repository follows [OFIDD](https://github.com/CNJ-Devs/ofidd). When writing changes, updating docs, comments, or code anchors, managing Issues, preparing PR evidence, or checking for drift, load and follow the `ofidd` skill as the sole authoritative rule source. If it is not installed locally, install it (e.g., `npx skills add CNJ-Devs/ofidd`) or read the canonical specification under `skills/ofidd/` at the link above.
+
+## Core Invariants
+
+- Preserve 100% backward compatibility and Context Firewall behavior on the existing 6 MCP tools (`marshai_list`, `marshai_run`, `marshai_resume`, `marshai_review`, `marshai_status`, `marshai_cancel`).
+- Keep stdout clean in stdio-critical modules (`src/server.ts`, `src/runner.ts`, `src/store.ts`, `src/adapters/*`, `src/ui/*`, `src/swarm/*`): never call `console.log()` there.
+- Keep `dependencies` strictly minimal (`@modelcontextprotocol/sdk`, `zod`); UI and build tooling belong in `devDependencies`.
+- Enforce path-traversal and symlink containment under `MARSHAI_HOME` for all task, log, and swarm state access.
+
+## Verification Commands
+
+- `pnpm verify` — Full MarshAI static, typecheck, build, dist, unit/compat, and built-artifact E2E verification.
+- `pnpm gates` — Run `trust-gates` monotonic ratchet and emit `.ofidd/runtime/trust-gates/receipt.json` (`--human-approved` required for authorized gate changes).
+- `pnpm test` / `pnpm test:e2e` — Unit/compat suite and built-artifact stdio MCP E2E suite.
+- `pnpm check:static --prebuild` / `pnpm typecheck` — Fast L0 checks.

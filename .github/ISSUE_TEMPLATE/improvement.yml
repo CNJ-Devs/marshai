@@ -1,0 +1,30 @@
+name: Improvement / Refactor
+description: Propose hardening, performance tuning, tech-debt cleanup, or DX enhancement on working behavior.
+title: "[Improvement]: "
+labels: ["type:improvement", "status:triage"]
+body:
+  - type: textarea
+    id: motivation
+    attributes:
+      label: Motivation & Current Pain
+      description: What concrete limitation, coupling, or maintenance risk does this address?
+    validations:
+      required: true
+  - type: textarea
+    id: scope
+    attributes:
+      label: Scope Boundary
+      description: What changes and what explicitly stays untouched.
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance Check (status:ready)
+      description: Concrete test, invariant, or measurable outcome that proves completion.
+  - type: input
+    id: anchor
+    attributes:
+      label: Commit-Locked Source Anchor (Optional)
+      description: "Lock to a default-branch commit: `<commit-sha>:path/to/file#<target>` (symbol/section, `#L<line>`, or `#L<start>-L<end>`). Optional even at `status:ready`."
+      placeholder: "a1b2c3d:path/to/module.ts#symbol"
