@@ -131,18 +131,20 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
     version: MARSHAI_VERSION,
   });
 
-  const dashboardService = new MarshaiDashboardService({
-    marshaiHome: options.marshaiHome,
-    configPath: resolvedConfigPath,
-    runner,
-    mode: "mcp",
-    runtimeInfoFn: getRuntimeInfo,
-  });
-
   const swarmEngine = new SwarmEngine({
     marshaiHome: options.marshaiHome,
     configPath: resolvedConfigPath,
     runner,
+  });
+
+  const dashboardService = new MarshaiDashboardService({
+    marshaiHome: options.marshaiHome,
+    configPath: resolvedConfigPath,
+    runner,
+    swarmEngine,
+    allowMutations: true,
+    mode: "mcp",
+    runtimeInfoFn: getRuntimeInfo,
   });
 
   if (!options.dashboardOnly) {

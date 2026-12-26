@@ -5,14 +5,16 @@ import {
   BarChartIcon,
   FolderIcon,
   GitBranchIcon,
+  HexagonIcon,
   LayersIcon,
   MarshLogo,
   RefreshIcon,
   SearchIcon,
 } from "./components/Icons";
 import { StatsHealthView } from "./components/StatsHealthView";
+import { SwarmView } from "./components/SwarmView";
 import { TaskDetail } from "./components/TaskDetail";
-import type { DashboardTaskItem, DashboardTasksResponse, TaskStatus } from "./types";
+import type { DashboardMainView, DashboardTaskItem, DashboardTasksResponse, TaskStatus } from "./types";
 import {
   formatBytes,
   formatDurationMs,
@@ -24,7 +26,7 @@ import {
   statusLabel,
 } from "./utils";
 
-type MainView = "tasks" | "stats";
+type MainView = DashboardMainView;
 type GroupMode = "flat" | "cwd";
 
 interface ToastState {
@@ -37,7 +39,10 @@ const NARROW_BREAKPOINT = 780;
 
 export const App: React.FC = () => {
   const [client, setClient] = useState<DashboardClient | null>(null);
-  const [view, setView] = useState<MainView>("tasks");
+  const [view, setView] = useState<MainView>("swarms");
+  const [initialSwarmId, setInitialSwarmId] = useState<string | null>(null);
+  const [swarmActiveCount, setSwarmActiveCount] = useState(0);
+  const [swarmWorkingCount, setSwarmWorkingCount] = useState(0);
   const [statusFilter, setStatusFilter] = useState<TaskStatus | "all">("all");
   const [executorFilter, setExecutorFilter] = useState<string>("");
   const [cwdFilter, setCwdFilter] = useState<string>("");
@@ -103,6 +108,11 @@ export const App: React.FC = () => {
       c.onBootstrap((payload) => {
         if (!active) return;
         setView(payload.initial_view);
+        if (payload.initial_swarm_id) setInitialSwarmId(payload.initial_swarm_id);
+        if (payload.swarms_summary) {
+          setSwarmActiveCount(payload.swarms_summary.active);
+          setSwarmWorkingCount(payload.swarms_summary.working_members);
+        }
         if (payload.initial_cwd) setCwdFilter(payload.initial_cwd);
         if (payload.initial_status) setStatusFilter(payload.initial_status);
         setSnapshot(payload.snapshot);
@@ -114,6 +124,22 @@ export const App: React.FC = () => {
           setSelectedTaskId((prev) => prev ?? payload.snapshot.tasks[0]!.task_id);
         }
       });
+      // In HTTP mode (no bootstrap push), default to Swarms if any exist.
+      void c
+        .listSwarms(10)
+        .then((sw) => {
+          if (!active) return;
+          const act = sw.swarms.filter((s) => s.status === "active").length;
+          const wrk = sw.swarms.reduce((acc, s) => acc + s.counts.working, 0);
+          setSwarmActiveCount(act);
+          setSwarmWorkingCount(wrk);
+          if (sw.swarms.length === 0) {
+            setView((prev) => (prev === "swarms" ? "tasks" : prev));
+          }
+        })
+        .catch(() => {
+          if (active) setView((prev) => (prev === "swarms" ? "tasks" : prev));
+        });
       setClient(c);
     });
     return () => {
@@ -337,14 +363,27 @@ export const App: React.FC = () => {
           <span className="brand-name">
             Marsh<span className="brand-accent">AI</span>
           </span>
-          <span className={`live-indicator ${hasRunning ? "active" : "idle"}`}>
-            <span className={`ind-dot ${hasRunning ? "pulse" : ""}`} />
-            {hasRunning ? `${counts.running} running` : "Idle"}
+          <span className={`live-indicator ${hasRunning || swarmWorkingCount > 0 ? "active" : "idle"}`}>
+            <span className={`ind-dot ${hasRunning || swarmWorkingCount > 0 ? "pulse" : ""}`} />
+            {swarmWorkingCount > 0
+              ? `${swarmWorkingCount} working`
+              : hasRunning
+                ? `${counts.running} running`
+                : "Idle"}
           </span>
         </div>
 
         <nav className="topbar-nav">
           <div className="segmented xs">
+            <button
+              type="button"
+              className={view === "swarms" ? "active" : ""}
+              onClick={() => setView("swarms")}
+            >
+              <HexagonIcon size={12} />
+              <span>Swarms</span>
+              {swarmActiveCount > 0 && <span className="chip-count">{swarmActiveCount}</span>}
+            </button>
             <button
               type="button"
               className={view === "tasks" ? "active" : ""}
@@ -374,7 +413,25 @@ export const App: React.FC = () => {
       </header>
 
       {/* Main Content */}
-      {view === "stats" && client ? (
+      {view === "swarms" && client ? (
+        <SwarmView
+          client={client}
+          initialSwarmId={initialSwarmId}
+          isNarrow={isNarrow}
+          nowMs={nowMs}
+          onSwarmsMeta={(act, wrk) => {
+            setSwarmActiveCount(act);
+            setSwarmWorkingCount(wrk);
+          }}
+          onJumpToTask={(taskId) => {
+            setView("tasks");
+            setSelectedTaskId(taskId);
+            setMobileShowDetail(true);
+            void fetchTasks({ silent: true });
+          }}
+          onToast={showToast}
+        />
+      ) : view === "stats" && client ? (
         <StatsHealthView
           client={client}
           cwds={snapshot?.facets.cwds ?? []}

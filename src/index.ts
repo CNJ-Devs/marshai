@@ -20,6 +20,7 @@ import { MARSHAI_VERSION, inspectServerRuntime } from "./runtime.js";
 import { createMarshaiServer } from "./server.js";
 import { startDashboardHttpServer } from "./ui/http-server.js";
 import { MarshaiDashboardService } from "./ui/service.js";
+import { SwarmEngine } from "./swarm/engine.js";
 import { spawn } from "node:child_process";
 import { runSetup, SUPPORTED_HOSTS, type SupportedHost } from "./setup.js";
 import { computeTaskStats, formatStatsReport } from "./stats.js";
@@ -1022,11 +1023,12 @@ async function cmdServe(args: string[]): Promise<void> {
 async function cmdUi(args: string[]): Promise<void> {
   if (args.includes("--help") || args.includes("-h")) {
     console.log(`Usage:
-  marshai ui [--port <n>] [--host <127.0.0.1|localhost|::1>] [--open]
+  marshai ui [--port <n>] [--host <127.0.0.1|localhost|::1>] [--interactive] [--open]
 
 Options:
   --port <n>     Port to listen on (default: 4318, use 0 for auto)
   --host <host>  Loopback host to bind (default: 127.0.0.1)
+  --interactive  Enable local swarm creation, posting, worker dispatch, and model switching
   --open         Open the dashboard URL in your default browser`);
     return;
   }
@@ -1043,14 +1045,25 @@ Options:
   }
   const host = parseFlagValue(args, "--host") ?? "127.0.0.1";
   const shouldOpen = args.includes("--open");
+  const interactive = args.includes("--interactive");
+
+  const runner = interactive ? new TaskRunner() : undefined;
+  const swarmEngine = interactive && runner ? new SwarmEngine({ runner }) : undefined;
 
   const service = new MarshaiDashboardService({
     mode: "http",
+    runner,
+    swarmEngine,
+    allowMutations: interactive,
     runtimeInfoFn: () => inspectServerRuntime(),
   });
   const running = await startDashboardHttpServer({ service, host, port });
   console.log(`MarshAI Dashboard listening at ${running.url}`);
-  console.log("Mode: read-only live monitor (use marshai_cancel in your Commander host to stop tasks).");
+  console.log(
+    interactive
+      ? "Mode: interactive local console (swarm actions enabled; loopback-only)."
+      : "Mode: read-only live monitor (pass --interactive for swarm actions; use marshai_cancel in your Commander host to stop tasks)."
+  );
 
   if (shouldOpen) {
     const opener =

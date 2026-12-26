@@ -1,9 +1,14 @@
 import http from "node:http";
 import type { AddressInfo } from "node:net";
+import type { SwarmTag } from "../swarm/types.js";
 import type { TaskKind, TaskStatus } from "../types.js";
 import { loadDashboardHtml } from "./html.js";
 import type { LogReadMode } from "./log-reader.js";
-import type { MarshaiDashboardService } from "./service.js";
+import type {
+  MarshaiDashboardService,
+  SwarmActionRequest,
+  SwarmRawFileKind,
+} from "./service.js";
 
 const VALID_STATUSES = new Set<string>([
   "all",
@@ -16,6 +21,9 @@ const VALID_STATUSES = new Set<string>([
 
 const VALID_KINDS = new Set<string>(["run", "resume", "review"]);
 const VALID_LOG_MODES = new Set<string>(["timeline", "raw", "both"]);
+const VALID_SWARM_RAW = new Set<string>(["meta", "members", "board", "plan", "view"]);
+const VALID_SWARM_TAGS = new Set<string>(["done", "checkpoint", "stall", "quota"]);
+const MAX_POST_BODY_BYTES = 256 * 1024;
 
 const ALLOWED_LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
 
@@ -55,6 +63,57 @@ function isAllowedHostHeader(hostHeader: string | undefined): boolean {
   }
   const hostPart = trimmed.split(":")[0] ?? "";
   return ALLOWED_LOOPBACK_HOSTS.has(hostPart);
+}
+
+function isAllowedLoopbackOrigin(req: http.IncomingMessage): boolean {
+  const origin = req.headers.origin;
+  if (origin) {
+    try {
+      const parsed = new URL(origin);
+      return ALLOWED_LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase());
+    } catch {
+      return false;
+    }
+  }
+  const referer = req.headers.referer;
+  if (referer) {
+    try {
+      const parsed = new URL(referer);
+      return ALLOWED_LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase());
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+
+function readJsonBody(req: http.IncomingMessage): Promise<unknown> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    req.on("data", (chunk: Buffer) => {
+      total += chunk.length;
+      if (total > MAX_POST_BODY_BYTES) {
+        reject(new Error("Invalid request body: payload exceeds 256 KB limit."));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on("end", () => {
+      const raw = Buffer.concat(chunks).toString("utf8").trim();
+      if (!raw) {
+        resolve({});
+        return;
+      }
+      try {
+        resolve(JSON.parse(raw));
+      } catch {
+        reject(new Error("Invalid JSON request body."));
+      }
+    });
+    req.on("error", reject);
+  });
 }
 
 function parseIntParam(raw: string | null): number | undefined {
@@ -190,11 +249,92 @@ export async function startDashboardHttpServer(
         return;
       }
 
+      if (method === "POST" && !isAllowedLoopbackOrigin(req)) {
+        sendJson(res, 403, { error: "Forbidden cross-origin POST request." });
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/swarms") {
+        const data = options.service.listSwarms(
+          parseIntParam(parsedUrl.searchParams.get("limit"))
+        );
+        sendJson(res, 200, data);
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/swarms/action") {
+        const body = (await readJsonBody(req)) as Record<string, unknown>;
+        if (!body || typeof body.action !== "string") {
+          sendJson(res, 400, { error: "Invalid swarm action payload: missing action." });
+          return;
+        }
+        try {
+          const data = await options.service.runSwarmAction(body as unknown as SwarmActionRequest);
+          sendJson(res, 200, data);
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          const status = message.includes("read-only mode")
+            ? 409
+            : message.includes("not found")
+              ? 404
+              : message.startsWith("Invalid ") ||
+                  message.includes("requires") ||
+                  message.includes("Refusing") ||
+                  message.includes("not allowed")
+                ? 400
+                : 500;
+          sendJson(res, status, { error: message });
+        }
+        return;
+      }
+
+      const swarmRoute = /^\/api\/swarms\/([^/]+)\/(overview|board|raw)$/.exec(pathname);
+      if (swarmRoute && method === "GET") {
+        let swarmId: string;
+        try {
+          swarmId = decodeURIComponent(swarmRoute[1] ?? "");
+        } catch {
+          sendJson(res, 400, { error: "Invalid swarm_id encoding." });
+          return;
+        }
+        const sub = swarmRoute[2];
+        if (sub === "overview") {
+          const data = options.service.getSwarmOverview(swarmId);
+          sendJson(res, 200, data);
+          return;
+        }
+        if (sub === "board") {
+          const rawTag = parsedUrl.searchParams.get("tag");
+          const tag =
+            rawTag && VALID_SWARM_TAGS.has(rawTag) ? (rawTag as SwarmTag) : undefined;
+          const data = options.service.getSwarmBoard(swarmId, {
+            channel: parsedUrl.searchParams.get("channel") ?? undefined,
+            sinceSeq: parseIntParam(parsedUrl.searchParams.get("since_seq")),
+            author: parsedUrl.searchParams.get("author") ?? undefined,
+            query: parsedUrl.searchParams.get("query") ?? undefined,
+            tag,
+            limit: parseIntParam(parsedUrl.searchParams.get("limit")),
+          });
+          sendJson(res, 200, data);
+          return;
+        }
+        if (sub === "raw") {
+          const rawFile = parsedUrl.searchParams.get("file") ?? "members";
+          if (!VALID_SWARM_RAW.has(rawFile)) {
+            sendJson(res, 400, { error: `Invalid swarm raw file "${rawFile}".` });
+            return;
+          }
+          const data = options.service.getSwarmRaw(swarmId, rawFile as SwarmRawFileKind);
+          sendJson(res, 200, data);
+          return;
+        }
+      }
+
       sendJson(res, 404, { error: "Not found" });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       const status =
-        message.startsWith("Task not found:")
+        message.startsWith("Task not found:") || message.startsWith("Swarm not found:")
           ? 404
           : message.startsWith("Invalid ") || message.startsWith("Refusing ")
             ? 400

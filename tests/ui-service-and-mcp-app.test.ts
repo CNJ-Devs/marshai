@@ -215,6 +215,51 @@ describe("MCP App dashboard & UI backend service", () => {
     });
     expect(okCancel.isError).toBeUndefined();
     expect((okCancel.structuredContent as { signal_sent: boolean }).signal_sent).toBe(true);
+
+    // 5. Swarm app-only tools (create, post, list, overview, board, raw, kill guard, finish)
+    const createdSwarm = await client.callTool({
+      name: "marshai_app_swarm_action",
+      arguments: { action: "create", title: "UI Swarm", goal: "Ship it", cwd: repo },
+    });
+    expect(createdSwarm.isError).toBeUndefined();
+    const swarmId = (createdSwarm.structuredContent as { swarm: { swarmId: string } }).swarm.swarmId;
+
+    const postRes = await client.callTool({
+      name: "marshai_app_swarm_action",
+      arguments: { action: "post", swarm_id: swarmId, text: "Hello board [checkpoint]", wake: false },
+    });
+    expect(postRes.isError).toBeUndefined();
+
+    const swarmsList = await client.callTool({ name: "marshai_app_swarms", arguments: {} });
+    expect((swarmsList.structuredContent as { swarms: Array<{ swarm_id: string }> }).swarms[0]?.swarm_id).toBe(swarmId);
+
+    const ovRes = await client.callTool({
+      name: "marshai_app_swarm_overview",
+      arguments: { swarm_id: swarmId },
+    });
+    expect((ovRes.structuredContent as { swarm: { title: string } }).swarm.title).toBe("UI Swarm");
+
+    const boardRes = await client.callTool({
+      name: "marshai_app_swarm_board",
+      arguments: { swarm_id: swarmId, tag: "checkpoint" },
+    });
+    expect((boardRes.structuredContent as { messages: Array<{ text: string }> }).messages).toHaveLength(1);
+
+    const rawRes = await client.callTool({
+      name: "marshai_app_swarm_raw",
+      arguments: { swarm_id: swarmId, file: "board" },
+    });
+    expect((rawRes.structuredContent as { content: string }).content).toContain("Hello board");
+
+    // Bootstrap defaults to swarms view when an active swarm exists
+    const dashSwarm = await client.callTool({ name: "marshai_dashboard", arguments: {} });
+    expect((dashSwarm.structuredContent as { initial_view: string }).initial_view).toBe("swarms");
+
+    const finishRes = await client.callTool({
+      name: "marshai_app_swarm_action",
+      arguments: { action: "finish", swarm_id: swarmId, summary: "Done" },
+    });
+    expect(finishRes.isError).toBeUndefined();
   });
 
   it("blocks path traversal and symlink escapes in safe-fs helpers", () => {

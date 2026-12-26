@@ -11,6 +11,27 @@ import type { ServerRuntimeInfo } from "../runtime.js";
 import { computeTaskStats, type TaskStatsReport } from "../stats.js";
 import { listTasksDetailed, loadTask } from "../store.js";
 import { resolveStrategyInfo } from "../strategy.js";
+import type { SwarmEngine } from "../swarm/engine.js";
+import { detectSwarmStall } from "../swarm/monitor.js";
+import {
+  assertSafeSwarmId,
+  getSwarmPaths,
+  listSwarms as listStoredSwarms,
+  loadMembers,
+  loadPlan,
+  loadSwarm,
+  loadView,
+  readBoardMessages,
+} from "../swarm/store.js";
+import type {
+  SwarmBoardMessage,
+  SwarmChannelRecord,
+  SwarmOverview,
+  SwarmPlanStep,
+  SwarmScreenshotRef,
+  SwarmTag,
+  SwarmWorkspaceMode,
+} from "../swarm/types.js";
 import type {
   AdapterHealth,
   AdapterKind,
@@ -152,18 +173,128 @@ export interface DashboardExecutorsResponse {
   executors: DashboardExecutorEntry[];
 }
 
+export type DashboardMainView = "swarms" | "tasks" | "stats";
+
+export type SwarmRawFileKind = "meta" | "members" | "board" | "plan" | "view";
+
+export interface DashboardSwarmListItem {
+  swarm_id: string;
+  title: string;
+  goal?: string;
+  cwd: string;
+  cwd_name: string;
+  status: "active" | "finished";
+  created_at: string;
+  updated_at: string;
+  finished_at?: string;
+  channels_count: number;
+  counts: SwarmOverview["counts"];
+  progress_pct: number;
+  stalls_count: number;
+  active_members: string[];
+}
+
+export interface DashboardSwarmsResponse {
+  generated_at: string;
+  server_mode: "mcp" | "http";
+  can_mutate_swarms: boolean;
+  swarms: DashboardSwarmListItem[];
+}
+
+export interface DashboardSwarmBoardResponse {
+  swarm_id: string;
+  latest_seq: number;
+  channels: SwarmChannelRecord[];
+  messages: SwarmBoardMessage[];
+}
+
+export interface DashboardSwarmRawResponse {
+  swarm_id: string;
+  file: SwarmRawFileKind;
+  exists: boolean;
+  bytes: number;
+  truncated: boolean;
+  content: string;
+}
+
+export type SwarmActionRequest =
+  | {
+      action: "create";
+      title: string;
+      goal?: string;
+      cwd: string;
+    }
+  | {
+      action: "add_worker";
+      swarm_id: string;
+      name: string;
+      role?: "coordinator" | "worker" | "monitor" | "narrator";
+      brief: string;
+      executor?: string;
+      model?: string;
+      effort?: EffortLevel;
+      sandbox?: SandboxMode;
+      workspace?: SwarmWorkspaceMode;
+      fork?: string;
+      n?: number;
+      tasks?: string[];
+      channels?: string[];
+    }
+  | {
+      action: "post";
+      swarm_id: string;
+      author?: string;
+      text: string;
+      channel?: string;
+      wake?: boolean;
+    }
+  | {
+      action: "switch_model";
+      swarm_id: string;
+      name: string;
+      executor?: string;
+      model?: string;
+      effort?: EffortLevel;
+    }
+  | {
+      action: "kill_member";
+      swarm_id: string;
+      name: string;
+      confirm: boolean;
+      force?: boolean;
+    }
+  | {
+      action: "finish";
+      swarm_id: string;
+      summary?: string;
+    }
+  | {
+      action: "update_plan";
+      swarm_id: string;
+      goal?: string;
+      steps?: SwarmPlanStep[];
+    };
+
 export interface DashboardBootstrapPayload {
-  initial_view: "tasks" | "stats";
+  initial_view: DashboardMainView;
   initial_task_id: string | null;
+  initial_swarm_id: string | null;
   initial_cwd: string | null;
   initial_status: TaskStatus | "all";
   server_mode: "mcp" | "http";
+  can_mutate_swarms: boolean;
+  swarms_summary: {
+    total: number;
+    active: number;
+    working_members: number;
+  };
   snapshot: DashboardTasksResponse;
 }
 
 const LIVE_PROBE_TAIL_BYTES = 24 * 1024;
 const MAX_PROMPT_BYTES = 128 * 1024;
 const MAX_RAW_OUTPUT_BYTES = 256 * 1024;
+const MAX_SWARM_RAW_BYTES = 512 * 1024;
 const HEALTH_CACHE_TTL_MS = 15_000;
 const ACTIVE_MS = 30_000;
 const WORKING_MS = 3 * 60_000;
@@ -216,6 +347,8 @@ export interface MarshaiDashboardServiceOptions {
   marshaiHome?: string;
   configPath?: string;
   runner?: TaskRunner;
+  swarmEngine?: SwarmEngine;
+  allowMutations?: boolean;
   mode: "mcp" | "http";
   runtimeInfoFn: () => ServerRuntimeInfo;
 }
@@ -225,6 +358,8 @@ export class MarshaiDashboardService {
   private readonly marshaiHome?: string;
   private readonly configPath?: string;
   private readonly runner?: TaskRunner;
+  private readonly swarmEngine?: SwarmEngine;
+  private readonly canMutateSwarms: boolean;
   private readonly mode: "mcp" | "http";
   private readonly runtimeInfoFn: () => ServerRuntimeInfo;
   private healthCache: { atMs: number; byName: Map<string, AdapterHealth> } | null = null;
@@ -233,7 +368,11 @@ export class MarshaiDashboardService {
     this.marshaiHome = options.marshaiHome;
     this.configPath = options.configPath;
     this.runner = options.runner;
+    this.swarmEngine = options.swarmEngine;
     this.mode = options.mode;
+    this.canMutateSwarms = Boolean(
+      (options.allowMutations ?? options.mode === "mcp") && options.swarmEngine
+    );
     this.runtimeInfoFn = options.runtimeInfoFn;
   }
 
@@ -702,26 +841,321 @@ export class MarshaiDashboardService {
     };
   }
 
+  private buildReadOnlyOverview(swarmId: string, home: string): SwarmOverview {
+    const safeId = assertSafeSwarmId(swarmId);
+    const swarm = loadSwarm(safeId, home);
+    if (!swarm) {
+      throw new Error(`Swarm not found: ${safeId}`);
+    }
+    const members = loadMembers(safeId, home);
+    const plan = loadPlan(safeId, home);
+    const view = loadView(safeId, home);
+    const messages = readBoardMessages(safeId, undefined, home);
+    const workers = members.filter((m) => m.role !== "coordinator");
+    const counts: SwarmOverview["counts"] = {
+      total: workers.length,
+      working: workers.filter((m) => m.status === "working").length,
+      waiting: workers.filter((m) => m.status === "waiting").length,
+      stopped: workers.filter((m) => m.status === "stopped").length,
+      killed: workers.filter((m) => m.status === "killed").length,
+      messages: messages.length,
+      doneCount: messages.filter((m) => m.tags.includes("done")).length,
+    };
+    const stalls = detectSwarmStall({
+      members,
+      messages,
+      channels: swarm.channels,
+    });
+    let progressPct = 0;
+    if (plan && plan.steps.length > 0) {
+      const done = plan.steps.filter(
+        (s) => s.status === "done" || s.status === "skipped"
+      ).length;
+      progressPct = Math.round((done / plan.steps.length) * 100);
+    } else if (swarm.status === "finished") {
+      progressPct = 100;
+    } else if (counts.total > 0) {
+      const inactive = counts.waiting + counts.stopped + counts.killed;
+      progressPct = Math.min(99, Math.round((inactive / counts.total) * 100));
+    }
+    const recentScreenshots: SwarmScreenshotRef[] = [];
+    for (let i = messages.length - 1; i >= 0 && recentScreenshots.length < 12; i -= 1) {
+      for (const shot of messages[i]!.screenshots) {
+        recentScreenshots.push(shot);
+        if (recentScreenshots.length >= 12) break;
+      }
+    }
+    return {
+      swarm,
+      plan,
+      view,
+      members,
+      counts,
+      progressPct,
+      recentScreenshots,
+      stalls,
+      latestMessages: messages.slice(-20),
+    };
+  }
+
+  listSwarms(limit = 50): DashboardSwarmsResponse {
+    const home = this.resolveHome();
+    const bounded = Math.max(1, Math.min(limit, 100));
+    const records = listStoredSwarms(bounded, home);
+    const items: DashboardSwarmListItem[] = records.map((rec) => {
+      const overview = this.getSwarmOverview(rec.swarmId);
+      return {
+        swarm_id: rec.swarmId,
+        title: rec.title,
+        ...(rec.goal ? { goal: rec.goal } : {}),
+        cwd: rec.cwd,
+        cwd_name: basenameOrSelf(rec.cwd),
+        status: rec.status,
+        created_at: rec.createdAt,
+        updated_at: rec.updatedAt,
+        ...(rec.finishedAt ? { finished_at: rec.finishedAt } : {}),
+        channels_count: rec.channels.length,
+        counts: overview.counts,
+        progress_pct: overview.progressPct,
+        stalls_count: overview.stalls.length,
+        active_members: overview.members
+          .filter((m) => m.status === "working" && m.role !== "coordinator")
+          .map((m) => m.name),
+      };
+    });
+    // Pin active swarms ahead of finished ones.
+    items.sort((a, b) => {
+      if (a.status === "active" && b.status !== "active") return -1;
+      if (a.status !== "active" && b.status === "active") return 1;
+      return b.updated_at.localeCompare(a.updated_at);
+    });
+    return {
+      generated_at: new Date().toISOString(),
+      server_mode: this.mode,
+      can_mutate_swarms: this.canMutateSwarms,
+      swarms: items,
+    };
+  }
+
+  getSwarmOverview(swarmId: string): SwarmOverview {
+    const safeId = assertSafeSwarmId(swarmId);
+    if (this.swarmEngine) {
+      try {
+        return this.swarmEngine.buildOverview(safeId);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg.includes("not found")) {
+          throw new Error(`Swarm not found: ${safeId}`);
+        }
+        throw err;
+      }
+    }
+    return this.buildReadOnlyOverview(safeId, this.resolveHome());
+  }
+
+  getSwarmBoard(
+    swarmId: string,
+    filters?: {
+      channel?: string;
+      sinceSeq?: number;
+      author?: string;
+      query?: string;
+      tag?: SwarmTag;
+      limit?: number;
+    }
+  ): DashboardSwarmBoardResponse {
+    const safeId = assertSafeSwarmId(swarmId);
+    const home = this.resolveHome();
+    const swarm = loadSwarm(safeId, home);
+    if (!swarm) {
+      throw new Error(`Swarm not found: ${safeId}`);
+    }
+    const allMessages = readBoardMessages(safeId, undefined, home);
+    const latestSeq = allMessages.length > 0 ? allMessages[allMessages.length - 1]!.seq : 0;
+    const q = filters?.query?.trim().toLowerCase() || undefined;
+    const filtered = allMessages.filter((m) => {
+      if (filters?.sinceSeq !== undefined && m.seq <= filters.sinceSeq) return false;
+      if (filters?.channel && m.channel !== filters.channel) return false;
+      if (filters?.author && m.author !== filters.author) return false;
+      if (filters?.tag && !m.tags.includes(filters.tag)) return false;
+      if (q) {
+        const hay = `${m.author} ${m.channel} ${m.text} ${m.tags.join(" ")}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+    const limit = Math.max(1, Math.min(filters?.limit ?? 200, 500));
+    return {
+      swarm_id: safeId,
+      latest_seq: latestSeq,
+      channels: swarm.channels,
+      messages: filtered.slice(-limit),
+    };
+  }
+
+  getSwarmRaw(swarmId: string, file: SwarmRawFileKind): DashboardSwarmRawResponse {
+    const safeId = assertSafeSwarmId(swarmId);
+    const home = this.resolveHome();
+    const paths = getSwarmPaths(safeId, home);
+    const targetMap: Record<SwarmRawFileKind, string> = {
+      meta: paths.metaPath,
+      members: paths.membersPath,
+      board: paths.boardPath,
+      plan: paths.planPath,
+      view: paths.viewPath,
+    };
+    const filePath = targetMap[file];
+    if (!filePath) {
+      throw new Error(`Invalid swarm raw file kind: ${String(file)}`);
+    }
+    const stat = statSafeRegularFile(filePath);
+    if (!stat) {
+      return {
+        swarm_id: safeId,
+        file,
+        exists: false,
+        bytes: 0,
+        truncated: false,
+        content: "",
+      };
+    }
+    const read = readBoundedTextFile(filePath, MAX_SWARM_RAW_BYTES);
+    return {
+      swarm_id: safeId,
+      file,
+      exists: true,
+      bytes: read?.totalBytes ?? stat.size,
+      truncated: read?.truncated ?? false,
+      content: read?.text ?? "",
+    };
+  }
+
+  async runSwarmAction(req: SwarmActionRequest): Promise<Record<string, unknown>> {
+    if (!this.canMutateSwarms || !this.swarmEngine) {
+      throw new Error(
+        "Swarm mutations are disabled in read-only mode. Run `marshai ui --interactive` or use the native MarshAI MCP App."
+      );
+    }
+    switch (req.action) {
+      case "create": {
+        const res = this.swarmEngine.createSwarm({
+          title: req.title,
+          goal: req.goal,
+          cwd: req.cwd,
+        });
+        return { ok: true, action: req.action, ...res };
+      }
+      case "add_worker": {
+        const res = await this.swarmEngine.addWorker({
+          swarmId: assertSafeSwarmId(req.swarm_id),
+          name: req.name,
+          role: req.role,
+          brief: req.brief,
+          executor: req.executor,
+          model: req.model,
+          effort: req.effort,
+          sandbox: req.sandbox,
+          workspace: req.workspace,
+          fork: req.fork,
+          n: req.n,
+          tasks: req.tasks,
+          channels: req.channels,
+          waitMs: 0,
+        });
+        return { ok: true, action: req.action, ...res };
+      }
+      case "post": {
+        const res = await this.swarmEngine.postMessage({
+          swarmId: assertSafeSwarmId(req.swarm_id),
+          author: req.author?.trim() || "coordinator",
+          text: req.text,
+          channel: req.channel,
+          wake: req.wake,
+        });
+        return { ok: true, action: req.action, ...res };
+      }
+      case "switch_model": {
+        const res = this.swarmEngine.switchModel({
+          swarmId: assertSafeSwarmId(req.swarm_id),
+          name: req.name,
+          executor: req.executor,
+          model: req.model,
+          effort: req.effort,
+        });
+        return { ok: true, action: req.action, ...res };
+      }
+      case "kill_member": {
+        if (!req.confirm) {
+          throw new Error("Killing a swarm member requires explicit confirmation (confirm: true).");
+        }
+        const res = await this.swarmEngine.killMember({
+          swarmId: assertSafeSwarmId(req.swarm_id),
+          name: req.name,
+          force: req.force,
+        });
+        return { ok: true, action: req.action, ...res };
+      }
+      case "finish": {
+        const swarm = this.swarmEngine.finishSwarm(
+          assertSafeSwarmId(req.swarm_id),
+          req.summary
+        );
+        return { ok: true, action: req.action, swarm };
+      }
+      case "update_plan": {
+        const res = this.swarmEngine.updatePlan({
+          swarmId: assertSafeSwarmId(req.swarm_id),
+          goal: req.goal,
+          steps: req.steps,
+        });
+        return { ok: true, action: req.action, ...res };
+      }
+    }
+  }
+
   getBootstrapPayload(args?: {
     task_id?: string;
+    swarm_id?: string;
     cwd?: string;
     status?: TaskStatus | "all";
-    view?: "tasks" | "stats";
+    view?: DashboardMainView;
   }): DashboardBootstrapPayload {
     const initialStatus = args?.status ?? "all";
     const initialCwd = args?.cwd?.trim() || null;
     const initialTaskId = args?.task_id ? assertSafeTaskId(args.task_id) : null;
+    const initialSwarmId = args?.swarm_id ? assertSafeSwarmId(args.swarm_id) : null;
     const snapshot = this.listTasks({
       status: initialStatus,
       cwd: initialCwd ?? undefined,
       limit: 60,
     });
+    let swarmsSummary = { total: 0, active: 0, working_members: 0 };
+    try {
+      const sw = this.listSwarms(50);
+      swarmsSummary = {
+        total: sw.swarms.length,
+        active: sw.swarms.filter((s) => s.status === "active").length,
+        working_members: sw.swarms.reduce((acc, s) => acc + s.counts.working, 0),
+      };
+    } catch {
+      // Keep bootstrap resilient even if swarms dir cannot be inspected.
+    }
+    const initialView: DashboardMainView =
+      args?.view ??
+      (initialTaskId
+        ? "tasks"
+        : initialSwarmId || swarmsSummary.active > 0
+          ? "swarms"
+          : "tasks");
     return {
-      initial_view: args?.view ?? "tasks",
+      initial_view: initialView,
       initial_task_id: initialTaskId,
+      initial_swarm_id: initialSwarmId,
       initial_cwd: initialCwd,
       initial_status: initialStatus,
       server_mode: this.mode,
+      can_mutate_swarms: this.canMutateSwarms,
+      swarms_summary: swarmsSummary,
       snapshot,
     };
   }

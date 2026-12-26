@@ -296,12 +296,242 @@ export interface DashboardExecutorsResponse {
   executors: DashboardExecutorEntry[];
 }
 
+export type DashboardMainView = "swarms" | "tasks" | "stats";
+
+export type SwarmMemberRole = "coordinator" | "worker" | "monitor" | "narrator";
+export type SwarmMemberStatus = "working" | "waiting" | "stopped" | "killed";
+export type SwarmWorkspaceMode = "inherit" | "share" | "branch";
+export type SwarmTag = "done" | "checkpoint" | "stall" | "quota";
+export type SwarmRawFileKind = "meta" | "members" | "board" | "plan" | "view";
+
+export interface SwarmScreenshotRef {
+  path: string;
+  caption?: string;
+}
+
+export interface SwarmChannelRecord {
+  name: string;
+  description?: string;
+  createdAt: string;
+  archived?: boolean;
+  members: string[];
+}
+
+export interface SwarmMember {
+  name: string;
+  role: SwarmMemberRole;
+  status: SwarmMemberStatus;
+  executor?: string;
+  adapter?: AdapterKind;
+  model?: string;
+  effort?: EffortLevel;
+  sandbox?: SandboxMode;
+  cwd: string;
+  workspaceMode: SwarmWorkspaceMode;
+  worktreePath?: string | null;
+  forkedFrom?: string;
+  currentTaskId?: string;
+  lastTaskId?: string;
+  sessionId?: string;
+  taskIds: string[];
+  lastPostedSeq?: number;
+  lastSeenAt?: string;
+  createdAt: string;
+  updatedAt: string;
+  autoWakeHops?: number;
+  brief?: string;
+  slice?: string;
+}
+
+export interface SwarmBoardMessage {
+  seq: number;
+  swarmId: string;
+  author: string;
+  channel: string;
+  text: string;
+  mentions: string[];
+  channelMentions: string[];
+  citations: number[];
+  tags: SwarmTag[];
+  screenshots: SwarmScreenshotRef[];
+  taskId?: string;
+  timestamp: string;
+  kind?: "brief" | "message" | "system" | "completion" | "stall" | "plan" | "model_switch";
+}
+
+export interface SwarmPlanStep {
+  title: string;
+  status: "pending" | "in_progress" | "done" | "blocked" | "skipped";
+  owner?: string;
+}
+
+export interface SwarmPlan {
+  goal: string;
+  updatedAt: string;
+  steps: SwarmPlanStep[];
+}
+
+export interface SwarmViewGroup {
+  id: string;
+  label: string;
+  members: string[];
+  status: "pending" | "active" | "done" | "blocked";
+}
+
+export interface SwarmView {
+  title?: string;
+  goal?: string;
+  summary?: string;
+  groups: SwarmViewGroup[];
+  updatedAt: string;
+}
+
+export interface SwarmRecord {
+  swarmId: string;
+  title: string;
+  goal?: string;
+  cwd: string;
+  status: "active" | "finished";
+  maxAutoWakeHops: number;
+  createdAt: string;
+  updatedAt: string;
+  finishedAt?: string;
+  channels: SwarmChannelRecord[];
+}
+
+export interface SwarmStallFinding {
+  kind: "silent_working" | "unanswered_mention" | "no_coordinator_activity" | "stuck_wait";
+  member?: string;
+  seq?: number;
+  ageMs: number;
+  message: string;
+  recommendedAction: string;
+}
+
+export interface SwarmOverviewCounts {
+  total: number;
+  working: number;
+  waiting: number;
+  stopped: number;
+  killed: number;
+  messages: number;
+  doneCount: number;
+}
+
+export interface SwarmOverview {
+  swarm: SwarmRecord;
+  plan: SwarmPlan | null;
+  view: SwarmView | null;
+  members: SwarmMember[];
+  counts: SwarmOverviewCounts;
+  progressPct: number;
+  recentScreenshots: SwarmScreenshotRef[];
+  stalls: SwarmStallFinding[];
+  latestMessages: SwarmBoardMessage[];
+}
+
+export interface DashboardSwarmListItem {
+  swarm_id: string;
+  title: string;
+  goal?: string;
+  cwd: string;
+  cwd_name: string;
+  status: "active" | "finished";
+  created_at: string;
+  updated_at: string;
+  finished_at?: string;
+  channels_count: number;
+  counts: SwarmOverviewCounts;
+  progress_pct: number;
+  stalls_count: number;
+  active_members: string[];
+}
+
+export interface DashboardSwarmsResponse {
+  generated_at: string;
+  server_mode: "mcp" | "http";
+  can_mutate_swarms: boolean;
+  swarms: DashboardSwarmListItem[];
+}
+
+export interface DashboardSwarmBoardResponse {
+  swarm_id: string;
+  latest_seq: number;
+  channels: SwarmChannelRecord[];
+  messages: SwarmBoardMessage[];
+}
+
+export interface DashboardSwarmRawResponse {
+  swarm_id: string;
+  file: SwarmRawFileKind;
+  exists: boolean;
+  bytes: number;
+  truncated: boolean;
+  content: string;
+}
+
+export type SwarmActionRequest =
+  | { action: "create"; title: string; goal?: string; cwd: string }
+  | {
+      action: "add_worker";
+      swarm_id: string;
+      name: string;
+      role?: SwarmMemberRole;
+      brief: string;
+      executor?: string;
+      model?: string;
+      effort?: EffortLevel;
+      sandbox?: SandboxMode;
+      workspace?: SwarmWorkspaceMode;
+      fork?: string;
+      n?: number;
+      tasks?: string[];
+      channels?: string[];
+    }
+  | {
+      action: "post";
+      swarm_id: string;
+      author?: string;
+      text: string;
+      channel?: string;
+      wake?: boolean;
+    }
+  | {
+      action: "switch_model";
+      swarm_id: string;
+      name: string;
+      executor?: string;
+      model?: string;
+      effort?: EffortLevel;
+    }
+  | {
+      action: "kill_member";
+      swarm_id: string;
+      name: string;
+      confirm: boolean;
+      force?: boolean;
+    }
+  | { action: "finish"; swarm_id: string; summary?: string }
+  | {
+      action: "update_plan";
+      swarm_id: string;
+      goal?: string;
+      steps?: SwarmPlanStep[];
+    };
+
 export interface DashboardBootstrapPayload {
-  initial_view: "tasks" | "stats";
+  initial_view: DashboardMainView;
   initial_task_id: string | null;
+  initial_swarm_id?: string | null;
   initial_cwd: string | null;
   initial_status: TaskStatus | "all";
   server_mode: "mcp" | "http";
+  can_mutate_swarms?: boolean;
+  swarms_summary?: {
+    total: number;
+    active: number;
+    working_members: number;
+  };
   snapshot: DashboardTasksResponse;
 }
 
@@ -312,4 +542,5 @@ export interface HostCapabilitiesSummary {
   canSendMessage: boolean;
   canOpenExternalLink: boolean;
   canCancelTasks: boolean;
+  canMutateSwarms: boolean;
 }

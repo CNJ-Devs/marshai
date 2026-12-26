@@ -1,7 +1,8 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
+import { EffortLevelSchema } from "../config.js";
 import { loadDashboardHtml } from "./html.js";
-import type { MarshaiDashboardService } from "./service.js";
+import type { MarshaiDashboardService, SwarmActionRequest } from "./service.js";
 
 export const DASHBOARD_RESOURCE_URI = "ui://marshai/dashboard.html";
 export const MCP_APP_MIME_TYPE = "text/html;profile=mcp-app";
@@ -18,7 +19,7 @@ const DASHBOARD_TOOL_META = {
   },
   "com.google.antigravity/ui": {
     entrypoints: [
-      { type: "aux_pane", title: "MarshAI" },
+      { type: "aux_pane", title: "MarshAI", hideFloatingComposer: true },
       { type: "global", title: "MarshAI" },
     ],
   },
@@ -95,6 +96,10 @@ export function registerDashboardMcpApp(
           .string()
           .optional()
           .describe("Optional task_id to focus immediately in the dashboard."),
+        swarm_id: z
+          .string()
+          .optional()
+          .describe("Optional swarm_id to focus immediately in the dashboard."),
         cwd: z
           .string()
           .optional()
@@ -103,9 +108,9 @@ export function registerDashboardMcpApp(
           "Optional initial status filter."
         ),
         view: z
-          .enum(["tasks", "stats"])
+          .enum(["swarms", "tasks", "stats"])
           .optional()
-          .describe("Optional initial view (tasks or stats)."),
+          .describe("Optional initial view (swarms, tasks, or stats)."),
       },
       _meta: DASHBOARD_TOOL_META,
     },
@@ -113,12 +118,14 @@ export function registerDashboardMcpApp(
       try {
         const bootstrap = service.getBootstrapPayload({
           task_id: args.task_id,
+          swarm_id: args.swarm_id,
           cwd: args.cwd,
           status: args.status,
           view: args.view,
         });
         const counts = bootstrap.snapshot.status_counts;
-        const text = `MarshAI dashboard ready (${counts.running} running, ${counts.all} total tasks).`;
+        const sw = bootstrap.swarms_summary;
+        const text = `MarshAI dashboard ready (${sw.active} active swarms, ${counts.running} running, ${counts.all} total tasks).`;
         return appStructuredResult(
           text,
           bootstrap as unknown as Record<string, unknown>
@@ -305,6 +312,173 @@ export function registerDashboardMcpApp(
           data.message,
           data as unknown as Record<string, unknown>
         );
+      } catch (err) {
+        return appErrorResult(err);
+      }
+    }
+  );
+
+  // App-only Swarm backend tools (hidden from model context).
+  server.registerTool(
+    "marshai_app_swarms",
+    {
+      title: "Dashboard: List Swarms",
+      description: "App-only endpoint returning persistent multi-agent swarms and summary metrics.",
+      inputSchema: {
+        limit: z.number().int().min(1).max(100).optional(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async ({ limit }) => {
+      try {
+        const data = service.listSwarms(limit ?? 50);
+        return appStructuredResult(
+          `${data.swarms.length} swarms`,
+          data as unknown as Record<string, unknown>
+        );
+      } catch (err) {
+        return appErrorResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
+    "marshai_app_swarm_overview",
+    {
+      title: "Dashboard: Swarm Overview",
+      description: "App-only endpoint returning full swarm overview, plan, members, stalls, and screenshots.",
+      inputSchema: {
+        swarm_id: z.string().min(1),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async ({ swarm_id }) => {
+      try {
+        const data = service.getSwarmOverview(swarm_id);
+        return appStructuredResult(
+          `Swarm ${data.swarm.swarmId} (${data.counts.working} working)`,
+          data as unknown as Record<string, unknown>
+        );
+      } catch (err) {
+        return appErrorResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
+    "marshai_app_swarm_board",
+    {
+      title: "Dashboard: Swarm Board",
+      description: "App-only endpoint returning filtered swarm board messages and channel list.",
+      inputSchema: {
+        swarm_id: z.string().min(1),
+        channel: z.string().optional(),
+        since_seq: z.number().int().min(0).optional(),
+        author: z.string().optional(),
+        query: z.string().optional(),
+        tag: z.enum(["done", "checkpoint", "stall", "quota"]).optional(),
+        limit: z.number().int().min(1).max(500).optional(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      try {
+        const data = service.getSwarmBoard(args.swarm_id, {
+          channel: args.channel,
+          sinceSeq: args.since_seq,
+          author: args.author,
+          query: args.query,
+          tag: args.tag,
+          limit: args.limit,
+        });
+        return appStructuredResult(
+          `${data.messages.length} board messages`,
+          data as unknown as Record<string, unknown>
+        );
+      } catch (err) {
+        return appErrorResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
+    "marshai_app_swarm_raw",
+    {
+      title: "Dashboard: Swarm Raw File",
+      description: "App-only endpoint returning bounded raw contents of a swarm state file.",
+      inputSchema: {
+        swarm_id: z.string().min(1),
+        file: z.enum(["meta", "members", "board", "plan", "view"]),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async ({ swarm_id, file }) => {
+      try {
+        const data = service.getSwarmRaw(swarm_id, file);
+        return appStructuredResult(
+          `Raw ${file} (${data.bytes} bytes)`,
+          data as unknown as Record<string, unknown>
+        );
+      } catch (err) {
+        return appErrorResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
+    "marshai_app_swarm_action",
+    {
+      title: "Dashboard: Swarm Action",
+      description: "App-only endpoint executing interactive swarm actions (create, add_worker, post, switch_model, kill_member, finish, update_plan).",
+      inputSchema: {
+        action: z.enum([
+          "create",
+          "add_worker",
+          "post",
+          "switch_model",
+          "kill_member",
+          "finish",
+          "update_plan",
+        ]),
+        swarm_id: z.string().optional(),
+        title: z.string().optional(),
+        goal: z.string().optional(),
+        cwd: z.string().optional(),
+        name: z.string().optional(),
+        role: z.enum(["coordinator", "worker", "monitor", "narrator"]).optional(),
+        brief: z.string().optional(),
+        executor: z.string().optional(),
+        model: z.string().optional(),
+        effort: EffortLevelSchema.optional(),
+        sandbox: z.enum(["read-only", "workspace-write", "danger-full-access"]).optional(),
+        workspace: z.enum(["inherit", "share", "branch"]).optional(),
+        fork: z.string().optional(),
+        n: z.number().int().min(1).max(32).optional(),
+        tasks: z.array(z.string().min(1)).optional(),
+        channels: z.array(z.string().min(1)).optional(),
+        author: z.string().optional(),
+        text: z.string().optional(),
+        channel: z.string().optional(),
+        wake: z.boolean().optional(),
+        confirm: z.boolean().optional(),
+        force: z.boolean().optional(),
+        summary: z.string().optional(),
+        steps: z
+          .array(
+            z.object({
+              title: z.string().min(1),
+              status: z.enum(["pending", "in_progress", "done", "blocked", "skipped"]),
+              owner: z.string().optional(),
+            })
+          )
+          .optional(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      try {
+        const res = await service.runSwarmAction(args as unknown as SwarmActionRequest);
+        return appStructuredResult(`Swarm action "${args.action}" completed.`, res);
       } catch (err) {
         return appErrorResult(err);
       }

@@ -109,6 +109,11 @@ describe("MarshAI MCP Server", () => {
       "marshai_app_cancel",
       "marshai_app_executors",
       "marshai_app_stats",
+      "marshai_app_swarm_action",
+      "marshai_app_swarm_board",
+      "marshai_app_swarm_overview",
+      "marshai_app_swarm_raw",
+      "marshai_app_swarms",
       "marshai_app_task_detail",
       "marshai_app_task_diff",
       "marshai_app_task_log",
@@ -120,7 +125,7 @@ describe("MarshAI MCP Server", () => {
       ui: { resourceUri: "ui://marshai/dashboard.html" },
       "com.google.antigravity/ui": {
         entrypoints: [
-          { type: "aux_pane", title: "MarshAI" },
+          { type: "aux_pane", title: "MarshAI", hideFloatingComposer: true },
           { type: "global", title: "MarshAI" },
         ],
       },

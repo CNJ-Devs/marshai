@@ -5,7 +5,9 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { getDefaultConfig, saveConfig } from "../src/config.js";
 import { inspectServerRuntime } from "../src/runtime.js";
+import { TaskRunner } from "../src/runner.js";
 import { saveTask } from "../src/store.js";
+import { SwarmEngine } from "../src/swarm/engine.js";
 import type { TaskRecord } from "../src/types.js";
 import { startDashboardHttpServer } from "../src/ui/http-server.js";
 import { MarshaiDashboardService } from "../src/ui/service.js";
@@ -21,16 +23,26 @@ function makeTempDir(): string {
 function requestWithHost(
   port: number,
   reqPath: string,
-  opts?: { method?: string; host?: string }
+  opts?: { method?: string; host?: string; origin?: string; body?: unknown }
 ): Promise<{ status: number; headers: http.IncomingHttpHeaders; body: string }> {
   return new Promise((resolve, reject) => {
+    const payload = opts?.body !== undefined ? JSON.stringify(opts.body) : undefined;
     const req = http.request(
       {
         hostname: "127.0.0.1",
         port,
         path: reqPath,
         method: opts?.method ?? "GET",
-        headers: { Host: opts?.host ?? `127.0.0.1:${port}` },
+        headers: {
+          Host: opts?.host ?? `127.0.0.1:${port}`,
+          ...(opts?.origin ? { Origin: opts.origin } : {}),
+          ...(payload
+            ? {
+                "Content-Type": "application/json",
+                "Content-Length": Buffer.byteLength(payload),
+              }
+            : {}),
+        },
       },
       (res) => {
         const chunks: Buffer[] = [];
@@ -45,6 +57,7 @@ function requestWithHost(
       }
     );
     req.on("error", reject);
+    if (payload) req.write(payload);
     req.end();
   });
 }
@@ -133,6 +146,80 @@ describe("MarshAI HTTP UI server", () => {
       const statsRes = await requestWithHost(running.port, "/api/stats");
       expect(statsRes.status).toBe(200);
       expect(JSON.parse(statsRes.body).summary.total_tasks).toBe(1);
+
+      const swarmReadonly = await requestWithHost(running.port, "/api/swarms/action", {
+        method: "POST",
+        body: { action: "create", title: "Blocked", cwd: home },
+      });
+      expect(swarmReadonly.status).toBe(409);
+
+      const badOrigin = await requestWithHost(running.port, "/api/swarms/action", {
+        method: "POST",
+        origin: "https://evil.example",
+        body: { action: "create", title: "Evil", cwd: home },
+      });
+      expect(badOrigin.status).toBe(403);
+    } finally {
+      await running.close();
+    }
+  });
+
+  it("supports interactive swarm HTTP endpoints when allowMutations is enabled", async () => {
+    const home = makeTempDir();
+    const configPath = path.join(home, "config.json");
+    saveConfig(getDefaultConfig(), configPath);
+    const runner = new TaskRunner({ marshaiHome: home, configPath });
+    const swarmEngine = new SwarmEngine({ marshaiHome: home, configPath, runner });
+    const service = new MarshaiDashboardService({
+      marshaiHome: home,
+      configPath,
+      runner,
+      swarmEngine,
+      allowMutations: true,
+      mode: "http",
+      runtimeInfoFn: () => inspectServerRuntime(),
+    });
+    const running = await startDashboardHttpServer({
+      service,
+      host: "127.0.0.1",
+      port: 0,
+      htmlLoader: () => "<!doctype html><html><body>Interactive</body></html>",
+    });
+    try {
+      const createRes = await requestWithHost(running.port, "/api/swarms/action", {
+        method: "POST",
+        origin: `http://127.0.0.1:${running.port}`,
+        body: { action: "create", title: "HTTP Swarm", cwd: home },
+      });
+      expect(createRes.status).toBe(200);
+      const swarmId = JSON.parse(createRes.body).swarm.swarmId as string;
+
+      const listRes = await requestWithHost(running.port, "/api/swarms");
+      expect(listRes.status).toBe(200);
+      const listed = JSON.parse(listRes.body);
+      expect(listed.can_mutate_swarms).toBe(true);
+      expect(listed.swarms[0].swarm_id).toBe(swarmId);
+
+      const postRes = await requestWithHost(running.port, "/api/swarms/action", {
+        method: "POST",
+        body: { action: "post", swarm_id: swarmId, text: "Ping [done]", wake: false },
+      });
+      expect(postRes.status).toBe(200);
+
+      const ovRes = await requestWithHost(running.port, `/api/swarms/${swarmId}/overview`);
+      expect(ovRes.status).toBe(200);
+      expect(JSON.parse(ovRes.body).counts.doneCount).toBe(1);
+
+      const boardRes = await requestWithHost(running.port, `/api/swarms/${swarmId}/board?tag=done`);
+      expect(boardRes.status).toBe(200);
+      expect(JSON.parse(boardRes.body).messages).toHaveLength(1);
+
+      const rawRes = await requestWithHost(running.port, `/api/swarms/${swarmId}/raw?file=board`);
+      expect(rawRes.status).toBe(200);
+      expect(JSON.parse(rawRes.body).content).toContain("Ping [done]");
+
+      const badRaw = await requestWithHost(running.port, `/api/swarms/${swarmId}/raw?file=secret`);
+      expect(badRaw.status).toBe(400);
     } finally {
       await running.close();
     }

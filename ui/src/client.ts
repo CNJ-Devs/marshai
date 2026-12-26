@@ -7,10 +7,17 @@ import {
 import type {
   DashboardBootstrapPayload,
   DashboardExecutorsResponse,
+  DashboardSwarmBoardResponse,
+  DashboardSwarmRawResponse,
+  DashboardSwarmsResponse,
   DashboardTaskDetail,
   DashboardTaskItem,
   DashboardTasksResponse,
   HostCapabilitiesSummary,
+  SwarmActionRequest,
+  SwarmOverview,
+  SwarmRawFileKind,
+  SwarmTag,
   TaskGitDiffReport,
   TaskKind,
   TaskLogResponse,
@@ -42,6 +49,16 @@ export interface GetStatsParams {
   cwd?: string;
 }
 
+export interface GetSwarmBoardParams {
+  swarmId: string;
+  channel?: string;
+  sinceSeq?: number;
+  author?: string;
+  query?: string;
+  tag?: SwarmTag;
+  limit?: number;
+}
+
 export interface DashboardClient {
   readonly capabilities: HostCapabilitiesSummary;
   onBootstrap(cb: (payload: DashboardBootstrapPayload) => void): void;
@@ -54,6 +71,11 @@ export interface DashboardClient {
   cancelTask(
     taskId: string
   ): Promise<{ ok: boolean; signal_sent: boolean; message: string; task: DashboardTaskItem }>;
+  listSwarms(limit?: number): Promise<DashboardSwarmsResponse>;
+  getSwarmOverview(swarmId: string): Promise<SwarmOverview>;
+  getSwarmBoard(params: GetSwarmBoardParams): Promise<DashboardSwarmBoardResponse>;
+  getSwarmRaw(swarmId: string, file: SwarmRawFileKind): Promise<DashboardSwarmRawResponse>;
+  runSwarmAction(req: SwarmActionRequest): Promise<Record<string, unknown>>;
   openFileInPane(absPath: string): Promise<boolean>;
   attachContextToChat(label: string, text: string): Promise<boolean>;
   openExternalLink(url: string): Promise<boolean>;
@@ -82,13 +104,14 @@ function applyHostContext(ctx: McpUiHostContext | undefined): void {
 }
 
 class HttpDashboardClient implements DashboardClient {
-  readonly capabilities: HostCapabilitiesSummary = {
+  capabilities: HostCapabilitiesSummary = {
     mode: "http",
     canOpenFileInPane: false,
     canUpdateModelContext: false,
     canSendMessage: false,
     canOpenExternalLink: true,
     canCancelTasks: false,
+    canMutateSwarms: false,
   };
 
   private mediaQuery: MediaQueryList | null = null;
@@ -167,6 +190,49 @@ class HttpDashboardClient implements DashboardClient {
     );
   }
 
+  async listSwarms(limit = 50): Promise<DashboardSwarmsResponse> {
+    const res = await this.getJson<DashboardSwarmsResponse>(`/api/swarms?limit=${limit}`);
+    this.capabilities = { ...this.capabilities, canMutateSwarms: res.can_mutate_swarms };
+    return res;
+  }
+
+  async getSwarmOverview(swarmId: string): Promise<SwarmOverview> {
+    return this.getJson<SwarmOverview>(`/api/swarms/${encodeURIComponent(swarmId)}/overview`);
+  }
+
+  async getSwarmBoard(params: GetSwarmBoardParams): Promise<DashboardSwarmBoardResponse> {
+    const qs = new URLSearchParams();
+    if (params.channel) qs.set("channel", params.channel);
+    if (params.sinceSeq !== undefined) qs.set("since_seq", String(params.sinceSeq));
+    if (params.author) qs.set("author", params.author);
+    if (params.query) qs.set("query", params.query);
+    if (params.tag) qs.set("tag", params.tag);
+    if (params.limit) qs.set("limit", String(params.limit));
+    return this.getJson<DashboardSwarmBoardResponse>(
+      `/api/swarms/${encodeURIComponent(params.swarmId)}/board?${qs.toString()}`
+    );
+  }
+
+  async getSwarmRaw(swarmId: string, file: SwarmRawFileKind): Promise<DashboardSwarmRawResponse> {
+    return this.getJson<DashboardSwarmRawResponse>(
+      `/api/swarms/${encodeURIComponent(swarmId)}/raw?file=${encodeURIComponent(file)}`
+    );
+  }
+
+  async runSwarmAction(req: SwarmActionRequest): Promise<Record<string, unknown>> {
+    const res = await fetch("/api/swarms/action", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(req),
+      cache: "no-store",
+    });
+    const data = (await res.json().catch(() => ({}))) as Record<string, unknown> & { error?: string };
+    if (!res.ok) {
+      throw new Error(data.error || `Swarm action failed (${res.status})`);
+    }
+    return data;
+  }
+
   async openFileInPane(): Promise<boolean> {
     return false;
   }
@@ -198,6 +264,7 @@ class McpAppDashboardClient implements DashboardClient {
     canSendMessage: false,
     canOpenExternalLink: false,
     canCancelTasks: true,
+    canMutateSwarms: true,
   };
 
   private constructor(app: App) {
@@ -235,6 +302,7 @@ class McpAppDashboardClient implements DashboardClient {
       canSendMessage: Boolean(hostCaps?.message),
       canOpenExternalLink: Boolean(hostCaps?.openLinks),
       canCancelTasks: true,
+      canMutateSwarms: true,
     };
 
     return client;
@@ -323,6 +391,42 @@ class McpAppDashboardClient implements DashboardClient {
       task_id: taskId,
       confirm: true,
     });
+  }
+
+  async listSwarms(limit = 50): Promise<DashboardSwarmsResponse> {
+    return this.callAppTool<DashboardSwarmsResponse>("marshai_app_swarms", { limit });
+  }
+
+  async getSwarmOverview(swarmId: string): Promise<SwarmOverview> {
+    return this.callAppTool<SwarmOverview>("marshai_app_swarm_overview", {
+      swarm_id: swarmId,
+    });
+  }
+
+  async getSwarmBoard(params: GetSwarmBoardParams): Promise<DashboardSwarmBoardResponse> {
+    return this.callAppTool<DashboardSwarmBoardResponse>("marshai_app_swarm_board", {
+      swarm_id: params.swarmId,
+      ...(params.channel ? { channel: params.channel } : {}),
+      ...(params.sinceSeq !== undefined ? { since_seq: params.sinceSeq } : {}),
+      ...(params.author ? { author: params.author } : {}),
+      ...(params.query ? { query: params.query } : {}),
+      ...(params.tag ? { tag: params.tag } : {}),
+      ...(params.limit ? { limit: params.limit } : {}),
+    });
+  }
+
+  async getSwarmRaw(swarmId: string, file: SwarmRawFileKind): Promise<DashboardSwarmRawResponse> {
+    return this.callAppTool<DashboardSwarmRawResponse>("marshai_app_swarm_raw", {
+      swarm_id: swarmId,
+      file,
+    });
+  }
+
+  async runSwarmAction(req: SwarmActionRequest): Promise<Record<string, unknown>> {
+    return this.callAppTool<Record<string, unknown>>(
+      "marshai_app_swarm_action",
+      req as unknown as Record<string, unknown>
+    );
   }
 
   async openFileInPane(absPath: string): Promise<boolean> {
