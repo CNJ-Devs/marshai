@@ -20,6 +20,8 @@ import {
 import { readLogTail } from "./store.js";
 import { resolveStrategyInfo } from "./strategy.js";
 import type { TaskRecord } from "./types.js";
+import { registerDashboardMcpApp } from "./ui/mcp-app.js";
+import { MarshaiDashboardService } from "./ui/service.js";
 import {
   formatWorktreeVisibility,
   isCleanStructuredCompletion,
@@ -52,6 +54,7 @@ export interface MarshaiServerOptions {
   configPath?: string;
   runner?: TaskRunner;
   runtimeInfoFn?: () => ServerRuntimeInfo;
+  dashboardOnly?: boolean;
 }
 
 function jsonTextResult(payload: unknown, isError = false) {
@@ -126,6 +129,15 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
     version: MARSHAI_VERSION,
   });
 
+  const dashboardService = new MarshaiDashboardService({
+    marshaiHome: options.marshaiHome,
+    configPath: resolvedConfigPath,
+    runner,
+    mode: "mcp",
+    runtimeInfoFn: getRuntimeInfo,
+  });
+
+  if (!options.dashboardOnly) {
   server.registerTool(
     "marshai_list",
     {
@@ -246,9 +258,11 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
         timeout_ms: z
           .number()
           .int()
-          .min(1000)
+          .refine((v) => v === 0 || v >= 1000, {
+            message: "timeout_ms must be 0 (no timeout) or >= 1000",
+          })
           .optional()
-          .describe("Hard execution timeout in milliseconds."),
+          .describe("Hard execution timeout in milliseconds (0 disables timeout; defaults to config.defaultTimeoutMs)."),
       },
     },
     async (args, extra) => {
@@ -315,7 +329,14 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
         skip_git_repo_check: z.boolean().optional(),
         use_output_schema: z.boolean().optional(),
         wait_ms: z.number().int().min(0).optional(),
-        timeout_ms: z.number().int().min(1000).optional(),
+        timeout_ms: z
+          .number()
+          .int()
+          .refine((v) => v === 0 || v >= 1000, {
+            message: "timeout_ms must be 0 (no timeout) or >= 1000",
+          })
+          .optional()
+          .describe("Hard execution timeout in milliseconds (0 disables timeout)."),
       },
     },
     async (args, extra) => {
@@ -375,7 +396,14 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
         skip_git_repo_check: z.boolean().optional(),
         use_output_schema: z.boolean().optional(),
         wait_ms: z.number().int().min(0).optional(),
-        timeout_ms: z.number().int().min(1000).optional(),
+        timeout_ms: z
+          .number()
+          .int()
+          .refine((v) => v === 0 || v >= 1000, {
+            message: "timeout_ms must be 0 (no timeout) or >= 1000",
+          })
+          .optional()
+          .describe("Hard execution timeout in milliseconds (0 disables timeout)."),
       },
     },
     async (args, extra) => {
@@ -424,7 +452,7 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
           .number()
           .int()
           .min(0)
-          .max(600000)
+          .max(3600000)
           .optional()
           .describe(
             "Wait up to wait_ms milliseconds for a running task_id to complete before returning (avoids tight polling loops; default 0)."
@@ -540,6 +568,9 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
       }
     }
   );
+  }
+
+  registerDashboardMcpApp(server, dashboardService);
 
   return server;
 }

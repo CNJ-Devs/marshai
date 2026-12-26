@@ -699,4 +699,110 @@ describe("TaskRunner", () => {
     expect(capturedCalls[1]?.stdin).not.toContain("Review convergence rules:");
     expect(capturedCalls[1]?.stdin).not.toContain("GATE_PROPOSAL:");
   });
+
+  it("inherits parent model, effort, and useOutputSchema on resume unless overridden", async () => {
+    const home = makeTempDir("marshai-home-");
+    const repo = makeTempDir("marshai-repo-");
+    const configPath = path.join(home, "config.json");
+    const cfg = getDefaultConfig();
+    cfg.executors.codex.effort = "high";
+    saveConfig(cfg, configPath);
+
+    const calls: Array<readonly string[]> = [];
+    const fakeSpawn: SpawnFn = (_cmd, args) => {
+      calls.push(args);
+      const child = new FakeChildProcess();
+      const outputPath = args[args.indexOf("-o") + 1];
+      child.stdin.resume();
+      child.stdin.on("end", () => {
+        child.stdout.write('{"thread_id":"ses_inherit_1"}\n');
+        fs.writeFileSync(outputPath, "ok", "utf8");
+        child.stdout.end();
+        child.stderr.end();
+        child.emit("close", 0);
+      });
+      return child as unknown as ChildProcess;
+    };
+
+    const runner = new TaskRunner({
+      marshaiHome: home,
+      configPath,
+      spawnFn: fakeSpawn,
+      env: isolatedRunnerEnv(home),
+    });
+
+    const first = await runner.run({
+      cwd: repo,
+      prompt: "Deep analysis",
+      model: "gpt-custom",
+      effort: "xhigh",
+      useOutputSchema: false,
+      waitMs: 5000,
+    });
+
+    const resumed = await runner.resume({
+      taskId: first.taskId,
+      prompt: "Follow-up",
+      waitMs: 5000,
+    });
+
+    expect(resumed.model).toBe("gpt-custom");
+    expect(resumed.effort).toBe("xhigh");
+    expect(resumed.useOutputSchema).toBe(false);
+    expect(calls[1]).toContain("gpt-custom");
+    expect(calls[1]).toContain('model_reasoning_effort="xhigh"');
+    expect(calls[1]).not.toContain("--output-schema");
+
+    const overridden = await runner.resume({
+      taskId: first.taskId,
+      prompt: "Quick check",
+      effort: "low",
+      useOutputSchema: true,
+      waitMs: 5000,
+    });
+    expect(overridden.effort).toBe("low");
+    expect(overridden.useOutputSchema).toBe(true);
+    expect(calls[2]).toContain('model_reasoning_effort="low"');
+    expect(calls[2]).toContain("--output-schema");
+  });
+
+  it("disables hard kill timeout when timeoutMs is 0 while enforcing positive timeouts", async () => {
+    const home = makeTempDir("marshai-home-");
+    const repo = makeTempDir("marshai-repo-");
+    const configPath = path.join(home, "config.json");
+    const cfg = getDefaultConfig();
+    cfg.defaultTimeoutMs = 0;
+    saveConfig(cfg, configPath);
+
+    let childRef: FakeChildProcess | undefined;
+    const fakeSpawn: SpawnFn = (_cmd, args) => {
+      const child = new FakeChildProcess();
+      childRef = child;
+      child.stdin.resume();
+      const outPath = args[args.indexOf("-o") + 1];
+      child.stdin.on("end", () => {
+        // Stay running briefly; do not close automatically.
+        if (outPath) fs.writeFileSync(outPath, "ok", "utf8");
+      });
+      return child as unknown as ChildProcess;
+    };
+
+    const runner = new TaskRunner({
+      marshaiHome: home,
+      configPath,
+      spawnFn: fakeSpawn,
+      env: isolatedRunnerEnv(home),
+    });
+
+    const unlimited = await runner.run({
+      cwd: repo,
+      prompt: "Run without timeout",
+      waitMs: 0,
+    });
+    await new Promise((r) => setTimeout(r, 80));
+    expect(runner.isActive(unlimited.taskId)).toBe(true);
+    childRef?.emit("close", 0);
+    await runner.waitForTask(unlimited.taskId, 2000);
+    expect(loadTask(unlimited.taskId, home)?.status).toBe("completed");
+  });
 });

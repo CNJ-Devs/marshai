@@ -110,6 +110,10 @@ export interface TaskRecord {
   rawLastMessage?: string;
   error?: string;
   tokensUsed?: number;
+  sandbox?: SandboxMode;
+  useOutputSchema?: boolean;
+  promptPreview?: string;
+  pid?: number;
 }
 
 export interface TaskPaths {

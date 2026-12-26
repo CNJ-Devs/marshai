@@ -58,6 +58,10 @@ export const TaskRecordSchema = z.object({
   rawLastMessage: z.string().optional(),
   error: z.string().optional(),
   tokensUsed: z.number().optional(),
+  sandbox: z.enum(["read-only", "workspace-write", "danger-full-access"]).optional(),
+  useOutputSchema: z.boolean().optional(),
+  promptPreview: z.string().optional(),
+  pid: z.number().int().positive().optional(),
 });
 
 export interface CorruptTaskEntry {
@@ -107,6 +111,49 @@ export function getTaskPaths(
     logPath: path.join(taskDir, "output.log"),
     outputPath: path.join(taskDir, "last-message.txt"),
   };
+}
+
+export function getPromptPath(
+  taskId: string,
+  marshaiHome = getMarshaiHome()
+): string {
+  return path.join(getTasksRoot(marshaiHome), taskId, "prompt.txt");
+}
+
+/** Extracts a concise single-line title preview from a raw task prompt. */
+export function derivePromptPreview(prompt: string, maxLen = 160): string {
+  const lines = prompt.replace(/\r\n/g, "\n").split("\n");
+  let chosen = "";
+  for (const rawLine of lines) {
+    const cleaned = rawLine
+      .trim()
+      .replace(/^#{1,6}\s+/, "")
+      .replace(/^>\s+/, "")
+      .replace(/^[-*]\s+/, "")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (!cleaned) continue;
+    // Skip pure divider lines or generic MarshAI boilerplate headers.
+    if (/^[-=*_`]{3,}$/.test(cleaned)) continue;
+    if (/^\[MarshAI Executor Context:/i.test(cleaned)) continue;
+    chosen = cleaned;
+    break;
+  }
+  if (!chosen) return "";
+  return chosen.length > maxLen ? `${chosen.slice(0, maxLen - 1).trimEnd()}…` : chosen;
+}
+
+/** Writes the task's unwrapped prompt atomically inside its task directory. */
+export function saveTaskPrompt(
+  taskId: string,
+  prompt: string,
+  marshaiHome = getMarshaiHome()
+): void {
+  const paths = createTaskDir(taskId, marshaiHome);
+  const promptPath = path.join(paths.taskDir, "prompt.txt");
+  const tmpPath = `${promptPath}.${process.pid}.tmp`;
+  fs.writeFileSync(tmpPath, prompt, "utf8");
+  fs.renameSync(tmpPath, promptPath);
 }
 
 export function createTaskDir(

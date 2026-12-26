@@ -76,18 +76,28 @@ function main(): void {
       name: "mcp-skill-readme-contract-sync",
       fn: () => {
         const serverSource = readRepoFile("src/server.ts");
+        const mcpAppSource = readRepoFile("src/ui/mcp-app.ts");
         const skillDoc = readRepoFile("skills/marshai/SKILL.md");
         const readmeDoc = readRepoFile("README.md");
 
-        const toolNames = [
-          ...serverSource.matchAll(/registerTool\(\s*"(marshai_[a-z_]+)"/g),
-        ].map((match) => match[1]);
+        const modelVisibleTools = [
+          ...`${serverSource}\n${mcpAppSource}`.matchAll(
+            /registerTool\(\s*"(marshai_[a-z_]+)"/g
+          ),
+        ]
+          .map((match) => match[1]!)
+          .filter((name) => !name.startsWith("marshai_app_"));
+
         assert.ok(
-          toolNames.length >= 6,
-          `Expected at least 6 registered MCP tools, found ${toolNames.length}`
+          modelVisibleTools.length >= 7,
+          `Expected at least 7 model-visible MCP tools, found ${modelVisibleTools.length}`
+        );
+        assert.ok(
+          modelVisibleTools.includes("marshai_dashboard"),
+          'Expected model-visible MCP tool "marshai_dashboard" to be registered in src/ui/mcp-app.ts'
         );
 
-        for (const tool of toolNames) {
+        for (const tool of modelVisibleTools) {
           assert.ok(
             skillDoc.includes(tool),
             `MCP tool "${tool}" is missing from skills/marshai/SKILL.md`
@@ -165,6 +175,7 @@ function main(): void {
           path.join(REPO_ROOT, "src", "worktree.ts"),
           path.join(REPO_ROOT, "src", "setup.ts"),
           path.join(REPO_ROOT, "src", "stats.ts"),
+          ...listTsFiles(path.join(REPO_ROOT, "src", "ui")),
           ...listTsFiles(path.join(REPO_ROOT, "src", "adapters")),
         ];
         for (const absPath of guardedFiles) {
@@ -233,6 +244,28 @@ function main(): void {
             stat.mode & 0o111,
             0,
             "dist/index.js must have executable permission bits set"
+          );
+
+          const dashboardHtml = path.join(REPO_ROOT, "dist", "ui", "dashboard.html");
+          assert.ok(
+            fs.existsSync(dashboardHtml),
+            "Built single-file MCP App UI dist/ui/dashboard.html is missing"
+          );
+          const htmlStat = fs.statSync(dashboardHtml);
+          assert.ok(
+            htmlStat.size > 1000 && htmlStat.size < 10 * 1024 * 1024,
+            `dist/ui/dashboard.html size out of bounds: ${htmlStat.size} bytes`
+          );
+          const htmlContent = fs.readFileSync(dashboardHtml, "utf8");
+          assert.equal(
+            /<script[^>]+src=["']https?:\/\//i.test(htmlContent),
+            false,
+            "dist/ui/dashboard.html must not reference external http(s) scripts"
+          );
+          assert.equal(
+            /<link[^>]+href=["']https?:\/\//i.test(htmlContent),
+            false,
+            "dist/ui/dashboard.html must not reference external http(s) stylesheets or resources"
           );
         }
       },

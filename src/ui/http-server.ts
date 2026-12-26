@@ -1,0 +1,234 @@
+import http from "node:http";
+import type { AddressInfo } from "node:net";
+import type { TaskKind, TaskStatus } from "../types.js";
+import { loadDashboardHtml } from "./html.js";
+import type { LogReadMode } from "./log-reader.js";
+import type { MarshaiDashboardService } from "./service.js";
+
+const VALID_STATUSES = new Set<string>([
+  "all",
+  "running",
+  "completed",
+  "failed",
+  "cancelled",
+  "timed_out",
+]);
+
+const VALID_KINDS = new Set<string>(["run", "resume", "review"]);
+const VALID_LOG_MODES = new Set<string>(["timeline", "raw", "both"]);
+
+const ALLOWED_LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
+
+export interface MarshaiHttpUiServerOptions {
+  service: MarshaiDashboardService;
+  host?: string;
+  port?: number;
+  htmlLoader?: () => string;
+}
+
+export interface RunningHttpUiServer {
+  server: http.Server;
+  host: string;
+  port: number;
+  url: string;
+  close: () => Promise<void>;
+}
+
+function sendJson(res: http.ServerResponse, status: number, payload: unknown): void {
+  const body = JSON.stringify(payload);
+  res.writeHead(status, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff",
+  });
+  res.end(body);
+}
+
+function isAllowedHostHeader(hostHeader: string | undefined): boolean {
+  if (!hostHeader) return false;
+  const trimmed = hostHeader.trim().toLowerCase();
+  if (trimmed.startsWith("[")) {
+    const endBracket = trimmed.indexOf("]");
+    if (endBracket === -1) return false;
+    const hostPart = trimmed.slice(0, endBracket + 1);
+    return ALLOWED_LOOPBACK_HOSTS.has(hostPart);
+  }
+  const hostPart = trimmed.split(":")[0] ?? "";
+  return ALLOWED_LOOPBACK_HOSTS.has(hostPart);
+}
+
+function parseIntParam(raw: string | null): number | undefined {
+  if (raw === null || raw === "") return undefined;
+  if (!/^\d+$/.test(raw)) return undefined;
+  const num = Number.parseInt(raw, 10);
+  return Number.isSafeInteger(num) ? num : undefined;
+}
+
+/** Creates a loopback-only HTTP server serving the shared MarshAI dashboard UI and JSON API. */
+export async function startDashboardHttpServer(
+  options: MarshaiHttpUiServerOptions
+): Promise<RunningHttpUiServer> {
+  const host = options.host ?? "127.0.0.1";
+  if (!ALLOWED_LOOPBACK_HOSTS.has(host.toLowerCase())) {
+    throw new Error(
+      `Refusing non-loopback bind host "${host}". MarshAI UI is restricted to 127.0.0.1, localhost, or ::1.`
+    );
+  }
+  const port = options.port ?? 4318;
+  const loadHtml = options.htmlLoader ?? loadDashboardHtml;
+
+  const server = http.createServer(async (req, res) => {
+    try {
+      if (!isAllowedHostHeader(req.headers.host)) {
+        sendJson(res, 403, { error: "Forbidden host header." });
+        return;
+      }
+
+      const method = req.method ?? "GET";
+      const parsedUrl = new URL(req.url ?? "/", `http://${req.headers.host}`);
+      const pathname = parsedUrl.pathname;
+
+      if (method === "GET" && (pathname === "/" || pathname === "/index.html")) {
+        const html = loadHtml();
+        res.writeHead(200, {
+          "Content-Type": "text/html; charset=utf-8",
+          "Cache-Control": "no-store",
+          "X-Content-Type-Options": "nosniff",
+          "Content-Security-Policy":
+            "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'self'; base-uri 'none'; form-action 'none'",
+        });
+        res.end(html);
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/health") {
+        sendJson(res, 200, { ok: true, mode: "http" });
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/tasks") {
+        const rawStatus = parsedUrl.searchParams.get("status");
+        const status =
+          rawStatus && VALID_STATUSES.has(rawStatus)
+            ? (rawStatus as TaskStatus | "all")
+            : "all";
+        const data = options.service.listTasks({
+          status,
+          executor: parsedUrl.searchParams.get("executor") ?? undefined,
+          cwd: parsedUrl.searchParams.get("cwd") ?? undefined,
+          query: parsedUrl.searchParams.get("query") ?? undefined,
+          limit: parseIntParam(parsedUrl.searchParams.get("limit")),
+        });
+        sendJson(res, 200, data);
+        return;
+      }
+
+      const taskRoute = /^\/api\/tasks\/([^/]+)(\/log|\/diff|\/cancel)?$/.exec(pathname);
+      if (taskRoute) {
+        let taskId: string;
+        try {
+          taskId = decodeURIComponent(taskRoute[1] ?? "");
+        } catch {
+          sendJson(res, 400, { error: "Invalid task_id encoding." });
+          return;
+        }
+        const sub = taskRoute[2] ?? "";
+
+        if (method === "GET" && !sub) {
+          const data = options.service.getTaskDetail(taskId);
+          sendJson(res, 200, data);
+          return;
+        }
+        if (method === "GET" && sub === "/log") {
+          const rawMode = parsedUrl.searchParams.get("mode");
+          const mode: LogReadMode =
+            rawMode && VALID_LOG_MODES.has(rawMode) ? (rawMode as LogReadMode) : "both";
+          const data = options.service.getTaskLog({
+            taskId,
+            mode,
+            cursorByte: parseIntParam(parsedUrl.searchParams.get("cursor_byte")),
+            beforeByte: parseIntParam(parsedUrl.searchParams.get("before_byte")),
+            maxBytes: parseIntParam(parsedUrl.searchParams.get("max_bytes")),
+          });
+          sendJson(res, 200, data);
+          return;
+        }
+        if (method === "GET" && sub === "/diff") {
+          const data = options.service.getTaskDiff(
+            taskId,
+            parseIntParam(parsedUrl.searchParams.get("max_diff_bytes"))
+          );
+          sendJson(res, 200, data);
+          return;
+        }
+        if (method === "POST" && sub === "/cancel") {
+          sendJson(res, 409, {
+            error:
+              "Cancel is only supported from the owning MarshAI MCP Server process. Use marshai_cancel in your Commander host.",
+          });
+          return;
+        }
+      }
+
+      if (method === "GET" && pathname === "/api/stats") {
+        const rawKind = parsedUrl.searchParams.get("kind");
+        const kind = rawKind && VALID_KINDS.has(rawKind) ? (rawKind as TaskKind) : undefined;
+        const data = options.service.getStats({
+          since: parsedUrl.searchParams.get("since") ?? undefined,
+          executor: parsedUrl.searchParams.get("executor") ?? undefined,
+          kind,
+          cwd: parsedUrl.searchParams.get("cwd") ?? undefined,
+        });
+        sendJson(res, 200, data);
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/executors") {
+        const checkHealth = parsedUrl.searchParams.get("check_health") === "true";
+        const data = await options.service.getExecutors({ checkHealth });
+        sendJson(res, 200, data);
+        return;
+      }
+
+      sendJson(res, 404, { error: "Not found" });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      const status =
+        message.startsWith("Task not found:")
+          ? 404
+          : message.startsWith("Invalid ") || message.startsWith("Refusing ")
+            ? 400
+            : 500;
+      sendJson(res, status, { error: message });
+    }
+  });
+
+  await new Promise<void>((resolve, reject) => {
+    const onError = (err: Error) => {
+      server.off("listening", onListening);
+      reject(err);
+    };
+    const onListening = () => {
+      server.off("error", onError);
+      resolve();
+    };
+    server.once("error", onError);
+    server.once("listening", onListening);
+    server.listen(port, host);
+  });
+
+  const addr = server.address() as AddressInfo;
+  const formattedHost = addr.address.includes(":") ? `[${addr.address}]` : addr.address;
+  const url = `http://${formattedHost}:${addr.port}`;
+
+  return {
+    server,
+    host: addr.address,
+    port: addr.port,
+    url,
+    close: () =>
+      new Promise<void>((resolve, reject) => {
+        server.close((err) => (err ? reject(err) : resolve()));
+      }),
+  };
+}

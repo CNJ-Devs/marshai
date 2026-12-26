@@ -6,7 +6,7 @@ import { getAdapter } from "./adapters/index.js";
 import { isStructuredTaskResult } from "./adapters/parse.js";
 import { getMarshaiHome, loadConfig, resolveExecutorProfile } from "./config.js";
 import { ensureRuntimeSchemaFile } from "./schema.js";
-import { createTaskDir, createTaskId, listTasksDetailed, loadTask, readLogTail, saveTask, type CorruptTaskEntry } from "./store.js";
+import { createTaskDir, createTaskId, derivePromptPreview, listTasksDetailed, loadTask, readLogTail, saveTask, saveTaskPrompt, type CorruptTaskEntry } from "./store.js";
 import { isTerminalStatus, waitForTasks } from "./wait.js";
 import {
   captureExecutionBaseline, createManagedWorktree, finalizeExecutionSnapshot,
@@ -358,6 +358,7 @@ export class TaskRunner {
     const { name: executorName, profile } = resolveExecutorProfile(cfg, params.executor);
     if (params.worktree) assertWorktreeProfile(profile);
     const adapter = this.getAdapterFn(profile.adapter);
+    const sandbox = params.sandbox ?? profile.sandbox;
     const useOutputSchema = params.useOutputSchema ?? profile.useOutputSchema ?? true;
     const schemaPath = useOutputSchema ? ensureRuntimeSchemaFile(this.home()) : undefined;
     const taskId = createTaskId();
@@ -386,6 +387,9 @@ export class TaskRunner {
         adapter,
         model: params.model ?? profile.model,
         effort: params.effort ?? profile.effort,
+        sandbox,
+        useOutputSchema,
+        prompt: params.prompt,
         sessionOwner: extractSessionOwner(profile),
         cwd,
         worktree: params.worktree,
@@ -456,7 +460,10 @@ export class TaskRunner {
     }
 
     const adapter = this.getAdapterFn(profile.adapter);
-    const useOutputSchema = params.useOutputSchema ?? profile.useOutputSchema ?? true;
+    const effectiveModel = params.model ?? parentTask?.model;
+    const effectiveEffort = params.effort ?? parentTask?.effort;
+    const useOutputSchema =
+      params.useOutputSchema ?? parentTask?.useOutputSchema ?? profile.useOutputSchema ?? true;
     const schemaPath = useOutputSchema ? ensureRuntimeSchemaFile(home) : undefined;
     const taskId = createTaskId();
     let paths: TaskPaths | undefined;
@@ -467,10 +474,10 @@ export class TaskRunner {
         cwd: worktreePath ?? cwd,
         sessionId,
         prompt: wrapExecutorPrompt(params.prompt, { taskId, executor: executorName, depth: nextDepth }),
-        model: params.model,
-        effort: params.effort,
+        model: effectiveModel,
+        effort: effectiveEffort,
         skipGitRepoCheck: params.skipGitRepoCheck,
-        useOutputSchema: params.useOutputSchema,
+        useOutputSchema,
       }, profile, paths);
 
       return await this.executeSpec({
@@ -478,8 +485,10 @@ export class TaskRunner {
         kind: "resume",
         executor: executorName,
         adapter,
-        model: params.model ?? profile.model,
-        effort: params.effort ?? profile.effort,
+        model: effectiveModel ?? profile.model,
+        effort: effectiveEffort ?? profile.effort,
+        useOutputSchema,
+        prompt: params.prompt,
         sessionOwner: extractSessionOwner(profile),
         cwd,
         parentTaskId: parentTask?.taskId,
@@ -533,6 +542,14 @@ export class TaskRunner {
         useOutputSchema: params.useOutputSchema,
       }, profile, paths);
 
+      const reviewPromptParts = [
+        params.title ? `Review: ${params.title}` : "Code review",
+        params.base ? `base=${params.base}` : params.commit ? `commit=${params.commit}` : "uncommitted changes",
+      ];
+      const reviewPrompt = params.instructions
+        ? `${reviewPromptParts.join(" — ")}\n\n${params.instructions}`
+        : reviewPromptParts.join(" — ");
+
       return await this.executeSpec({
         taskId,
         kind: "review",
@@ -540,6 +557,9 @@ export class TaskRunner {
         adapter,
         model: params.model ?? profile.model,
         effort: params.effort ?? profile.effort,
+        sandbox: "read-only",
+        useOutputSchema,
+        prompt: reviewPrompt,
         sessionOwner: extractSessionOwner(profile),
         cwd,
         depth: nextDepth,
@@ -614,6 +634,10 @@ export class TaskRunner {
       stopHeartbeat();
     }
     return { task: this.resolveTask(taskId, home) ?? existing, isActive: false };
+  }
+
+  isActive(taskId: string): boolean {
+    return this.active.has(taskId);
   }
 
   getStatus(
@@ -691,6 +715,9 @@ export class TaskRunner {
     adapter: ExecutorAdapter;
     model?: string;
     effort?: EffortLevel;
+    sandbox?: SandboxMode;
+    useOutputSchema?: boolean;
+    prompt?: string;
     sessionOwner: SessionOwner;
     cwd: string;
     parentTaskId?: string;
@@ -728,6 +755,9 @@ export class TaskRunner {
       worktreePath: input.worktreePath ?? null,
       logPath: input.logPath,
       outputPath: input.outputPath,
+      sandbox: input.sandbox,
+      useOutputSchema: input.useOutputSchema,
+      ...(input.prompt ? { promptPreview: derivePromptPreview(input.prompt) || undefined } : {}),
     };
 
     const executionBaseline = captureExecutionBaseline(
@@ -742,6 +772,13 @@ export class TaskRunner {
       [MARSHAI_DEPTH_ENV]: String(input.depth),
     };
     saveTask(record, home);
+    if (input.prompt) {
+      try {
+        saveTaskPrompt(input.taskId, input.prompt, home);
+      } catch {
+        // Prompt persistence is best-effort for observability UIs and must not block execution.
+      }
+    }
     let logStream!: fs.WriteStream;
     let ioError: Error | undefined;
     let ioKilled = false;
@@ -966,6 +1003,15 @@ export class TaskRunner {
           child.once("error", onError);
         });
       }
+      if (typeof child.pid === "number" && Number.isInteger(child.pid) && child.pid > 0) {
+        record.pid = child.pid;
+        record.updatedAt = new Date().toISOString();
+        try {
+          saveTask(record, home);
+        } catch {
+          // Best-effort pid persistence for cross-process liveness indicators.
+        }
+      }
       // Open synchronously so startup can roll back before reporting the task as running.
       logFd = fs.openSync(input.logPath, "a");
       logStream = fs.createWriteStream(input.logPath, { flags: "a", fd: logFd });
@@ -977,18 +1023,20 @@ export class TaskRunner {
         if (!logStream.destroyed) logStream.write(`\n[marshai] spawn error: ${err.message}\n`);
         finalize(null, err);
       });
-      execution.timeoutTimer = setTimeout(() => {
-        if (execution.finalizing) return;
-        execution.timedOut = true;
-        child.kill("SIGTERM");
-        execution.killTimer = setTimeout(() => {
-          if (!execution.finalizing && this.active.has(input.taskId)) {
-            child.kill("SIGKILL");
-          }
-        }, 5000);
-        execution.killTimer.unref();
-      }, input.timeoutMs);
-      execution.timeoutTimer.unref();
+      if (input.timeoutMs > 0) {
+        execution.timeoutTimer = setTimeout(() => {
+          if (execution.finalizing) return;
+          execution.timedOut = true;
+          child.kill("SIGTERM");
+          execution.killTimer = setTimeout(() => {
+            if (!execution.finalizing && this.active.has(input.taskId)) {
+              child.kill("SIGKILL");
+            }
+          }, 5000);
+          execution.killTimer.unref();
+        }, input.timeoutMs);
+        execution.timeoutTimer.unref();
+      }
       // Ignore EPIPE when the executor exits before consuming stdin.
       child.stdin?.on("error", () => {});
       child.stdin?.end(input.spec.stdin);
