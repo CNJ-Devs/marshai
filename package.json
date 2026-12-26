@@ -49,6 +49,7 @@
     "test": "vitest run",
     "test:e2e": "vitest run --config vitest.e2e.config.ts",
     "verify": "node --import tsx scripts/verify.ts",
+    "gates": "node scripts/trust-gates/run-gates.mjs",
     "prepublishOnly": "pnpm verify",
     "dev": "tsx src/index.ts"
   },

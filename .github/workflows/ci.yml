@@ -36,5 +36,5 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Verify (all quality gates)
-        run: pnpm verify
+      - name: Verify (trust-gates + all quality gates)
+        run: pnpm gates
