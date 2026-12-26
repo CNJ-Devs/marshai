@@ -14,7 +14,8 @@ import {
   isValidStrategyName,
 } from "./strategy.js";
 
-const AdapterKindSchema = z.enum(["codex", "claude", "antigravity"]);
+const AdapterKindSchema = z.enum(["codex", "claude", "antigravity", "custom"]);
+const CustomOutputFormatSchema = z.enum(["text", "json-envelope", "jsonl"]);
 const SandboxModeSchema = z.enum([
   "read-only",
   "workspace-write",
@@ -40,6 +41,12 @@ export const ExecutorProfileConfigSchema = z.object({
   useOutputSchema: z.boolean().optional(),
   skipGitRepoCheck: z.boolean().optional(),
   extraArgs: z.array(z.string()).optional(),
+  runArgs: z.array(z.string()).optional(),
+  resumeArgs: z.array(z.string()).optional(),
+  reviewArgs: z.array(z.string()).optional(),
+  healthcheckArgs: z.array(z.string()).optional(),
+  stdinPrompt: z.boolean().optional(),
+  outputFormat: CustomOutputFormatSchema.optional(),
   env: z.record(z.string(), z.string()).optional(),
   description: z.string().optional(),
 });

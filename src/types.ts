@@ -1,6 +1,8 @@
 import type { ChildProcess, SpawnOptions } from "node:child_process";
 
-export type AdapterKind = "codex" | "claude" | "antigravity";
+export type AdapterKind = "codex" | "claude" | "antigravity" | "custom";
+
+export type CustomOutputFormat = "text" | "json-envelope" | "jsonl";
 
 export type SandboxMode = "read-only" | "workspace-write" | "danger-full-access";
 
@@ -18,6 +20,12 @@ export interface ExecutorProfileConfig {
   useOutputSchema?: boolean;
   skipGitRepoCheck?: boolean;
   extraArgs?: string[];
+  runArgs?: string[];
+  resumeArgs?: string[];
+  reviewArgs?: string[];
+  healthcheckArgs?: string[];
+  stdinPrompt?: boolean;
+  outputFormat?: CustomOutputFormat;
   env?: Record<string, string>;
   description?: string;
 }

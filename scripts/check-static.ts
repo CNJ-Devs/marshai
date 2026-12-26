@@ -77,11 +77,12 @@ function main(): void {
       fn: () => {
         const serverSource = readRepoFile("src/server.ts");
         const mcpAppSource = readRepoFile("src/ui/mcp-app.ts");
+        const swarmToolsSource = readRepoFile("src/swarm/tools.ts");
         const skillDoc = readRepoFile("skills/marshai/SKILL.md");
         const readmeDoc = readRepoFile("README.md");
 
         const modelVisibleTools = [
-          ...`${serverSource}\n${mcpAppSource}`.matchAll(
+          ...`${serverSource}\n${mcpAppSource}\n${swarmToolsSource}`.matchAll(
             /registerTool\(\s*"(marshai_[a-z_]+)"/g
           ),
         ]
@@ -89,12 +90,20 @@ function main(): void {
           .filter((name) => !name.startsWith("marshai_app_"));
 
         assert.ok(
-          modelVisibleTools.length >= 7,
-          `Expected at least 7 model-visible MCP tools, found ${modelVisibleTools.length}`
+          modelVisibleTools.length >= 9,
+          `Expected at least 9 model-visible MCP tools, found ${modelVisibleTools.length}`
         );
         assert.ok(
           modelVisibleTools.includes("marshai_dashboard"),
           'Expected model-visible MCP tool "marshai_dashboard" to be registered in src/ui/mcp-app.ts'
+        );
+        assert.ok(
+          modelVisibleTools.includes("marshai_swarm"),
+          'Expected model-visible MCP tool "marshai_swarm" to be registered in src/swarm/tools.ts'
+        );
+        assert.ok(
+          modelVisibleTools.includes("marshai_board"),
+          'Expected model-visible MCP tool "marshai_board" to be registered in src/swarm/tools.ts'
         );
 
         for (const tool of modelVisibleTools) {
@@ -176,6 +185,7 @@ function main(): void {
           path.join(REPO_ROOT, "src", "setup.ts"),
           path.join(REPO_ROOT, "src", "stats.ts"),
           ...listTsFiles(path.join(REPO_ROOT, "src", "ui")),
+          ...listTsFiles(path.join(REPO_ROOT, "src", "swarm")),
           ...listTsFiles(path.join(REPO_ROOT, "src", "adapters")),
         ];
         for (const absPath of guardedFiles) {

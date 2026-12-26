@@ -22,6 +22,8 @@ import { resolveStrategyInfo } from "./strategy.js";
 import type { TaskRecord } from "./types.js";
 import { registerDashboardMcpApp } from "./ui/mcp-app.js";
 import { MarshaiDashboardService } from "./ui/service.js";
+import { SwarmEngine } from "./swarm/engine.js";
+import { registerSwarmTools } from "./swarm/tools.js";
 import {
   formatWorktreeVisibility,
   isCleanStructuredCompletion,
@@ -135,6 +137,12 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
     runner,
     mode: "mcp",
     runtimeInfoFn: getRuntimeInfo,
+  });
+
+  const swarmEngine = new SwarmEngine({
+    marshaiHome: options.marshaiHome,
+    configPath: resolvedConfigPath,
+    runner,
   });
 
   if (!options.dashboardOnly) {
@@ -568,6 +576,7 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
       }
     }
   );
+  registerSwarmTools(server, swarmEngine);
   }
 
   registerDashboardMcpApp(server, dashboardService);

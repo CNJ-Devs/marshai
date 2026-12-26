@@ -132,6 +132,8 @@ For manual registration, follow the [host-specific commands and configuration ex
 | `marshai_review` | Run an independent executor code review (`--uncommitted`, `--base`, or `--commit`, optional `model` / `effort`) |
 | `marshai_cancel` | Terminate a running background task (`SIGTERM` → `SIGKILL`) |
 | `marshai_dashboard` | Open or focus the live MarshAI visual dashboard MCP App (side-pane & global entrypoints; task timeline, structured/Markdown output, worktree diff, and executor health) |
+| `marshai_swarm` | Create and orchestrate persistent multi-agent swarms (workers, shard groups, fork, warm model switch, channels, plans, stall detection, overview) |
+| `marshai_board` | Post, read, or wait on a swarm's append-only message board (`@member`, `@all`, `@#channel`, `#seq`, `[done]`/`[checkpoint]`/`[stall]`/`[quota]`, `Screenshot:` refs) |
 
 ---
 

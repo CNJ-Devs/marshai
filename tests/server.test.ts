@@ -87,6 +87,7 @@ describe("MarshAI MCP Server", () => {
       .map((t) => t.name)
       .sort();
     expect(modelVisibleNames).toEqual([
+      "marshai_board",
       "marshai_cancel",
       "marshai_dashboard",
       "marshai_list",
@@ -94,6 +95,7 @@ describe("MarshAI MCP Server", () => {
       "marshai_review",
       "marshai_run",
       "marshai_status",
+      "marshai_swarm",
     ]);
 
     const appOnlyNames = tools.tools
