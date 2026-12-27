@@ -383,6 +383,147 @@ function parseJsonLine(
     return ev ? [ev] : [];
   }
 
+  // OpenCode JSONL events (`opencode run --format json`)
+  if (
+    type === "step_start" ||
+    type === "step_finish" ||
+    type === "text" ||
+    type === "tool_use"
+  ) {
+    const part = asObject(obj.part);
+    const sid = asString(obj.sessionID) ?? asString(part?.sessionID);
+    if (type === "step_start") {
+      return [
+        {
+          id: asString(part?.id) ?? `oc_step_start_${lineNumber}`,
+          kind: "lifecycle",
+          status: "info",
+          title: sid ? `Step started (${sid.slice(0, 12)}…)` : "Step started",
+          line_number: lineNumber,
+        },
+      ];
+    }
+    if (type === "step_finish") {
+      const rawTokens = asObject(part?.tokens);
+      const cacheObj = asObject(rawTokens?.cache);
+      const inputTokens = typeof rawTokens?.input === "number" ? rawTokens.input : undefined;
+      const outputTokens = typeof rawTokens?.output === "number" ? rawTokens.output : undefined;
+      const reasoningTokens =
+        typeof rawTokens?.reasoning === "number" ? rawTokens.reasoning : undefined;
+      const cachedTokens =
+        typeof cacheObj?.read === "number" ? cacheObj.read : undefined;
+      const computedTotal =
+        typeof rawTokens?.total === "number"
+          ? rawTokens.total
+          : inputTokens !== undefined ||
+              outputTokens !== undefined ||
+              reasoningTokens !== undefined ||
+              cachedTokens !== undefined ||
+              typeof cacheObj?.write === "number"
+            ? (inputTokens ?? 0) +
+              (outputTokens ?? 0) +
+              (reasoningTokens ?? 0) +
+              (cachedTokens ?? 0) +
+              (typeof cacheObj?.write === "number" ? cacheObj.write : 0)
+            : undefined;
+      const usage: TimelineUsage | undefined = rawTokens
+        ? {
+            ...(inputTokens !== undefined ? { input_tokens: inputTokens } : {}),
+            ...(outputTokens !== undefined ? { output_tokens: outputTokens } : {}),
+            ...(cachedTokens !== undefined ? { cached_input_tokens: cachedTokens } : {}),
+            ...(computedTotal !== undefined ? { total_tokens: computedTotal } : {}),
+          }
+        : undefined;
+      if (usage && Object.keys(usage).length > 0) {
+        onUsage(usage);
+      }
+      const totalLabel =
+        usage?.total_tokens !== undefined
+          ? ` · ${usage.total_tokens.toLocaleString()} tokens`
+          : "";
+      const reason = asString(part?.reason);
+      return [
+        {
+          id: asString(part?.id) ?? `oc_step_finish_${lineNumber}`,
+          kind: "lifecycle",
+          status: "completed",
+          title: `Step finished${reason ? ` (${reason})` : ""}${totalLabel}`,
+          ...(usage && Object.keys(usage).length > 0 ? { usage } : {}),
+          line_number: lineNumber,
+        },
+      ];
+    }
+    if (type === "text") {
+      const txt = asString(part?.text)?.trim() || asString(obj.text)?.trim();
+      if (!txt) return [];
+      const trunc = truncateText(txt, MAX_DETAIL_CHARS);
+      return [
+        {
+          id: asString(part?.id) ?? `oc_txt_${lineNumber}`,
+          kind: "commentary",
+          status: "completed",
+          title: singleLine(txt, 160),
+          detail: trunc.text,
+          ...(trunc.truncated ? { detail_truncated: true } : {}),
+          phase: "commentary",
+          line_number: lineNumber,
+        },
+      ];
+    }
+    if (type === "tool_use") {
+      const toolName = asString(part?.tool) ?? asString(obj.tool) ?? "tool";
+      const state = asObject(part?.state);
+      const statusRaw = asString(state?.status);
+      const status: TimelineEventStatus =
+        statusRaw === "error" || statusRaw === "failed"
+          ? "failed"
+          : statusRaw === "completed"
+            ? "completed"
+            : "running";
+      const payload = state?.output ?? state?.input;
+      const detailStr =
+        typeof payload === "string"
+          ? payload
+          : payload !== undefined
+            ? JSON.stringify(payload, null, 2)
+            : "";
+      const trunc = detailStr ? truncateText(detailStr, MAX_DETAIL_CHARS) : null;
+      return [
+        {
+          id: asString(part?.callID) ?? asString(part?.id) ?? `oc_tool_${lineNumber}`,
+          kind: "tool",
+          status,
+          title: `tool: ${toolName}`,
+          ...(trunc ? { detail: trunc.text } : {}),
+          ...(trunc?.truncated ? { detail_truncated: true } : {}),
+          line_number: lineNumber,
+        },
+      ];
+    }
+  }
+
+  // Cursor Agent stream-json tool_call events
+  if (type === "tool_call" && asObject(obj.tool_call)) {
+    const tc = obj.tool_call as Record<string, unknown>;
+    const subtype = asString(obj.subtype);
+    const tcKeys = Object.keys(tc);
+    const toolName = tcKeys[0] ?? "tool";
+    const callId = asString(obj.call_id) ?? `cursor_tool_${lineNumber}`;
+    const detailStr = JSON.stringify(tc, null, 2);
+    const trunc = truncateText(detailStr, MAX_DETAIL_CHARS);
+    return [
+      {
+        id: callId,
+        kind: "tool",
+        status: subtype === "completed" ? "completed" : "running",
+        title: `tool: ${toolName}`,
+        detail: trunc.text,
+        ...(trunc.truncated ? { detail_truncated: true } : {}),
+        line_number: lineNumber,
+      },
+    ];
+  }
+
   // Claude stream-json events
   if (type === "system") {
     const subtype = asString(obj.subtype) ?? "init";

@@ -1,6 +1,12 @@
 import type { ChildProcess, SpawnOptions } from "node:child_process";
 
-export type AdapterKind = "codex" | "claude" | "antigravity" | "custom";
+export type AdapterKind =
+  | "codex"
+  | "claude"
+  | "antigravity"
+  | "opencode"
+  | "cursor"
+  | "custom";
 
 export type CustomOutputFormat = "text" | "json-envelope" | "jsonl";
 

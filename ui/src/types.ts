@@ -1,4 +1,10 @@
-export type AdapterKind = "codex" | "claude" | "antigravity" | "custom";
+export type AdapterKind =
+  | "codex"
+  | "claude"
+  | "antigravity"
+  | "opencode"
+  | "cursor"
+  | "custom";
 export type SandboxMode = "read-only" | "workspace-write" | "danger-full-access";
 export type EffortLevel = "low" | "medium" | "high" | "xhigh" | "max";
 export type TaskKind = "run" | "resume" | "review";

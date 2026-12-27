@@ -19,7 +19,7 @@
 
 **MarshAI** (*Marshal* + *AI*) turns any coding agent into a **Commander** that plans, writes deterministic specs, and audits diffs while delegating implementation, tests, and reviews to swappable CLI **Executors** (**Codex CLI**, **Claude Code**, **Antigravity CLI**) — symmetric in both directions.
 
-Both sides are interchangeable: your **Commander** is whichever MCP host you register MarshAI into (`marshai setup --host <antigravity|codex|claude|cursor>`), and your **Executor** is whichever CLI profile you select via `defaultExecutor`, routing `policy.rules`, or per-call `executor` in `~/.config/marshai/config.json` — for example, running **Antigravity** as Commander while delegating implementation and tests to **Codex**, or vice versa.
+Both sides are interchangeable: your **Commander** is whichever MCP host you register MarshAI into (`marshai setup --host <antigravity|codex|claude|cursor|opencode>`), and your **Executor** is whichever CLI profile you select via `defaultExecutor`, routing `policy.rules`, or per-call `executor` in `~/.config/marshai/config.json` — for example, running **Antigravity** as Commander while delegating implementation and tests to **Codex**, **OpenCode**, **Cursor Agent**, or any custom CLI plugin.
 
 > [!TIP]
 > **Fastest way to install — copy and paste this prompt directly to your AI coding agent:**
@@ -92,7 +92,7 @@ node dist/index.js setup
 
 `marshai setup` initializes `~/.config/marshai/config.json` (defaulting `strategy` to `"edd"`), detects installed hosts (**Antigravity**, **Codex CLI**, **Claude Code**, **Cursor**) and registers the stdio MCP server using absolute Node/entrypoint paths, links `~/.agents/skills/marshai` (plus `~/.claude/skills/marshai` when Claude Code is detected or targeted), syncs static strategy files into `<MARSHAI_HOME>/strategies/<name>/` while ensuring an isolated `<MARSHAI_HOME>/workspaces/<name>/`, and runs `doctor`.
 
-Useful flags: `--host <antigravity,codex,claude,cursor>`, `--executor <profile>`, `--strategy <edd|custom|none>`, `--force`, `--json`, `--skip-mcp`, `--skip-skill`, `--skip-strategy`, `--skip-doctor`.
+Useful flags: `--host <antigravity,codex,claude,cursor,opencode>`, `--executor <profile>`, `--strategy <edd|custom|none>`, `--force`, `--json`, `--skip-mcp`, `--skip-skill`, `--skip-strategy`, `--skip-doctor`.
 
 For manual registration, follow the [host-specific commands and configuration examples](./skills/marshai/references/setup-guide.md#2-register-marshai-mcp-in-your-commander-host).
 
@@ -190,6 +190,9 @@ node dist/index.js policy self-delegation on
 | `codex` | Available | `codex` | `exec`, `resume`, `review` (`exec -s read-only`), `--output-schema`, `effort` (`low`–`xhigh`) ([`schemas/task-result.schema.json`](./schemas/task-result.schema.json)). `worktree: true` uses the orchestrator-managed checkout |
 | `claude` | Available | `claude` | `-p`, `--resume`, `--no-session-persistence`, `--permission-mode`, `--effort` (`low`–`max`), `--json-schema`; `review` uses a read-only `plan` prompt; `skip_git_repo_check` is a no-op |
 | `antigravity` | Available | `agy` | `-p`, `--resume`, `--mode`, `--effort` (`low`–`max`), `--json-schema`, `--model`; `review` uses a read-only `plan` prompt; `worktree: true` uses the orchestrator-managed checkout. The adapter rejects `ephemeral: true` |
+| `opencode` | Available | `opencode` | `run --format json`, `--agent build/plan`, `-s` resume, `-m` model, `--variant` effort; parses JSONL events & structured output |
+| `cursor` | Available | `cursor-agent` | `-p --output-format stream-json --trust --workspace`, `--mode plan` / `--sandbox`, `--resume`, `--model`; parses NDJSON & structured output |
+| `custom` | Available | Any CLI | Declarative `runArgs`/`resumeArgs`/`reviewArgs` placeholder templates (`{{prompt}}`, `{{cwd}}`, `{{model}}`, `{{effort}}`, `{{session_id}}`) + runtime `registerAdapter()` |
 
 To configure executor profiles and routing rules in `~/.config/marshai/config.json`, see the [multi-profile configuration example](./skills/marshai/references/setup-guide.md#5-customizing-multi-executor-profiles--routing-policy-configmarshaiconfigjson).
 

@@ -76,6 +76,22 @@ describe("setup", () => {
     const cursorDir = path.join(homeDir, ".cursor");
     fs.mkdirSync(cursorDir, { recursive: true });
 
+    const opencodeConfigPath = path.join(homeDir, ".config", "opencode", "opencode.json");
+    fs.mkdirSync(path.dirname(opencodeConfigPath), { recursive: true });
+    fs.writeFileSync(
+      opencodeConfigPath,
+      JSON.stringify(
+        {
+          mcp: {
+            otherLocal: { type: "local", command: ["echo", "hi"], enabled: true },
+          },
+        },
+        null,
+        2
+      ),
+      "utf8"
+    );
+
     const codexState = path.join(base, "codex-state.json");
     createNodeCliShim(
       binDir,
@@ -153,6 +169,7 @@ process.exit(2);
     expect(dryReport.config.status).toBe("would_create");
     expect(dryReport.hosts.find((h) => h.host === "antigravity")?.status).toBe("would_update");
     expect(dryReport.hosts.find((h) => h.host === "cursor")?.status).toBe("would_create");
+    expect(dryReport.hosts.find((h) => h.host === "opencode")?.status).toBe("would_create");
     expect(dryReport.hosts.find((h) => h.host === "codex")?.status).toBe("would_create");
     expect(dryReport.hosts.find((h) => h.host === "claude")?.status).toBe("would_create");
     expect(dryReport.skills.map((s) => s.status)).toEqual(["would_create", "would_create"]);
@@ -187,6 +204,11 @@ process.exit(2);
       detected: true,
       restartRequired: true,
     });
+    expect(report.hosts.find((h) => h.host === "opencode")).toMatchObject({
+      status: "created",
+      detected: true,
+      restartRequired: true,
+    });
     expect(report.hosts.find((h) => h.host === "codex")?.status).toBe("created");
     expect(report.hosts.find((h) => h.host === "claude")?.status).toBe("created");
     expect(report.skills.map((s) => s.status)).toEqual(["created", "created"]);
@@ -209,6 +231,22 @@ process.exit(2);
     expect(cursorAfter.mcpServers.marshai).toEqual({
       command: nodePath,
       args: [entrypoint],
+    });
+
+    // Verify OpenCode JSON merged safely preserving sibling MCP entries
+    const opencodeAfter = JSON.parse(
+      fs.readFileSync(opencodeConfigPath, "utf8")
+    ) as Record<string, any>;
+    expect(opencodeAfter.$schema).toBe("https://opencode.ai/config.json");
+    expect(opencodeAfter.mcp.otherLocal).toEqual({
+      type: "local",
+      command: ["echo", "hi"],
+      enabled: true,
+    });
+    expect(opencodeAfter.mcp.marshai).toEqual({
+      type: "local",
+      command: [nodePath, entrypoint],
+      enabled: true,
     });
 
     // Verify Claude received `-s user`

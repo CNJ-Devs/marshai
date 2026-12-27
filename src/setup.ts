@@ -24,6 +24,7 @@ export const SUPPORTED_HOSTS = [
   "codex",
   "claude",
   "cursor",
+  "opencode",
 ] as const;
 
 export type SupportedHost = (typeof SUPPORTED_HOSTS)[number];
@@ -743,6 +744,167 @@ function setupConfig(options: {
       },
     };
   }
+}
+
+function matchesExpectedOpenCodeServer(
+  entry: unknown,
+  nodePath: string,
+  entrypoint: string,
+  expectedMarshaiHome?: string
+): boolean {
+  if (!isPlainObject(entry)) {
+    return false;
+  }
+  if (entry.type !== "local") {
+    return false;
+  }
+  if (!arraysEqual(entry.command, [nodePath, entrypoint])) {
+    return false;
+  }
+  if (entry.enabled === false) {
+    return false;
+  }
+  if (entry.url !== undefined) {
+    return false;
+  }
+  return matchesExpectedMarshaiHome(entry.environment, expectedMarshaiHome);
+}
+
+function configureOpenCodeHost(params: {
+  detected: boolean;
+  explicitlyRequested: boolean;
+  configFilePath: string;
+  nodePath: string;
+  entrypoint: string;
+  explicitMarshaiHome?: string;
+  dryRun: boolean;
+}): HostSetupResult {
+  const {
+    detected,
+    explicitlyRequested,
+    configFilePath,
+    nodePath,
+    entrypoint,
+    explicitMarshaiHome,
+    dryRun,
+  } = params;
+
+  if (!detected && !explicitlyRequested) {
+    return {
+      host: "opencode",
+      detected: false,
+      status: "not_detected",
+      target: configFilePath,
+    };
+  }
+
+  const readRes = readOptionalJsonObject(configFilePath);
+  if (readRes.exists && !readRes.ok) {
+    return {
+      host: "opencode",
+      detected,
+      status: "error",
+      target: configFilePath,
+      message: readRes.message,
+    };
+  }
+
+  const root: Record<string, unknown> = readRes.exists ? { ...readRes.data } : {};
+  const rawMcp = root.mcp;
+  if (rawMcp !== undefined && !isPlainObject(rawMcp)) {
+    return {
+      host: "opencode",
+      detected,
+      status: "error",
+      target: configFilePath,
+      message: `Expected "mcp" to be a JSON object in ${configFilePath}`,
+    };
+  }
+
+  const mcpEntries: Record<string, unknown> = isPlainObject(rawMcp)
+    ? { ...rawMcp }
+    : {};
+  const existingMarshai = mcpEntries.marshai;
+  const hadMarshai =
+    Object.prototype.hasOwnProperty.call(mcpEntries, "marshai") &&
+    existingMarshai !== undefined;
+
+  if (
+    hadMarshai &&
+    matchesExpectedOpenCodeServer(
+      existingMarshai,
+      nodePath,
+      entrypoint,
+      explicitMarshaiHome
+    )
+  ) {
+    return {
+      host: "opencode",
+      detected,
+      status: "unchanged",
+      target: configFilePath,
+      restartRequired: false,
+    };
+  }
+
+  if (dryRun) {
+    return {
+      host: "opencode",
+      detected,
+      status: hadMarshai ? "would_update" : "would_create",
+      target: configFilePath,
+      restartRequired: true,
+    };
+  }
+
+  const nextMarshai: Record<string, unknown> = isPlainObject(existingMarshai)
+    ? { ...existingMarshai }
+    : {};
+  delete nextMarshai.url;
+  delete nextMarshai.headers;
+  delete nextMarshai.oauth;
+  nextMarshai.type = "local";
+  nextMarshai.command = [nodePath, entrypoint];
+  nextMarshai.enabled = true;
+  const mergedEnv = mergeLaunchEnv(
+    isPlainObject(existingMarshai) ? existingMarshai.environment : undefined,
+    explicitMarshaiHome
+  );
+  if (mergedEnv) {
+    nextMarshai.environment = mergedEnv;
+  }
+
+  if (!root.$schema) {
+    root.$schema = "https://opencode.ai/config.json";
+  }
+  mcpEntries.marshai = nextMarshai;
+  root.mcp = mcpEntries;
+
+  const writeTarget = readRes.exists ? readRes.writeTarget : configFilePath;
+  const writeMode = readRes.exists ? readRes.mode : DEFAULT_HOST_FILE_MODE;
+  try {
+    writeFileAtomically(
+      writeTarget,
+      `${JSON.stringify(root, null, 2)}\n`,
+      writeMode
+    );
+  } catch (err) {
+    return {
+      host: "opencode",
+      detected,
+      status: "error",
+      target: configFilePath,
+      message: err instanceof Error ? err.message : String(err),
+    };
+  }
+
+  return {
+    host: "opencode",
+    detected,
+    status: hadMarshai ? "updated" : "created",
+    target: configFilePath,
+    restartRequired: true,
+  };
 }
 
 function configureJsonMcpHost(params: {
@@ -1658,6 +1820,7 @@ export async function runSetup(
       } else if (host === "cursor") {
         const detected =
           commandLookup("cursor", env) !== null ||
+          commandLookup("cursor-agent", env) !== null ||
           fs.existsSync(path.join(homeDir, ".cursor"));
         hosts.push(
           configureJsonMcpHost({
@@ -1665,6 +1828,22 @@ export async function runSetup(
             detected,
             explicitlyRequested,
             configFilePath: path.join(homeDir, ".cursor", "mcp.json"),
+            nodePath,
+            entrypoint,
+            explicitMarshaiHome,
+            dryRun,
+          })
+        );
+      } else if (host === "opencode") {
+        const opencodeConfigDir = path.join(homeDir, ".config", "opencode");
+        const detected =
+          commandLookup("opencode", env) !== null ||
+          fs.existsSync(opencodeConfigDir);
+        hosts.push(
+          configureOpenCodeHost({
+            detected,
+            explicitlyRequested,
+            configFilePath: path.join(opencodeConfigDir, "opencode.json"),
             nodePath,
             entrypoint,
             explicitMarshaiHome,

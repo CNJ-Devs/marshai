@@ -77,6 +77,11 @@ export function runCliProbe(
   });
 }
 
+const HTTP_429_PATTERN =
+  /\b(?:http(?:\/\d(?:\.\d)?)?\s+|(?:status(?:_?code)?|code|error)"?\s*[:=]\s*)429\b|\(429\)|\b429\s+too\s+many/i;
+const HTTP_401_PATTERN =
+  /\b(?:http(?:\/\d(?:\.\d)?)?\s+|(?:status(?:_?code)?|code|error)"?\s*[:=]\s*)401\b|\(401\)|\b401\s+unauthorized\b/i;
+
 /** Returns true for transient rate-limit, network, or timeout errors during an auth probe. */
 export function isTransientProbeError(text: string, timedOut: boolean): boolean {
   if (timedOut) {
@@ -84,7 +89,7 @@ export function isTransientProbeError(text: string, timedOut: boolean): boolean 
   }
   const lower = text.toLowerCase();
   return (
-    lower.includes("429") ||
+    HTTP_429_PATTERN.test(text) ||
     lower.includes("rate limit") ||
     lower.includes("too many requests") ||
     lower.includes("dial tcp") ||
@@ -106,7 +111,7 @@ export function isAuthFailureText(text: string): boolean {
     lower.includes("login required") ||
     lower.includes("please run /login") ||
     lower.includes("invalid api key") ||
-    lower.includes("401")
+    HTTP_401_PATTERN.test(text)
   );
 }
 
