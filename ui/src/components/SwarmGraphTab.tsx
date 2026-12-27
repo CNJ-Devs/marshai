@@ -6,6 +6,13 @@ import {
   resolveMemberPiece,
 } from "../chess-pieces";
 import { encodeGif89a } from "../gif-encoder";
+import {
+  aggregateHandoffs,
+  buildHandoffTrail,
+  computePortRoutedEdge,
+  resolveMessageTargets,
+  type NodeBox,
+} from "../graph-routing";
 import type {
   SwarmBoardMessage,
   SwarmMember,
@@ -50,19 +57,27 @@ interface WorkstreamCluster {
   totalN: number;
 }
 
-interface BeamLine {
+interface RenderedBeam {
   key: string;
+  from: string;
+  to: string;
   d: string;
-  fromKing: boolean;
+  x1: number;
+  y1: number;
   x2: number;
   y2: number;
+  midX: number;
+  midY: number;
+  tone: "king" | "worker" | "incoming" | "ambient";
+  count?: number;
+  animated: boolean;
 }
 
 const STATUS_DOT: Record<SwarmMember["status"], string> = {
-  working: "#60a5fa",
+  working: "#38bdf8",
   waiting: "#34d399",
-  stopped: "#e5a93c",
-  killed: "#64748b",
+  stopped: "#fbbf24",
+  killed: "#94a3b8",
 };
 
 function buildEdges(
@@ -114,7 +129,7 @@ function buildEdges(
   return { edges: [...edgeMap.values()], selfPosts, allBroadcasts };
 }
 
-/** Offscreen high-density Workstream Map renderer for zero-dependency GIF89a export. */
+/** Offscreen port-routed Workstream Flow renderer for zero-dependency GIF89a export. */
 function renderWorkstreamGifFrame(
   ctx: CanvasRenderingContext2D,
   w: number,
@@ -126,47 +141,51 @@ function renderWorkstreamGifFrame(
   isLight: boolean
 ): void {
   ctx.clearRect(0, 0, w, h);
-  ctx.fillStyle = isLight ? "#f1f3f7" : "#0c0e14";
+  ctx.fillStyle = isLight ? "#eef1f6" : "#080b11";
   ctx.fillRect(0, 0, w, h);
 
   const pad = 16;
-  const hubH = 54;
+  const hubH = 52;
   const hubW = Math.min(260, w - pad * 2);
   const hubX = (w - hubW) / 2;
   const hubY = pad;
 
-  const piecePos = new Map<string, { x: number; y: number }>();
+  const pieceTopPort = new Map<string, { x: number; y: number }>();
+  const pieceBotPort = new Map<string, { x: number; y: number }>();
 
   // Command Hub (King)
   ctx.save();
   ctx.beginPath();
   ctx.roundRect(hubX, hubY, hubW, hubH, 10);
-  ctx.fillStyle = isLight ? "#1b1922" : "#181620";
+  ctx.fillStyle = isLight ? "#1b1724" : "#15121d";
   ctx.fill();
-  ctx.strokeStyle = "#e5c07b";
-  ctx.lineWidth = 1.4;
+  ctx.strokeStyle = isLight ? "#9a6708" : "#f0c46b";
+  ctx.lineWidth = 1.5;
   ctx.stroke();
 
-  const kingCx = hubX + 28;
+  const kingCx = hubX + 26;
   const kingCy = hubY + hubH / 2;
-  drawChessPieceGlyph(ctx, "king", kingCx, kingCy, 16, "#f5deb3");
-  if (coordinator) piecePos.set(coordinator.name, { x: hubX + hubW / 2, y: hubY + hubH });
+  drawChessPieceGlyph(ctx, "king", kingCx, kingCy, 16, "#fce4a8");
+  if (coordinator) {
+    pieceTopPort.set(coordinator.name, { x: hubX + hubW / 2, y: hubY });
+    pieceBotPort.set(coordinator.name, { x: hubX + hubW / 2, y: hubY + hubH });
+  }
 
-  ctx.fillStyle = "#f5deb3";
+  ctx.fillStyle = "#fce4a8";
   ctx.font = `700 12px ui-monospace, SFMono-Regular, Menlo, monospace`;
   ctx.textAlign = "left";
   ctx.textBaseline = "middle";
-  ctx.fillText(`@${coordinator?.name ?? "coordinator"}`, hubX + 52, hubY + 20);
-  ctx.fillStyle = "rgba(245,222,179,0.72)";
+  ctx.fillText(`@${coordinator?.name ?? "coordinator"}`, hubX + 50, hubY + 19);
+  ctx.fillStyle = "rgba(252,228,168,0.82)";
   ctx.font = `500 10px -apple-system, BlinkMacSystemFont, sans-serif`;
-  ctx.fillText("Commander · Swarm Topology", hubX + 52, hubY + 37);
+  ctx.fillText("Commander · Handoff Flow", hubX + 50, hubY + 35);
   ctx.restore();
 
   // Workstream clusters grid
   const cols = Math.min(3, Math.max(1, clusters.length));
   const gap = 12;
   const gridY = hubY + hubH + 34;
-  const availH = h - gridY - 40;
+  const availH = h - gridY - 38;
   const rows = Math.max(1, Math.ceil(clusters.length / cols));
   const cardW = (w - pad * 2 - gap * (cols - 1)) / cols;
   const cardH = Math.min(148, (availH - gap * (rows - 1)) / rows);
@@ -180,31 +199,36 @@ function renderWorkstreamGifFrame(
     ctx.save();
     ctx.beginPath();
     ctx.roundRect(x, y, cardW, cardH, 10);
-    ctx.fillStyle = isLight ? "#ffffff" : "#141824";
+    ctx.fillStyle = isLight ? "#ffffff" : "#111622";
     ctx.fill();
     ctx.strokeStyle =
       cl.status === "done"
-        ? "rgba(52,211,153,0.45)"
+        ? isLight
+          ? "rgba(4,120,87,0.35)"
+          : "rgba(52,211,153,0.45)"
         : cl.status === "active"
-          ? "rgba(96,165,250,0.45)"
-          : "rgba(255,255,255,0.08)";
+          ? isLight
+            ? "rgba(2,132,199,0.4)"
+            : "rgba(56,189,248,0.45)"
+          : isLight
+            ? "rgba(15,23,42,0.12)"
+            : "rgba(148,163,184,0.18)";
     ctx.lineWidth = 1.2;
     ctx.stroke();
 
-    // Progress bar at top
     const pct = cl.totalN > 0 ? Math.min(1, cl.doneN / cl.totalN) : 0;
-    ctx.fillStyle = isLight ? "#e5e9f2" : "#22283a";
+    ctx.fillStyle = isLight ? "#e4e9f2" : "#1f293d";
     ctx.beginPath();
     ctx.roundRect(x + 10, y + 28, cardW - 20, 4, 2);
     ctx.fill();
     if (pct > 0) {
-      ctx.fillStyle = cl.status === "done" ? "#34d399" : "#60a5fa";
+      ctx.fillStyle = cl.status === "done" ? "#10b981" : "#38bdf8";
       ctx.beginPath();
       ctx.roundRect(x + 10, y + 28, (cardW - 20) * pct, 4, 2);
       ctx.fill();
     }
 
-    ctx.fillStyle = isLight ? "#141821" : "#edf0f7";
+    ctx.fillStyle = isLight ? "#0f172a" : "#f4f7fc";
     ctx.font = `600 11px -apple-system, BlinkMacSystemFont, sans-serif`;
     ctx.textAlign = "left";
     ctx.textBaseline = "middle";
@@ -215,18 +239,18 @@ function renderWorkstreamGifFrame(
     }
     ctx.fillText(title, x + 10, y + 16);
 
-    ctx.fillStyle = isLight ? "#6e788d" : "#8b95ad";
+    ctx.fillStyle = isLight ? "#526077" : "#93a3bd";
     ctx.font = `600 10px ui-monospace, SFMono-Regular, Menlo, monospace`;
     ctx.textAlign = "right";
     ctx.fillText(`${cl.doneN}/${cl.totalN}`, x + cardW - 10, y + 16);
 
-    // Members inside cluster
     const mCount = Math.max(1, cl.members.length);
     const stepX = (cardW - 20) / mCount;
     const py = y + 72;
     cl.members.forEach((m, mi) => {
       const px = x + 10 + stepX * (mi + 0.5);
-      piecePos.set(m.name, { x: px, y: py });
+      pieceTopPort.set(m.name, { x: px, y: py - 17 });
+      pieceBotPort.set(m.name, { x: px, y: py + 17 });
       const piece = resolveMemberPiece(m);
       const isHot = activeMsg?.author === m.name || activeMsg?.mentions.includes(m.name);
 
@@ -234,19 +258,19 @@ function renderWorkstreamGifFrame(
       ctx.arc(px, py, 16, 0, Math.PI * 2);
       ctx.fillStyle = isHot
         ? isLight
-          ? "#e0e7ff"
-          : "#252e47"
+          ? "#e0f2fe"
+          : "#1d354f"
         : isLight
-          ? "#f1f4fa"
-          : "#1c2233";
+          ? "#eef2f8"
+          : "#1a2233";
       ctx.fill();
-      ctx.strokeStyle = isHot ? "#60a5fa" : STATUS_DOT[m.status];
-      ctx.lineWidth = isHot ? 1.8 : 1.0;
+      ctx.strokeStyle = isHot ? "#38bdf8" : STATUS_DOT[m.status];
+      ctx.lineWidth = isHot ? 1.8 : 1.1;
       ctx.stroke();
 
-      drawChessPieceGlyph(ctx, piece.kind, px, py, 13, isLight ? "#1e293b" : "#e2e8f4");
+      drawChessPieceGlyph(ctx, piece.kind, px, py, 13, isLight ? "#0f172a" : "#f1f5f9");
 
-      ctx.fillStyle = isLight ? "#334155" : "#cbd5e1";
+      ctx.fillStyle = isLight ? "#1e293b" : "#dce5f4";
       ctx.font = `600 9px ui-monospace, SFMono-Regular, Menlo, monospace`;
       ctx.textAlign = "center";
       const nm = m.name.length > 10 ? `${m.name.slice(0, 9)}…` : m.name;
@@ -256,40 +280,52 @@ function renderWorkstreamGifFrame(
     ctx.restore();
   });
 
-  // Animated active message arc
+  // Port-anchored cubic Bezier beam for active message (reusing resolveMessageTargets!)
   if (activeMsg) {
-    const a = piecePos.get(activeMsg.author);
-    const targets = activeMsg.mentions.filter((t) => t !== "all" && piecePos.has(t));
+    const isFromKing = activeMsg.author === coordinator?.name;
+    const a = isFromKing ? pieceBotPort.get(activeMsg.author) : pieceTopPort.get(activeMsg.author);
+    const knownPortNames = new Set(pieceTopPort.keys());
+    const targets = resolveMessageTargets(activeMsg, knownPortNames, true).map((t) => t.target);
     if (a) {
       for (const tn of targets) {
-        const b = piecePos.get(tn);
+        const b = tn === coordinator?.name ? pieceBotPort.get(tn) : pieceTopPort.get(tn);
         if (!b) continue;
-        const mx = (a.x + b.x) / 2;
-        const my = (a.y + b.y) / 2 - 18;
+        const span = Math.max(24, Math.abs(b.y - a.y) * 0.5);
+        const c1y = isFromKing ? a.y + span : a.y - span;
+        const c2y = tn === coordinator?.name ? b.y + span : b.y - span;
         ctx.save();
         ctx.beginPath();
         ctx.moveTo(a.x, a.y);
-        ctx.quadraticCurveTo(mx, my, b.x, b.y);
-        ctx.strokeStyle = activeMsg.author === coordinator?.name ? "#e5c07b" : "#60a5fa";
-        ctx.lineWidth = 2;
+        ctx.bezierCurveTo(a.x, c1y, b.x, c2y, b.x, b.y);
+        ctx.strokeStyle = isFromKing ? (isLight ? "#9a6708" : "#f0c46b") : (isLight ? "#0284c7" : "#38bdf8");
+        ctx.lineWidth = 2.2;
         ctx.stroke();
+
         const t = pulseT % 1;
-        const sx = (1 - t) * (1 - t) * a.x + 2 * (1 - t) * t * mx + t * t * b.x;
-        const sy = (1 - t) * (1 - t) * a.y + 2 * (1 - t) * t * my + t * t * b.y;
+        const mt = 1 - t;
+        const sx =
+          mt * mt * mt * a.x +
+          3 * mt * mt * t * a.x +
+          3 * mt * t * t * b.x +
+          t * t * t * b.x;
+        const sy =
+          mt * mt * mt * a.y +
+          3 * mt * mt * t * c1y +
+          3 * mt * t * t * c2y +
+          t * t * t * b.y;
         ctx.beginPath();
-        ctx.arc(sx, sy, 3.8, 0, Math.PI * 2);
-        ctx.fillStyle = "#fef3c7";
+        ctx.arc(sx, sy, 4, 0, Math.PI * 2);
+        ctx.fillStyle = isFromKing ? "#fef3c7" : "#bae6fd";
         ctx.fill();
         ctx.restore();
       }
     }
 
-    // Bottom caption strip
-    ctx.fillStyle = isLight ? "#475569" : "#94a3b8";
+    ctx.fillStyle = isLight ? "#334155" : "#c1cde0";
     ctx.font = `600 10px ui-monospace, SFMono-Regular, Menlo, monospace`;
     ctx.textAlign = "left";
     ctx.textBaseline = "middle";
-    const line = `#${activeMsg.seq} @${activeMsg.author}: ${(activeMsg.text.split("\n")[0] ?? "").slice(0, 64)}`;
+    const line = `#${activeMsg.seq} @${activeMsg.author}: ${(activeMsg.text.split("\n")[0] ?? "").slice(0, 62)}`;
     ctx.fillText(line, pad, h - 16);
   }
 }
@@ -306,6 +342,7 @@ export const SwarmGraphTab: React.FC<SwarmGraphTabProps> = ({
   const [graphMode, setGraphMode] = useState<"map" | "mentions">("map");
   const [hideInactive, setHideInactive] = useState(false);
   const [expandAll, setExpandAll] = useState(true);
+  const [showAmbientTrails, setShowAmbientTrails] = useState(false);
   const [showOptions, setShowOptions] = useState(false);
   const [isLive, setIsLive] = useState(true);
   const [playing, setPlaying] = useState(false);
@@ -313,13 +350,17 @@ export const SwarmGraphTab: React.FC<SwarmGraphTabProps> = ({
   const [cursorIdx, setCursorIdx] = useState(() => Math.max(0, messages.length - 1));
   const [selectedClusterId, setSelectedClusterId] = useState<string | null>(null);
 
+  // Interactive spotlight focus (hover or pinned click on any piece or Commander)
+  const [hoveredMember, setHoveredMember] = useState<string | null>(null);
+  const [pinnedMember, setPinnedMember] = useState<string | null>(null);
+
   const [exporting, setExporting] = useState(false);
   const [gifModal, setGifModal] = useState<{ url: string; bytes: number; frames: number } | null>(null);
 
   const mapBoxRef = useRef<HTMLDivElement | null>(null);
   const nodeElRefs = useRef<Record<string, HTMLElement | null>>({});
   const [mapSize, setMapSize] = useState({ width: 640, height: 320 });
-  const [beams, setBeams] = useState<BeamLine[]>([]);
+  const [beams, setBeams] = useState<RenderedBeam[]>([]);
 
   useEffect(() => {
     if (isLive) setCursorIdx(Math.max(0, messages.length - 1));
@@ -346,6 +387,15 @@ export const SwarmGraphTab: React.FC<SwarmGraphTabProps> = ({
     };
   }, [gifModal]);
 
+  useEffect(() => {
+    if (!pinnedMember) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setPinnedMember(null);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [pinnedMember]);
+
   const visibleMembers = useMemo(
     () =>
       hideInactive
@@ -355,10 +405,16 @@ export const SwarmGraphTab: React.FC<SwarmGraphTabProps> = ({
   );
 
   const memberByName = useMemo(() => new Map(visibleMembers.map((m) => [m.name, m])), [visibleMembers]);
+  const knownNames = useMemo(() => new Set(visibleMembers.map((m) => m.name)), [visibleMembers]);
   const coordinator = useMemo(
     () => visibleMembers.find((m) => m.role === "coordinator" || m.name === "coordinator") ?? null,
     [visibleMembers]
   );
+
+  const focusMember = useMemo(() => {
+    const candidate = hoveredMember ?? pinnedMember;
+    return candidate && knownNames.has(candidate) ? candidate : null;
+  }, [hoveredMember, knownNames, pinnedMember]);
 
   const slicedMessages = useMemo(
     () => (isLive ? messages : messages.slice(0, Math.min(messages.length, cursorIdx + 1))),
@@ -366,7 +422,26 @@ export const SwarmGraphTab: React.FC<SwarmGraphTabProps> = ({
   );
   const activeMsg = slicedMessages.length > 0 ? slicedMessages[slicedMessages.length - 1]! : null;
 
-  // Which members have already participated by the current replay cursor
+  const aggregatedHandoffs = useMemo(
+    () => aggregateHandoffs(slicedMessages, knownNames, expandAll),
+    [expandAll, knownNames, slicedMessages]
+  );
+
+  const spotlightNeighbors = useMemo(() => {
+    if (!focusMember) return null;
+    const set = new Set<string>([focusMember]);
+    for (const h of aggregatedHandoffs) {
+      if (h.from === focusMember) set.add(h.to);
+      if (h.to === focusMember) set.add(h.from);
+    }
+    return set;
+  }, [aggregatedHandoffs, focusMember]);
+
+  const handoffTrail = useMemo(
+    () => buildHandoffTrail(slicedMessages, knownNames, focusMember, expandAll, 4),
+    [expandAll, focusMember, knownNames, slicedMessages]
+  );
+
   const bornMembers = useMemo(() => {
     if (isLive) return new Set(visibleMembers.map((m) => m.name));
     const set = new Set<string>();
@@ -440,47 +515,131 @@ export const SwarmGraphTab: React.FC<SwarmGraphTabProps> = ({
     [clusters, selectedClusterId]
   );
 
-  // Measure DOM piece positions to draw crisp animated SVG message beams across the Workstream Map
+  // Measure DOM bounding boxes & route port-anchored SVG connectors (ZERO text overlap!)
   const computeBeams = () => {
     const box = mapBoxRef.current;
     if (!box) return;
     const br = box.getBoundingClientRect();
-    setMapSize({ width: Math.max(200, Math.round(br.width)), height: Math.max(160, Math.round(br.height)) });
+    setMapSize({
+      width: Math.max(200, Math.round(br.width)),
+      height: Math.max(160, Math.round(br.height)),
+    });
 
-    if (!activeMsg) {
-      setBeams([]);
+    const boxOf = (name: string): NodeBox | null => {
+      const el = nodeElRefs.current[name];
+      if (!el) return null;
+      const r = el.getBoundingClientRect();
+      return {
+        left: r.left - br.left,
+        top: r.top - br.top,
+        width: r.width,
+        height: r.height,
+      };
+    };
+
+    const next: RenderedBeam[] = [];
+
+    if (focusMember) {
+      // Spotlight mode: show ALL direct incoming & outgoing handoffs for focused piece with count pills!
+      const related = aggregatedHandoffs.filter(
+        (h) => h.from === focusMember || h.to === focusMember
+      );
+      related.forEach((h, idx) => {
+        const fromBox = boxOf(h.from);
+        const toBox = boxOf(h.to);
+        if (!fromBox || !toBox) return;
+        const lane = related.length > 1 ? (idx - (related.length - 1) / 2) * 7 : 0;
+        const geom = computePortRoutedEdge(fromBox, toBox, {
+          fromIsHub: h.from === coordinator?.name,
+          toIsHub: h.to === coordinator?.name,
+          laneOffset: lane,
+          containerWidth: br.width,
+        });
+        const tone: RenderedBeam["tone"] =
+          h.to === focusMember
+            ? "incoming"
+            : h.from === coordinator?.name
+              ? "king"
+              : "worker";
+        next.push({
+          key: `spot-${h.from}-${h.to}`,
+          from: h.from,
+          to: h.to,
+          ...geom,
+          tone,
+          count: h.count,
+          animated: true,
+        });
+      });
+      setBeams(next);
       return;
     }
-    const fromEl = nodeElRefs.current[activeMsg.author];
-    if (!fromEl) {
-      setBeams([]);
-      return;
-    }
-    const fr = fromEl.getBoundingClientRect();
-    const x1 = fr.left - br.left + fr.width / 2;
-    const y1 = fr.top - br.top + fr.height / 2;
 
-    const targetNames = activeMsg.mentions.includes("all") && expandAll
-      ? visibleMembers.map((m) => m.name).filter((n) => n !== activeMsg.author)
-      : activeMsg.mentions.filter((t) => t !== "all" && t !== activeMsg.author);
+    // Default live/replay mode: optional subtle ambient topology trails + bold active message beam(s)
+    const activePairs = new Set<string>();
+    const activeTargets = activeMsg
+      ? resolveMessageTargets(activeMsg, knownNames, expandAll)
+      : [];
 
-    const next: BeamLine[] = [];
-    for (const tn of targetNames) {
-      const toEl = nodeElRefs.current[tn];
-      if (!toEl) continue;
-      const tr = toEl.getBoundingClientRect();
-      const x2 = tr.left - br.left + tr.width / 2;
-      const y2 = tr.top - br.top + tr.height / 2;
-      const mx = (x1 + x2) / 2;
-      const my = (y1 + y2) / 2 - Math.min(26, Math.hypot(x2 - x1, y2 - y1) * 0.14);
-      next.push({
-        key: `${activeMsg.seq}-${activeMsg.author}-${tn}`,
-        d: `M ${x1.toFixed(1)} ${y1.toFixed(1)} Q ${mx.toFixed(1)} ${my.toFixed(1)} ${x2.toFixed(1)} ${y2.toFixed(1)}`,
-        fromKing: activeMsg.author === coordinator?.name,
-        x2,
-        y2,
+    if (activeMsg) {
+      activeTargets.forEach(({ target }) => {
+        activePairs.add(`${activeMsg.author}->${target}`);
       });
     }
+
+    if (showAmbientTrails) {
+      for (const h of aggregatedHandoffs) {
+        if (h.viaAll) continue;
+        if (activePairs.has(`${h.from}->${h.to}`)) continue;
+        const fromBox = boxOf(h.from);
+        const toBox = boxOf(h.to);
+        if (!fromBox || !toBox) continue;
+        const geom = computePortRoutedEdge(fromBox, toBox, {
+          fromIsHub: h.from === coordinator?.name,
+          toIsHub: h.to === coordinator?.name,
+          containerWidth: br.width,
+        });
+        next.push({
+          key: `amb-${h.from}-${h.to}`,
+          from: h.from,
+          to: h.to,
+          ...geom,
+          tone: "ambient",
+          animated: false,
+        });
+      }
+    }
+
+    if (activeMsg && activeTargets.length > 0) {
+      const fromBox = boxOf(activeMsg.author);
+      if (fromBox) {
+        activeTargets.forEach(({ target }, idx) => {
+          const toBox = boxOf(target);
+          if (!toBox) return;
+          const lane =
+            activeTargets.length > 1 ? (idx - (activeTargets.length - 1) / 2) * 6 : 0;
+          const geom = computePortRoutedEdge(fromBox, toBox, {
+            fromIsHub: activeMsg.author === coordinator?.name,
+            toIsHub: target === coordinator?.name,
+            laneOffset: lane,
+            containerWidth: br.width,
+          });
+          const summary = aggregatedHandoffs.find(
+            (h) => h.from === activeMsg.author && h.to === target
+          );
+          next.push({
+            key: `act-${activeMsg.seq}-${activeMsg.author}-${target}`,
+            from: activeMsg.author,
+            to: target,
+            ...geom,
+            tone: activeMsg.author === coordinator?.name ? "king" : "worker",
+            count: summary && summary.count > 1 ? summary.count : undefined,
+            animated: true,
+          });
+        });
+      }
+    }
+
     setBeams(next);
   };
 
@@ -493,9 +652,9 @@ export const SwarmGraphTab: React.FC<SwarmGraphTabProps> = ({
     ro.observe(el);
     return () => ro.disconnect();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeMsg, clusters, expandAll, graphMode, visibleMembers]);
+  }, [activeMsg, aggregatedHandoffs, clusters, expandAll, focusMember, graphMode, showAmbientTrails, visibleMembers]);
 
-  // Mentions graph layout (compact radial, zero dead margin)
+  // Mentions graph layout (compact radial with hover spotlight)
   const { edges, selfPosts, allBroadcasts } = useMemo(
     () => buildEdges(slicedMessages, visibleMembers, expandAll),
     [expandAll, slicedMessages, visibleMembers]
@@ -544,6 +703,14 @@ export const SwarmGraphTab: React.FC<SwarmGraphTabProps> = ({
     return map;
   }, [messages]);
 
+  const jumpToSeq = (seq: number) => {
+    const idx = messages.findIndex((m) => m.seq === seq);
+    if (idx < 0) return;
+    setIsLive(false);
+    setPlaying(false);
+    setCursorIdx(idx);
+  };
+
   const handleExportGif = () => {
     if (exporting || messages.length === 0) return;
     setExporting(true);
@@ -585,6 +752,10 @@ export const SwarmGraphTab: React.FC<SwarmGraphTabProps> = ({
   const doneSteps = overview.plan
     ? overview.plan.steps.filter((s) => s.status === "done" || s.status === "skipped").length
     : overview.counts.doneCount;
+
+  const togglePinMember = (name: string) => {
+    setPinnedMember((prev) => (prev === name ? null : name));
+  };
 
   return (
     <div className="swarm-graph-pane">
@@ -680,7 +851,7 @@ export const SwarmGraphTab: React.FC<SwarmGraphTabProps> = ({
                 className={graphMode === "map" ? "active" : ""}
                 onClick={() => setGraphMode("map")}
               >
-                Map
+                Flow Map
               </button>
               <button
                 type="button"
@@ -718,7 +889,7 @@ export const SwarmGraphTab: React.FC<SwarmGraphTabProps> = ({
               className="btn xs ghost"
               disabled={exporting || messages.length === 0}
               onClick={handleExportGif}
-              title="Export Workstream Map replay as animated GIF"
+              title="Export Flow Map replay as animated GIF"
             >
               <DownloadIcon size={12} /> {exporting ? "…" : "GIF"}
             </button>
@@ -727,6 +898,14 @@ export const SwarmGraphTab: React.FC<SwarmGraphTabProps> = ({
           <div className={`collapse-wrap ${showOptions ? "open" : ""}`}>
             <div className="collapse-inner">
               <div className="player-options-row">
+                <label className="inline-toggle xs">
+                  <input
+                    type="checkbox"
+                    checked={showAmbientTrails}
+                    onChange={(e) => setShowAmbientTrails(e.target.checked)}
+                  />
+                  <span>Show trails</span>
+                </label>
                 <label className="inline-toggle xs">
                   <input
                     type="checkbox"
@@ -749,37 +928,123 @@ export const SwarmGraphTab: React.FC<SwarmGraphTabProps> = ({
         </div>
       </div>
 
-      {/* High-Density Topology Stage (ZERO empty decorative chessboard!) */}
+      {/* Port-Anchored Interactive Flow Topology */}
       <div className="graph-stage-scroll">
         <div className="swarm-col">
+          {/* Concise semantic legend so connector colors & interactions are instantly clear */}
+          <div className="flow-legend xs">
+            <span className="flow-legend-item">
+              <i className="leg-swatch is-king" /> Dispatch
+            </span>
+            <span className="flow-legend-item">
+              <i className="leg-swatch is-worker" /> Handoff
+            </span>
+            <span className="flow-legend-item">
+              <i className="leg-swatch is-in" /> Incoming
+            </span>
+            <span className="meta-spacer" />
+            <span className="flow-legend-hint">
+              {focusMember ? `Tracing @${focusMember}` : "Hover or click piece to trace"}
+            </span>
+          </div>
+
           <div key={graphMode} className="tab-transition-panel">
             {graphMode === "map" ? (
               <div className="ws-map-wrap" ref={mapBoxRef}>
-                {/* Animated SVG Message Beam Overlay */}
+                {/* Port-Anchored SVG Message Flow Overlay (NEVER overlaps card text!) */}
                 <svg
                   className="ws-beam-svg"
                   viewBox={`0 0 ${mapSize.width} ${mapSize.height}`}
                   aria-hidden="true"
                 >
-                  {beams.map((b) => (
-                    <g key={b.key}>
-                      <path
-                        d={b.d}
-                        className={`ws-beam-path ${b.fromKing ? "from-king" : ""}`}
-                      />
-                      <circle r="3" className={`ws-beam-orb ${b.fromKing ? "from-king" : ""}`}>
-                        <animateMotion
-                          dur="1.4s"
-                          repeatCount="indefinite"
-                          path={b.d}
-                          calcMode="spline"
-                          keyTimes="0;1"
-                          keySplines="0.3 0 0.2 1"
+                  <defs>
+                    <marker
+                      id="beam-arr-king"
+                      viewBox="0 0 10 10"
+                      refX="8"
+                      refY="5"
+                      markerWidth="5.5"
+                      markerHeight="5.5"
+                      orient="auto"
+                    >
+                      <path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="var(--marsh-king)" />
+                    </marker>
+                    <marker
+                      id="beam-arr-worker"
+                      viewBox="0 0 10 10"
+                      refX="8"
+                      refY="5"
+                      markerWidth="5.5"
+                      markerHeight="5.5"
+                      orient="auto"
+                    >
+                      <path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="var(--marsh-accent)" />
+                    </marker>
+                    <marker
+                      id="beam-arr-incoming"
+                      viewBox="0 0 10 10"
+                      refX="8"
+                      refY="5"
+                      markerWidth="5.5"
+                      markerHeight="5.5"
+                      orient="auto"
+                    >
+                      <path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="var(--marsh-ok)" />
+                    </marker>
+                  </defs>
+                  {beams.map((b) => {
+                    const markerId =
+                      b.tone === "king"
+                        ? "url(#beam-arr-king)"
+                        : b.tone === "incoming"
+                          ? "url(#beam-arr-incoming)"
+                          : b.tone === "worker"
+                            ? "url(#beam-arr-worker)"
+                            : undefined;
+                    return (
+                      <g key={b.key}>
+                        <path
+                          d={b.d}
+                          className={`ws-beam-path tone-${b.tone}`}
+                          markerEnd={markerId}
                         />
-                      </circle>
-                      <circle cx={b.x2} cy={b.y2} r="3" className={`ws-beam-tip ${b.fromKing ? "from-king" : ""}`} />
-                    </g>
-                  ))}
+                        {b.tone !== "ambient" && (
+                          <circle cx={b.x1} cy={b.y1} r="2.8" className={`ws-beam-port tone-${b.tone}`} />
+                        )}
+                        {b.animated && (
+                          <circle r="3.2" className={`ws-beam-orb tone-${b.tone}`}>
+                            <animateMotion
+                              dur="1.45s"
+                              repeatCount="indefinite"
+                              path={b.d}
+                              calcMode="spline"
+                              keyTimes="0;1"
+                              keySplines="0.3 0 0.2 1"
+                            />
+                          </circle>
+                        )}
+                        {b.count !== undefined && b.count > 0 && b.tone !== "ambient" && (
+                          <g transform={`translate(${b.midX.toFixed(1)}, ${b.midY.toFixed(1)})`}>
+                            <rect
+                              x="-11"
+                              y="-8"
+                              width="22"
+                              height="16"
+                              rx="8"
+                              className={`ws-beam-badge-bg tone-${b.tone}`}
+                            />
+                            <text
+                              textAnchor="middle"
+                              dominantBaseline="central"
+                              className="ws-beam-badge-txt"
+                            >
+                              ×{b.count}
+                            </text>
+                          </g>
+                        )}
+                      </g>
+                    );
+                  })}
                 </svg>
 
                 {/* Central Command Hub (King) */}
@@ -790,8 +1055,12 @@ export const SwarmGraphTab: React.FC<SwarmGraphTabProps> = ({
                       ref={(el) => {
                         nodeElRefs.current[coordinator.name] = el;
                       }}
-                      className={`ws-hub-card ${activeMsg?.author === coordinator.name ? "is-hot" : ""}`}
-                      onClick={() => onJumpToMember(coordinator.name)}
+                      className={`ws-hub-card ${activeMsg?.author === coordinator.name ? "is-hot" : ""} ${focusMember === coordinator.name ? "is-spotlight" : ""} ${spotlightNeighbors && !spotlightNeighbors.has(coordinator.name) ? "is-dimmed" : ""}`}
+                      onMouseEnter={() => setHoveredMember(coordinator.name)}
+                      onMouseLeave={() => setHoveredMember(null)}
+                      onClick={() => togglePinMember(coordinator.name)}
+                      onDoubleClick={() => onJumpToMember(coordinator.name)}
+                      title="Click to trace Commander dispatches · Double-click to open Members"
                     >
                       <ChessPieceTile
                         member={{
@@ -860,6 +1129,10 @@ export const SwarmGraphTab: React.FC<SwarmGraphTabProps> = ({
                               activeMsg?.author === m.name ||
                               activeMsg?.mentions.includes(m.name);
                             const isUnborn = !bornMembers.has(m.name);
+                            const isSpot = focusMember === m.name;
+                            const isDim = Boolean(
+                              spotlightNeighbors && !spotlightNeighbors.has(m.name)
+                            );
                             return (
                               <button
                                 key={m.name}
@@ -867,12 +1140,19 @@ export const SwarmGraphTab: React.FC<SwarmGraphTabProps> = ({
                                 ref={(el) => {
                                   nodeElRefs.current[m.name] = el;
                                 }}
-                                className={`ws-piece-btn status-${m.status} ${isHot ? "is-hot" : ""} ${isUnborn ? "is-unborn" : ""}`}
+                                className={`ws-piece-btn status-${m.status} ${isHot ? "is-hot" : ""} ${isSpot ? "is-spotlight" : ""} ${isDim ? "is-dimmed" : ""} ${isUnborn ? "is-unborn" : ""}`}
+                                onMouseEnter={() => setHoveredMember(m.name)}
+                                onMouseLeave={() => setHoveredMember(null)}
                                 onClick={(e) => {
+                                  e.stopPropagation();
+                                  togglePinMember(m.name);
+                                }}
+                                onDoubleClick={(e) => {
                                   e.stopPropagation();
                                   onJumpToMember(m.name);
                                 }}
-                                title={`@${m.name} · ${m.status}${m.brief ? ` — ${m.brief}` : ""}`}
+                                aria-pressed={pinnedMember === m.name}
+                                title={`Click to trace @${m.name} handoffs · Double-click to inspect`}
                               >
                                 <ChessPieceTile member={m} size="md" />
                                 <span className="ws-piece-name mono">{m.name}</span>
@@ -885,7 +1165,56 @@ export const SwarmGraphTab: React.FC<SwarmGraphTabProps> = ({
                   })}
                 </div>
 
-                {/* Selected Workstream Detail Card (Swarm .hv-card parity!) */}
+                {/* Synchronized Handoff Trail Inspector (explains every line!) */}
+                {handoffTrail.length > 0 && (
+                  <div className="ws-handoff-strip">
+                    <div className="ws-handoff-head">
+                      <span className="strong xs">
+                        {focusMember ? `Handoffs · @${focusMember}` : "Recent Handoffs"}
+                      </span>
+                      <span className="meta-spacer" />
+                      {focusMember && (
+                        <>
+                          <button
+                            type="button"
+                            className="link-btn xs"
+                            onClick={() => onJumpToMember(focusMember)}
+                          >
+                            Inspect @{focusMember} →
+                          </button>
+                          {pinnedMember && (
+                            <button
+                              type="button"
+                              className="link-btn xs muted"
+                              onClick={() => setPinnedMember(null)}
+                            >
+                              Clear pin
+                            </button>
+                          )}
+                        </>
+                      )}
+                    </div>
+                    <div className="ws-handoff-list">
+                      {handoffTrail.map((item) => (
+                        <button
+                          key={`${item.seq}-${item.from}-${item.to}`}
+                          type="button"
+                          className={`ws-handoff-row dir-${item.direction} ${activeMsg?.seq === item.seq ? "is-current" : ""}`}
+                          onClick={() => jumpToSeq(item.seq)}
+                          title="Click to jump replay to this handoff"
+                        >
+                          <span className="mono muted xs">#{item.seq}</span>
+                          <span className="ws-handoff-route mono xs">
+                            @{item.from} → @{item.to}
+                          </span>
+                          <span className="ws-handoff-msg xs truncate">{item.text}</span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {/* Selected Workstream Detail Card */}
                 <div className={`collapse-wrap ${selectedCluster ? "open" : ""}`}>
                   <div className="collapse-inner">
                     {selectedCluster && (
@@ -925,6 +1254,9 @@ export const SwarmGraphTab: React.FC<SwarmGraphTabProps> = ({
                                     >
                                       @{m.name}
                                     </button>
+                                    {m.executor && (
+                                      <span className="deck-exec-pill mono">{m.executor}</span>
+                                    )}
                                     <span className={`member-status-label status-${m.status}`}>
                                       {m.status}
                                     </span>
@@ -957,7 +1289,7 @@ export const SwarmGraphTab: React.FC<SwarmGraphTabProps> = ({
                 </div>
               </div>
             ) : (
-              /* Compact Radial Mentions Graph */
+              /* Compact Radial Mentions Graph with Interactive Hover Spotlight */
               <div className="mentions-wrap">
                 <svg
                   viewBox={`0 0 ${mentionNodes.w} ${mentionNodes.h}`}
@@ -982,10 +1314,15 @@ export const SwarmGraphTab: React.FC<SwarmGraphTabProps> = ({
                     const a = mentionByName.get(edge.from);
                     const b = mentionByName.get(edge.to);
                     if (!a || !b) return null;
+                    const isFocusEdge =
+                      focusMember !== null &&
+                      (edge.from === focusMember || edge.to === focusMember);
                     const isHot =
-                      activeMsg?.author === edge.from &&
-                      (activeMsg.mentions.includes(edge.to) ||
-                        (edge.viaAll && activeMsg.mentions.includes("all")));
+                      isFocusEdge ||
+                      (activeMsg?.author === edge.from &&
+                        (activeMsg.mentions.includes(edge.to) ||
+                          (edge.viaAll && activeMsg.mentions.includes("all"))));
+                    const isDim = focusMember !== null && !isFocusEdge;
                     const mx = (a.x + b.x) / 2;
                     const my = (a.y + b.y) / 2;
                     const dx = b.x - a.x;
@@ -993,28 +1330,32 @@ export const SwarmGraphTab: React.FC<SwarmGraphTabProps> = ({
                     const len = Math.hypot(dx, dy) || 1;
                     const cx = mx - (dy / len) * 20;
                     const cy = my + (dx / len) * 20;
-                    const endX = b.x - (dx / len) * (b.r + 4);
-                    const endY = b.y - (dy / len) * (b.r + 4);
-                    const pathD = `M ${a.x} ${a.y} Q ${cx} ${cy} ${endX} ${endY}`;
+                    const startX = a.x + (dx / len) * (a.r + 2);
+                    const startY = a.y + (dy / len) * (a.r + 2);
+                    const endX = b.x - (dx / len) * (b.r + 5);
+                    const endY = b.y - (dy / len) * (b.r + 5);
+                    const pathD = `M ${startX.toFixed(1)} ${startY.toFixed(1)} Q ${cx.toFixed(1)} ${cy.toFixed(1)} ${endX.toFixed(1)} ${endY.toFixed(1)}`;
+                    const strokeColor =
+                      isFocusEdge && edge.to === focusMember
+                        ? "var(--marsh-ok)"
+                        : isHot
+                          ? a.isKing
+                            ? "var(--marsh-king)"
+                            : "var(--marsh-accent)"
+                          : "var(--marsh-text-muted)";
                     return (
                       <g key={`${edge.from}-${edge.to}-${edge.viaAll ? "a" : "d"}`}>
                         <path
                           d={pathD}
                           fill="none"
-                          stroke={
-                            isHot
-                              ? a.isKing
-                                ? "var(--marsh-king)"
-                                : "var(--marsh-info)"
-                              : "var(--marsh-text-muted)"
-                          }
-                          strokeOpacity={isHot ? 0.9 : edge.viaAll ? 0.25 : 0.45}
+                          stroke={strokeColor}
+                          strokeOpacity={isDim ? 0.1 : isHot ? 0.94 : edge.viaAll ? 0.25 : 0.48}
                           strokeDasharray={edge.viaAll ? "4 5" : undefined}
-                          strokeWidth={isHot ? 2.2 : Math.min(2.8, 1 + edge.count * 0.35)}
+                          strokeWidth={isHot ? 2.3 : Math.min(2.8, 1 + edge.count * 0.35)}
                           markerEnd="url(#marsh-arrow)"
                         />
-                        {isHot && (
-                          <circle r="3" fill={a.isKing ? "#f5deb3" : "#93c5fd"}>
+                        {isHot && !isDim && (
+                          <circle r="3" fill={a.isKing ? "#fce4a8" : "#bae6fd"}>
                             <animateMotion dur="1.3s" repeatCount="indefinite" path={pathD} />
                           </circle>
                         )}
@@ -1026,12 +1367,28 @@ export const SwarmGraphTab: React.FC<SwarmGraphTabProps> = ({
                     const bcast = allBroadcasts.get(node.member.name) ?? 0;
                     const piece = resolveMemberPiece(node.member);
                     const iconBox = Math.round(node.r * 1.15);
+                    const isDim = Boolean(
+                      spotlightNeighbors && !spotlightNeighbors.has(node.member.name)
+                    );
                     return (
                       <g
                         key={node.member.name}
+                        role="button"
+                        tabIndex={0}
+                        aria-label={`Trace handoffs for @${node.member.name}`}
+                        aria-pressed={pinnedMember === node.member.name}
                         transform={`translate(${node.x},${node.y})`}
-                        style={{ cursor: "pointer" }}
-                        onClick={() => onJumpToMember(node.member.name)}
+                        style={{ cursor: "pointer", opacity: isDim ? 0.3 : 1, transition: "opacity 0.16s ease" }}
+                        onMouseEnter={() => setHoveredMember(node.member.name)}
+                        onMouseLeave={() => setHoveredMember(null)}
+                        onClick={() => togglePinMember(node.member.name)}
+                        onDoubleClick={() => onJumpToMember(node.member.name)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter" || e.key === " ") {
+                            e.preventDefault();
+                            togglePinMember(node.member.name);
+                          }
+                        }}
                       >
                         {selfCount > 0 && (
                           <circle
@@ -1043,9 +1400,15 @@ export const SwarmGraphTab: React.FC<SwarmGraphTabProps> = ({
                         )}
                         <circle
                           r={node.r}
-                          fill={node.isKing ? "#181620" : "var(--marsh-surface-2)"}
-                          stroke={node.isKing ? "var(--marsh-king)" : "var(--marsh-border-strong)"}
-                          strokeWidth={node.isKing ? 2 : 1.2}
+                          fill={node.isKing ? "#171420" : "var(--marsh-surface-2)"}
+                          stroke={
+                            focusMember === node.member.name
+                              ? "var(--marsh-accent)"
+                              : node.isKing
+                                ? "var(--marsh-king)"
+                                : "var(--marsh-border-strong)"
+                          }
+                          strokeWidth={focusMember === node.member.name || node.isKing ? 2.2 : 1.3}
                         />
                         <g
                           transform={`translate(${-iconBox / 2}, ${-iconBox / 2})`}

@@ -8,12 +8,22 @@ import {
   HexagonIcon,
   LayersIcon,
   MarshLogo,
+  MonitorIcon,
+  MoonIcon,
   RefreshIcon,
   SearchIcon,
+  SunIcon,
 } from "./components/Icons";
 import { StatsHealthView } from "./components/StatsHealthView";
 import { SwarmView } from "./components/SwarmView";
 import { TaskDetail } from "./components/TaskDetail";
+import {
+  initThemeController,
+  nextThemePreference,
+  setThemePreference,
+  subscribeTheme,
+  type ThemePreference,
+} from "./theme";
 import type { DashboardMainView, DashboardTaskItem, DashboardTasksResponse, TaskStatus } from "./types";
 import {
   formatBytes,
@@ -60,6 +70,11 @@ export const App: React.FC = () => {
   );
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [toast, setToast] = useState<ToastState | null>(null);
+  const [themePref, setThemePref] = useState<ThemePreference>(() => initThemeController().preference);
+
+  useEffect(() => {
+    return subscribeTheme((pref) => setThemePref(pref));
+  }, []);
 
   const listInFlightRef = useRef(false);
   const toastTimerRef = useRef<number | null>(null);
@@ -81,6 +96,17 @@ export const App: React.FC = () => {
     if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
     toastTimerRef.current = window.setTimeout(() => setToast(null), 2400);
   }, []);
+
+  const handleSelectTheme = useCallback(
+    (pref: ThemePreference) => {
+      const resolved = setThemePreference(pref);
+      setThemePref(pref);
+      const label =
+        pref === "system" ? `System (${resolved})` : pref === "light" ? "Light" : "Dark";
+      showToast(`Theme: ${label}`, "info");
+    },
+    [showToast]
+  );
 
   // Viewport listener for responsive narrow (`aux_pane`) vs wide (`global`/browser) layout
   useEffect(() => {
@@ -404,6 +430,59 @@ export const App: React.FC = () => {
               <BarChartIcon size={11} />
               <span>Stats</span>
             </button>
+          </div>
+          <div className="theme-switcher" role="group" aria-label="Color theme">
+            {isNarrow ? (
+              <button
+                type="button"
+                className="theme-cycle-btn"
+                onClick={() => handleSelectTheme(nextThemePreference(themePref))}
+                title={`Theme: ${themePref} (click to switch)`}
+                aria-label={`Theme: ${themePref}. Click to switch`}
+                data-theme-pref={themePref}
+              >
+                {themePref === "light" ? (
+                  <SunIcon size={12} />
+                ) : themePref === "dark" ? (
+                  <MoonIcon size={12} />
+                ) : (
+                  <MonitorIcon size={12} />
+                )}
+              </button>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  className={themePref === "system" ? "active" : ""}
+                  onClick={() => handleSelectTheme("system")}
+                  title="Follow system theme"
+                  aria-label="Follow system theme"
+                  aria-pressed={themePref === "system"}
+                >
+                  <MonitorIcon size={11} />
+                </button>
+                <button
+                  type="button"
+                  className={themePref === "light" ? "active" : ""}
+                  onClick={() => handleSelectTheme("light")}
+                  title="Light mode"
+                  aria-label="Light mode"
+                  aria-pressed={themePref === "light"}
+                >
+                  <SunIcon size={11} />
+                </button>
+                <button
+                  type="button"
+                  className={themePref === "dark" ? "active" : ""}
+                  onClick={() => handleSelectTheme("dark")}
+                  title="Dark mode"
+                  aria-label="Dark mode"
+                  aria-pressed={themePref === "dark"}
+                >
+                  <MoonIcon size={11} />
+                </button>
+              </>
+            )}
           </div>
           <span
             className={`live-ping-pill ${hasRunning || swarmWorkingCount > 0 ? "is-live" : "is-idle"}`}

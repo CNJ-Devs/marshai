@@ -46,72 +46,6 @@ function copyText(text: string, label: string, onToast: SwarmOverviewTabProps["o
   );
 }
 
-/** Tiny 18px multi-segment progress ring modeled on native Swarm's o2-ring. */
-const MiniProgressRing: React.FC<{ done: number; running: number; blocked: number; total: number }> = ({
-  done,
-  running,
-  blocked,
-  total,
-}) => {
-  if (total > 0 && done >= total) {
-    return (
-      <span className="mini-ring-full" aria-hidden="true">
-        <CheckIcon size={10} />
-      </span>
-    );
-  }
-  const r = 7;
-  const c = 2 * Math.PI * r;
-  const safeTotal = Math.max(1, total);
-  const doneLen = (done / safeTotal) * c;
-  const runLen = (running / safeTotal) * c;
-  const blkLen = (blocked / safeTotal) * c;
-  return (
-    <svg className="mini-ring" width="18" height="18" viewBox="0 0 18 18" aria-hidden="true">
-      <circle cx="9" cy="9" r={r} fill="none" strokeWidth="2.2" className="mini-ring-trk" />
-      {doneLen > 0 && (
-        <circle
-          cx="9"
-          cy="9"
-          r={r}
-          fill="none"
-          strokeWidth="2.2"
-          strokeDasharray={`${doneLen} ${c}`}
-          strokeDashoffset={0}
-          strokeLinecap="round"
-          className="mini-ring-seg is-done"
-        />
-      )}
-      {runLen > 0 && (
-        <circle
-          cx="9"
-          cy="9"
-          r={r}
-          fill="none"
-          strokeWidth="2.2"
-          strokeDasharray={`${runLen} ${c}`}
-          strokeDashoffset={-doneLen}
-          strokeLinecap="round"
-          className="mini-ring-seg is-running"
-        />
-      )}
-      {blkLen > 0 && (
-        <circle
-          cx="9"
-          cy="9"
-          r={r}
-          fill="none"
-          strokeWidth="2.2"
-          strokeDasharray={`${blkLen} ${c}`}
-          strokeDashoffset={-(doneLen + runLen)}
-          strokeLinecap="round"
-          className="mini-ring-seg is-blocked"
-        />
-      )}
-    </svg>
-  );
-};
-
 export const SwarmOverviewTab: React.FC<SwarmOverviewTabProps> = ({
   overview,
   nowMs,
@@ -174,11 +108,10 @@ export const SwarmOverviewTab: React.FC<SwarmOverviewTabProps> = ({
     if (!coordinator) return "";
     return (
       lastPostByAuthor.get(coordinator.name) ||
-      `Coordinating ${crew.length} workers · ${counts.messages} board updates`
+      `Commanding ${crew.length} workers · ${counts.messages} board updates`
     );
   }, [coordinator, counts.messages, crew.length, lastPostByAuthor]);
 
-  // Build Running Right Now rows (live active tasks / working workers)
   const runningItems = useMemo(() => {
     const rows: Array<{
       key: string;
@@ -223,7 +156,6 @@ export const SwarmOverviewTab: React.FC<SwarmOverviewTabProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeFilter, coordinator, lastPostByAuthor, liveByTaskId, memberByName, members, plan]);
 
-  // Plan progress totals (filtered if a crew piece is selected)
   const planSteps = useMemo(() => {
     const raw = plan?.steps ?? [];
     return activeFilter ? raw.filter((s) => s.owner === activeFilter) : raw;
@@ -238,13 +170,31 @@ export const SwarmOverviewTab: React.FC<SwarmOverviewTabProps> = ({
   const blockedCount = planSteps.filter((s) => s.status === "blocked").length;
   const totalSteps = planSteps.length || Math.max(1, crew.length);
   const doneCount = planSteps.length > 0 ? doneSteps.length : counts.doneCount;
+  const pctDone = Math.min(100, Math.round((doneCount / Math.max(1, totalSteps)) * 100));
+  const pctRun = Math.min(
+    100 - pctDone,
+    Math.round(((inProgressCount || counts.working) / Math.max(1, totalSteps)) * 100)
+  );
+  const pctBlk = Math.min(
+    100 - pctDone - pctRun,
+    Math.round(((blockedCount || counts.stopped) / Math.max(1, totalSteps)) * 100)
+  );
   const filteredStoppedCount = activeFilter
     ? memberByName.get(activeFilter)?.status === "stopped"
       ? 1
       : 0
     : counts.stopped;
 
-  // Workstream threads
+  // Distinct runtime engines participating in this swarm (compact 1-row summary)
+  const executorSummary = useMemo(() => {
+    const set = new Set<string>();
+    for (const m of crew) {
+      const raw = m.adapter || m.executor;
+      if (raw) set.add(raw.replace(/-readonly$/, ""));
+    }
+    return [...set].slice(0, 5);
+  }, [crew]);
+
   const threads = useMemo<
     Array<SwarmViewGroup & { doneN: number; runN: number; blkN: number; totN: number; nowLine: string }>
   >(() => {
@@ -316,31 +266,118 @@ export const SwarmOverviewTab: React.FC<SwarmOverviewTabProps> = ({
   return (
     <div className="swarm-ov-scroll">
       <div className="swarm-col">
-        {/* 1. Compact Goal Card (Swarm .o2-goal density) */}
-        <section className="ov-goal">
-          <div className="ov-goal-head">
-            <span className="ov-kicker">Goal</span>
+        {/* 1. MarshAI Signature Command Deck (Mission + Horizon Meter + Commander Bar) */}
+        <section className="ov-command-deck">
+          <div className="deck-head">
+            <span className="deck-kicker">Mission</span>
+            {executorSummary.length > 0 && (
+              <div className="deck-execs" aria-label="Active CLI executors">
+                {executorSummary.map((ex) => (
+                  <span key={ex} className="deck-exec-pill mono">
+                    {ex}
+                  </span>
+                ))}
+              </div>
+            )}
             <span className="meta-spacer" />
             <button
               type="button"
               className="metric-link xs"
               onClick={() => onJumpToBoard()}
             >
-              <MessageIcon size={11} /> {counts.messages} posts
+              <MessageIcon size={11} /> {counts.messages}
             </button>
           </div>
-          <div className="ov-goal-title">
+
+          <div className="deck-goal-title">
             {plan?.goal || view?.goal || swarm.goal || swarm.title}
           </div>
-          {view?.summary && <div className="ov-goal-sub muted xs">{view.summary}</div>}
-        </section>
+          {view?.summary && <div className="deck-goal-sub xs">{view.summary}</div>}
 
-        {/* 2. Living Command & Crew Strip (兵将棋阵 up top — clickable filter!) */}
-        <section className="ov-formation">
+          {/* Inline Expandable Horizon Progress Bar */}
+          <button
+            type="button"
+            className={`deck-horizon-btn ${doneOpen ? "open" : ""}`}
+            aria-expanded={doneOpen}
+            onClick={() => setDoneOpen((v) => !v)}
+          >
+            <div className="deck-horizon-top">
+              <span className="deck-horizon-stat mono">
+                <strong>{pctDone}%</strong>
+                <span className="deck-horizon-frac">
+                  {doneCount}/{totalSteps} done
+                </span>
+              </span>
+              <span className="meta-spacer" />
+              {counts.working > 0 && (
+                <span className="deck-mini-tag is-live">{counts.working} active</span>
+              )}
+              {filteredStoppedCount > 0 && (
+                <span className="deck-mini-tag is-warn">{filteredStoppedCount} paused</span>
+              )}
+              <ChevronRightIcon size={12} className={`ov-chev ${doneOpen ? "open" : ""}`} />
+            </div>
+            <div className="deck-horizon-track" aria-hidden="true">
+              {pctDone > 0 && <i className="is-done" style={{ width: `${pctDone}%` }} />}
+              {pctRun > 0 && <i className="is-running" style={{ width: `${pctRun}%` }} />}
+              {pctBlk > 0 && <i className="is-blocked" style={{ width: `${pctBlk}%` }} />}
+            </div>
+          </button>
+
+          <div className={`collapse-wrap ${doneOpen ? "open" : ""}`}>
+            <div className="collapse-inner">
+              <div className="deck-checklist">
+                {doneSteps.length === 0 ? (
+                  <div className="muted xs">No completed milestones yet.</div>
+                ) : (
+                  <ul className="ov-step-list">
+                    {doneSteps.map((step, i) => (
+                      <li key={`done-${step.title}-${i}`} className="ov-step-row is-done">
+                        {stepIndicator(step.status)}
+                        <span className="ov-step-title">{step.title}</span>
+                        {step.owner && (
+                          <button
+                            type="button"
+                            className="owner-link mono xs"
+                            onClick={() => onJumpToMember(step.owner!)}
+                          >
+                            @{step.owner}
+                          </button>
+                        )}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+                {queuedSteps.length > 0 && (
+                  <div className="ov-queued-sub">
+                    <div className="ov-kicker">Queued · {queuedSteps.length}</div>
+                    <ul className="ov-step-list">
+                      {queuedSteps.map((step, i) => (
+                        <li key={`q-${step.title}-${i}`} className="ov-step-row">
+                          {stepIndicator(step.status)}
+                          <span className="ov-step-title">{step.title}</span>
+                          {step.owner && (
+                            <button
+                              type="button"
+                              className="owner-link mono xs"
+                              onClick={() => onJumpToMember(step.owner!)}
+                            >
+                              @{step.owner}
+                            </button>
+                          )}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+
           {coordinator && (
             <button
               type="button"
-              className="lead-strip"
+              className="lead-strip deck-lead"
               onClick={() => onJumpToMember(coordinator.name)}
             >
               <ChessPieceTile
@@ -360,12 +397,15 @@ export const SwarmOverviewTab: React.FC<SwarmOverviewTabProps> = ({
                     {formatRelativeAge(coordinator.lastSeenAt ?? coordinator.updatedAt, nowMs)}
                   </span>
                 </div>
-                <div className="lead-strip-note xs muted truncate">{latestCoordNote}</div>
+                <div className="lead-strip-note xs truncate">{latestCoordNote}</div>
               </div>
             </button>
           )}
+        </section>
 
-          {crew.length > 0 && (
+        {/* 2. Tactical Crew Formation Rail (Clickable Chess Filter) */}
+        {crew.length > 0 && (
+          <section className="ov-formation">
             <div className="crew-filter-row" role="group" aria-label="Filter overview by worker">
               <button
                 type="button"
@@ -381,7 +421,7 @@ export const SwarmOverviewTab: React.FC<SwarmOverviewTabProps> = ({
                     <ChessPieceIcon kind="knight" size={11} />
                   </span>
                 </span>
-                <span className="crew-mini-name">All</span>
+                <span className="crew-mini-name">All ({crew.length})</span>
               </button>
 
               {crew.map((m) => {
@@ -393,7 +433,7 @@ export const SwarmOverviewTab: React.FC<SwarmOverviewTabProps> = ({
                     className={`crew-mini-btn status-${m.status} ${isSelected ? "on" : ""}`}
                     aria-pressed={isSelected}
                     onClick={() => setFilterWho((prev) => (prev === m.name ? null : m.name))}
-                    title={`Filter by @${m.name} (${m.status})`}
+                    title={`Filter by @${m.name} (${m.executor ?? m.adapter ?? "worker"} · ${m.status})`}
                   >
                     <ChessPieceTile member={m} size="md" />
                     <span className="crew-mini-name mono">{m.name}</span>
@@ -401,31 +441,37 @@ export const SwarmOverviewTab: React.FC<SwarmOverviewTabProps> = ({
                 );
               })}
             </div>
-          )}
 
-          {activeFilter && (
-            <div className="filter-banner xs">
-              <span className="muted">
-                Filtered to <strong className="mono">@{activeFilter}</strong>
-              </span>
-              <span className="meta-spacer" />
-              <button
-                type="button"
-                className="link-btn xs"
-                onClick={() => onJumpToMember(activeFilter)}
-              >
-                Open member →
-              </button>
-              <button
-                type="button"
-                className="link-btn xs muted"
-                onClick={() => setFilterWho(null)}
-              >
-                Clear
-              </button>
-            </div>
-          )}
-        </section>
+            {activeFilter && (
+              <div className="filter-banner xs">
+                <span>
+                  Focus: <strong className="mono">@{activeFilter}</strong>
+                  {memberByName.get(activeFilter)?.executor && (
+                    <span className="muted mono">
+                      {" "}
+                      ({memberByName.get(activeFilter)!.executor})
+                    </span>
+                  )}
+                </span>
+                <span className="meta-spacer" />
+                <button
+                  type="button"
+                  className="link-btn xs"
+                  onClick={() => onJumpToMember(activeFilter)}
+                >
+                  Inspect →
+                </button>
+                <button
+                  type="button"
+                  className="link-btn xs muted"
+                  onClick={() => setFilterWho(null)}
+                >
+                  Clear
+                </button>
+              </div>
+            )}
+          </section>
+        )}
 
         {/* 3. Compact Collapsible Attention Bar */}
         {stalls.length > 0 && (
@@ -472,12 +518,12 @@ export const SwarmOverviewTab: React.FC<SwarmOverviewTabProps> = ({
           </section>
         )}
 
-        {/* 4. Running Right Now (Swarm .o2-run with live spinning rings + shimmer text!) */}
+        {/* 4. Live Dispatch (Active Workers + Multi-CLI Badges) */}
         {runningItems.length > 0 && swarm.status === "active" && (
           <section className="ov-run">
             <div className="ov-run-head">
               <span className="run-ping-dot" aria-hidden="true" />
-              <span className="strong sm">Running</span>
+              <span className="strong sm">Live Dispatch</span>
               <span className="mono muted xs">{runningItems.length}</span>
               <span className="meta-spacer" />
               <span className="ov-phase-pill mono">
@@ -503,7 +549,11 @@ export const SwarmOverviewTab: React.FC<SwarmOverviewTabProps> = ({
                               ? onJumpToTask(item.taskId)
                               : onJumpToMember(item.owner!.name)
                           }
-                          title={item.taskId ? `Open live log for @${item.owner.name}` : `Inspect @${item.owner.name}`}
+                          title={
+                            item.taskId
+                              ? `Open live log for @${item.owner.name}`
+                              : `Inspect @${item.owner.name}`
+                          }
                         >
                           <ChessPieceTile
                             member={item.owner}
@@ -512,6 +562,9 @@ export const SwarmOverviewTab: React.FC<SwarmOverviewTabProps> = ({
                             animate={false}
                           />
                           <span className="mono">@{item.owner.name}</span>
+                          {item.owner.executor && (
+                            <span className="worker-exec-tag mono">{item.owner.executor}</span>
+                          )}
                         </button>
                       )}
                     </div>
@@ -530,95 +583,7 @@ export const SwarmOverviewTab: React.FC<SwarmOverviewTabProps> = ({
           </section>
         )}
 
-        {/* 5. Compact 1-Row Expandable Progress Bar (Swarm .o2-prog!) */}
-        <section className={`ov-prog ${doneOpen ? "open" : ""}`}>
-          <button
-            type="button"
-            className="ov-prog-head"
-            aria-expanded={doneOpen}
-            onClick={() => setDoneOpen((v) => !v)}
-          >
-            <MiniProgressRing
-              done={doneCount}
-              running={inProgressCount || counts.working}
-              blocked={blockedCount || counts.stopped}
-              total={totalSteps}
-            />
-            <span className="ov-prog-text">
-              <strong>
-                {doneCount} of {totalSteps}
-              </strong>{" "}
-              tasks done
-            </span>
-            <span className="meta-spacer" />
-            <span className="ov-prog-chips">
-              {filteredStoppedCount > 0 && (
-                <span className="ov-pchip warn">
-                  <i />
-                  {filteredStoppedCount} stopped
-                </span>
-              )}
-              {threads.filter((t) => t.status !== "done").length > 0 && (
-                <span className="ov-pchip">
-                  {threads.filter((t) => t.status !== "done").length} open
-                </span>
-              )}
-              <ChevronRightIcon size={12} className={`ov-chev ${doneOpen ? "open" : ""}`} />
-            </span>
-          </button>
-
-          <div className={`collapse-wrap ${doneOpen ? "open" : ""}`}>
-            <div className="collapse-inner">
-              <div className="ov-prog-body">
-                {doneSteps.length === 0 ? (
-                  <div className="muted xs">No completed tasks yet.</div>
-                ) : (
-                  <ul className="ov-step-list">
-                    {doneSteps.map((step, i) => (
-                      <li key={`done-${step.title}-${i}`} className="ov-step-row is-done">
-                        {stepIndicator(step.status)}
-                        <span className="ov-step-title">{step.title}</span>
-                        {step.owner && (
-                          <button
-                            type="button"
-                            className="owner-link mono xs"
-                            onClick={() => onJumpToMember(step.owner!)}
-                          >
-                            @{step.owner}
-                          </button>
-                        )}
-                      </li>
-                    ))}
-                  </ul>
-                )}
-                {queuedSteps.length > 0 && (
-                  <div className="ov-queued-sub">
-                    <div className="ov-kicker">Up next · {queuedSteps.length}</div>
-                    <ul className="ov-step-list">
-                      {queuedSteps.map((step, i) => (
-                        <li key={`q-${step.title}-${i}`} className="ov-step-row">
-                          {stepIndicator(step.status)}
-                          <span className="ov-step-title">{step.title}</span>
-                          {step.owner && (
-                            <button
-                              type="button"
-                              className="owner-link mono xs"
-                              onClick={() => onJumpToMember(step.owner!)}
-                            >
-                              @{step.owner}
-                            </button>
-                          )}
-                        </li>
-                      ))}
-                    </ul>
-                  </div>
-                )}
-              </div>
-            </div>
-          </div>
-        </section>
-
-        {/* 6. Compact Expandable Workstream Threads (Swarm .o2-threads!) */}
+        {/* 5. Expandable Workstreams */}
         {threads.length > 0 && (
           <section className="ov-threads">
             <div className="ov-section-h">
@@ -692,6 +657,9 @@ export const SwarmOverviewTab: React.FC<SwarmOverviewTabProps> = ({
                                     >
                                       @{m.name}
                                     </button>
+                                    {m.executor && (
+                                      <span className="deck-exec-pill mono">{m.executor}</span>
+                                    )}
                                     <span className={`member-status-label status-${m.status}`}>
                                       {m.status}
                                     </span>
@@ -727,7 +695,7 @@ export const SwarmOverviewTab: React.FC<SwarmOverviewTabProps> = ({
           </section>
         )}
 
-        {/* 7. Compact Milestones / Screenshots (only if present) */}
+        {/* 6. Recent Milestones / Screenshots */}
         {(recentScreenshots.length > 0 || milestones.length > 0) && (
           <section className="ov-milestones">
             <div className="ov-section-h">

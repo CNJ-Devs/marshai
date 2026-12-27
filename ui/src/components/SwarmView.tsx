@@ -379,7 +379,7 @@ export const SwarmView: React.FC<SwarmViewProps> = ({
                       label: "Members",
                       count: overview.members.length,
                     },
-                    { id: "graph", label: "Graph" },
+                    { id: "graph", label: "Flow" },
                     { id: "raw", label: "Raw" },
                   ] as Array<{ id: SwarmTab; label: string; count?: number }>
                 ).map((item) => (
