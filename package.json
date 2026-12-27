@@ -43,8 +43,9 @@
     "node": ">=20"
   },
   "scripts": {
-    "build": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\" && tsc && chmod +x dist/index.js",
-    "typecheck": "tsc --noEmit",
+    "build:ui": "vite build --config vite.ui.config.ts",
+    "build": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\" && tsc && chmod +x dist/index.js && pnpm build:ui",
+    "typecheck": "tsc --noEmit && tsc -p ui/tsconfig.json --noEmit",
     "check:static": "node --import tsx scripts/check-static.ts",
     "test": "vitest run",
     "test:e2e": "vitest run --config vitest.e2e.config.ts",
@@ -58,9 +59,17 @@
     "zod": "^3.24.0"
   },
   "devDependencies": {
+    "@modelcontextprotocol/ext-apps": "^2.2.0",
     "@types/node": "^22.0.0",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.4.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
     "tsx": "^4.19.0",
     "typescript": "^5.8.0",
+    "vite": "^8.4.6",
+    "vite-plugin-singlefile": "^2.3.4",
     "vitest": "^3.1.0"
   }
 }

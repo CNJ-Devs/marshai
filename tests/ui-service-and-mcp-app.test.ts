@@ -1,0 +1,285 @@
+import { EventEmitter } from "node:events";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { PassThrough } from "node:stream";
+import { execFileSync, type ChildProcess } from "node:child_process";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { afterEach, describe, expect, it } from "vitest";
+import { getDefaultConfig, saveConfig } from "../src/config.js";
+import { TaskRunner } from "../src/runner.js";
+import { createMarshaiServer } from "../src/server.js";
+import { saveTask } from "../src/store.js";
+import type { SpawnFn, TaskRecord } from "../src/types.js";
+import { DASHBOARD_RESOURCE_URI, MCP_APP_MIME_TYPE } from "../src/ui/mcp-app.js";
+import { assertSafeTaskId, resolveSafeTaskFile } from "../src/ui/safe-fs.js";
+
+const tempDirs: string[] = [];
+
+function makeTempDir(prefix = "marshai-ui-svc-"): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+class FakeChildProcess extends EventEmitter {
+  stdin = new PassThrough();
+  stdout = new PassThrough();
+  stderr = new PassThrough();
+  pid = 424242;
+  exitCode: number | null = null;
+  signalCode: NodeJS.Signals | null = null;
+  killedSignals: string[] = [];
+  kill(sig: NodeJS.Signals = "SIGTERM"): boolean {
+    this.killedSignals.push(sig);
+    this.signalCode = sig;
+    this.stdout.end();
+    this.stderr.end();
+    this.emit("close", null);
+    return true;
+  }
+}
+
+afterEach(() => {
+  for (const dir of tempDirs.splice(0)) {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+describe("MCP App dashboard & UI backend service", () => {
+  it("registers ui:// resource, marshai_dashboard entrypoint, and app-only tools", async () => {
+    const home = makeTempDir("marshai-ui-home-");
+    const repo = makeTempDir("marshai-ui-repo-");
+    const configPath = path.join(home, "config.json");
+    saveConfig(getDefaultConfig(), configPath);
+
+    execFileSync("git", ["init", "-b", "main"], { cwd: repo, stdio: "ignore" });
+    execFileSync("git", ["config", "user.email", "test@marshai.local"], { cwd: repo, stdio: "ignore" });
+    execFileSync("git", ["config", "user.name", "Test"], { cwd: repo, stdio: "ignore" });
+    fs.writeFileSync(path.join(repo, "app.ts"), "export const v = 1;\n", "utf8");
+    execFileSync("git", ["add", "."], { cwd: repo, stdio: "ignore" });
+    execFileSync("git", ["commit", "-m", "init"], { cwd: repo, stdio: "ignore" });
+
+    // Seed a legacy task with Markdown output (`use_output_schema: false`, no prompt.txt)
+    const legacyId = "tsk_20260101T000000Z_legacy1";
+    const legacyDir = path.join(home, "tasks", legacyId);
+    fs.mkdirSync(legacyDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(legacyDir, "output.log"),
+      `${JSON.stringify({ type: "item.completed", item: { id: "m1", type: "agent_message", text: "Audit complete" } })}\n`,
+      "utf8"
+    );
+    fs.writeFileSync(
+      path.join(legacyDir, "last-message.txt"),
+      "# Audit Report\n\n- Finding 1\n- Finding 2\n",
+      "utf8"
+    );
+    const legacyRecord: TaskRecord = {
+      taskId: legacyId,
+      kind: "run",
+      executor: "codex",
+      adapter: "codex",
+      cwd: repo,
+      status: "completed",
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:01:00.000Z",
+      completedAt: "2026-01-01T00:01:00.000Z",
+      durationMs: 60_000,
+      logPath: path.join(legacyDir, "output.log"),
+      outputPath: path.join(legacyDir, "last-message.txt"),
+      rawLastMessage: "# Audit Report\n\n- Finding 1\n- Finding 2\n",
+    };
+    saveTask(legacyRecord, home);
+
+    let runningChild: FakeChildProcess | undefined;
+    const fakeSpawn: SpawnFn = (_cmd, args, opts) => {
+      const child = new FakeChildProcess();
+      const outPath = args[args.indexOf("-o") + 1];
+      child.stdin.resume();
+      child.stdin.on("end", () => {
+        if (child.signalCode || child.stdout.writableEnded) return;
+        if (args.includes("exec")) {
+          const isLong = opts.env?.MARSHAI_TASK_ID?.includes("tsk_");
+          if (!runningChild && isLong && args.includes("--json")) {
+            runningChild = child;
+            child.stdout.write(
+              `${JSON.stringify({ type: "item.started", item: { id: "cmd_run", type: "command_execution", command: "npm test", status: "in_progress" } })}\n`
+            );
+            return;
+          }
+          fs.writeFileSync(outPath, "ok", "utf8");
+          child.emit("close", 0);
+        }
+      });
+      return child as unknown as ChildProcess;
+    };
+
+    const runner = new TaskRunner({ marshaiHome: home, configPath, spawnFn: fakeSpawn });
+    const server = createMarshaiServer({ marshaiHome: home, configPath, runner });
+    const client = new Client({ name: "ui-test", version: "1.0.0" });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+
+    // 1. Resource listing & reading
+    const resources = await client.listResources();
+    const uiRes = resources.resources.find((r) => r.uri === DASHBOARD_RESOURCE_URI);
+    expect(uiRes?.mimeType).toBe(MCP_APP_MIME_TYPE);
+
+    const prevHtmlEnv = process.env.MARSHAI_UI_HTML_PATH;
+    const fakeHtmlPath = path.join(home, "mock-dashboard.html");
+    fs.writeFileSync(fakeHtmlPath, "<!doctype html><html><body>MarshAI Test</body></html>", "utf8");
+    process.env.MARSHAI_UI_HTML_PATH = fakeHtmlPath;
+    try {
+      const readRes = await client.readResource({ uri: DASHBOARD_RESOURCE_URI });
+      expect(readRes.contents[0]?.mimeType).toBe(MCP_APP_MIME_TYPE);
+      expect((readRes.contents[0] as { text: string }).text).toContain("MarshAI Test");
+    } finally {
+      if (prevHtmlEnv === undefined) delete process.env.MARSHAI_UI_HTML_PATH;
+      else process.env.MARSHAI_UI_HTML_PATH = prevHtmlEnv;
+    }
+
+    // 2. Model-facing marshai_dashboard works with empty {} and keeps context compact
+    const dashEmpty = await client.callTool({ name: "marshai_dashboard", arguments: {} });
+    expect((dashEmpty.content[0] as { text: string }).text.length).toBeLessThan(120);
+    const dashSc = dashEmpty.structuredContent as { snapshot: { tasks: Array<{ task_id: string }> } };
+    expect(dashSc.snapshot.tasks.some((t) => t.task_id === legacyId)).toBe(true);
+
+    // 3. App-only task detail renders legacy Markdown cleanly
+    const detailRes = await client.callTool({
+      name: "marshai_app_task_detail",
+      arguments: { task_id: legacyId },
+    });
+    const detailSc = detailRes.structuredContent as {
+      is_markdown_output: boolean;
+      raw_output: string;
+      prompt?: string;
+    };
+    expect(detailSc.is_markdown_output).toBe(true);
+    expect(detailSc.raw_output).toContain("# Audit Report");
+    expect(detailSc.prompt).toBeUndefined();
+
+    // 4. Spawn a real running task, verify prompt persistence + live log + git diff + confirm cancel
+    const runRes = await client.callTool({
+      name: "marshai_run",
+      arguments: {
+        cwd: repo,
+        prompt: "# Update app\nChange constant to 2.",
+        sandbox: "workspace-write",
+        use_output_schema: false,
+        wait_ms: 0,
+      },
+    });
+    const runTaskId = (JSON.parse((runRes.content[0] as { text: string }).text) as { task_id: string }).task_id;
+    fs.writeFileSync(path.join(repo, "app.ts"), "export const v = 2;\n", "utf8");
+
+    const liveDetail = await client.callTool({
+      name: "marshai_app_task_detail",
+      arguments: { task_id: runTaskId },
+    });
+    const liveSc = liveDetail.structuredContent as {
+      prompt: string;
+      task: { title: string; sandbox: string; use_output_schema: boolean; cancellable: boolean };
+    };
+    expect(liveSc.prompt).toContain("Change constant to 2.");
+    expect(liveSc.task.title).toBe("Update app");
+    expect(liveSc.task.sandbox).toBe("workspace-write");
+    expect(liveSc.task.use_output_schema).toBe(false);
+    expect(liveSc.task.cancellable).toBe(true);
+
+    const diffRes = await client.callTool({
+      name: "marshai_app_task_diff",
+      arguments: { task_id: runTaskId },
+    });
+    const diffSc = diffRes.structuredContent as { available: boolean; diff_text: string };
+    expect(diffSc.available).toBe(true);
+    expect(diffSc.diff_text).toContain("export const v = 2;");
+
+    // Stats & executors
+    const statsRes = await client.callTool({ name: "marshai_app_stats", arguments: {} });
+    expect((statsRes.structuredContent as { summary: { total_tasks: number } }).summary.total_tasks).toBe(2);
+
+    const execRes = await client.callTool({ name: "marshai_app_executors", arguments: { check_health: false } });
+    expect((execRes.structuredContent as { executors: unknown[] }).executors.length).toBeGreaterThan(0);
+
+    // Cancel requires confirm: true
+    const badCancel = await client.callTool({
+      name: "marshai_app_cancel",
+      arguments: { task_id: runTaskId, confirm: false },
+    });
+    expect(badCancel.isError).toBe(true);
+
+    const okCancel = await client.callTool({
+      name: "marshai_app_cancel",
+      arguments: { task_id: runTaskId, confirm: true },
+    });
+    expect(okCancel.isError).toBeUndefined();
+    expect((okCancel.structuredContent as { signal_sent: boolean }).signal_sent).toBe(true);
+
+    // 5. Swarm app-only tools (create, post, list, overview, board, raw, kill guard, finish)
+    const createdSwarm = await client.callTool({
+      name: "marshai_app_swarm_action",
+      arguments: { action: "create", title: "UI Swarm", goal: "Ship it", cwd: repo },
+    });
+    expect(createdSwarm.isError).toBeUndefined();
+    const swarmId = (createdSwarm.structuredContent as { swarm: { swarmId: string } }).swarm.swarmId;
+
+    const postRes = await client.callTool({
+      name: "marshai_app_swarm_action",
+      arguments: { action: "post", swarm_id: swarmId, text: "Hello board [checkpoint]", wake: false },
+    });
+    expect(postRes.isError).toBeUndefined();
+
+    const swarmsList = await client.callTool({ name: "marshai_app_swarms", arguments: {} });
+    expect((swarmsList.structuredContent as { swarms: Array<{ swarm_id: string }> }).swarms[0]?.swarm_id).toBe(swarmId);
+
+    const ovRes = await client.callTool({
+      name: "marshai_app_swarm_overview",
+      arguments: { swarm_id: swarmId },
+    });
+    expect((ovRes.structuredContent as { swarm: { title: string } }).swarm.title).toBe("UI Swarm");
+
+    const boardRes = await client.callTool({
+      name: "marshai_app_swarm_board",
+      arguments: { swarm_id: swarmId, tag: "checkpoint" },
+    });
+    expect((boardRes.structuredContent as { messages: Array<{ text: string }> }).messages).toHaveLength(1);
+
+    const rawRes = await client.callTool({
+      name: "marshai_app_swarm_raw",
+      arguments: { swarm_id: swarmId, file: "board" },
+    });
+    expect((rawRes.structuredContent as { content: string }).content).toContain("Hello board");
+
+    // Bootstrap defaults to swarms view when an active swarm exists
+    const dashSwarm = await client.callTool({ name: "marshai_dashboard", arguments: {} });
+    expect((dashSwarm.structuredContent as { initial_view: string }).initial_view).toBe("swarms");
+
+    const finishRes = await client.callTool({
+      name: "marshai_app_swarm_action",
+      arguments: { action: "finish", swarm_id: swarmId, summary: "Done" },
+    });
+    expect(finishRes.isError).toBeUndefined();
+  });
+
+  it("blocks path traversal and symlink escapes in safe-fs helpers", () => {
+    const home = makeTempDir("marshai-safe-home-");
+    const outside = makeTempDir("marshai-safe-outside-");
+    const secret = path.join(outside, "secret.txt");
+    fs.writeFileSync(secret, "top-secret", "utf8");
+
+    expect(() => assertSafeTaskId("../escape")).toThrow(/Invalid task_id/);
+    expect(() => assertSafeTaskId("a/b")).toThrow(/Invalid task_id/);
+    expect(() => assertSafeTaskId("tsk\0bad")).toThrow(/Invalid task_id/);
+
+    const taskDir = path.join(home, "tasks", "tsk_symlink_test");
+    fs.mkdirSync(taskDir, { recursive: true });
+    fs.symlinkSync(secret, path.join(taskDir, "output.log"));
+    expect(resolveSafeTaskFile("tsk_symlink_test", "output.log", home)).toBeNull();
+
+    const outsideDir = path.join(outside, "fake_task");
+    fs.mkdirSync(outsideDir, { recursive: true });
+    fs.symlinkSync(outsideDir, path.join(home, "tasks", "tsk_dir_sym"));
+    expect(() => resolveSafeTaskFile("tsk_dir_sym", "output.log", home)).toThrow(/Refusing symlink/);
+  });
+});

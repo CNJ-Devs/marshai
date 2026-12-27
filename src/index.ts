@@ -16,8 +16,12 @@ import {
   upsertRoutingRule,
 } from "./config.js";
 import { TaskRunner } from "./runner.js";
-import { MARSHAI_VERSION } from "./runtime.js";
+import { MARSHAI_VERSION, inspectServerRuntime } from "./runtime.js";
 import { createMarshaiServer } from "./server.js";
+import { startDashboardHttpServer } from "./ui/http-server.js";
+import { MarshaiDashboardService } from "./ui/service.js";
+import { SwarmEngine } from "./swarm/engine.js";
+import { spawn } from "node:child_process";
 import { runSetup, SUPPORTED_HOSTS, type SupportedHost } from "./setup.js";
 import { computeTaskStats, formatStatsReport } from "./stats.js";
 import {
@@ -61,13 +65,15 @@ function printHelp(): void {
   console.log(`marshai v${VERSION} — Command swappable CLI coding agents through one MCP server
 
 Usage:
-  marshai [serve]                           Start stdio MCP server (default)
+  marshai [serve] [--dashboard-only]        Start stdio MCP server (default)
+  marshai ui [--port <n>] [--open]          Start local read-only web dashboard (127.0.0.1)
   marshai setup [options]                   Init config, register host MCPs, and link skill
   marshai init [--force] [--executor <p>]   Create ~/.config/marshai/config.json
   marshai doctor                            Check runtime, config, and executor CLIs
   marshai wait <task_id...> [--any]         Wait without polling until task(s) finish
   marshai config show                       Print active configuration
   marshai config set-default <profile>      Set defaultExecutor profile
+  marshai config set-timeout <ms>           Set defaultTimeoutMs (0 = unlimited, or >= 1000)
   marshai config enable <profile>           Enable an executor profile
   marshai config disable <profile>          Disable an executor profile
   marshai policy [show]                     Print active routing policy
@@ -431,6 +437,30 @@ function cmdConfig(args: string[]): void {
     cfg.defaultExecutor = target;
     saveConfig(cfg, configPath);
     console.log(`Default executor updated to "${target}" in ${configPath}`);
+    return;
+  }
+
+  if (sub === "set-timeout") {
+    const raw = args[1];
+    if (!raw || !/^\d+$/.test(raw)) {
+      console.error("Usage: marshai config set-timeout <ms> (0 for unlimited, or >= 1000)");
+      process.exitCode = 1;
+      return;
+    }
+    const ms = Number.parseInt(raw, 10);
+    if (ms !== 0 && ms < 1000) {
+      console.error("Invalid timeout: expected 0 (unlimited) or an integer >= 1000 milliseconds.");
+      process.exitCode = 1;
+      return;
+    }
+    const cfg = loadConfig(configPath);
+    cfg.defaultTimeoutMs = ms;
+    saveConfig(cfg, configPath);
+    console.log(
+      ms === 0
+        ? `Default timeout set to unlimited (0ms) in ${configPath}`
+        : `Default timeout updated to ${ms}ms in ${configPath}`
+    );
     return;
   }
 
@@ -969,9 +999,10 @@ function cmdPolicy(args: string[]): void {
   process.exitCode = 1;
 }
 
-async function cmdServe(): Promise<void> {
+async function cmdServe(args: string[]): Promise<void> {
+  const dashboardOnly = args.includes("--dashboard-only");
   const runner = new TaskRunner();
-  const server = createMarshaiServer({ runner });
+  const server = createMarshaiServer({ runner, dashboardOnly });
   const transport = new StdioServerTransport();
 
   const shutdown = async () => {
@@ -989,6 +1020,72 @@ async function cmdServe(): Promise<void> {
   await server.connect(transport);
 }
 
+async function cmdUi(args: string[]): Promise<void> {
+  if (args.includes("--help") || args.includes("-h")) {
+    console.log(`Usage:
+  marshai ui [--port <n>] [--host <127.0.0.1|localhost|::1>] [--interactive] [--open]
+
+Options:
+  --port <n>     Port to listen on (default: 4318, use 0 for auto)
+  --host <host>  Loopback host to bind (default: 127.0.0.1)
+  --interactive  Enable local swarm creation, posting, worker dispatch, and model switching
+  --open         Open the dashboard URL in your default browser`);
+    return;
+  }
+
+  const rawPort = parseFlagValue(args, "--port");
+  let port = 4318;
+  if (rawPort !== undefined) {
+    if (!/^\d+$/.test(rawPort)) {
+      console.error(`Invalid --port value: "${rawPort}".`);
+      process.exitCode = 1;
+      return;
+    }
+    port = Number.parseInt(rawPort, 10);
+  }
+  const host = parseFlagValue(args, "--host") ?? "127.0.0.1";
+  const shouldOpen = args.includes("--open");
+  const interactive = args.includes("--interactive");
+
+  const runner = interactive ? new TaskRunner() : undefined;
+  const swarmEngine = interactive && runner ? new SwarmEngine({ runner }) : undefined;
+
+  const service = new MarshaiDashboardService({
+    mode: "http",
+    runner,
+    swarmEngine,
+    allowMutations: interactive,
+    runtimeInfoFn: () => inspectServerRuntime(),
+  });
+  const running = await startDashboardHttpServer({ service, host, port });
+  console.log(`MarshAI Dashboard listening at ${running.url}`);
+  console.log(
+    interactive
+      ? "Mode: interactive local console (swarm actions enabled; loopback-only)."
+      : "Mode: read-only live monitor (pass --interactive for swarm actions; use marshai_cancel in your Commander host to stop tasks)."
+  );
+
+  if (shouldOpen) {
+    const opener =
+      process.platform === "darwin"
+        ? "open"
+        : process.platform === "win32"
+          ? "cmd"
+          : "xdg-open";
+    const openArgs = process.platform === "win32" ? ["/c", "start", "", running.url] : [running.url];
+    const child = spawn(opener, openArgs, { stdio: "ignore", detached: true });
+    child.unref();
+  }
+
+  await new Promise<void>((resolve) => {
+    const stop = () => {
+      void running.close().finally(resolve);
+    };
+    process.once("SIGINT", stop);
+    process.once("SIGTERM", stop);
+  });
+}
+
 async function cmdWait(args: string[]): Promise<void> {
   if (args.includes("--help") || args.includes("-h")) {
     console.log(`Usage:
@@ -996,14 +1093,14 @@ async function cmdWait(args: string[]): Promise<void> {
 
 Options:
   --any              Return as soon as any task_id reaches a terminal status (default: wait for all)
-  --timeout-ms <ms>  Maximum milliseconds to wait before exiting with code 124 (default: 600000)
+  --timeout-ms <ms>  Maximum milliseconds to wait before exiting with code 124 (default: 0 = unlimited)
   --tail-lines <n>   Log tail lines to include (default: omitted on clean structured completion, 20 otherwise)
   --include-raw      Include raw_last_message even on clean structured completion (omitted by default)`);
     return;
   }
 
   let any = false;
-  let timeoutMs = 600_000;
+  let timeoutMs = 0;
   let tailLines: number | undefined;
   let includeRaw: boolean | undefined;
   const taskIds: string[] = [];
@@ -1097,7 +1194,12 @@ async function main(): Promise<void> {
   const [, , command, ...rest] = process.argv;
 
   if (!command || command === "serve") {
-    await cmdServe();
+    await cmdServe(command ? rest : []);
+    return;
+  }
+
+  if (command === "ui") {
+    await cmdUi(rest);
     return;
   }
 

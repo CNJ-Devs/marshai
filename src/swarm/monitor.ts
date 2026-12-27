@@ -1,0 +1,167 @@
+import { parseBoardMessage, resolveMentionRecipients } from "./mentions.js";
+import type {
+  SwarmBoardMessage,
+  SwarmChannelRecord,
+  SwarmMember,
+  SwarmStallFinding,
+} from "./types.js";
+
+export interface SwarmStallThresholds {
+  workingSilentThresholdMs?: number;
+  unansweredMentionThresholdMs?: number;
+  coordinatorIdleThresholdMs?: number;
+  stuckWaitThresholdMs?: number;
+}
+
+const DEFAULT_WORKING_SILENT_MS = 10 * 60_000;
+const DEFAULT_UNANSWERED_MENTION_MS = 5 * 60_000;
+const DEFAULT_COORDINATOR_IDLE_MS = 5 * 60_000;
+const DEFAULT_STUCK_WAIT_MS = 15 * 60_000;
+
+function parseTimeMs(iso: string | undefined): number {
+  if (!iso) return 0;
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) ? ms : 0;
+}
+
+/**
+ * Deterministic 4-class swarm stall detector:
+ * 1. `silent_working`: working member silent past threshold
+ * 2. `unanswered_mention`: waiting/stopped member has unanswered @mention past threshold
+ * 3. `no_coordinator_activity`: worker posted [done]/[checkpoint]/[stall] with no coordinator follow-up
+ * 4. `stuck_wait`: idle swarm with waiting member(s) and zero working members past threshold
+ */
+export function detectSwarmStall(params: {
+  members: readonly SwarmMember[];
+  messages: readonly SwarmBoardMessage[];
+  channels?: readonly SwarmChannelRecord[];
+  nowMs?: number;
+  thresholds?: SwarmStallThresholds;
+}): SwarmStallFinding[] {
+  const nowMs = params.nowMs ?? Date.now();
+  const workingSilentMs =
+    params.thresholds?.workingSilentThresholdMs ?? DEFAULT_WORKING_SILENT_MS;
+  const unansweredMentionMs =
+    params.thresholds?.unansweredMentionThresholdMs ?? DEFAULT_UNANSWERED_MENTION_MS;
+  const coordinatorIdleMs =
+    params.thresholds?.coordinatorIdleThresholdMs ?? DEFAULT_COORDINATOR_IDLE_MS;
+  const stuckWaitMs =
+    params.thresholds?.stuckWaitThresholdMs ?? DEFAULT_STUCK_WAIT_MS;
+
+  const members = params.members;
+  const messages = params.messages;
+  const channels = params.channels ?? [];
+  const memberByName = new Map(members.map((m) => [m.name, m]));
+  const findings: SwarmStallFinding[] = [];
+
+  const lastPostSeqByAuthor = new Map<string, number>();
+  const lastPostTimeByAuthor = new Map<string, number>();
+  for (const msg of messages) {
+    lastPostSeqByAuthor.set(msg.author, msg.seq);
+    lastPostTimeByAuthor.set(msg.author, parseTimeMs(msg.timestamp));
+  }
+
+  // 1. silent_working
+  for (const member of members) {
+    if (member.status !== "working") continue;
+    const lastActivity = Math.max(
+      parseTimeMs(member.lastSeenAt),
+      parseTimeMs(member.updatedAt),
+      lastPostTimeByAuthor.get(member.name) ?? 0
+    );
+    const ageMs = Math.max(0, nowMs - lastActivity);
+    if (lastActivity > 0 && ageMs >= workingSilentMs) {
+      findings.push({
+        kind: "silent_working",
+        member: member.name,
+        ageMs,
+        message: `Member "${member.name}" has been working silently for ${Math.round(ageMs / 1000)}s.`,
+        recommendedAction: `Inspect task log (${member.currentTaskId ?? "active task"}) or cancel/resume "${member.name}".`,
+      });
+    }
+  }
+
+  // 2. unanswered_mention (only latest unanswered mention per recipient)
+  const latestUnansweredByRecipient = new Map<string, SwarmBoardMessage>();
+  for (const msg of messages) {
+    const parsed = parseBoardMessage(msg.text);
+    const recipients = resolveMentionRecipients(parsed, members, channels, msg.author);
+    for (const target of recipients) {
+      const targetLastSeq = lastPostSeqByAuthor.get(target) ?? 0;
+      if (targetLastSeq < msg.seq) {
+        latestUnansweredByRecipient.set(target, msg);
+      }
+    }
+  }
+  for (const [target, msg] of latestUnansweredByRecipient.entries()) {
+    const member = memberByName.get(target);
+    if (!member || member.status === "killed" || member.status === "working") continue;
+    const ageMs = Math.max(0, nowMs - parseTimeMs(msg.timestamp));
+    if (ageMs >= unansweredMentionMs) {
+      findings.push({
+        kind: "unanswered_mention",
+        member: target,
+        seq: msg.seq,
+        ageMs,
+        message: `Mention to "${target}" in #${msg.seq} from "${msg.author}" has gone unanswered for ${Math.round(ageMs / 1000)}s.`,
+        recommendedAction: `Post a follow-up @${target} to wake it, or reassign work.`,
+      });
+    }
+  }
+
+  // 3. no_coordinator_activity
+  const coordinator = memberByName.get("coordinator");
+  if (coordinator && coordinator.status !== "killed") {
+    const coordLastSeq = lastPostSeqByAuthor.get("coordinator") ?? 0;
+    const latestWorkerSignal = [...messages]
+      .reverse()
+      .find(
+        (m) =>
+          m.author !== "coordinator" &&
+          m.seq > coordLastSeq &&
+          (m.tags.includes("done") ||
+            m.tags.includes("checkpoint") ||
+            m.tags.includes("stall"))
+      );
+    if (latestWorkerSignal) {
+      const ageMs = Math.max(0, nowMs - parseTimeMs(latestWorkerSignal.timestamp));
+      if (ageMs >= coordinatorIdleMs) {
+        findings.push({
+          kind: "no_coordinator_activity",
+          member: "coordinator",
+          seq: latestWorkerSignal.seq,
+          ageMs,
+          message: `Coordinator has not responded to #${latestWorkerSignal.seq} (${latestWorkerSignal.author}) for ${Math.round(ageMs / 1000)}s.`,
+          recommendedAction: "Review the latest board update and coordinate next steps or finish the swarm.",
+        });
+      }
+    }
+  }
+
+  // 4. stuck_wait
+  const anyWorking = members.some((m) => m.status === "working");
+  if (!anyWorking) {
+    const waitingMembers = members.filter(
+      (m) => m.status === "waiting" && m.role !== "coordinator"
+    );
+    for (const member of waitingMembers) {
+      const lastActivity = Math.max(
+        parseTimeMs(member.lastSeenAt),
+        parseTimeMs(member.updatedAt),
+        lastPostTimeByAuthor.get(member.name) ?? 0
+      );
+      const ageMs = Math.max(0, nowMs - lastActivity);
+      if (lastActivity > 0 && ageMs >= stuckWaitMs) {
+        findings.push({
+          kind: "stuck_wait",
+          member: member.name,
+          ageMs,
+          message: `No members are working and "${member.name}" has been waiting for ${Math.round(ageMs / 1000)}s.`,
+          recommendedAction: `Dispatch next instruction to @${member.name} or finish/kill idle workers.`,
+        });
+      }
+    }
+  }
+
+  return findings;
+}

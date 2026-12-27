@@ -1,0 +1,673 @@
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import { ChessPieceTile } from "../chess-pieces";
+import type { DashboardClient } from "../client";
+import type {
+  DashboardExecutorEntry,
+  EffortLevel,
+  SwarmBoardMessage,
+  SwarmMember,
+  SwarmMemberRole,
+  SwarmWorkspaceMode,
+} from "../types";
+import { formatRelativeAge } from "../utils";
+import {
+  ChevronRightIcon,
+  GitBranchIcon,
+  MessageIcon,
+  PlusIcon,
+  SearchIcon,
+  StopIcon,
+  TerminalIcon,
+} from "./Icons";
+import type { LiveTaskSummaryMap } from "./SwarmView";
+
+interface SwarmMembersTabProps {
+  client: DashboardClient;
+  swarmId: string;
+  members: SwarmMember[];
+  messages: SwarmBoardMessage[];
+  liveByTaskId: LiveTaskSummaryMap;
+  highlightedMember?: string | null;
+  canMutate: boolean;
+  nowMs: number;
+  onRefresh: () => Promise<void> | void;
+  onPingMember: (name: string) => void;
+  onJumpToTask: (taskId: string) => void;
+  onToast: (msg: string, tone?: "info" | "success" | "error") => void;
+}
+
+const EFFORTS: Array<"" | EffortLevel> = ["", "low", "medium", "high", "xhigh", "max"];
+
+function shortPath(p: string): string {
+  const segs = p.replace(/\\/g, "/").split("/").filter(Boolean);
+  return segs.length > 2 ? `…/${segs.slice(-2).join("/")}` : p;
+}
+
+export const SwarmMembersTab: React.FC<SwarmMembersTabProps> = ({
+  client,
+  swarmId,
+  members,
+  messages,
+  liveByTaskId,
+  highlightedMember,
+  canMutate,
+  nowMs,
+  onRefresh,
+  onPingMember,
+  onJumpToTask,
+  onToast,
+}) => {
+  const [executors, setExecutors] = useState<DashboardExecutorEntry[]>([]);
+  const [search, setSearch] = useState("");
+  const [showAdd, setShowAdd] = useState(false);
+  const [showRetired, setShowRetired] = useState(false);
+
+  const [name, setName] = useState("");
+  const [role, setRole] = useState<SwarmMemberRole>("worker");
+  const [executor, setExecutor] = useState("");
+  const [model, setModel] = useState("");
+  const [effort, setEffort] = useState<"" | EffortLevel>("");
+  const [workspace, setWorkspace] = useState<SwarmWorkspaceMode>("inherit");
+  const [fork, setFork] = useState("");
+  const [shardMode, setShardMode] = useState<"single" | "clones" | "tasks">("single");
+  const [cloneCount, setCloneCount] = useState(2);
+  const [tasksText, setTasksText] = useState("");
+  const [brief, setBrief] = useState("");
+  const [adding, setAdding] = useState(false);
+
+  const [switchingName, setSwitchingName] = useState<string | null>(null);
+  const [swExecutor, setSwExecutor] = useState("");
+  const [swModel, setSwModel] = useState("");
+  const [swEffort, setSwEffort] = useState<"" | EffortLevel>("");
+
+  const [confirmKillName, setConfirmKillName] = useState<string | null>(null);
+  const [forceKill, setForceKill] = useState(false);
+
+  const rowRefs = useRef<Record<string, HTMLElement | null>>({});
+
+  useEffect(() => {
+    void client
+      .getExecutors(false)
+      .then((res) => {
+        setExecutors(res.executors.filter((e) => e.enabled));
+        setExecutor((prev) => prev || res.default_executor);
+      })
+      .catch(() => undefined);
+  }, [client]);
+
+  useEffect(() => {
+    if (!highlightedMember) return;
+    const el = rowRefs.current[highlightedMember];
+    if (el) {
+      el.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    }
+  }, [highlightedMember]);
+
+  const lastPostByAuthor = useMemo(() => {
+    const map = new Map<string, { seq: number; text: string }>();
+    for (const msg of messages) {
+      const firstLine = (msg.text.split("\n")[0] ?? "")
+        .replace(/^(@#?[a-z0-9_-]+[\s,:–—-]*)+/i, "")
+        .replace(/^\[(done|checkpoint|stall|quota)\]\s*/i, "")
+        .replace(/`([^`]+)`/g, "$1")
+        .trim();
+      map.set(msg.author, { seq: msg.seq, text: firstLine });
+    }
+    return map;
+  }, [messages]);
+
+  const q = search.trim().toLowerCase();
+  const matchesQuery = (m: SwarmMember) => {
+    if (!q) return true;
+    const hay = `${m.name} ${m.role} ${m.executor ?? ""} ${m.model ?? ""} ${m.brief ?? ""} ${m.status}`.toLowerCase();
+    return hay.includes(q);
+  };
+
+  const coordinator = useMemo(
+    () => members.find((m) => m.role === "coordinator" || m.name === "coordinator") ?? null,
+    [members]
+  );
+  const activeWorkers = useMemo(
+    () =>
+      members.filter(
+        (m) =>
+          m !== coordinator &&
+          (m.status === "working" || m.status === "stopped") &&
+          matchesQuery(m)
+      ),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [coordinator, members, q]
+  );
+  const standbyWorkers = useMemo(
+    () =>
+      members.filter(
+        (m) => m !== coordinator && m.status === "waiting" && matchesQuery(m)
+      ),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [coordinator, members, q]
+  );
+  const retiredWorkers = useMemo(
+    () =>
+      members.filter(
+        (m) => m !== coordinator && m.status === "killed" && matchesQuery(m)
+      ),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [coordinator, members, q]
+  );
+
+  const handleAddWorker = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!name.trim() || !brief.trim() || adding) return;
+    setAdding(true);
+    try {
+      const taskSlices =
+        shardMode === "tasks"
+          ? tasksText
+              .split(/\r?\n/)
+              .map((l) => l.trim())
+              .filter(Boolean)
+          : undefined;
+      await client.runSwarmAction({
+        action: "add_worker",
+        swarm_id: swarmId,
+        name: name.trim(),
+        role,
+        brief: brief.trim(),
+        ...(executor ? { executor } : {}),
+        ...(model.trim() ? { model: model.trim() } : {}),
+        ...(effort ? { effort } : {}),
+        workspace,
+        ...(fork ? { fork } : {}),
+        ...(shardMode === "clones" && cloneCount > 1 ? { n: cloneCount } : {}),
+        ...(taskSlices && taskSlices.length > 0 ? { tasks: taskSlices } : {}),
+      });
+      setName("");
+      setBrief("");
+      setTasksText("");
+      setShowAdd(false);
+      onToast("Worker dispatched", "success");
+      await onRefresh();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), "error");
+    } finally {
+      setAdding(false);
+    }
+  };
+
+  const openSwitchModel = (m: SwarmMember) => {
+    setSwitchingName(m.name);
+    setSwExecutor(m.executor ?? "");
+    setSwModel(m.model ?? "");
+    setSwEffort(m.effort ?? "");
+  };
+
+  const submitSwitchModel = async (memberName: string) => {
+    try {
+      await client.runSwarmAction({
+        action: "switch_model",
+        swarm_id: swarmId,
+        name: memberName,
+        ...(swExecutor ? { executor: swExecutor } : {}),
+        ...(swModel.trim() ? { model: swModel.trim() } : {}),
+        ...(swEffort ? { effort: swEffort } : {}),
+      });
+      setSwitchingName(null);
+      onToast(`Updated @${memberName} config (session preserved)`, "success");
+      await onRefresh();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), "error");
+    }
+  };
+
+  const submitKill = async (memberName: string) => {
+    try {
+      await client.runSwarmAction({
+        action: "kill_member",
+        swarm_id: swarmId,
+        name: memberName,
+        confirm: true,
+        force: forceKill,
+      });
+      setConfirmKillName(null);
+      setForceKill(false);
+      onToast(`Killed @${memberName}`, "success");
+      await onRefresh();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), "error");
+    }
+  };
+
+  const renderRow = (m: SwarmMember, isCoord: boolean) => {
+    const isHighlighted = highlightedMember === m.name;
+    const activeTask = m.currentTaskId ?? m.lastTaskId;
+    const liveTask = activeTask ? liveByTaskId[activeTask] : undefined;
+    const lastPost = lastPostByAuthor.get(m.name);
+    const liveLine =
+      m.status === "working" && liveTask?.headline
+        ? liveTask.headline
+        : lastPost?.text || m.brief || "";
+
+    const metaParts = [
+      m.model || m.executor,
+      m.effort,
+      lastPost ? `#${lastPost.seq}` : undefined,
+      formatRelativeAge(m.lastSeenAt ?? m.updatedAt, nowMs),
+    ].filter(Boolean);
+
+    return (
+      <article
+        key={m.name}
+        ref={(el) => {
+          rowRefs.current[m.name] = el;
+        }}
+        className={`mrow ${isCoord ? "is-coord" : ""} status-${m.status} ${isHighlighted ? "target-flash" : ""}`}
+      >
+        <ChessPieceTile
+          member={{
+            ...m,
+            status: isCoord && activeWorkers.some((w) => w.status === "working") ? "working" : m.status,
+          }}
+          size="md"
+          showStatusDot={!isCoord}
+        />
+
+        <div className="mrow-col">
+          <div className="mrow-head">
+            <span className={`mrow-name mono ${isCoord ? "is-king-name" : ""}`}>@{m.name}</span>
+            {isCoord ? (
+              <span className="lead-role-tag">Commander</span>
+            ) : (
+              <span className={`member-status-label status-${m.status}`}>{m.status}</span>
+            )}
+            <span className="meta-spacer" />
+            <span className="mono muted xs truncate mrow-meta">{metaParts.join(" · ")}</span>
+          </div>
+
+          {(m.executor || m.worktreePath || m.forkedFrom) && !isCoord && (
+            <div className="mrow-tags">
+              {m.executor && <span className="mrow-tag">{m.executor}</span>}
+              {m.workspaceMode !== "inherit" && (
+                <span className="mrow-tag inline-flex-gap" title={m.worktreePath ?? m.workspaceMode}>
+                  <GitBranchIcon size={9} />
+                  {m.worktreePath ? `${m.workspaceMode} · ${shortPath(m.worktreePath)}` : m.workspaceMode}
+                </span>
+              )}
+              {m.forkedFrom && <span className="mrow-tag mono">fork:@{m.forkedFrom}</span>}
+            </div>
+          )}
+
+          {liveLine && (
+            <div
+              className={`mrow-now ${m.status === "working" ? "live-shimmer-text" : "muted"}`}
+              title={liveLine}
+            >
+              {liveLine}
+            </div>
+          )}
+
+          <div className="mrow-actions">
+            {activeTask && (
+              <button
+                type="button"
+                className="mrow-act-btn"
+                onClick={() => onJumpToTask(activeTask)}
+              >
+                <TerminalIcon size={10} /> Log
+              </button>
+            )}
+            <button
+              type="button"
+              className="mrow-act-btn"
+              onClick={() => onPingMember(m.name)}
+            >
+              <MessageIcon size={10} /> Ping
+            </button>
+            {canMutate && m.status !== "killed" && !isCoord && (
+              <>
+                <button
+                  type="button"
+                  className="mrow-act-btn"
+                  onClick={() =>
+                    switchingName === m.name ? setSwitchingName(null) : openSwitchModel(m)
+                  }
+                >
+                  Model
+                </button>
+                <button
+                  type="button"
+                  className="mrow-act-btn danger"
+                  onClick={() => setConfirmKillName(m.name)}
+                >
+                  <StopIcon size={9} /> Kill
+                </button>
+              </>
+            )}
+          </div>
+
+          <div className={`collapse-wrap ${switchingName === m.name ? "open" : ""}`}>
+            <div className="collapse-inner">
+              {switchingName === m.name && (
+                <div className="inline-popover">
+                  <div className="form-grid compact">
+                    <select
+                      className="select xs full"
+                      value={swExecutor}
+                      onChange={(e) => setSwExecutor(e.target.value)}
+                    >
+                      {executors.map((ex) => (
+                        <option key={ex.name} value={ex.name}>
+                          {ex.name}
+                        </option>
+                      ))}
+                    </select>
+                    <input
+                      type="text"
+                      className="input xs"
+                      placeholder="Model override"
+                      value={swModel}
+                      onChange={(e) => setSwModel(e.target.value)}
+                    />
+                    <select
+                      className="select xs full"
+                      value={swEffort}
+                      onChange={(e) => setSwEffort(e.target.value as "" | EffortLevel)}
+                    >
+                      {EFFORTS.map((ef) => (
+                        <option key={ef || "default"} value={ef}>
+                          {ef || "default"}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div className="form-actions">
+                    <button type="button" className="btn xs ghost" onClick={() => setSwitchingName(null)}>
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      className="btn xs primary"
+                      onClick={() => void submitSwitchModel(m.name)}
+                    >
+                      Apply (keeps session)
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+
+          <div className={`collapse-wrap ${confirmKillName === m.name ? "open" : ""}`}>
+            <div className="collapse-inner">
+              {confirmKillName === m.name && (
+                <div className="inline-popover danger">
+                  <div className="xs">
+                    Kill <strong>@{m.name}</strong>? Active task (if any) will be cancelled.
+                  </div>
+                  <label className="inline-toggle xs">
+                    <input
+                      type="checkbox"
+                      checked={forceKill}
+                      onChange={(e) => setForceKill(e.target.checked)}
+                    />
+                    <span>Force even if worktree has uncommitted changes</span>
+                  </label>
+                  <div className="form-actions">
+                    <button
+                      type="button"
+                      className="btn xs ghost"
+                      onClick={() => {
+                        setConfirmKillName(null);
+                        setForceKill(false);
+                      }}
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      className="btn xs danger"
+                      onClick={() => void submitKill(m.name)}
+                    >
+                      Confirm Kill
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      </article>
+    );
+  };
+
+  return (
+    <div className="swarm-members-pane">
+      <div className="swarm-col">
+        <div className="members-toolbar">
+          <div className="search-wrap">
+            <SearchIcon size={13} className="search-icon" />
+            <input
+              type="search"
+              className="search-input"
+              placeholder="Search members…"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+            />
+          </div>
+          {canMutate && (
+            <button
+              type="button"
+              className="btn xs primary"
+              onClick={() => setShowAdd((s) => !s)}
+            >
+              <PlusIcon size={12} /> {showAdd ? "Close Form" : "Add Worker"}
+            </button>
+          )}
+        </div>
+
+        <div className={`collapse-wrap ${showAdd && canMutate ? "open" : ""}`}>
+          <div className="collapse-inner">
+            {showAdd && canMutate && (
+              <form className="add-worker-form card" onSubmit={(e) => void handleAddWorker(e)}>
+                <div className="form-grid">
+                  <label className="form-field">
+                    <span className="xs muted">Worker Name (what it owns)</span>
+                    <input
+                      type="text"
+                      className="input sm"
+                      placeholder="e.g. parser, verifier, ui"
+                      value={name}
+                      onChange={(e) => setName(e.target.value)}
+                      required
+                    />
+                  </label>
+                  <label className="form-field">
+                    <span className="xs muted">Role</span>
+                    <select
+                      className="select sm full"
+                      value={role}
+                      onChange={(e) => setRole(e.target.value as SwarmMemberRole)}
+                    >
+                      <option value="worker">worker</option>
+                      <option value="monitor">monitor</option>
+                      <option value="narrator">narrator</option>
+                    </select>
+                  </label>
+                  <label className="form-field">
+                    <span className="xs muted">Executor Profile</span>
+                    <select
+                      className="select sm full"
+                      value={executor}
+                      onChange={(e) => setExecutor(e.target.value)}
+                    >
+                      {executors.map((ex) => (
+                        <option key={ex.name} value={ex.name}>
+                          {ex.name} ({ex.adapter})
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="form-field">
+                    <span className="xs muted">Model (optional)</span>
+                    <input
+                      type="text"
+                      className="input sm"
+                      placeholder="CLI default"
+                      value={model}
+                      onChange={(e) => setModel(e.target.value)}
+                    />
+                  </label>
+                  <label className="form-field">
+                    <span className="xs muted">Effort</span>
+                    <select
+                      className="select sm full"
+                      value={effort}
+                      onChange={(e) => setEffort(e.target.value as "" | EffortLevel)}
+                    >
+                      {EFFORTS.map((ef) => (
+                        <option key={ef || "default"} value={ef}>
+                          {ef || "default"}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="form-field">
+                    <span className="xs muted">Workspace</span>
+                    <select
+                      className="select sm full"
+                      value={workspace}
+                      onChange={(e) => setWorkspace(e.target.value as SwarmWorkspaceMode)}
+                    >
+                      <option value="inherit">inherit (shared cwd)</option>
+                      <option value="share">share (isolated worktree)</option>
+                      <option value="branch">branch (isolated worktree)</option>
+                    </select>
+                  </label>
+                  <label className="form-field">
+                    <span className="xs muted">Fork Context From</span>
+                    <select
+                      className="select sm full"
+                      value={fork}
+                      onChange={(e) => setFork(e.target.value)}
+                    >
+                      <option value="">None (fresh)</option>
+                      {members.map((m) => (
+                        <option key={m.name} value={m.name}>
+                          @{m.name}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="form-field">
+                    <span className="xs muted">Shard Mode</span>
+                    <select
+                      className="select sm full"
+                      value={shardMode}
+                      onChange={(e) => setShardMode(e.target.value as "single" | "clones" | "tasks")}
+                    >
+                      <option value="single">Single worker</option>
+                      <option value="clones">Homogeneous clones (n)</option>
+                      <option value="tasks">Task slices (lines)</option>
+                    </select>
+                  </label>
+                </div>
+
+                {shardMode === "clones" && (
+                  <label className="form-field">
+                    <span className="xs muted">Clone count (1–16)</span>
+                    <input
+                      type="number"
+                      className="input sm"
+                      min={2}
+                      max={16}
+                      value={cloneCount}
+                      onChange={(e) =>
+                        setCloneCount(Math.max(2, Math.min(16, Number(e.target.value) || 2)))
+                      }
+                    />
+                  </label>
+                )}
+
+                {shardMode === "tasks" && (
+                  <label className="form-field">
+                    <span className="xs muted">Per-worker slices (one per line)</span>
+                    <textarea
+                      className="composer-textarea"
+                      rows={3}
+                      placeholder={"Slice A: API layer\nSlice B: UI components"}
+                      value={tasksText}
+                      onChange={(e) => setTasksText(e.target.value)}
+                    />
+                  </label>
+                )}
+
+                <label className="form-field">
+                  <span className="xs muted">Assignment Brief</span>
+                  <textarea
+                    className="composer-textarea"
+                    rows={2}
+                    placeholder="Deterministic brief posted publicly to the swarm board…"
+                    value={brief}
+                    onChange={(e) => setBrief(e.target.value)}
+                    required
+                  />
+                </label>
+
+                <div className="form-actions">
+                  <button type="button" className="btn xs ghost" onClick={() => setShowAdd(false)}>
+                    Cancel
+                  </button>
+                  <button type="submit" className="btn xs primary" disabled={adding}>
+                    {adding ? "Dispatching…" : "Dispatch Worker"}
+                  </button>
+                </div>
+              </form>
+            )}
+          </div>
+        </div>
+
+        {/* Swarm-style separated high-density roster groups */}
+        {coordinator && matchesQuery(coordinator) && (
+          <section className="mgroup mgroup-coord">{renderRow(coordinator, true)}</section>
+        )}
+
+        {activeWorkers.length > 0 && (
+          <section className="mgroup">
+            <h3 className="mgroup-h">
+              Active <em>{activeWorkers.length}</em>
+            </h3>
+            <div className="mlist">{activeWorkers.map((w) => renderRow(w, false))}</div>
+          </section>
+        )}
+
+        {standbyWorkers.length > 0 && (
+          <section className="mgroup">
+            <h3 className="mgroup-h">
+              Standing by <em>{standbyWorkers.length}</em>
+            </h3>
+            <div className="mlist">{standbyWorkers.map((w) => renderRow(w, false))}</div>
+          </section>
+        )}
+
+        {retiredWorkers.length > 0 && (
+          <section className="mgroup mgroup-retired">
+            <button
+              type="button"
+              className="mgroup-toggle"
+              aria-expanded={showRetired}
+              onClick={() => setShowRetired((v) => !v)}
+            >
+              <span>Retired</span>
+              <em>{retiredWorkers.length}</em>
+              <ChevronRightIcon size={12} className={`ov-chev ${showRetired ? "open" : ""}`} />
+            </button>
+            <div className={`collapse-wrap ${showRetired ? "open" : ""}`}>
+              <div className="collapse-inner">
+                <div className="mlist">{retiredWorkers.map((w) => renderRow(w, false))}</div>
+              </div>
+            </div>
+          </section>
+        )}
+      </div>
+    </div>
+  );
+};

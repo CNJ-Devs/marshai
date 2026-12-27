@@ -14,7 +14,8 @@ import {
   isValidStrategyName,
 } from "./strategy.js";
 
-const AdapterKindSchema = z.enum(["codex", "claude", "antigravity"]);
+const AdapterKindSchema = z.enum(["codex", "claude", "antigravity", "custom"]);
+const CustomOutputFormatSchema = z.enum(["text", "json-envelope", "jsonl"]);
 const SandboxModeSchema = z.enum([
   "read-only",
   "workspace-write",
@@ -40,6 +41,12 @@ export const ExecutorProfileConfigSchema = z.object({
   useOutputSchema: z.boolean().optional(),
   skipGitRepoCheck: z.boolean().optional(),
   extraArgs: z.array(z.string()).optional(),
+  runArgs: z.array(z.string()).optional(),
+  resumeArgs: z.array(z.string()).optional(),
+  reviewArgs: z.array(z.string()).optional(),
+  healthcheckArgs: z.array(z.string()).optional(),
+  stdinPrompt: z.boolean().optional(),
+  outputFormat: CustomOutputFormatSchema.optional(),
   env: z.record(z.string(), z.string()).optional(),
   description: z.string().optional(),
 });
@@ -71,7 +78,12 @@ export const MarshaiConfigSchema = z.object({
   version: z.literal(1),
   defaultExecutor: z.string().min(1),
   defaultWaitMs: z.number().int().min(0),
-  defaultTimeoutMs: z.number().int().min(1000),
+  defaultTimeoutMs: z
+    .number()
+    .int()
+    .refine((v) => v === 0 || v >= 1000, {
+      message: "defaultTimeoutMs must be 0 (unlimited) or >= 1000",
+    }),
   strategy: StrategyNameSchema.optional(),
   executors: z.record(z.string(), ExecutorProfileConfigSchema),
   policy: RoutingPolicyConfigSchema.optional(),
@@ -126,14 +138,13 @@ export function getDefaultConfig(): MarshaiConfig {
     version: 1,
     defaultExecutor: "codex",
     defaultWaitMs: 30_000,
-    defaultTimeoutMs: 600_000,
+    defaultTimeoutMs: 0,
     strategy: DEFAULT_STRATEGY_NAME,
     executors: {
       codex: {
         adapter: "codex",
         enabled: true,
         command: "codex",
-        effort: "high",
         role: "Deterministic implementation & test runner",
         tags: ["implementation", "refactor", "tests", "worktree"],
         sandbox: "workspace-write",
@@ -146,7 +157,6 @@ export function getDefaultConfig(): MarshaiConfig {
         adapter: "codex",
         enabled: true,
         command: "codex",
-        effort: "high",
         role: "Read-only reviewer & diagnostics",
         tags: ["review", "audit", "readonly"],
         sandbox: "read-only",
@@ -159,7 +169,6 @@ export function getDefaultConfig(): MarshaiConfig {
         adapter: "claude",
         enabled: true,
         command: "claude",
-        effort: "high",
         role: "Structured reasoning & codebase edits",
         tags: ["implementation", "architecture", "worktree"],
         sandbox: "workspace-write",
@@ -171,7 +180,6 @@ export function getDefaultConfig(): MarshaiConfig {
         adapter: "claude",
         enabled: true,
         command: "claude",
-        effort: "high",
         role: "Read-only architecture & diff reviewer",
         tags: ["review", "audit", "readonly"],
         sandbox: "read-only",
@@ -183,7 +191,6 @@ export function getDefaultConfig(): MarshaiConfig {
         adapter: "antigravity",
         enabled: true,
         command: "agy",
-        effort: "high",
         role: "Multimodal & fast repository execution",
         tags: ["implementation", "ui", "fast"],
         sandbox: "workspace-write",
@@ -195,7 +202,6 @@ export function getDefaultConfig(): MarshaiConfig {
         adapter: "antigravity",
         enabled: true,
         command: "agy",
-        effort: "high",
         role: "Read-only large-context explorer & auditor",
         tags: ["audit", "research", "readonly"],
         sandbox: "read-only",

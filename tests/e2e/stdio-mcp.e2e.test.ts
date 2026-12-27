@@ -837,4 +837,71 @@ describe("MarshAI built-artifact stdio MCP & CLI E2E", () => {
       },
     });
   });
+
+  it("serves MCP App dashboard resource, entrypoint tool, and app-only tools over built stdio server", async () => {
+    const marshaiHome = makeTempDir("marshai-e2e-ui-home-");
+    const codexHome = makeTempDir("marshai-e2e-ui-codex-");
+    const repo = makeTempDir("marshai-e2e-ui-repo-");
+    const binDir = createFakeBinDir();
+    writeCodexOnlyConfig(marshaiHome);
+
+    const env = buildIsolatedEnv(marshaiHome, codexHome, binDir);
+    const transport = new StdioClientTransport({
+      command: process.execPath,
+      args: [DIST_ENTRY, "serve"],
+      env,
+      stderr: "pipe",
+    });
+    const client = new Client({ name: "marshai-e2e-ui", version: "1.0.0" });
+    await client.connect(transport);
+    try {
+      const resources = await client.listResources();
+      const uiRes = resources.resources.find((r) => r.uri === "ui://marshai/dashboard.html");
+      expect(uiRes?.mimeType).toBe("text/html;profile=mcp-app");
+
+      const htmlRes = await client.readResource({ uri: "ui://marshai/dashboard.html" });
+      expect(htmlRes.contents[0]?.mimeType).toBe("text/html;profile=mcp-app");
+      const htmlText = (htmlRes.contents[0] as { text: string }).text;
+      expect(htmlText).toContain("<!doctype html>");
+      expect(htmlText.length).toBeGreaterThan(5000);
+      expect(htmlText.length).toBeLessThan(10 * 1024 * 1024);
+
+      const tools = await client.listTools();
+      const dashTool = tools.tools.find((t) => t.name === "marshai_dashboard");
+      expect(dashTool?._meta).toMatchObject({
+        ui: { resourceUri: "ui://marshai/dashboard.html" },
+      });
+      const appTasksTool = tools.tools.find((t) => t.name === "marshai_app_tasks");
+      expect(appTasksTool?._meta).toMatchObject({ ui: { visibility: ["app"] } });
+
+      const runRes = await client.callTool({
+        name: "marshai_run",
+        arguments: { cwd: repo, prompt: "# E2E UI task\nVerify dashboard.", wait_ms: 5000 },
+      });
+      const runData = JSON.parse((runRes.content[0] as { text: string }).text) as {
+        task_id: string;
+        raw_last_message?: string;
+        log_tail?: string;
+      };
+      // Context Firewall preserved on existing marshai_run
+      expect(runData.raw_last_message).toBeUndefined();
+      expect(runData.log_tail).toBeUndefined();
+
+      const dashRes = await client.callTool({ name: "marshai_dashboard", arguments: {} });
+      expect((dashRes.content[0] as { text: string }).text.length).toBeLessThan(120);
+
+      const detailRes = await client.callTool({
+        name: "marshai_app_task_detail",
+        arguments: { task_id: runData.task_id },
+      });
+      const detail = detailRes.structuredContent as {
+        prompt?: string;
+        task: { task_id: string; title: string };
+      };
+      expect(detail.task.task_id).toBe(runData.task_id);
+      expect(detail.prompt).toContain("Verify dashboard.");
+    } finally {
+      await client.close();
+    }
+  });
 });

@@ -198,7 +198,7 @@ export async function waitForTasks(
   }
 
   const mode: WaitMode = options.mode ?? "all";
-  const timeoutMs = options.timeoutMs ?? 600_000;
+  const timeoutMs = options.timeoutMs ?? 0;
   const pollIntervalMs = Math.max(25, options.pollIntervalMs ?? 500);
   const home = options.marshaiHome ?? getMarshaiHome();
 

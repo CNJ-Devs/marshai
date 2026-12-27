@@ -79,15 +79,57 @@ describe("MarshAI MCP Server", () => {
     ]);
 
     const tools = await client.listTools();
-    const names = tools.tools.map((t) => t.name).sort();
-    expect(names).toEqual([
+    const modelVisibleNames = tools.tools
+      .filter((t) => {
+        const ui = (t._meta as { ui?: { visibility?: string[] } } | undefined)?.ui;
+        return !ui?.visibility || ui.visibility.includes("model");
+      })
+      .map((t) => t.name)
+      .sort();
+    expect(modelVisibleNames).toEqual([
+      "marshai_board",
       "marshai_cancel",
+      "marshai_dashboard",
       "marshai_list",
       "marshai_resume",
       "marshai_review",
       "marshai_run",
       "marshai_status",
+      "marshai_swarm",
     ]);
+
+    const appOnlyNames = tools.tools
+      .filter((t) => {
+        const ui = (t._meta as { ui?: { visibility?: string[] } } | undefined)?.ui;
+        return ui?.visibility?.length === 1 && ui.visibility[0] === "app";
+      })
+      .map((t) => t.name)
+      .sort();
+    expect(appOnlyNames).toEqual([
+      "marshai_app_cancel",
+      "marshai_app_executors",
+      "marshai_app_stats",
+      "marshai_app_swarm_action",
+      "marshai_app_swarm_board",
+      "marshai_app_swarm_overview",
+      "marshai_app_swarm_raw",
+      "marshai_app_swarms",
+      "marshai_app_task_detail",
+      "marshai_app_task_diff",
+      "marshai_app_task_log",
+      "marshai_app_tasks",
+    ]);
+
+    const dashboardTool = tools.tools.find((t) => t.name === "marshai_dashboard");
+    expect(dashboardTool?._meta).toMatchObject({
+      ui: { resourceUri: "ui://marshai/dashboard.html" },
+      "com.google.antigravity/ui": {
+        entrypoints: [
+          { type: "aux_pane", title: "MarshAI", hideFloatingComposer: true },
+          { type: "global", title: "MarshAI" },
+        ],
+      },
+    });
 
     const listRes = await client.callTool({ name: "marshai_list", arguments: {} });
     const listData = JSON.parse(
