@@ -12,7 +12,6 @@ import {
   CloseIcon,
   CrownIcon,
   PlusIcon,
-  RefreshIcon,
 } from "./Icons";
 import { LegionBoardTab } from "./LegionBoardTab";
 import { LegionGraphTab } from "./LegionGraphTab";
@@ -33,6 +32,8 @@ interface LegionViewProps {
   isNarrow: boolean;
   nowMs: number;
   liveByTaskId: LiveTaskSummaryMap;
+  refreshTick?: number;
+  onRefreshingChange?: (refreshing: boolean) => void;
   onJumpToTask: (taskId: string) => void;
   onLegionsMeta?: (activeCount: number, workingCount: number) => void;
   onToast: (msg: string, tone?: "info" | "success" | "error") => void;
@@ -44,6 +45,8 @@ export const LegionView: React.FC<LegionViewProps> = ({
   isNarrow,
   nowMs,
   liveByTaskId,
+  refreshTick = 0,
+  onRefreshingChange,
   onJumpToTask,
   onLegionsMeta,
   onToast,
@@ -55,7 +58,6 @@ export const LegionView: React.FC<LegionViewProps> = ({
   const [overview, setOverview] = useState<LegionOverview | null>(null);
   const [board, setBoard] = useState<DashboardLegionBoardResponse | null>(null);
   const [loading, setLoading] = useState(true);
-  const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const [boardChannel, setBoardChannel] = useState<string | undefined>(undefined);
@@ -75,7 +77,7 @@ export const LegionView: React.FC<LegionViewProps> = ({
     async (opts?: { silent?: boolean; forceLegionId?: string }) => {
       if (inFlightRef.current) return;
       inFlightRef.current = true;
-      if (!opts?.silent) setRefreshing(true);
+      if (!opts?.silent) onRefreshingChange?.(true);
       try {
         const listRes = await client.listLegions(50);
         setLegions(listRes.legions);
@@ -111,11 +113,25 @@ export const LegionView: React.FC<LegionViewProps> = ({
       } finally {
         inFlightRef.current = false;
         setLoading(false);
-        setRefreshing(false);
+        onRefreshingChange?.(false);
       }
     },
-    [client, onLegionsMeta, selectedId]
+    [client, onLegionsMeta, onRefreshingChange, selectedId]
   );
+
+  useEffect(() => {
+    return () => {
+      onRefreshingChange?.(false);
+    };
+  }, [onRefreshingChange]);
+
+  const lastRefreshTickRef = useRef(refreshTick);
+  useEffect(() => {
+    if (refreshTick !== lastRefreshTickRef.current) {
+      lastRefreshTickRef.current = refreshTick;
+      void refreshAll();
+    }
+  }, [refreshTick, refreshAll]);
 
   useEffect(() => {
     void refreshAll({ forceLegionId: initialLegionId ?? undefined });
@@ -356,15 +372,6 @@ export const LegionView: React.FC<LegionViewProps> = ({
                       <PlusIcon size={13} />
                     </button>
                   )}
-                  <button
-                    type="button"
-                    className="icon-btn ghost xs"
-                    onClick={() => void refreshAll()}
-                    title="Refresh legion"
-                    aria-label="Refresh legion"
-                  >
-                    <RefreshIcon size={12} className={refreshing ? "spin" : ""} />
-                  </button>
                 </div>
               </div>
 

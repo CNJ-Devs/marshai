@@ -71,6 +71,10 @@ export const App: React.FC = () => {
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [toast, setToast] = useState<ToastState | null>(null);
   const [themePref, setThemePref] = useState<ThemePreference>(() => initThemeController().preference);
+  const [legionRefreshTick, setLegionRefreshTick] = useState(0);
+  const [statsRefreshTick, setStatsRefreshTick] = useState(0);
+  const [legionRefreshing, setLegionRefreshing] = useState(false);
+  const [statsRefreshing, setStatsRefreshing] = useState(false);
 
   useEffect(() => {
     return subscribeTheme((pref) => setThemePref(pref));
@@ -265,6 +269,21 @@ export const App: React.FC = () => {
     setMobileShowDetail(true);
   }, []);
 
+  const handleRefresh = useCallback(() => {
+    if (view === "legions") {
+      setLegionRefreshTick((n) => n + 1);
+      void fetchTasks({ silent: true });
+    } else if (view === "stats") {
+      setStatsRefreshTick((n) => n + 1);
+      void fetchTasks({ silent: true });
+    } else {
+      void fetchTasks();
+    }
+  }, [fetchTasks, view]);
+
+  const isActiveViewRefreshing =
+    view === "legions" ? legionRefreshing : view === "stats" ? statsRefreshing : listRefreshing;
+
   // Keyboard navigation (`j`/`k`/`r`/`Esc`)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -280,7 +299,7 @@ export const App: React.FC = () => {
       }
       if (e.key === "r" && !e.metaKey && !e.ctrlKey) {
         e.preventDefault();
-        void fetchTasks();
+        handleRefresh();
       } else if (e.key === "Escape" && isNarrow && mobileShowDetail) {
         e.preventDefault();
         setMobileShowDetail(false);
@@ -296,7 +315,7 @@ export const App: React.FC = () => {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [fetchTasks, isNarrow, mobileShowDetail, selectedIndex, tasks, view]);
+  }, [handleRefresh, isNarrow, mobileShowDetail, selectedIndex, tasks, view]);
 
   const groupedTasks = useMemo(() => {
     if (groupMode !== "cwd") return null;
@@ -412,43 +431,73 @@ export const App: React.FC = () => {
 
   return (
     <div className="app-shell">
-      {/* Compact Top Global Bar (38px — minimal chrome, high density) */}
+      {/* Compact Top Global Bar (38px — fixed-position tabs, unified refresh) */}
       <header className="topbar">
-        <div className="topbar-brand">
-          <MarshLogo size={17} />
-          <span className="brand-name">
-            Marsh<span className="brand-accent">AI</span>
-          </span>
+        <div className="topbar-left">
+          <div className="topbar-brand">
+            <MarshLogo size={17} />
+            <span className="brand-name">
+              Marsh<span className="brand-accent">AI</span>
+            </span>
+          </div>
+
+          <nav className="topbar-tabs-wrap" aria-label="Primary views">
+            <div className="segmented xs topbar-tabs" role="tablist">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={view === "legions"}
+                className={view === "legions" ? "active" : ""}
+                onClick={() => setView("legions")}
+              >
+                <CrownIcon size={11} />
+                <span>Legions</span>
+                {legionActiveCount > 0 && <span className="chip-count">{legionActiveCount}</span>}
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={view === "tasks"}
+                className={view === "tasks" ? "active" : ""}
+                onClick={() => setView("tasks")}
+              >
+                <LayersIcon size={11} />
+                <span>Tasks</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={view === "stats"}
+                className={view === "stats" ? "active" : ""}
+                onClick={() => setView("stats")}
+              >
+                <BarChartIcon size={11} />
+                <span>Stats</span>
+              </button>
+            </div>
+          </nav>
         </div>
 
-        <nav className="topbar-nav">
-          <div className="segmented xs">
-            <button
-              type="button"
-              className={view === "legions" ? "active" : ""}
-              onClick={() => setView("legions")}
-            >
-              <CrownIcon size={11} />
-              <span>Legions</span>
-              {legionActiveCount > 0 && <span className="chip-count">{legionActiveCount}</span>}
-            </button>
-            <button
-              type="button"
-              className={view === "tasks" ? "active" : ""}
-              onClick={() => setView("tasks")}
-            >
-              <LayersIcon size={11} />
-              <span>Tasks</span>
-            </button>
-            <button
-              type="button"
-              className={view === "stats" ? "active" : ""}
-              onClick={() => setView("stats")}
-            >
-              <BarChartIcon size={11} />
-              <span>Stats</span>
-            </button>
-          </div>
+        <div className="topbar-actions">
+          <span
+            className={`live-ping-pill ${hasRunning || legionWorkingCount > 0 ? "is-live" : "is-idle"}`}
+            title={
+              legionWorkingCount > 0
+                ? `${legionWorkingCount} active workers`
+                : hasRunning
+                  ? `${counts.running} running tasks`
+                  : "Idle — watching automatically"
+            }
+          >
+            <span className="ping-dot" aria-hidden="true" />
+            <span className="ping-text">
+              {legionWorkingCount > 0
+                ? `${legionWorkingCount} live`
+                : hasRunning
+                  ? `${counts.running} live`
+                  : "Idle"}
+            </span>
+          </span>
           <div className="theme-switcher" role="group" aria-label="Color theme">
             {isNarrow ? (
               <button
@@ -502,36 +551,16 @@ export const App: React.FC = () => {
               </>
             )}
           </div>
-          <span
-            className={`live-ping-pill ${hasRunning || legionWorkingCount > 0 ? "is-live" : "is-idle"}`}
-            title={
-              legionWorkingCount > 0
-                ? `${legionWorkingCount} active workers`
-                : hasRunning
-                  ? `${counts.running} running tasks`
-                  : "Idle — watching automatically"
-            }
+          <button
+            type="button"
+            className="icon-btn ghost xs topbar-refresh-btn"
+            onClick={handleRefresh}
+            title="Refresh (r)"
+            aria-label="Refresh current view"
           >
-            <span className="ping-dot" aria-hidden="true" />
-            <span className="ping-text">
-              {legionWorkingCount > 0
-                ? `${legionWorkingCount} live`
-                : hasRunning
-                  ? `${counts.running} live`
-                  : "Idle"}
-            </span>
-          </span>
-          {view !== "legions" && (
-            <button
-              type="button"
-              className="icon-btn ghost xs"
-              onClick={() => void fetchTasks()}
-              title="Refresh (r)"
-            >
-              <RefreshIcon size={13} className={listRefreshing ? "spin" : ""} />
-            </button>
-          )}
-        </nav>
+            <RefreshIcon size={13} className={isActiveViewRefreshing ? "spin" : ""} />
+          </button>
+        </div>
       </header>
 
       {/* Main Content with smooth view enter transitions */}
@@ -543,6 +572,8 @@ export const App: React.FC = () => {
             isNarrow={isNarrow}
             nowMs={nowMs}
             liveByTaskId={liveByTaskId}
+            refreshTick={legionRefreshTick}
+            onRefreshingChange={setLegionRefreshing}
             onLegionsMeta={(act, wrk) => {
               setLegionActiveCount(act);
               setLegionWorkingCount(wrk);
@@ -561,6 +592,8 @@ export const App: React.FC = () => {
           <StatsHealthView
             client={client}
             cwds={snapshot?.facets.cwds ?? []}
+            refreshTick={statsRefreshTick}
+            onRefreshingChange={setStatsRefreshing}
             onToast={showToast}
           />
         </div>
