@@ -9,6 +9,7 @@ import { encodeGif89a } from "../gif-encoder";
 import {
   aggregateHandoffs,
   buildHandoffTrail,
+  computeMentionEdgePath,
   computePortRoutedEdge,
   resolveMessageTargets,
   type NodeBox,
@@ -69,7 +70,8 @@ interface RenderedBeam {
   midX: number;
   midY: number;
   tone: "king" | "worker" | "incoming" | "ambient";
-  count?: number;
+  badgeLabel?: string;
+  bidirectional?: boolean;
   animated: boolean;
 }
 
@@ -358,6 +360,7 @@ export const SwarmGraphTab: React.FC<SwarmGraphTabProps> = ({
   const [gifModal, setGifModal] = useState<{ url: string; bytes: number; frames: number } | null>(null);
 
   const mapBoxRef = useRef<HTMLDivElement | null>(null);
+  const clusterGridRef = useRef<HTMLDivElement | null>(null);
   const nodeElRefs = useRef<Record<string, HTMLElement | null>>({});
   const [mapSize, setMapSize] = useState({ width: 640, height: 320 });
   const [beams, setBeams] = useState<RenderedBeam[]>([]);
@@ -537,37 +540,78 @@ export const SwarmGraphTab: React.FC<SwarmGraphTabProps> = ({
       };
     };
 
+    const gridRect = clusterGridRef.current?.getBoundingClientRect();
+    const hubBox = coordinator ? boxOf(coordinator.name) : null;
+    // Empty horizontal corridor strictly between Commander Hub bottom and Cluster Grid top
+    const upperCorridorY =
+      hubBox && gridRect
+        ? (hubBox.top + hubBox.height + (gridRect.top - br.top)) / 2
+        : undefined;
+    // Empty lower bus strictly between Cluster Grid bottom and Handoffs card top
+    const lowerBusY = gridRect ? gridRect.bottom - br.top + 18 : undefined;
+
     const next: RenderedBeam[] = [];
 
     if (focusMember) {
-      // Spotlight mode: show ALL direct incoming & outgoing handoffs for focused piece with count pills!
+      // Spotlight mode: collapse opposing bidirectional pairs into ONE clean dual-arrow edge (zero line stacking!)
       const related = aggregatedHandoffs.filter(
         (h) => h.from === focusMember || h.to === focusMember
       );
-      related.forEach((h, idx) => {
-        const fromBox = boxOf(h.from);
-        const toBox = boxOf(h.to);
+      const pairMap = new Map<
+        string,
+        {
+          peer: string;
+          outCount: number;
+          inCount: number;
+        }
+      >();
+      for (const h of related) {
+        const peer = h.from === focusMember ? h.to : h.from;
+        const entry = pairMap.get(peer) ?? { peer, outCount: 0, inCount: 0 };
+        if (h.from === focusMember) entry.outCount += h.count;
+        else entry.inCount += h.count;
+        pairMap.set(peer, entry);
+      }
+
+      const pairs = [...pairMap.values()];
+      pairs.forEach((p, idx) => {
+        const isBidirectional = p.outCount > 0 && p.inCount > 0;
+        const fromName = p.outCount > 0 ? focusMember : p.peer;
+        const toName = p.outCount > 0 ? p.peer : focusMember;
+        const fromBox = boxOf(fromName);
+        const toBox = boxOf(toName);
         if (!fromBox || !toBox) return;
-        const lane = related.length > 1 ? (idx - (related.length - 1) / 2) * 7 : 0;
+        const lane = pairs.length > 1 ? (idx - (pairs.length - 1) / 2) * 5 : 0;
         const geom = computePortRoutedEdge(fromBox, toBox, {
-          fromIsHub: h.from === coordinator?.name,
-          toIsHub: h.to === coordinator?.name,
+          fromIsHub: fromName === coordinator?.name,
+          toIsHub: toName === coordinator?.name,
           laneOffset: lane,
           containerWidth: br.width,
+          upperCorridorY,
+          lowerBusY,
         });
-        const tone: RenderedBeam["tone"] =
-          h.to === focusMember
+        const tone: RenderedBeam["tone"] = isBidirectional
+          ? fromName === coordinator?.name || toName === coordinator?.name
+            ? "king"
+            : "worker"
+          : toName === focusMember
             ? "incoming"
-            : h.from === coordinator?.name
+            : fromName === coordinator?.name
               ? "king"
               : "worker";
+        const badgeLabel = isBidirectional
+          ? `${p.outCount}⇄${p.inCount}`
+          : Math.max(p.outCount, p.inCount) > 1
+            ? `×${Math.max(p.outCount, p.inCount)}`
+            : undefined;
         next.push({
-          key: `spot-${h.from}-${h.to}`,
-          from: h.from,
-          to: h.to,
+          key: `spot-${fromName}-${toName}`,
+          from: fromName,
+          to: toName,
           ...geom,
           tone,
-          count: h.count,
+          badgeLabel,
+          bidirectional: isBidirectional,
           animated: true,
         });
       });
@@ -598,6 +642,8 @@ export const SwarmGraphTab: React.FC<SwarmGraphTabProps> = ({
           fromIsHub: h.from === coordinator?.name,
           toIsHub: h.to === coordinator?.name,
           containerWidth: br.width,
+          upperCorridorY,
+          lowerBusY,
         });
         next.push({
           key: `amb-${h.from}-${h.to}`,
@@ -623,6 +669,8 @@ export const SwarmGraphTab: React.FC<SwarmGraphTabProps> = ({
             toIsHub: target === coordinator?.name,
             laneOffset: lane,
             containerWidth: br.width,
+            upperCorridorY,
+            lowerBusY,
           });
           const summary = aggregatedHandoffs.find(
             (h) => h.from === activeMsg.author && h.to === target
@@ -633,7 +681,7 @@ export const SwarmGraphTab: React.FC<SwarmGraphTabProps> = ({
             to: target,
             ...geom,
             tone: activeMsg.author === coordinator?.name ? "king" : "worker",
-            count: summary && summary.count > 1 ? summary.count : undefined,
+            badgeLabel: summary && summary.count > 1 ? `×${summary.count}` : undefined,
             animated: true,
           });
         });
@@ -965,7 +1013,7 @@ export const SwarmGraphTab: React.FC<SwarmGraphTabProps> = ({
                       refY="5"
                       markerWidth="5.5"
                       markerHeight="5.5"
-                      orient="auto"
+                      orient="auto-start-reverse"
                     >
                       <path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="var(--marsh-king)" />
                     </marker>
@@ -976,7 +1024,7 @@ export const SwarmGraphTab: React.FC<SwarmGraphTabProps> = ({
                       refY="5"
                       markerWidth="5.5"
                       markerHeight="5.5"
-                      orient="auto"
+                      orient="auto-start-reverse"
                     >
                       <path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="var(--marsh-accent)" />
                     </marker>
@@ -987,7 +1035,7 @@ export const SwarmGraphTab: React.FC<SwarmGraphTabProps> = ({
                       refY="5"
                       markerWidth="5.5"
                       markerHeight="5.5"
-                      orient="auto"
+                      orient="auto-start-reverse"
                     >
                       <path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="var(--marsh-ok)" />
                     </marker>
@@ -1001,20 +1049,22 @@ export const SwarmGraphTab: React.FC<SwarmGraphTabProps> = ({
                           : b.tone === "worker"
                             ? "url(#beam-arr-worker)"
                             : undefined;
+                    const badgeW = b.badgeLabel ? Math.max(22, b.badgeLabel.length * 7 + 10) : 22;
                     return (
                       <g key={b.key}>
                         <path
                           d={b.d}
                           className={`ws-beam-path tone-${b.tone}`}
+                          markerStart={b.bidirectional ? markerId : undefined}
                           markerEnd={markerId}
                         />
-                        {b.tone !== "ambient" && (
-                          <circle cx={b.x1} cy={b.y1} r="2.8" className={`ws-beam-port tone-${b.tone}`} />
+                        {b.tone !== "ambient" && !b.bidirectional && (
+                          <circle cx={b.x1} cy={b.y1} r="2.6" className={`ws-beam-port tone-${b.tone}`} />
                         )}
                         {b.animated && (
-                          <circle r="3.2" className={`ws-beam-orb tone-${b.tone}`}>
+                          <circle r="3" className={`ws-beam-orb tone-${b.tone}`}>
                             <animateMotion
-                              dur="1.45s"
+                              dur="1.5s"
                               repeatCount="indefinite"
                               path={b.d}
                               calcMode="spline"
@@ -1023,12 +1073,12 @@ export const SwarmGraphTab: React.FC<SwarmGraphTabProps> = ({
                             />
                           </circle>
                         )}
-                        {b.count !== undefined && b.count > 0 && b.tone !== "ambient" && (
+                        {b.badgeLabel && b.tone !== "ambient" && (
                           <g transform={`translate(${b.midX.toFixed(1)}, ${b.midY.toFixed(1)})`}>
                             <rect
-                              x="-11"
+                              x={-badgeW / 2}
                               y="-8"
-                              width="22"
+                              width={badgeW}
                               height="16"
                               rx="8"
                               className={`ws-beam-badge-bg tone-${b.tone}`}
@@ -1038,7 +1088,7 @@ export const SwarmGraphTab: React.FC<SwarmGraphTabProps> = ({
                               dominantBaseline="central"
                               className="ws-beam-badge-txt"
                             >
-                              ×{b.count}
+                              {b.badgeLabel}
                             </text>
                           </g>
                         )}
@@ -1084,7 +1134,7 @@ export const SwarmGraphTab: React.FC<SwarmGraphTabProps> = ({
                 )}
 
                 {/* High-Density Workstream Territory Grid */}
-                <div className="ws-cluster-grid">
+                <div className="ws-cluster-grid" ref={clusterGridRef}>
                   {clusters.map((cl) => {
                     const isSel = selectedClusterId === cl.id;
                     const pct = cl.totalN > 0 ? Math.min(100, Math.round((cl.doneN / cl.totalN) * 100)) : 0;
@@ -1314,6 +1364,9 @@ export const SwarmGraphTab: React.FC<SwarmGraphTabProps> = ({
                     const a = mentionByName.get(edge.from);
                     const b = mentionByName.get(edge.to);
                     if (!a || !b) return null;
+                    const hasReverse = edges.some(
+                      (other) => other.from === edge.to && other.to === edge.from
+                    );
                     const isFocusEdge =
                       focusMember !== null &&
                       (edge.from === focusMember || edge.to === focusMember);
@@ -1323,18 +1376,19 @@ export const SwarmGraphTab: React.FC<SwarmGraphTabProps> = ({
                         (activeMsg.mentions.includes(edge.to) ||
                           (edge.viaAll && activeMsg.mentions.includes("all"))));
                     const isDim = focusMember !== null && !isFocusEdge;
-                    const mx = (a.x + b.x) / 2;
-                    const my = (a.y + b.y) / 2;
-                    const dx = b.x - a.x;
-                    const dy = b.y - a.y;
-                    const len = Math.hypot(dx, dy) || 1;
-                    const cx = mx - (dy / len) * 20;
-                    const cy = my + (dx / len) * 20;
-                    const startX = a.x + (dx / len) * (a.r + 2);
-                    const startY = a.y + (dy / len) * (a.r + 2);
-                    const endX = b.x - (dx / len) * (b.r + 5);
-                    const endY = b.y - (dy / len) * (b.r + 5);
-                    const pathD = `M ${startX.toFixed(1)} ${startY.toFixed(1)} Q ${cx.toFixed(1)} ${cy.toFixed(1)} ${endX.toFixed(1)} ${endY.toFixed(1)}`;
+                    const geom = computeMentionEdgePath(
+                      { name: a.member.name, x: a.x, y: a.y, r: a.r },
+                      { name: b.member.name, x: b.x, y: b.y, r: b.r },
+                      {
+                        hasReverse,
+                        obstacles: mentionNodes.nodes.map((n) => ({
+                          name: n.member.name,
+                          x: n.x,
+                          y: n.y,
+                          r: n.r,
+                        })),
+                      }
+                    );
                     const strokeColor =
                       isFocusEdge && edge.to === focusMember
                         ? "var(--marsh-ok)"
@@ -1346,17 +1400,17 @@ export const SwarmGraphTab: React.FC<SwarmGraphTabProps> = ({
                     return (
                       <g key={`${edge.from}-${edge.to}-${edge.viaAll ? "a" : "d"}`}>
                         <path
-                          d={pathD}
+                          d={geom.d}
                           fill="none"
                           stroke={strokeColor}
                           strokeOpacity={isDim ? 0.1 : isHot ? 0.94 : edge.viaAll ? 0.25 : 0.48}
                           strokeDasharray={edge.viaAll ? "4 5" : undefined}
-                          strokeWidth={isHot ? 2.3 : Math.min(2.8, 1 + edge.count * 0.35)}
+                          strokeWidth={isHot ? 2.2 : Math.min(2.6, 1 + edge.count * 0.35)}
                           markerEnd="url(#marsh-arrow)"
                         />
                         {isHot && !isDim && (
-                          <circle r="3" fill={a.isKing ? "#fce4a8" : "#bae6fd"}>
-                            <animateMotion dur="1.3s" repeatCount="indefinite" path={pathD} />
+                          <circle r="3" fill={a.isKing ? "#fce4a8" : "#bae6fd"} className="ws-beam-orb">
+                            <animateMotion dur="1.35s" repeatCount="indefinite" path={geom.d} />
                           </circle>
                         )}
                       </g>
@@ -1370,6 +1424,7 @@ export const SwarmGraphTab: React.FC<SwarmGraphTabProps> = ({
                     const isDim = Boolean(
                       spotlightNeighbors && !spotlightNeighbors.has(node.member.name)
                     );
+                    const labelAbove = !node.isKing && node.y < mentionNodes.h / 2 - 24;
                     return (
                       <g
                         key={node.member.name}
@@ -1432,7 +1487,7 @@ export const SwarmGraphTab: React.FC<SwarmGraphTabProps> = ({
                         )}
                         <text
                           textAnchor="middle"
-                          y={node.r + 13}
+                          y={labelAbove ? -node.r - 8 : node.r + 13}
                           fill={node.isKing ? "var(--marsh-king)" : "var(--marsh-text-primary)"}
                           fontSize={node.isKing ? 10 : 9.5}
                           fontWeight={node.isKing ? 700 : 600}
@@ -1445,7 +1500,7 @@ export const SwarmGraphTab: React.FC<SwarmGraphTabProps> = ({
                         {bcast > 0 && (
                           <text
                             textAnchor="middle"
-                            y={-node.r - 6}
+                            y={labelAbove ? -node.r - 20 : -node.r - 6}
                             fill="var(--marsh-text-muted)"
                             fontSize={9}
                             fontWeight={600}
