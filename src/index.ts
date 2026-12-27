@@ -20,7 +20,7 @@ import { MARSHAI_VERSION, inspectServerRuntime } from "./runtime.js";
 import { createMarshaiServer } from "./server.js";
 import { startDashboardHttpServer } from "./ui/http-server.js";
 import { MarshaiDashboardService } from "./ui/service.js";
-import { LegionEngine } from "./legion/engine.js";
+import { LegionEngine, waitForLegionBoard } from "./legion/engine.js";
 import { spawn } from "node:child_process";
 import { runSetup, SUPPORTED_HOSTS, type SupportedHost } from "./setup.js";
 import { computeTaskStats, formatStatsReport } from "./stats.js";
@@ -71,6 +71,7 @@ Usage:
   marshai init [--force] [--executor <p>]   Create ~/.config/marshai/config.json
   marshai doctor                            Check runtime, config, and executor CLIs
   marshai wait <task_id...> [--any]         Wait without polling until task(s) finish
+  marshai legion wait <legion_id> [opts]    Wait without polling until new legion board posts arrive
   marshai config show                       Print active configuration
   marshai config set-default <profile>      Set defaultExecutor profile
   marshai config set-timeout <ms>           Set defaultTimeoutMs (0 = unlimited, or >= 1000)
@@ -1190,6 +1191,159 @@ Options:
   }
 }
 
+async function cmdLegion(args: string[]): Promise<void> {
+  const [sub, ...rest] = args;
+  if (!sub || sub === "--help" || sub === "-h" || sub === "help") {
+    console.log(`Usage:
+  marshai legion wait <legion_id> [--since <seq>] [--channel <name>] [--mentions-only] [--mention <member>] [--timeout-ms <ms>]
+
+Zero-token event-driven wait (fs.watch) until new board messages arrive on a legion.
+Exits 0 with JSON messages, or 124 on timeout.`);
+    return;
+  }
+  if (sub !== "wait") {
+    console.error(`Unknown legion subcommand: ${sub}. Expected: wait`);
+    process.exitCode = 1;
+    return;
+  }
+
+  let legionId: string | undefined;
+  let sinceSeq: number | undefined;
+  let channel: string | undefined;
+  let mentionsOnly = false;
+  let mentionTarget: string | undefined;
+  let timeoutMs = 0;
+
+  for (let i = 0; i < rest.length; i += 1) {
+    const arg = rest[i]!;
+    if (arg === "--since") {
+      const val = rest[i + 1];
+      if (!val || !/^\d+$/.test(val)) {
+        console.error("--since requires a non-negative integer.");
+        process.exitCode = 1;
+        return;
+      }
+      sinceSeq = Number.parseInt(val, 10);
+      i += 1;
+      continue;
+    }
+    if (arg.startsWith("--since=")) {
+      const val = arg.slice("--since=".length);
+      if (!/^\d+$/.test(val)) {
+        console.error("--since requires a non-negative integer.");
+        process.exitCode = 1;
+        return;
+      }
+      sinceSeq = Number.parseInt(val, 10);
+      continue;
+    }
+    if (arg === "--channel") {
+      const val = rest[i + 1];
+      if (!val || val.startsWith("-")) {
+        console.error("--channel requires a channel name.");
+        process.exitCode = 1;
+        return;
+      }
+      channel = val;
+      i += 1;
+      continue;
+    }
+    if (arg.startsWith("--channel=")) {
+      const val = arg.slice("--channel=".length);
+      if (!val) {
+        console.error("--channel requires a channel name.");
+        process.exitCode = 1;
+        return;
+      }
+      channel = val;
+      continue;
+    }
+    if (arg === "--mentions-only") {
+      mentionsOnly = true;
+      continue;
+    }
+    if (arg === "--mention") {
+      const val = rest[i + 1];
+      if (!val || val.startsWith("-")) {
+        console.error("--mention requires a member name.");
+        process.exitCode = 1;
+        return;
+      }
+      mentionTarget = val;
+      i += 1;
+      continue;
+    }
+    if (arg.startsWith("--mention=")) {
+      const val = arg.slice("--mention=".length);
+      if (!val) {
+        console.error("--mention requires a member name.");
+        process.exitCode = 1;
+        return;
+      }
+      mentionTarget = val;
+      continue;
+    }
+    if (arg === "--timeout-ms") {
+      const val = rest[i + 1];
+      if (!val || !/^\d+$/.test(val)) {
+        console.error("--timeout-ms requires a non-negative integer.");
+        process.exitCode = 1;
+        return;
+      }
+      timeoutMs = Number.parseInt(val, 10);
+      i += 1;
+      continue;
+    }
+    if (arg.startsWith("--timeout-ms=")) {
+      const val = arg.slice("--timeout-ms=".length);
+      if (!/^\d+$/.test(val)) {
+        console.error("--timeout-ms requires a non-negative integer.");
+        process.exitCode = 1;
+        return;
+      }
+      timeoutMs = Number.parseInt(val, 10);
+      continue;
+    }
+    if (!arg.startsWith("-") && !legionId) {
+      legionId = arg;
+      continue;
+    }
+    console.error(`Unknown argument: ${arg}`);
+    process.exitCode = 1;
+    return;
+  }
+
+  if (!legionId) {
+    console.error("Usage: marshai legion wait <legion_id> [--since <seq>] [--channel <name>] [--mentions-only] [--mention <member>] [--timeout-ms <ms>]");
+    process.exitCode = 1;
+    return;
+  }
+
+  const res = await waitForLegionBoard({
+    legionId,
+    sinceSeq,
+    channel,
+    mentionsOnly,
+    mentionTarget,
+    timeoutMs,
+  });
+  console.log(
+    JSON.stringify(
+      {
+        timed_out: res.timedOut,
+        legion_id: legionId,
+        latest_seq: res.latestSeq,
+        messages: res.messages,
+      },
+      null,
+      2
+    )
+  );
+  if (res.timedOut) {
+    process.exitCode = 124;
+  }
+}
+
 async function main(): Promise<void> {
   const [, , command, ...rest] = process.argv;
 
@@ -1230,6 +1384,11 @@ async function main(): Promise<void> {
 
   if (command === "wait") {
     await cmdWait(rest);
+    return;
+  }
+
+  if (command === "legion") {
+    await cmdLegion(rest);
     return;
   }
 

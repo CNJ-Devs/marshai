@@ -1079,7 +1079,7 @@ export class MarshaiDashboardService {
         return { ok: true, action: req.action, ...res };
       }
       case "switch_model": {
-        const res = this.legionEngine.switchModel({
+        const res = await this.legionEngine.switchModel({
           legionId: assertSafeLegionId(req.legion_id),
           name: req.name,
           executor: req.executor,

@@ -34,6 +34,8 @@ export const EffortLevelSchema = z.enum([
   "high",
   "xhigh",
   "max",
+  "ultra",
+  "persistent",
 ]);
 
 export const ExecutorProfileConfigSchema = z.object({

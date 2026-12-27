@@ -19,6 +19,7 @@ export interface LegionPaths {
   planPath: string;
   viewPath: string;
   boardPath: string;
+  lockPath: string;
 }
 
 export function createLegionId(): string {
@@ -78,6 +79,7 @@ export function getLegionPaths(
     planPath: path.join(legionDir, "plan.json"),
     viewPath: path.join(legionDir, "view.json"),
     boardPath: path.join(legionDir, "board.jsonl"),
+    lockPath: path.join(legionDir, ".lock"),
   };
 }
 
@@ -106,6 +108,160 @@ function ensureLegionDir(legionId: string, marshaiHome = getMarshaiHome()): Legi
   const paths = assertSafeLegionDir(legionId, marshaiHome);
   fs.mkdirSync(paths.legionDir, { recursive: true });
   return paths;
+}
+
+const LOCK_STALE_MS = 30_000;
+const LOCK_WAIT_MS = 5_000;
+const SLEEP_ARR = new Int32Array(new SharedArrayBuffer(4));
+
+function sleepSync(ms: number): void {
+  Atomics.wait(SLEEP_ARR, 0, 0, Math.max(1, ms));
+}
+
+function isProcessAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException)?.code === "EPERM";
+  }
+}
+
+function tryRecoverStaleLock(lockPath: string): void {
+  try {
+    const stat = fs.lstatSync(lockPath, { throwIfNoEntry: false });
+    if (!stat || stat.isSymbolicLink()) return;
+    const ageMs = Date.now() - stat.mtimeMs;
+    if (ageMs < LOCK_STALE_MS) {
+      try {
+        const raw = fs.readFileSync(lockPath, "utf8").trim();
+        const pid = Number.parseInt(raw, 10);
+        if (Number.isInteger(pid) && pid > 0 && !isProcessAlive(pid) && ageMs > 500) {
+          fs.unlinkSync(lockPath);
+        }
+      } catch {
+        // Lock disappeared or unreadable while checking.
+      }
+      return;
+    }
+    fs.unlinkSync(lockPath);
+  } catch {
+    // Ignore race if another process already unlinked the stale lock.
+  }
+}
+
+function isPromiseLike<T>(value: T | Promise<T>): value is Promise<T> {
+  return (
+    value !== null &&
+    (typeof value === "object" || typeof value === "function") &&
+    typeof (value as { then?: unknown }).then === "function"
+  );
+}
+
+function releaseLockFile(lockPath: string, fd: number, lockStat: fs.Stats | null): void {
+  try {
+    let shouldUnlink = lockStat === null;
+    if (lockStat !== null) {
+      const currentStat = fs.lstatSync(lockPath, { throwIfNoEntry: false });
+      shouldUnlink =
+        currentStat !== undefined &&
+        !currentStat.isSymbolicLink() &&
+        currentStat.dev === lockStat.dev &&
+        currentStat.ino === lockStat.ino;
+    }
+    if (shouldUnlink) {
+      fs.unlinkSync(lockPath);
+    }
+  } catch {
+    // Ignore unlink/stat races.
+  } finally {
+    try {
+      fs.closeSync(fd);
+    } catch {
+      // Ignore close errors.
+    }
+  }
+}
+
+/** Acquires a cross-process O_CREAT|O_EXCL lockfile around a synchronous legion state section. */
+export function withLegionFileLockSync<T>(
+  legionId: string,
+  fn: () => T,
+  marshaiHome = getMarshaiHome()
+): T {
+  const paths = ensureLegionDir(legionId, marshaiHome);
+  assertNotSymlinkIfExists(paths.lockPath, "legion lock");
+  const deadline = Date.now() + LOCK_WAIT_MS;
+  let fd: number | null = null;
+  let backoff = 8;
+
+  while (fd === null) {
+    try {
+      fd = fs.openSync(paths.lockPath, "wx", 0o600);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== "EEXIST") {
+        throw err;
+      }
+      tryRecoverStaleLock(paths.lockPath);
+      if (Date.now() >= deadline) {
+        throw new Error(`Timed out acquiring legion state lock for "${legionId}".`);
+      }
+      sleepSync(backoff);
+      backoff = Math.min(50, Math.round(backoff * 1.5));
+    }
+  }
+
+  let lockStat: fs.Stats | null = null;
+  try {
+    lockStat = fs.fstatSync(fd);
+    fs.writeFileSync(fd, `${process.pid}\n`, "utf8");
+    return fn();
+  } finally {
+    releaseLockFile(paths.lockPath, fd, lockStat);
+  }
+}
+
+/** Acquires a cross-process O_CREAT|O_EXCL lockfile around an async or sync legion state section. */
+export async function withLegionFileLock<T>(
+  legionId: string,
+  fn: () => Promise<T> | T,
+  marshaiHome = getMarshaiHome()
+): Promise<T> {
+  const paths = ensureLegionDir(legionId, marshaiHome);
+  assertNotSymlinkIfExists(paths.lockPath, "legion lock");
+  const deadline = Date.now() + LOCK_WAIT_MS;
+  let fd: number | null = null;
+  let backoff = 8;
+
+  while (fd === null) {
+    try {
+      fd = fs.openSync(paths.lockPath, "wx", 0o600);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== "EEXIST") {
+        throw err;
+      }
+      tryRecoverStaleLock(paths.lockPath);
+      if (Date.now() >= deadline) {
+        throw new Error(`Timed out acquiring legion state lock for "${legionId}".`);
+      }
+      await new Promise((resolve) => setTimeout(resolve, backoff));
+      backoff = Math.min(50, Math.round(backoff * 1.5));
+    }
+  }
+
+  let lockStat: fs.Stats | null = null;
+  try {
+    lockStat = fs.fstatSync(fd);
+    fs.writeFileSync(fd, `${process.pid}\n`, "utf8");
+    const result = fn();
+    if (isPromiseLike(result)) {
+      return await result;
+    }
+    return result;
+  } finally {
+    releaseLockFile(paths.lockPath, fd, lockStat);
+  }
 }
 
 function writeJsonAtomic(filePath: string, value: unknown, label: string): void {

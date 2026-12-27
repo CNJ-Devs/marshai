@@ -85,6 +85,27 @@ describe("CodexAdapter", () => {
     );
     expect(effortSpec.args).toContain('model_reasoning_effort="medium"');
 
+    const persistentSpec = adapter.buildRunSpec(
+      { cwd: "/repo", prompt: "Deep", effort: "persistent" },
+      { ...profile, extraArgs: undefined },
+      paths
+    );
+    expect(persistentSpec.args).toContain('model_reasoning_effort="persistent"');
+
+    const ultraSpec = adapter.buildRunSpec(
+      { cwd: "/repo", prompt: "Ultra", effort: "ultra" },
+      { ...profile, extraArgs: undefined },
+      paths
+    );
+    expect(ultraSpec.args).toContain('model_reasoning_effort="ultra"');
+
+    const inheritedSpec = adapter.buildRunSpec(
+      { cwd: "/repo", prompt: "Default" },
+      { ...profile, effort: undefined, extraArgs: undefined },
+      paths
+    );
+    expect(inheritedSpec.args.some((a) => a.includes("model_reasoning_effort"))).toBe(false);
+
     expect(() =>
       adapter.buildRunSpec(
         { cwd: "/repo", prompt: "Max", effort: "max" },

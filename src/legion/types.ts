@@ -33,6 +33,9 @@ export interface LegionMember {
   cwd: string;
   workspaceMode: LegionWorkspaceMode;
   worktreePath?: string | null;
+  worktreeBranch?: string;
+  primaryChannel?: string;
+  pendingHandoff?: string;
   forkedFrom?: string;
   currentTaskId?: string;
   lastTaskId?: string;
@@ -113,6 +116,8 @@ export interface LegionRecord {
   cwd: string;
   status: "active" | "finished";
   maxAutoWakeHops: number;
+  autoMonitor?: boolean;
+  monitorIntervalMs?: number;
   createdAt: string;
   updatedAt: string;
   finishedAt?: string;

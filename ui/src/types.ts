@@ -6,7 +6,14 @@ export type AdapterKind =
   | "cursor"
   | "custom";
 export type SandboxMode = "read-only" | "workspace-write" | "danger-full-access";
-export type EffortLevel = "low" | "medium" | "high" | "xhigh" | "max";
+export type EffortLevel =
+  | "low"
+  | "medium"
+  | "high"
+  | "xhigh"
+  | "max"
+  | "ultra"
+  | "persistent";
 export type TaskKind = "run" | "resume" | "review";
 export type TaskStatus = "running" | "completed" | "failed" | "cancelled" | "timed_out";
 export type LivenessState = "active" | "working" | "quiet" | "orphaned" | "terminal";

@@ -36,7 +36,16 @@ interface LegionMembersTabProps {
   onToast: (msg: string, tone?: "info" | "success" | "error") => void;
 }
 
-const EFFORTS: Array<"" | EffortLevel> = ["", "low", "medium", "high", "xhigh", "max"];
+const EFFORTS: Array<"" | EffortLevel> = [
+  "",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+  "ultra",
+  "persistent",
+];
 
 function shortPath(p: string): string {
   const segs = p.replace(/\\/g, "/").split("/").filter(Boolean);

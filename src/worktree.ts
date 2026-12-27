@@ -41,12 +41,29 @@ export function assertSafeWorktreeTaskId(taskId: string): string {
   return taskId;
 }
 
+const SAFE_BRANCH_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9._/-]{0,119}$/;
+
+export function assertSafeBranchName(branchName: string): string {
+  if (
+    !branchName ||
+    !SAFE_BRANCH_NAME_RE.test(branchName) ||
+    branchName.includes("..") ||
+    branchName.endsWith("/") ||
+    branchName.endsWith(".lock")
+  ) {
+    throw new Error(`Invalid worktree branch name "${branchName}".`);
+  }
+  return branchName;
+}
+
 export function createManagedWorktree(
   repoDir: string,
   taskId: string,
-  marshaiHome = getMarshaiHome()
-): { repoRoot: string; worktreePath: string; headCommit: string } {
+  marshaiHome = getMarshaiHome(),
+  options?: { branchName?: string }
+): { repoRoot: string; worktreePath: string; headCommit: string; branchName?: string } {
   assertSafeWorktreeTaskId(taskId);
+  const branchName = options?.branchName ? assertSafeBranchName(options.branchName) : undefined;
   let repoRoot: string;
   try {
     repoRoot = fs.realpathSync.native(git(repoDir, ["rev-parse", "--show-toplevel"]));
@@ -68,8 +85,17 @@ export function createManagedWorktree(
     throw new Error(`Worktree destination already exists: ${target}`);
   }
   try {
-    git(repoRoot, ["worktree", "add", "--detach", target, headCommit]);
-    return { repoRoot, worktreePath: fs.realpathSync.native(target), headCommit };
+    if (branchName) {
+      git(repoRoot, ["worktree", "add", "-b", branchName, target, headCommit]);
+    } else {
+      git(repoRoot, ["worktree", "add", "--detach", target, headCommit]);
+    }
+    return {
+      repoRoot,
+      worktreePath: fs.realpathSync.native(target),
+      headCommit,
+      ...(branchName ? { branchName } : {}),
+    };
   } catch (err) {
     try { removeManagedWorktree(repoRoot, target); } catch { /* Keep the allocation error. */ }
     throw err;
@@ -80,6 +106,53 @@ export function removeManagedWorktree(repoRoot: string, worktreePath: string): v
   try { git(repoRoot, ["worktree", "remove", "--force", worktreePath]); }
   catch { /* Remove remaining files even when Git cannot unregister the checkout. */ }
   fs.rmSync(worktreePath, { recursive: true, force: true });
+}
+
+/**
+ * Safely removes a managed worktree directory strictly contained as a single
+ * top-level entry under a non-symlink `<marshaiHome>/worktrees/` root.
+ * Returns true if the worktree existed and was removed, false otherwise.
+ */
+export function removeManagedWorktreeSafe(
+  worktreePath: string,
+  callerCwd: string,
+  marshaiHome = getMarshaiHome()
+): boolean {
+  const { root, exists } = assertSafeWorktreesRoot(marshaiHome);
+  if (!exists) {
+    return false;
+  }
+  const normalizedTarget = path.resolve(worktreePath);
+  const stat = fs.lstatSync(normalizedTarget, { throwIfNoEntry: false });
+  if (!stat) {
+    return false;
+  }
+  if (stat.isSymbolicLink() || !stat.isDirectory()) {
+    throw new Error(`Refusing symlink or non-directory managed worktree: ${worktreePath}`);
+  }
+  const realRoot = fs.realpathSync.native(root);
+  const realTarget = fs.realpathSync.native(normalizedTarget);
+  const rel = path.relative(realRoot, realTarget);
+  if (
+    !rel ||
+    rel.startsWith("..") ||
+    path.isAbsolute(rel) ||
+    rel.includes("/") ||
+    rel.includes("\\")
+  ) {
+    throw new Error(`Refusing to remove unmanaged worktree outside MARSHAI_HOME: ${worktreePath}`);
+  }
+  assertSafeWorktreeTaskId(rel);
+  if (realTarget !== path.join(realRoot, rel)) {
+    throw new Error(`Refusing to remove worktree with non-canonical path: ${worktreePath}`);
+  }
+  const repoRoot = tryGit(callerCwd, ["rev-parse", "--show-toplevel"]);
+  if (repoRoot) {
+    removeManagedWorktree(fs.realpathSync.native(repoRoot), realTarget);
+  } else {
+    fs.rmSync(realTarget, { recursive: true, force: true });
+  }
+  return true;
 }
 
 function tryGit(cwd: string, args: string[]): string | null {

@@ -48,7 +48,7 @@ function buildCommonFlags(
   const effort = options.effort ?? profile.effort;
   if (effort === "max") {
     throw new Error(
-      'The "codex" adapter does not support effort="max". Supported values: low, medium, high, xhigh.'
+      'The "codex" adapter does not support effort="max". Supported values: low, medium, high, xhigh, ultra, persistent.'
     );
   }
   if (effort) {
