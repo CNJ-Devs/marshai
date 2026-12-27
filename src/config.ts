@@ -14,7 +14,14 @@ import {
   isValidStrategyName,
 } from "./strategy.js";
 
-const AdapterKindSchema = z.enum(["codex", "claude", "antigravity", "custom"]);
+const AdapterKindSchema = z.enum([
+  "codex",
+  "claude",
+  "antigravity",
+  "opencode",
+  "cursor",
+  "custom",
+]);
 const CustomOutputFormatSchema = z.enum(["text", "json-envelope", "jsonl"]);
 const SandboxModeSchema = z.enum([
   "read-only",
@@ -208,6 +215,50 @@ export function getDefaultConfig(): MarshaiConfig {
         useOutputSchema: true,
         description:
           "Read-only Antigravity CLI profile for planning, audits, and reviews",
+      },
+      opencode: {
+        adapter: "opencode",
+        enabled: true,
+        command: "opencode",
+        role: "Open-provider coding agent executor",
+        tags: ["implementation", "open-models", "multi-provider"],
+        sandbox: "workspace-write",
+        useOutputSchema: true,
+        description:
+          "OpenCode CLI executor (build agent, JSONL event stream)",
+      },
+      "opencode-readonly": {
+        adapter: "opencode",
+        enabled: true,
+        command: "opencode",
+        role: "Read-only OpenCode planner & reviewer",
+        tags: ["review", "audit", "readonly"],
+        sandbox: "read-only",
+        useOutputSchema: true,
+        description:
+          "Read-only OpenCode CLI profile (plan agent, no file edits)",
+      },
+      cursor: {
+        adapter: "cursor",
+        enabled: true,
+        command: "cursor-agent",
+        role: "Cursor Agent workspace executor",
+        tags: ["implementation", "refactor", "cursor"],
+        sandbox: "workspace-write",
+        useOutputSchema: true,
+        description:
+          "Cursor Agent CLI executor (sandboxed workspace-write, stream-json)",
+      },
+      "cursor-readonly": {
+        adapter: "cursor",
+        enabled: true,
+        command: "cursor-agent",
+        role: "Read-only Cursor Agent planner & reviewer",
+        tags: ["review", "audit", "readonly"],
+        sandbox: "read-only",
+        useOutputSchema: true,
+        description:
+          "Read-only Cursor Agent CLI profile (plan mode, stream-json)",
       },
     },
     policy: getDefaultPolicy(),

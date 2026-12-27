@@ -5,6 +5,7 @@ import { describe, expect, it } from "vitest";
 import { AntigravityAdapter } from "../src/adapters/antigravity.js";
 import { ClaudeAdapter } from "../src/adapters/claude.js";
 import { CodexAdapter } from "../src/adapters/codex.js";
+import { isAuthFailureText, isTransientProbeError } from "../src/adapters/healthcheck.js";
 import type { ExecutorProfileConfig, SpawnFn } from "../src/types.js";
 
 interface ProbeStep {
@@ -179,12 +180,52 @@ describe("auth-aware healthcheck", () => {
     const readyAdapter = new AntigravityAdapter(
       undefined,
       makeFakeProbeSpawn([
-        { exitCode: 0, stdout: "1.5.25\n" },
-        { exitCode: 0, stdout: '{"quota":100}\n' },
+        { exitCode: 0, stdout: "1.6.4\n" },
+        {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            conversation_id: "",
+            status: "SUCCESS",
+            response:
+              "Gemini Models\tWeekly Limit Remaining\t73%\t2027-01-01T05:12:35Z\nGemini Models\tFive Hour Limit Remaining\t54%\t2026-12-27T03:26:23Z\n",
+            command: {
+              name: "usage",
+              data: { remaining_fraction: 0.7264401316642761, other_fraction: 0.429123 },
+            },
+          }),
+        },
       ])
     );
     const ready = await readyAdapter.healthcheck(agyProfile);
     expect(ready.status).toBe("ready");
     expect(ready.available).toBe(true);
+    expect(ready.version).toBe("1.6.4");
+    expect(ready.message).toContain("Authenticated");
+    expect(ready.message).toContain("73%");
+    expect(ready.message).not.toContain("remaining_fraction");
+  });
+
+  it("does not misclassify 401/429 substrings inside floating-point numbers as HTTP errors", () => {
+    expect(isAuthFailureText('{"remaining_fraction":0.7264401316642761}')).toBe(false);
+    expect(isAuthFailureText("(401 tokens)")).toBe(false);
+    expect(isAuthFailureText("HTTP 401 Unauthorized")).toBe(true);
+    expect(isAuthFailureText('{"status":401}')).toBe(true);
+    expect(isAuthFailureText("Error: unauthenticated request (401)")).toBe(true);
+    expect(isTransientProbeError('{"fraction":0.429876}', false)).toBe(false);
+    expect(isTransientProbeError('{"code":429}', false)).toBe(true);
+    expect(isTransientProbeError("HTTP 429 Too Many Requests", false)).toBe(true);
+  });
+
+  it("classifies Antigravity exit-0 JSON with non-empty error field as needs_auth", async () => {
+    const adapter = new AntigravityAdapter(
+      undefined,
+      makeFakeProbeSpawn([
+        { exitCode: 0, stdout: "1.6.4\n" },
+        { exitCode: 0, stdout: '{"error":"Unauthorized"}\n' },
+      ])
+    );
+    const res = await adapter.healthcheck(agyProfile);
+    expect(res.status).toBe("needs_auth");
+    expect(res.available).toBe(false);
   });
 });

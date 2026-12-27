@@ -329,7 +329,7 @@ describe("setup inspection errors, env propagation, and Windows PATHEXT", () => 
       homeDir,
       packageRoot,
       entrypoint,
-      hosts: ["cursor", "codex", "claude"],
+      hosts: ["cursor", "codex", "claude", "opencode"],
       nodePath: "/ok-node",
       env: propEnv,
       skipSkill: true,
@@ -344,6 +344,15 @@ describe("setup inspection errors, env propagation, and Windows PATHEXT", () => 
       envFile: "/custom/host.env",
       env: { EXTRA: "1", MARSHAI_HOME: customMarshaiHome },
     });
+    const opencodeSaved = JSON.parse(
+      fs.readFileSync(path.join(homeDir, ".config", "opencode", "opencode.json"), "utf8")
+    ) as any;
+    expect(opencodeSaved.mcp.marshai).toEqual({
+      type: "local",
+      command: ["/ok-node", entrypoint],
+      enabled: true,
+      environment: { MARSHAI_HOME: customMarshaiHome },
+    });
     const claudeSaved = JSON.parse(fs.readFileSync(customClaudeJson, "utf8")) as any;
     expect(claudeSaved.mcpServers.marshai.env).toEqual({
       CUSTOM_TOKEN: "keep-me",
@@ -351,12 +360,12 @@ describe("setup inspection errors, env propagation, and Windows PATHEXT", () => 
     });
     expect(codexMcp?.env).toEqual({ MARSHAI_HOME: customMarshaiHome });
 
-    // Second run stays unchanged across Cursor, Codex, and Claude
+    // Second run stays unchanged across Cursor, Codex, Claude, and OpenCode
     const propRepeat = await runSetup({
       homeDir,
       packageRoot,
       entrypoint,
-      hosts: ["cursor", "codex", "claude"],
+      hosts: ["cursor", "codex", "claude", "opencode"],
       nodePath: "/ok-node",
       env: propEnv,
       skipSkill: true,
@@ -365,6 +374,7 @@ describe("setup inspection errors, env propagation, and Windows PATHEXT", () => 
     });
     expect(propRepeat.ok).toBe(true);
     expect(propRepeat.hosts.map((h) => h.status)).toEqual([
+      "unchanged",
       "unchanged",
       "unchanged",
       "unchanged",

@@ -67,6 +67,33 @@ describe("store", () => {
     expect(listed.map((t) => t.taskId)).toEqual([id2, id1]);
   });
 
+  it("round-trips opencode and cursor adapter task records cleanly", () => {
+    const home = makeTempDir();
+    for (const adapter of ["opencode", "cursor"] as const) {
+      const id = `${createTaskId()}_${adapter}`;
+      const paths = createTaskDir(id, home);
+      saveTask(
+        {
+          taskId: id,
+          kind: "run",
+          executor: adapter,
+          adapter,
+          cwd: "/tmp/repo",
+          status: "completed",
+          createdAt: "2026-12-27T01:00:00.000Z",
+          updatedAt: "2026-12-27T01:00:10.000Z",
+          logPath: paths.logPath,
+          outputPath: paths.outputPath,
+        },
+        home
+      );
+      expect(loadTask(id, home)?.adapter).toBe(adapter);
+    }
+    const detailed = listTasksDetailed(10, home);
+    expect(detailed.corrupt).toHaveLength(0);
+    expect(detailed.tasks.map((t) => t.adapter).sort()).toEqual(["cursor", "opencode"]);
+  });
+
   it("reads the last N lines of a log file", () => {
     const home = makeTempDir();
     const logPath = path.join(home, "output.log");

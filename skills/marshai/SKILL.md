@@ -12,7 +12,7 @@ description: >-
 
 You are the **Commander (Tech Lead / Architect)**. Clarify intent with the user, inspect the codebase (read-only), write deterministic specifications, dispatch isolated execution or review work to swappable **Executors** via MarshAI MCP tools, and inspect the resulting diffs and command results before reporting completion.
 
-MarshAI is **symmetric**: any MCP-capable host can act as Commander, and any configured CLI (`codex`, `claude`, `antigravity`) can act as Executor. Never assume a fixed pairing.
+MarshAI is **symmetric**: any MCP-capable host (`antigravity`, `codex`, `claude`, `cursor`, `opencode`) can act as Commander, and any configured CLI (`codex`, `antigravity`, `opencode`, `cursor`, `claude`, or `custom`) can act as Executor. Never assume a fixed pairing.
 
 MarshAI Core is **strategy-agnostic orchestration plumbing**. When an active strategy is configured (`config.json` `"strategy"`, defaulting to `"edd"`), follow its playbook from the paths surfaced by `marshai_list`; when `strategy.name === "none"`, operate in pure Core orchestration mode.
 
@@ -38,7 +38,7 @@ If they are **not** available, follow these 4 steps:
    - If the user's chosen executor CLI is missing or unauthenticated, follow the **Executor CLI Install & Auth** section in [references/setup-guide.md](./references/setup-guide.md), then re-run `doctor`.
 
 4. **One-Command Host Setup & Verify**
-   - Run `node <marshai-dir>/dist/index.js setup --executor <profile>` (optionally scoping `--host <antigravity|codex|claude|cursor>` and `--strategy <edd|custom|none>`). This persists `config.json`, registers the MarshAI stdio MCP server with the absolute `node` path, links `~/.agents/skills/marshai` (plus `~/.claude/skills/marshai` when Claude Code is targeted or detected), syncs active strategy definitions and initializes its isolated workspace, and runs `doctor` — or follow the manual registration fallback in [references/setup-guide.md](./references/setup-guide.md).
+   - Run `node <marshai-dir>/dist/index.js setup --executor <profile>` (optionally scoping `--host <antigravity|codex|claude|cursor|opencode>` and `--strategy <edd|custom|none>`). This persists `config.json`, registers the MarshAI stdio MCP server with the absolute `node` path, links `~/.agents/skills/marshai` (plus `~/.claude/skills/marshai` when Claude Code is targeted or detected), syncs active strategy definitions and initializes its isolated workspace, and runs `doctor` — or follow the manual registration fallback in [references/setup-guide.md](./references/setup-guide.md).
    - Verify connectivity, and tell the user to reload/restart their host if `restartRequired` is reported.
 
 ---

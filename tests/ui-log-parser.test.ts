@@ -116,4 +116,65 @@ describe("UI log parser", () => {
     expect(plain.events[0]?.kind).toBe("raw");
     expect(plain.events[1]?.kind).toBe("error");
   });
+
+  it("parses OpenCode JSONL and Cursor Agent stream-json timelines", () => {
+    const ocStream = [
+      JSON.stringify({
+        type: "step_start",
+        sessionID: "ses_opencode_demo123",
+        part: { id: "prt_1", sessionID: "ses_opencode_demo123" },
+      }),
+      JSON.stringify({
+        type: "tool_use",
+        sessionID: "ses_opencode_demo123",
+        part: {
+          id: "prt_2",
+          callID: "call_1",
+          tool: "bash",
+          state: { status: "completed", output: "ok" },
+        },
+      }),
+      JSON.stringify({
+        type: "text",
+        sessionID: "ses_opencode_demo123",
+        part: { id: "prt_3", text: "Verified build output." },
+      }),
+      JSON.stringify({
+        type: "step_finish",
+        sessionID: "ses_opencode_demo123",
+        part: { id: "prt_4", reason: "stop", tokens: { input: 80, output: 20, total: 100 } },
+      }),
+    ].join("\n");
+
+    const ocParsed = parseLogText(ocStream, { adapter: "opencode" });
+    expect(ocParsed.events.find((e) => e.id === "call_1")).toMatchObject({
+      kind: "tool",
+      status: "completed",
+      title: "tool: bash",
+    });
+    expect(ocParsed.latest_usage?.total_tokens).toBe(100);
+
+    const curStream = [
+      JSON.stringify({ type: "system", subtype: "init", session_id: "cur_123" }),
+      JSON.stringify({
+        type: "tool_call",
+        subtype: "started",
+        call_id: "tc_cur_1",
+        tool_call: { readToolCall: { args: { path: "src/index.ts" } } },
+      }),
+      JSON.stringify({
+        type: "tool_call",
+        subtype: "completed",
+        call_id: "tc_cur_1",
+        tool_call: { readToolCall: { result: { success: true } } },
+      }),
+    ].join("\n");
+
+    const curParsed = parseLogText(curStream, { adapter: "cursor" });
+    expect(curParsed.events.find((e) => e.id === "tc_cur_1")).toMatchObject({
+      kind: "tool",
+      status: "completed",
+      title: "tool: readToolCall",
+    });
+  });
 });
