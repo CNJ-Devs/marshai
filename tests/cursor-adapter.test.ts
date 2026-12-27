@@ -199,7 +199,10 @@ describe("CursorAdapter", () => {
     const loggedOutAdapter = new CursorAdapter(
       makeFakeSpawn([
         { exitCode: 0, stdout: "2026.02.13-41ac335\n" },
-        { exitCode: 1, stdout: "Starting login process...\nNot logged in\n" },
+        {
+          exitCode: 1,
+          stdout: "\x1b[2K\x1b[G\n Starting login process...\n\n\x1b[2K\x1b[1A\x1b[2K\x1b[G Not logged in\n",
+        },
       ])
     );
     const loggedOut = await loggedOutAdapter.healthcheck({
@@ -208,6 +211,8 @@ describe("CursorAdapter", () => {
     });
     expect(loggedOut.status).toBe("needs_auth");
     expect(loggedOut.available).toBe(false);
+    expect(loggedOut.message).toContain("Not logged in");
+    expect(loggedOut.message).not.toContain("\x1b");
 
     const loggedInAdapter = new CursorAdapter(
       makeFakeSpawn([

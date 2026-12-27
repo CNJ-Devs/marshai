@@ -19,6 +19,7 @@ import {
   isAuthFailureText,
   isTransientProbeError,
   runCliProbe,
+  stripAnsi,
 } from "./healthcheck.js";
 import {
   buildGitReviewPrompt,
@@ -144,18 +145,23 @@ export class CursorAdapter implements ExecutorAdapter {
       5000,
       this.spawnFn
     );
-    const combined = `${probe.stdout}\n${probe.stderr}`.trim();
-    const line = firstNonEmptyLine(combined);
+    const combined = stripAnsi(`${probe.stdout}\n${probe.stderr}`).trim();
+    const meaningfulLine = combined
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .find((l) => l.length > 0 && !l.toLowerCase().startsWith("starting login"));
+    const line = meaningfulLine ?? firstNonEmptyLine(combined);
 
     if (isAuthFailureText(combined)) {
+      const msg =
+        line && !/^not logged in$/i.test(line)
+          ? line
+          : "Not logged in; run 'cursor-agent login' or set CURSOR_API_KEY";
       return {
         status: "needs_auth",
         available: false,
         version: ver.version,
-        message:
-          line && !line.toLowerCase().startsWith("starting login")
-            ? line
-            : "Not logged in; run 'cursor-agent login' or set CURSOR_API_KEY",
+        message: msg,
       };
     }
 

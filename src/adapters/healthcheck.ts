@@ -115,8 +115,14 @@ export function isAuthFailureText(text: string): boolean {
   );
 }
 
+const ANSI_ESCAPE_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
+
+export function stripAnsi(text: string): string {
+  return text.replace(ANSI_ESCAPE_RE, "");
+}
+
 export function firstNonEmptyLine(text: string): string | undefined {
-  for (const line of text.split(/\r?\n/)) {
+  for (const line of stripAnsi(text).split(/\r?\n/)) {
     const trimmed = line.trim();
     if (trimmed) {
       return trimmed;
