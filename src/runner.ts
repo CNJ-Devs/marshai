@@ -40,6 +40,8 @@ export const MARSHAI_ROLE_ENV = "MARSHAI_ROLE";
 export const MARSHAI_TASK_ID_ENV = "MARSHAI_TASK_ID";
 export const MARSHAI_DEPTH_ENV = "MARSHAI_DEPTH";
 export const MARSHAI_MAX_DEPTH_ENV = "MARSHAI_MAX_DEPTH";
+export const MARSHAI_LEGION_ID_ENV = "MARSHAI_LEGION_ID";
+export const MARSHAI_MEMBER_NAME_ENV = "MARSHAI_MEMBER_NAME";
 
 export interface MarshaiSessionContext {
   role: "commander" | "executor";
@@ -84,11 +86,21 @@ export function assertDelegationAllowed(
   return ctx;
 }
 
+export interface ExecutorLegionContext {
+  legionId: string;
+  memberName: string;
+  primaryChannel?: string;
+}
+
 /** Prepends an explicit worker-identity header so dispatched sessions recognize they are Executors, not the Commander. */
 export function wrapExecutorPrompt(
   prompt: string,
-  context: { taskId: string; executor: string; depth: number }
+  context: { taskId: string; executor: string; depth: number; legion?: ExecutorLegionContext }
 ): string {
+  if (context.legion) {
+    const ch = context.legion.primaryChannel ?? "main";
+    return `[MarshAI Executor Context: role=executor, task_id=${context.taskId}, executor=${context.executor}, depth=${context.depth}, legion_id=${context.legion.legionId}, member=@${context.legion.memberName}, channel=#${ch}. You are a specialist worker inside a MarshAI Legion. Execute your task directly in cwd. You MAY use marshai_board (read/post) to ask questions, coordinate with @peers, or share [checkpoint]/[done] updates on #${ch}, but do NOT spawn nested tasks via marshai_run, marshai_resume, marshai_review, or marshai_legion.]\n\n${prompt}`;
+  }
   return `[MarshAI Executor Context: role=executor, task_id=${context.taskId}, executor=${context.executor}, depth=${context.depth}. You are an execution worker dispatched by a Commander, not the Commander. Execute this task directly in cwd and do NOT delegate back through marshai_* tools.]\n\n${prompt}`;
 }
 
@@ -129,11 +141,14 @@ export interface RunTaskParams {
   effort?: EffortLevel;
   sandbox?: SandboxMode;
   worktree?: boolean;
+  worktreeBranch?: string;
   ephemeral?: boolean;
   skipGitRepoCheck?: boolean;
   useOutputSchema?: boolean;
   waitMs?: number;
   timeoutMs?: number;
+  extraEnv?: Record<string, string>;
+  legionContext?: ExecutorLegionContext;
   onProgress?: ProgressCallback;
 }
 
@@ -150,6 +165,8 @@ export interface ResumeTaskParams {
   useOutputSchema?: boolean;
   waitMs?: number;
   timeoutMs?: number;
+  extraEnv?: Record<string, string>;
+  legionContext?: ExecutorLegionContext;
   onProgress?: ProgressCallback;
 }
 
@@ -363,7 +380,9 @@ export class TaskRunner {
     const schemaPath = useOutputSchema ? ensureRuntimeSchemaFile(this.home()) : undefined;
     const taskId = createTaskId();
     const managed = params.worktree
-      ? createManagedWorktree(cwd, taskId, this.home())
+      ? createManagedWorktree(cwd, taskId, this.home(), {
+          branchName: params.worktreeBranch,
+        })
       : undefined;
     let paths: TaskPaths | undefined;
     let spawned = false;
@@ -371,7 +390,12 @@ export class TaskRunner {
       paths = { ...createTaskDir(taskId, this.home()), schemaPath };
       const spec = adapter.buildRunSpec({
         cwd: managed?.worktreePath ?? cwd,
-        prompt: wrapExecutorPrompt(params.prompt, { taskId, executor: executorName, depth: nextDepth }),
+        prompt: wrapExecutorPrompt(params.prompt, {
+          taskId,
+          executor: executorName,
+          depth: nextDepth,
+          legion: params.legionContext,
+        }),
         model: params.model,
         effort: params.effort,
         sandbox: params.sandbox,
@@ -396,6 +420,15 @@ export class TaskRunner {
         worktreePath: managed?.worktreePath,
         depth: nextDepth,
         spec,
+        extraEnv: {
+          ...(params.extraEnv ?? {}),
+          ...(params.legionContext
+            ? {
+                [MARSHAI_LEGION_ID_ENV]: params.legionContext.legionId,
+                [MARSHAI_MEMBER_NAME_ENV]: params.legionContext.memberName,
+              }
+            : {}),
+        },
         logPath: paths.logPath,
         outputPath: paths.outputPath,
         waitMs: params.waitMs ?? cfg.defaultWaitMs,
@@ -473,7 +506,12 @@ export class TaskRunner {
       const spec = adapter.buildResumeSpec({
         cwd: worktreePath ?? cwd,
         sessionId,
-        prompt: wrapExecutorPrompt(params.prompt, { taskId, executor: executorName, depth: nextDepth }),
+        prompt: wrapExecutorPrompt(params.prompt, {
+          taskId,
+          executor: executorName,
+          depth: nextDepth,
+          legion: params.legionContext,
+        }),
         model: effectiveModel,
         effort: effectiveEffort,
         skipGitRepoCheck: params.skipGitRepoCheck,
@@ -497,6 +535,15 @@ export class TaskRunner {
         worktree: parentTask?.worktree || params.worktree,
         depth: nextDepth,
         spec,
+        extraEnv: {
+          ...(params.extraEnv ?? {}),
+          ...(params.legionContext
+            ? {
+                [MARSHAI_LEGION_ID_ENV]: params.legionContext.legionId,
+                [MARSHAI_MEMBER_NAME_ENV]: params.legionContext.memberName,
+              }
+            : {}),
+        },
         logPath: paths.logPath,
         outputPath: paths.outputPath,
         waitMs: params.waitMs ?? cfg.defaultWaitMs,
@@ -726,6 +773,7 @@ export class TaskRunner {
     worktree?: boolean;
     depth: number;
     spec: SpawnSpec;
+    extraEnv?: Record<string, string>;
     logPath: string;
     outputPath: string;
     waitMs: number;
@@ -765,8 +813,12 @@ export class TaskRunner {
       input.worktreePath
     );
 
+    const mergedBaseEnv: NodeJS.ProcessEnv = {
+      ...input.spec.env,
+      ...(input.extraEnv ?? {}),
+    };
     const childEnv: NodeJS.ProcessEnv = {
-      ...(input.worktreePath ? stripGitLocationEnv(input.spec.env) : input.spec.env),
+      ...(input.worktreePath ? stripGitLocationEnv(mergedBaseEnv) : mergedBaseEnv),
       [MARSHAI_ROLE_ENV]: "executor",
       [MARSHAI_TASK_ID_ENV]: input.taskId,
       [MARSHAI_DEPTH_ENV]: String(input.depth),

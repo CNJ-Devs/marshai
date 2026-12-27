@@ -81,9 +81,10 @@ export function detectLegionStall(params: {
     }
   }
 
-  // 2. unanswered_mention (only latest unanswered mention per recipient)
+  // 2. unanswered_mention (only latest unanswered mention per recipient; ignore monitor/stall alerts to prevent feedback loops)
   const latestUnansweredByRecipient = new Map<string, LegionBoardMessage>();
   for (const msg of messages) {
+    if (msg.author === "monitor" || msg.kind === "stall") continue;
     const parsed = parseBoardMessage(msg.text);
     const recipients = resolveMentionRecipients(parsed, members, channels, msg.author);
     for (const target of recipients) {
@@ -118,6 +119,8 @@ export function detectLegionStall(params: {
       .find(
         (m) =>
           m.author !== "coordinator" &&
+          m.author !== "monitor" &&
+          m.kind !== "stall" &&
           m.seq > coordLastSeq &&
           (m.tags.includes("done") ||
             m.tags.includes("checkpoint") ||
@@ -157,7 +160,7 @@ export function detectLegionStall(params: {
           member: member.name,
           ageMs,
           message: `No members are working and "${member.name}" has been waiting for ${Math.round(ageMs / 1000)}s.`,
-          recommendedAction: `Dispatch next instruction to @${member.name} or finish/kill idle workers.`,
+          recommendedAction: `Dispatch next instruction to "${member.name}" or finish/kill idle workers.`,
         });
       }
     }

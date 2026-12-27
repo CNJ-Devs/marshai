@@ -394,9 +394,137 @@ describe("MarshAI built-artifact stdio MCP & CLI E2E", () => {
       expect(runRes.isError).toBe(true);
       const errData = parseToolJson<{ error: string }>(runRes);
       expect(errData.error).toMatch(/Nested MarshAI delegation is blocked/);
+
+      // Nested legion spawn must also be blocked inside executor depth=1
+      const legionAddRes = await conn.client.callTool({
+        name: "marshai_legion",
+        arguments: {
+          action: "create",
+          title: "Nested Legion",
+          cwd: targetRepo,
+        },
+      });
+      expect(legionAddRes.isError).toBe(true);
+      expect(parseToolJson<{ error: string }>(legionAddRes).error).toMatch(
+        /Nested MarshAI delegation is blocked/
+      );
     } finally {
       await conn.close();
     }
+  });
+
+  it("allows depth=1 legion workers to collaborate via marshai_board and wakes 'marshai legion wait' CLI", async () => {
+    const marshaiHome = makeTempDir("marshai-e2e-lgn-home-");
+    const codexHome = makeTempDir("marshai-e2e-lgn-codex-");
+    const targetRepo = makeTempDir("marshai-e2e-lgn-repo-");
+    const binDir = createFakeBinDir();
+    writeCodexOnlyConfig(marshaiHome);
+
+    const commanderEnv = buildIsolatedEnv(marshaiHome, codexHome, binDir);
+    const commander = await connectStdioClient(DIST_ENTRY, commanderEnv);
+    let legionId = "";
+    try {
+      const created = parseToolJson<{ legion: { legionId: string } }>(
+        await commander.client.callTool({
+          name: "marshai_legion",
+          arguments: {
+            action: "create",
+            title: "E2E Collaboration Legion",
+            cwd: targetRepo,
+          },
+        })
+      );
+      legionId = created.legion.legionId;
+    } finally {
+      await commander.close();
+    }
+
+    // Start zero-token CLI wait in background before worker posts
+    const waitCliPromise = execFileAsync(
+      process.execPath,
+      [DIST_ENTRY, "legion", "wait", legionId, "--since", "0", "--mentions-only", "--timeout-ms", "10000"],
+      { env: commanderEnv }
+    );
+
+    // Connect a depth=1 worker session with MARSHAI_LEGION_ID & MARSHAI_MEMBER_NAME
+    const workerEnv = buildIsolatedEnv(marshaiHome, codexHome, binDir, {
+      MARSHAI_ROLE: "executor",
+      MARSHAI_DEPTH: "1",
+      MARSHAI_TASK_ID: "tsk_worker_e2e",
+      MARSHAI_LEGION_ID: legionId,
+      MARSHAI_MEMBER_NAME: "verifier",
+    });
+    const worker = await connectStdioClient(DIST_ENTRY, workerEnv);
+    try {
+      // Worker can post to marshai_board without passing legion_id or author explicitly
+      const postRes = await worker.client.callTool({
+        name: "marshai_board",
+        arguments: {
+          action: "post",
+          text: "@coordinator Contract check complete [checkpoint]",
+          wake: false,
+        },
+      });
+      expect(postRes.isError).not.toBe(true);
+      const posted = parseToolJson<{ message: { author: string; text: string } }>(postRes);
+      expect(posted.message.author).toBe("verifier");
+
+      const readRes = await worker.client.callTool({
+        name: "marshai_board",
+        arguments: { action: "read" },
+      });
+      expect(readRes.isError).not.toBe(true);
+      expect(parseToolJson<{ messages: unknown[] }>(readRes).messages).toHaveLength(1);
+
+      // Worker cannot spoof author or mutate legion plan
+      const spoofRes = await worker.client.callTool({
+        name: "marshai_board",
+        arguments: { action: "post", author: "coordinator", text: "spoof attempt" },
+      });
+      expect(spoofRes.isError).toBe(true);
+      const planMutRes = await worker.client.callTool({
+        name: "marshai_legion",
+        arguments: { action: "plan", legion_id: legionId, goal: "hijack" },
+      });
+      expect(planMutRes.isError).toBe(true);
+    } finally {
+      await worker.close();
+    }
+
+    // A standalone non-legion executor (no MARSHAI_LEGION_ID) must be blocked from marshai_board
+    const standaloneExec = await connectStdioClient(
+      DIST_ENTRY,
+      buildIsolatedEnv(marshaiHome, codexHome, binDir, {
+        MARSHAI_ROLE: "executor",
+        MARSHAI_DEPTH: "1",
+        MARSHAI_TASK_ID: "tsk_standalone_e2e",
+      })
+    );
+    try {
+      const roguePost = await standaloneExec.client.callTool({
+        name: "marshai_board",
+        arguments: {
+          action: "post",
+          legion_id: legionId,
+          author: "coordinator",
+          text: "rogue post",
+        },
+      });
+      expect(roguePost.isError).toBe(true);
+    } finally {
+      await standaloneExec.close();
+    }
+
+    const { stdout } = await waitCliPromise;
+    const cliResult = JSON.parse(stdout) as {
+      timed_out: boolean;
+      legion_id: string;
+      messages: Array<{ author: string; text: string }>;
+    };
+    expect(cliResult.timed_out).toBe(false);
+    expect(cliResult.legion_id).toBe(legionId);
+    expect(cliResult.messages[0]?.author).toBe("verifier");
+    expect(cliResult.messages[0]?.text).toContain("@coordinator");
   });
 
   it("runs and resumes in the same verified MarshAI worktree", async () => {

@@ -12,7 +12,14 @@ export type CustomOutputFormat = "text" | "json-envelope" | "jsonl";
 
 export type SandboxMode = "read-only" | "workspace-write" | "danger-full-access";
 
-export type EffortLevel = "low" | "medium" | "high" | "xhigh" | "max";
+export type EffortLevel =
+  | "low"
+  | "medium"
+  | "high"
+  | "xhigh"
+  | "max"
+  | "ultra"
+  | "persistent";
 
 export interface ExecutorProfileConfig {
   adapter: AdapterKind;

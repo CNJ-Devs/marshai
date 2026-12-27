@@ -1,7 +1,33 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import type { RequestHandlerExtra } from "@modelcontextprotocol/sdk/shared/protocol.js";
+import type { ServerNotification, ServerRequest } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import { EffortLevelSchema } from "../config.js";
-import type { LegionEngine } from "./engine.js";
+import { MARSHAI_LEGION_ID_ENV, MARSHAI_MEMBER_NAME_ENV } from "../runner.js";
+import type { BoardWaitProgressEvent, LegionEngine } from "./engine.js";
+
+type ToolExtra = RequestHandlerExtra<ServerRequest, ServerNotification>;
+
+function createBoardProgressReporter(
+  extra?: ToolExtra
+): ((event: BoardWaitProgressEvent) => void) | undefined {
+  const progressToken = extra?._meta?.progressToken;
+  if (progressToken === undefined) {
+    return undefined;
+  }
+  return (event) => {
+    void extra
+      ?.sendNotification({
+        method: "notifications/progress",
+        params: {
+          progressToken,
+          progress: event.progress,
+          message: event.message,
+        },
+      })
+      .catch(() => undefined);
+  };
+}
 
 function jsonResult(payload: unknown, isError = false) {
   return {
@@ -92,6 +118,11 @@ export function registerLegionTools(
         view_groups: z.array(ViewGroupSchema).optional().describe("Optional UI overview groups when action='plan'."),
         summary: z.string().optional().describe("Summary message for finish or view."),
         force: z.boolean().optional().describe("Force kill even when managed worktree has uncommitted changes."),
+        wake: z.boolean().optional().describe("For switch_model: automatically wake the switched member with handoff context."),
+        reason: z.string().optional().describe("For switch_model: reason posted on the board."),
+        check_health: z.boolean().optional().describe("For models: run live CLI auth & quota healthchecks."),
+        auto_monitor: z.boolean().optional().describe("For create: enable active background stall monitor alerts."),
+        monitor_interval_ms: z.number().int().min(1000).optional().describe("For create: stall monitor check interval in ms."),
         limit: z.number().int().min(1).max(100).optional().describe("Max legions to return for list."),
         wait_ms: z.number().int().min(0).optional().describe("Optional initial wait_ms when adding worker(s)."),
         timeout_ms: z
@@ -110,8 +141,11 @@ export function registerLegionTools(
           case "list":
             return jsonResult({ legions: engine.listLegions(args.limit ?? 50) });
           case "models":
-            return jsonResult(engine.listModels());
+            return jsonResult(
+              await engine.listModels({ checkHealth: args.check_health })
+            );
           case "create": {
+            engine.assertCommanderAllowed();
             if (!args.title || !args.cwd) {
               throw new Error('action="create" requires "title" and "cwd".');
             }
@@ -121,6 +155,8 @@ export function registerLegionTools(
                 goal: args.goal,
                 cwd: args.cwd,
                 maxAutoWakeHops: args.max_auto_wake_hops,
+                autoMonitor: args.auto_monitor,
+                monitorIntervalMs: args.monitor_interval_ms,
               })
             );
           }
@@ -129,12 +165,14 @@ export function registerLegionTools(
             return jsonResult(engine.getStatus(args.legion_id));
           }
           case "title": {
+            engine.assertCommanderAllowed();
             if (!args.legion_id || !args.title) {
               throw new Error('action="title" requires "legion_id" and "title".');
             }
             return jsonResult({ legion: engine.setTitle(args.legion_id, args.title, args.goal) });
           }
           case "add": {
+            engine.assertCommanderAllowed();
             if (!args.legion_id || !args.name || !args.brief) {
               throw new Error('action="add" requires "legion_id", "name", and "brief".');
             }
@@ -160,20 +198,24 @@ export function registerLegionTools(
             );
           }
           case "switch_model": {
+            engine.assertCommanderAllowed();
             if (!args.legion_id || !args.name) {
               throw new Error('action="switch_model" requires "legion_id" and "name".');
             }
             return jsonResult(
-              engine.switchModel({
+              await engine.switchModel({
                 legionId: args.legion_id,
                 name: args.name,
                 executor: args.executor,
                 model: args.model,
                 effort: args.effort,
+                wake: args.wake,
+                reason: args.reason,
               })
             );
           }
           case "kill": {
+            engine.assertCommanderAllowed();
             if (!args.legion_id || !args.name) {
               throw new Error('action="kill" requires "legion_id" and "name".');
             }
@@ -189,6 +231,9 @@ export function registerLegionTools(
             if (!args.legion_id || !args.channel_action) {
               throw new Error('action="channel" requires "legion_id" and "channel_action".');
             }
+            if (args.channel_action !== "list") {
+              engine.assertCommanderAllowed();
+            }
             return jsonResult(
               engine.manageChannel({
                 legionId: args.legion_id,
@@ -200,6 +245,7 @@ export function registerLegionTools(
             );
           }
           case "plan": {
+            engine.assertCommanderAllowed();
             if (!args.legion_id) throw new Error('action="plan" requires "legion_id".');
             return jsonResult(
               engine.updatePlan({
@@ -224,6 +270,7 @@ export function registerLegionTools(
             return jsonResult(engine.checkStall(args.legion_id));
           }
           case "finish": {
+            engine.assertCommanderAllowed();
             if (!args.legion_id) throw new Error('action="finish" requires "legion_id".');
             return jsonResult({ legion: engine.finishLegion(args.legion_id, args.summary) });
           }
@@ -246,38 +293,90 @@ export function registerLegionTools(
     {
       title: "Legion Message Board",
       description:
-        "Post messages (supporting @member, @all, @#channel, #seq, [done]/[checkpoint]/[stall]/[quota], Screenshot: refs), read board history, or wait for new board updates.",
+        "Post messages (supporting @member, @all, @#channel, #seq, [done]/[checkpoint]/[stall]/[quota], Screenshot: refs), read board history, or wait for new board updates with progress heartbeats. Exempt from executor recursion depth limits so legion workers can collaborate directly.",
       inputSchema: {
         action: z.enum(["post", "read", "wait"]).describe("Board action."),
-        legion_id: z.string().min(1).describe("Target legion ID."),
-        author: z.string().optional().describe("Message author (default: 'coordinator')."),
+        legion_id: z
+          .string()
+          .min(1)
+          .optional()
+          .describe("Target legion ID (defaults to MARSHAI_LEGION_ID inside a legion worker)."),
+        author: z
+          .string()
+          .optional()
+          .describe("Message author (defaults to MARSHAI_MEMBER_NAME inside a legion worker, else 'coordinator')."),
         text: z.string().optional().describe("Message body when action='post'."),
         channel: z.string().optional().describe("Board channel (default: 'main')."),
         since_seq: z.number().int().min(0).optional().describe("Return messages with seq > since_seq."),
         limit: z.number().int().min(1).max(200).optional().describe("Max messages to return."),
         wake: z.boolean().optional().describe("Wake mentioned waiting/stopped workers on post (default: true)."),
-        timeout_ms: z.number().int().min(0).max(3_600_000).optional().describe("Wait timeout in ms when action='wait'."),
+        mentions_only: z.boolean().optional().describe("When action='wait', only wake on messages containing @mentions."),
+        mention_target: z.string().optional().describe("When action='wait', only wake on messages mentioning this member (or @all)."),
+        timeout_ms: z.number().int().min(0).max(3_600_000).optional().describe("Wait timeout in ms when action='wait' (0 = wait indefinitely with progress heartbeats)."),
       },
     },
-    async (args) => {
+    async (args, extra) => {
       try {
+        const session = engine.getSessionContext();
+        const isExecutor = session.role === "executor" || session.depth >= session.maxDepth;
+        const envLegionId = process.env[MARSHAI_LEGION_ID_ENV]?.trim();
+        const envMemberName = process.env[MARSHAI_MEMBER_NAME_ENV]?.trim();
+
+        if (isExecutor && (!envLegionId || !envMemberName)) {
+          throw new Error(
+            "Only assigned legion workers (with MARSHAI_LEGION_ID and MARSHAI_MEMBER_NAME) may access marshai_board from an executor context."
+          );
+        }
+
+        let legionId = args.legion_id ?? envLegionId;
+        if (isExecutor && envLegionId) {
+          if (args.legion_id && args.legion_id !== envLegionId) {
+            throw new Error(
+              `Executor workers may only access their assigned legion "${envLegionId}".`
+            );
+          }
+          legionId = envLegionId;
+        }
+        if (!legionId) {
+          throw new Error(
+            'Missing "legion_id" (pass legion_id or run inside a legion worker with MARSHAI_LEGION_ID).'
+          );
+        }
+
+        const effectiveAuthor =
+          isExecutor && envMemberName
+            ? envMemberName
+            : args.author ?? envMemberName ?? "coordinator";
+        if (
+          args.action === "post" &&
+          isExecutor &&
+          envMemberName &&
+          args.author &&
+          args.author !== envMemberName
+        ) {
+          throw new Error(
+            `Executor worker "${envMemberName}" cannot spoof board author "${args.author}".`
+          );
+        }
+
         switch (args.action) {
           case "post": {
             if (!args.text) throw new Error('action="post" requires "text".');
             return jsonResult(
               await engine.postMessage({
-                legionId: args.legion_id,
-                author: args.author ?? "coordinator",
+                legionId,
+                author: effectiveAuthor,
                 text: args.text,
                 channel: args.channel,
-                wake: args.wake,
+                // Workers post to the shared board without spawning nested peer processes in their own short-lived MCP process.
+                wake: isExecutor ? false : args.wake,
               })
             );
           }
           case "read":
             return jsonResult(
               engine.readBoard({
-                legionId: args.legion_id,
+                legionId,
                 channel: args.channel,
                 sinceSeq: args.since_seq,
                 author: args.author,
@@ -287,10 +386,14 @@ export function registerLegionTools(
           case "wait":
             return jsonResult(
               await engine.waitBoard({
-                legionId: args.legion_id,
+                legionId,
                 sinceSeq: args.since_seq,
                 channel: args.channel,
+                mentionsOnly: args.mentions_only,
+                mentionTarget: args.mention_target,
                 timeoutMs: args.timeout_ms,
+                signal: extra?.signal,
+                onProgress: createBoardProgressReporter(extra),
               })
             );
         }

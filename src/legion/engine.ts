@@ -1,11 +1,17 @@
 import { execFileSync } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { getAdapter } from "../adapters/index.js";
 import { getConfigPath, getMarshaiHome, loadConfig } from "../config.js";
-import type { TaskRunner } from "../runner.js";
+import {
+  assertDelegationAllowed,
+  type MarshaiSessionContext,
+  type TaskRunner,
+} from "../runner.js";
 import { loadTask } from "../store.js";
-import type { EffortLevel, SandboxMode, TaskRecord } from "../types.js";
-import { stripGitLocationEnv } from "../worktree.js";
+import type { AdapterHealth, EffortLevel, SandboxMode, TaskRecord } from "../types.js";
+import { removeManagedWorktreeSafe, stripGitLocationEnv } from "../worktree.js";
 import {
   assertNoMainChannelMention,
   parseBoardMessage,
@@ -16,6 +22,7 @@ import {
 import { detectLegionStall, type LegionStallThresholds } from "./monitor.js";
 import {
   appendBoardMessage,
+  assertSafeLegionDir,
   createLegionId,
   listLegions as listStoredLegions,
   loadMembers,
@@ -28,6 +35,8 @@ import {
   savePlan,
   saveLegion,
   saveView,
+  withLegionFileLock,
+  withLegionFileLockSync,
 } from "./store.js";
 import type {
   LegionBoardMessage,
@@ -119,6 +128,237 @@ function hasDirtyWorktree(worktreePath: string | null | undefined): boolean {
   }
 }
 
+export interface BoardWaitProgressEvent {
+  legionId: string;
+  progress: number;
+  elapsedMs: number;
+  message: string;
+}
+
+export interface WaitLegionBoardOptions {
+  legionId: string;
+  sinceSeq?: number;
+  channel?: string;
+  mentionsOnly?: boolean;
+  mentionTarget?: string;
+  timeoutMs?: number;
+  pollIntervalMs?: number;
+  progressIntervalMs?: number;
+  marshaiHome?: string;
+  signal?: AbortSignal;
+  onProgress?: (event: BoardWaitProgressEvent) => void;
+}
+
+export interface WaitLegionBoardResult {
+  messages: LegionBoardMessage[];
+  latestSeq: number;
+  timedOut: boolean;
+}
+
+/**
+ * Event-driven board wait (`fs.watch` on the legion directory + low-frequency safety fallback)
+ * with optional progress heartbeats. Usable both from MCP `marshai_board(action="wait")`
+ * and the zero-token `marshai legion wait` CLI.
+ */
+export async function waitForLegionBoard(
+  params: WaitLegionBoardOptions
+): Promise<WaitLegionBoardResult> {
+  const home = params.marshaiHome ?? getMarshaiHome();
+  const legion = loadLegion(params.legionId, home);
+  if (!legion) {
+    throw new Error(`Legion "${params.legionId}" not found.`);
+  }
+  const paths = assertSafeLegionDir(params.legionId, home);
+  const baseline = params.sinceSeq ?? readLatestBoardSeq(params.legionId, home);
+  const timeoutMs =
+    params.timeoutMs === undefined
+      ? 60_000
+      : params.timeoutMs === 0
+        ? 0
+        : Math.max(0, Math.min(params.timeoutMs, 24 * 3_600_000));
+  const fallbackPollMs = Math.max(50, Math.min(params.pollIntervalMs ?? 1500, 10_000));
+  const progressMs = Math.max(50, params.progressIntervalMs ?? 15_000);
+  const startedAt = Date.now();
+  const deadline = timeoutMs === 0 ? Number.POSITIVE_INFINITY : startedAt + timeoutMs;
+
+  const normalizedTarget = params.mentionTarget?.trim().replace(/^@/, "").toLowerCase();
+
+  const check = (): WaitLegionBoardResult | null => {
+    let messages = readBoardMessages(
+      params.legionId,
+      { sinceSeq: baseline, channel: params.channel },
+      home
+    );
+    if (normalizedTarget) {
+      const latestLegion = loadLegion(params.legionId, home) ?? legion;
+      const targetChannels = new Set(
+        latestLegion.channels
+          .filter(
+            (c) =>
+              !c.archived &&
+              c.members.some((mem) => mem.toLowerCase() === normalizedTarget)
+          )
+          .map((c) => c.name.toLowerCase())
+      );
+      messages = messages.filter(
+        (m) =>
+          m.mentions.some(
+            (target) =>
+              target.toLowerCase() === normalizedTarget || target.toLowerCase() === "all"
+          ) ||
+          m.channelMentions.some((ch) => targetChannels.has(ch.toLowerCase()))
+      );
+    } else if (params.mentionsOnly) {
+      messages = messages.filter(
+        (m) => m.mentions.length > 0 || m.channelMentions.length > 0
+      );
+    }
+    if (messages.length > 0) {
+      return {
+        messages,
+        latestSeq: messages[messages.length - 1]!.seq,
+        timedOut: false,
+      };
+    }
+    return null;
+  };
+
+  const immediate = check();
+  if (immediate) return immediate;
+  if (params.signal?.aborted || (timeoutMs > 0 && Date.now() >= deadline)) {
+    return {
+      messages: [],
+      latestSeq: readLatestBoardSeq(params.legionId, home),
+      timedOut: true,
+    };
+  }
+
+  return new Promise<WaitLegionBoardResult>((resolve, reject) => {
+    let settled = false;
+    let watcher: fs.FSWatcher | null = null;
+    let pollTimer: NodeJS.Timeout | null = null;
+    let deadlineTimer: NodeJS.Timeout | null = null;
+    let progressTimer: NodeJS.Timeout | null = null;
+    let progressCount = 0;
+
+    const onAbort = () => {
+      finish({
+        messages: [],
+        latestSeq: (() => {
+          try {
+            return readLatestBoardSeq(params.legionId, home);
+          } catch {
+            return baseline;
+          }
+        })(),
+        timedOut: true,
+      });
+    };
+
+    const cleanup = () => {
+      if (params.signal) {
+        params.signal.removeEventListener("abort", onAbort);
+      }
+      if (watcher) {
+        try {
+          watcher.close();
+        } catch {
+          // Ignore watcher close errors.
+        }
+        watcher = null;
+      }
+      if (pollTimer) clearInterval(pollTimer);
+      if (deadlineTimer) clearTimeout(deadlineTimer);
+      if (progressTimer) clearInterval(progressTimer);
+      pollTimer = null;
+      deadlineTimer = null;
+      progressTimer = null;
+    };
+
+    const finish = (result: WaitLegionBoardResult) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(result);
+    };
+
+    const fail = (err: unknown) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err instanceof Error ? err : new Error(String(err)));
+    };
+
+    const evaluate = () => {
+      if (settled) return;
+      try {
+        const hit = check();
+        if (hit) {
+          finish(hit);
+          return;
+        }
+        if (Date.now() >= deadline) {
+          finish({
+            messages: [],
+            latestSeq: readLatestBoardSeq(params.legionId, home),
+            timedOut: true,
+          });
+        }
+      } catch (err) {
+        fail(err);
+      }
+    };
+
+    if (params.signal) {
+      if (params.signal.aborted) {
+        onAbort();
+        return;
+      }
+      params.signal.addEventListener("abort", onAbort, { once: true });
+    }
+
+    try {
+      watcher = fs.watch(paths.legionDir, (_event, filename) => {
+        if (!filename || filename === "board.jsonl") {
+          evaluate();
+        }
+      });
+      watcher.on("error", () => {
+        // Fallback timer still drives wakeups cleanly.
+      });
+    } catch {
+      // Directory watcher unavailable on this platform; fallback timer handles wakeups.
+    }
+
+    pollTimer = setInterval(evaluate, fallbackPollMs);
+
+    if (Number.isFinite(deadline)) {
+      const remaining = Math.max(0, deadline - Date.now());
+      deadlineTimer = setTimeout(evaluate, remaining);
+    }
+
+    if (params.onProgress) {
+      const emitProgress = () => {
+        if (settled) return;
+        progressCount += 1;
+        const elapsedMs = Math.max(0, Date.now() - startedAt);
+        const elapsedSec = Math.round(elapsedMs / 1000);
+        params.onProgress?.({
+          legionId: params.legionId,
+          progress: progressCount,
+          elapsedMs,
+          message: `Waiting for board updates on legion ${params.legionId} (since #${baseline}, ${elapsedSec}s elapsed)`,
+        });
+      };
+      emitProgress();
+      progressTimer = setInterval(emitProgress, progressMs);
+      progressTimer.unref();
+    }
+  });
+}
+
+const MAX_INLINE_OUTCOME_CHARS = 1500;
+
 function formatTaskOutcomeSnippet(task: TaskRecord): string {
   const tags: string[] = [];
   if (task.status === "completed") tags.push("[done]");
@@ -126,12 +366,37 @@ function formatTaskOutcomeSnippet(task: TaskRecord): string {
   else if (task.status === "failed" && isQuotaErrorText(task.error)) tags.push("[quota]");
   else tags.push("[checkpoint]");
 
-  const summary =
-    task.result?.summary?.trim() ||
-    task.error?.trim() ||
-    task.rawLastMessage?.trim().slice(0, 600) ||
-    `Task finished with status=${task.status}.`;
-  return `${tags.join(" ")} Task \`${task.taskId}\` (${task.status}): ${summary}`;
+  const structuredSummary = task.result?.summary?.trim();
+  const errorText = task.error?.trim();
+  const rawFull = task.rawLastMessage?.trim();
+
+  let body: string;
+  let truncated = false;
+  if (structuredSummary) {
+    body = structuredSummary;
+  } else if (errorText) {
+    body = errorText;
+  } else if (rawFull) {
+    if (rawFull.length > MAX_INLINE_OUTCOME_CHARS) {
+      body = `${rawFull.slice(0, MAX_INLINE_OUTCOME_CHARS)}…`;
+      truncated = true;
+    } else {
+      body = rawFull;
+    }
+  } else {
+    body = `Task finished with status=${task.status}.`;
+  }
+
+  const lines = [`${tags.join(" ")} Task \`${task.taskId}\` (${task.status}): ${body}`];
+  if ((truncated || (!structuredSummary && rawFull && rawFull.length > 600)) && task.outputPath) {
+    lines.push(`Full output: ${task.outputPath}`);
+  }
+  return lines.join("\n");
+}
+
+function buildBranchNameForMember(memberName: string): string {
+  const safe = memberName.replace(/[^a-zA-Z0-9._-]/g, "-").slice(0, 48) || "worker";
+  return `marshai/${safe}-${crypto.randomBytes(2).toString("hex")}`;
 }
 
 export class LegionEngine {
@@ -140,12 +405,65 @@ export class LegionEngine {
   private readonly runner: TaskRunner;
   private readonly defaultMaxAutoWakeHops: number;
   private readonly watchers = new Set<Promise<void>>();
+  private readonly legionLocks = new Map<string, Promise<void>>();
+  private readonly stallMonitors = new Map<string, NodeJS.Timeout>();
+  private readonly emittedStallKeys = new Map<string, Set<string>>();
 
   constructor(options: LegionEngineOptions) {
     this.marshaiHomeOverride = options.marshaiHome;
     this.configPathOverride = options.configPath;
     this.runner = options.runner;
     this.defaultMaxAutoWakeHops = options.defaultMaxAutoWakeHops ?? 4;
+  }
+
+  /** Serializes read-modify-write state mutations per legion (both in-process and cross-process via lockfile). */
+  private async withLegionLock<T>(
+    legionId: string,
+    fn: () => Promise<T> | T
+  ): Promise<T> {
+    const previous = this.legionLocks.get(legionId) ?? Promise.resolve();
+    let release!: () => void;
+    const current = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const chained = previous.then(() => current);
+    this.legionLocks.set(legionId, chained);
+    await previous;
+    try {
+      return await withLegionFileLock(legionId, fn, this.getHome());
+    } finally {
+      release();
+      if (this.legionLocks.get(legionId) === chained) {
+        this.legionLocks.delete(legionId);
+      }
+    }
+  }
+
+  /** Returns the current session role/depth context from the backing TaskRunner. */
+  getSessionContext(): MarshaiSessionContext {
+    return this.runner.getSessionContext();
+  }
+
+  /** Ensures only Commander-level sessions can spawn or mutate legion topology. */
+  assertCommanderAllowed(): void {
+    const ctx = this.runner.getSessionContext();
+    if (ctx.depth >= ctx.maxDepth) {
+      assertDelegationAllowed({
+        MARSHAI_ROLE: ctx.role,
+        MARSHAI_DEPTH: String(ctx.depth),
+        MARSHAI_MAX_DEPTH: String(ctx.maxDepth),
+        ...(ctx.taskId ? { MARSHAI_TASK_ID: ctx.taskId } : {}),
+      });
+    }
+  }
+
+  /** Stops all active background stall monitors (useful for clean shutdown/tests). */
+  dispose(): void {
+    for (const timer of this.stallMonitors.values()) {
+      clearInterval(timer);
+    }
+    this.stallMonitors.clear();
+    this.emittedStallKeys.clear();
   }
 
   private getHome(): string {
@@ -186,6 +504,8 @@ export class LegionEngine {
     goal?: string;
     cwd: string;
     maxAutoWakeHops?: number;
+    autoMonitor?: boolean;
+    monitorIntervalMs?: number;
   }): { legion: LegionRecord; members: LegionMember[] } {
     const home = this.getHome();
     const resolvedCwd = path.resolve(params.cwd);
@@ -201,6 +521,10 @@ export class LegionEngine {
       cwd: resolvedCwd,
       status: "active",
       maxAutoWakeHops: Math.max(0, params.maxAutoWakeHops ?? this.defaultMaxAutoWakeHops),
+      ...(params.autoMonitor ? { autoMonitor: true } : {}),
+      ...(params.monitorIntervalMs !== undefined
+        ? { monitorIntervalMs: Math.max(1000, params.monitorIntervalMs) }
+        : {}),
       createdAt: now,
       updatedAt: now,
       channels: [
@@ -232,6 +556,11 @@ export class LegionEngine {
         { goal: legion.goal, updatedAt: now, steps: [] },
         home
       );
+    }
+    if (params.autoMonitor) {
+      this.startStallMonitor(legionId, {
+        intervalMs: params.monitorIntervalMs,
+      });
     }
     return { legion, members: [coordinator] };
   }
@@ -265,35 +594,117 @@ export class LegionEngine {
   }
 
   setTitle(legionId: string, title: string, goal?: string): LegionRecord {
-    const legion = this.requireLegion(legionId);
-    const next: LegionRecord = {
-      ...legion,
-      title: title.trim() || legion.title,
-      ...(goal !== undefined ? { goal: goal.trim() || undefined } : {}),
-      updatedAt: new Date().toISOString(),
-    };
-    saveLegion(next, this.getHome());
-    return next;
+    const home = this.getHome();
+    return withLegionFileLockSync(
+      legionId,
+      () => {
+        const legion = this.requireLegion(legionId);
+        const next: LegionRecord = {
+          ...legion,
+          title: title.trim() || legion.title,
+          ...(goal !== undefined ? { goal: goal.trim() || undefined } : {}),
+          updatedAt: new Date().toISOString(),
+        };
+        saveLegion(next, home);
+        return next;
+      },
+      home
+    );
   }
 
-  listModels() {
+  async listModels(options?: { checkHealth?: boolean }): Promise<{
+    default_executor: string;
+    default_timeout_ms: number;
+    executors: Array<{
+      name: string;
+      adapter: string;
+      enabled: boolean;
+      command: string;
+      model?: string;
+      effort?: EffortLevel;
+      sandbox?: SandboxMode;
+      role?: string;
+      tags?: string[];
+      description?: string;
+      health?: AdapterHealth;
+    }>;
+  }> {
     const cfg = loadConfig(this.getConfigPath());
+    const entries = await Promise.all(
+      Object.entries(cfg.executors).map(async ([name, profile]) => {
+        const health = options?.checkHealth
+          ? await getAdapter(profile.adapter).healthcheck(profile)
+          : undefined;
+        return {
+          name,
+          adapter: profile.adapter,
+          enabled: profile.enabled,
+          command: profile.command,
+          model: profile.model,
+          effort: profile.effort,
+          sandbox: profile.sandbox,
+          role: profile.role,
+          tags: profile.tags,
+          description: profile.description,
+          ...(health ? { health } : {}),
+        };
+      })
+    );
     return {
       default_executor: cfg.defaultExecutor,
       default_timeout_ms: cfg.defaultTimeoutMs,
-      executors: Object.entries(cfg.executors).map(([name, profile]) => ({
-        name,
-        adapter: profile.adapter,
-        enabled: profile.enabled,
-        command: profile.command,
-        model: profile.model,
-        effort: profile.effort,
-        sandbox: profile.sandbox,
-        role: profile.role,
-        tags: profile.tags,
-        description: profile.description,
-      })),
+      executors: entries,
     };
+  }
+
+  /** Builds a rich cross-adapter handoff summary so model/executor switches never lose context. */
+  private buildHandoffContext(
+    legionId: string,
+    member: LegionMember,
+    home: string
+  ): string {
+    const parts: string[] = [
+      `[Cross-adapter handoff context for @${member.name}]`,
+    ];
+    if (member.brief) {
+      parts.push(`Original assigned brief:\n${member.brief}`);
+    }
+    if (member.lastTaskId) {
+      try {
+        const prior = loadTask(member.lastTaskId, home);
+        if (prior) {
+          const priorLines: string[] = [
+            `Previous attempt (${prior.taskId}, executor=${prior.executor}, status=${prior.status}):`,
+          ];
+          if (prior.result?.summary) {
+            priorLines.push(`- Summary: ${prior.result.summary}`);
+          } else if (prior.error) {
+            priorLines.push(`- Error: ${prior.error}`);
+          } else if (prior.rawLastMessage) {
+            priorLines.push(`- Output excerpt: ${prior.rawLastMessage.slice(0, 1000)}`);
+          }
+          if (prior.result?.changed_files?.length) {
+            priorLines.push(`- Changed files: ${prior.result.changed_files.join(", ")}`);
+          }
+          if (prior.result?.blockers?.length) {
+            priorLines.push(`- Blockers: ${prior.result.blockers.join("; ")}`);
+          }
+          parts.push(priorLines.join("\n"));
+        }
+      } catch {
+        // Ignore corrupt/missing prior task metadata when assembling handoff.
+      }
+    }
+    const recentMsgs = readBoardMessages(legionId, { limit: 10 }, home);
+    if (recentMsgs.length > 0) {
+      parts.push(
+        "Recent board messages:\n" +
+          recentMsgs
+            .map((m) => `#${m.seq} [${m.channel}] @${m.author}: ${m.text.slice(0, 350)}`)
+            .join("\n")
+      );
+    }
+    return parts.join("\n\n");
   }
 
   private buildForkContext(legionId: string, forkFrom: string): string {
@@ -337,16 +748,50 @@ export class LegionEngine {
     member: LegionMember;
     brief: string;
     forkContext?: string;
+    handoffContext?: string;
   }): string {
+    const ch = params.member.primaryChannel ?? "main";
     const lines = [
-      `[MarshAI Legion Context: legion_id=${params.legion.legionId}, title="${params.legion.title}", member=@${params.member.name}, role=${params.member.role}, workspace=${params.member.workspaceMode}]`,
-      `You are @${params.member.name} in a coordinated MarshAI legion. Complete your assigned brief and end with a concise summary.`,
+      `[MarshAI Legion Context: legion_id=${params.legion.legionId}, title="${params.legion.title}", member=@${params.member.name}, role=${params.member.role}, channel=#${ch}, workspace=${params.member.workspaceMode}${params.member.worktreeBranch ? `, branch=${params.member.worktreeBranch}` : ""}]`,
+      `You are @${params.member.name} in a coordinated MarshAI legion. You can read or post to the shared board mid-task using \`marshai_board\` (legion_id="${params.legion.legionId}", author="${params.member.name}", channel="${ch}") to ask @coordinator or @peers questions, share checkpoints, or post \`[done]\` directly when finished.`,
     ];
     if (params.forkContext) {
       lines.push(params.forkContext);
     }
+    if (params.handoffContext) {
+      lines.push(params.handoffContext);
+    }
     lines.push("Assigned brief:\n" + params.brief);
     return lines.join("\n\n");
+  }
+
+  private resolveMemberPostChannel(legion: LegionRecord, member: LegionMember): string {
+    const preferred = member.primaryChannel;
+    if (
+      preferred &&
+      legion.channels.some((c) => c.name === preferred && !c.archived)
+    ) {
+      return preferred;
+    }
+    return "main";
+  }
+
+  private hasWorkerPostedDoneDuringTask(
+    legionId: string,
+    memberName: string,
+    task: TaskRecord,
+    home: string
+  ): boolean {
+    if (task.status !== "completed") return false;
+    const taskStartMs = Date.parse(task.createdAt) || 0;
+    const authored = readBoardMessages(legionId, { author: memberName, limit: 20 }, home);
+    return authored.some(
+      (m) =>
+        m.kind !== "completion" &&
+        (!m.taskId || m.taskId === task.taskId) &&
+        m.tags.includes("done") &&
+        (Date.parse(m.timestamp) || 0) >= taskStartMs
+    );
   }
 
   private attachCompletionWatcher(
@@ -359,37 +804,56 @@ export class LegionEngine {
         const waited = await this.runner.waitForTask(taskId, 3_600_000 * 24);
         const task = waited.task;
         const home = this.getHome();
-        const members = loadMembers(legionId, home);
-        const idx = members.findIndex((m) => m.name === memberName);
-        if (idx === -1) return;
-        const current = members[idx]!;
-        const now = new Date().toISOString();
-        if (current.status === "killed") {
+
+        let postChannel = "main";
+        let shouldPostCompletion = false;
+        await this.withLegionLock(legionId, () => {
+          const legion = loadLegion(legionId, home);
+          const members = loadMembers(legionId, home);
+          const idx = members.findIndex((m) => m.name === memberName);
+          if (idx === -1) return;
+          const current = members[idx]!;
+          if (current.status === "killed") {
+            return;
+          }
+          const now = new Date().toISOString();
+          const nextStatus: LegionMember["status"] =
+            task.status === "completed" && task.sessionId ? "waiting" : "stopped";
+          const updated: LegionMember = {
+            ...current,
+            status: nextStatus,
+            currentTaskId: undefined,
+            lastTaskId: task.taskId,
+            sessionId: task.sessionId ?? current.sessionId,
+            worktreePath: task.worktreePath ?? current.worktreePath,
+            updatedAt: now,
+            lastSeenAt: now,
+          };
+          members[idx] = updated;
+          saveMembers(legionId, members, home);
+          postChannel = legion
+            ? this.resolveMemberPostChannel(legion, updated)
+            : "main";
+          shouldPostCompletion = !this.hasWorkerPostedDoneDuringTask(
+            legionId,
+            memberName,
+            task,
+            home
+          );
+        });
+
+        if (!shouldPostCompletion) {
           return;
         }
-        const nextStatus: LegionMember["status"] =
-          task.status === "completed" && task.sessionId ? "waiting" : "stopped";
-        const updated: LegionMember = {
-          ...current,
-          status: nextStatus,
-          currentTaskId: undefined,
-          lastTaskId: task.taskId,
-          sessionId: task.sessionId ?? current.sessionId,
-          worktreePath: task.worktreePath ?? current.worktreePath,
-          updatedAt: now,
-          lastSeenAt: now,
-        };
-        members[idx] = updated;
-        saveMembers(legionId, members, home);
 
         const text = formatTaskOutcomeSnippet(task);
         const kind: LegionBoardMessage["kind"] =
           task.status === "timed_out" ? "stall" : "completion";
-        const msg = this.postMessageInternal({
+        const msg = await this.postMessageInternal({
           legionId,
           author: memberName,
           text,
-          channel: "main",
+          channel: postChannel,
           kind,
           taskId: task.taskId,
           wake: true,
@@ -433,9 +897,6 @@ export class LegionEngine {
     const members = loadMembers(params.legionId, home);
     const cfg = loadConfig(this.getConfigPath());
 
-    if (params.fork) {
-      this.buildForkContext(params.legionId, params.fork); // validate eagerly
-    }
     const forkContext = params.fork
       ? this.buildForkContext(params.legionId, params.fork)
       : undefined;
@@ -491,7 +952,14 @@ export class LegionEngine {
       }
     }
 
-    for (const spec of specs) {
+    const primaryChannel =
+      (params.channels ?? [])
+        .map((c) => validateChannelName(c))
+        .find((c) => c !== "main") ?? "main";
+
+    const preparedSpecs = specs.map((spec) => {
+      const worktreeBranch =
+        workspaceMode === "branch" ? buildBranchNameForMember(spec.name) : undefined;
       const member: LegionMember = {
         name: spec.name,
         role,
@@ -503,6 +971,8 @@ export class LegionEngine {
         sandbox: params.sandbox ?? profile?.sandbox,
         cwd: targetCwd,
         workspaceMode,
+        ...(worktreeBranch ? { worktreeBranch } : {}),
+        primaryChannel,
         forkedFrom: params.fork,
         taskIds: [],
         createdAt: now,
@@ -512,131 +982,280 @@ export class LegionEngine {
         brief: spec.brief,
         ...(spec.slice ? { slice: spec.slice } : {}),
       };
+      return { spec, worktreeBranch, member };
+    });
 
-      const briefMsg = appendBoardMessage(
-        params.legionId,
-        {
-          author: "coordinator",
-          channel: "main",
-          text: `@${spec.name} ${spec.brief}`,
-          mentions: [spec.name],
-          channelMentions: [],
-          citations: [],
-          tags: [],
-          screenshots: [],
-          timestamp: now,
-          kind: "brief",
-        },
-        home
-      );
-      briefMessages.push(briefMsg);
-
-      const task = await this.runner.run({
-        cwd: targetCwd,
-        prompt: this.buildWorkerPrompt({
-          legion,
-          member,
-          brief: spec.brief,
-          forkContext,
-        }),
-        executor: executorName,
-        model: params.model,
-        effort: params.effort,
-        sandbox: params.sandbox,
-        worktree: workspaceMode === "share" || workspaceMode === "branch",
-        waitMs: params.waitMs ?? 0,
-        timeoutMs: params.timeoutMs,
-      });
-
-      member.currentTaskId = task.status === "running" ? task.taskId : undefined;
-      member.lastTaskId = task.taskId;
-      member.sessionId = task.sessionId;
-      member.worktreePath = task.worktreePath;
-      member.taskIds.push(task.taskId);
-      if (task.status !== "running") {
-        member.status = task.status === "completed" && task.sessionId ? "waiting" : "stopped";
-      }
-
+    // Atomically validate duplicate names, reserve member slots, update channels, and post briefs under lock before spawning.
+    const reservedBriefs = new Map<string, LegionBoardMessage>();
+    await this.withLegionLock(params.legionId, () => {
+      const freshLegion = this.requireLegion(params.legionId);
       const freshMembers = loadMembers(params.legionId, home);
-      const freshIdx = freshMembers.findIndex((m) => m.name === spec.name);
-      if (freshIdx >= 0) {
-        freshMembers[freshIdx] = member;
-      } else {
-        freshMembers.push(member);
+      for (const { spec } of preparedSpecs) {
+        if (freshMembers.some((m) => m.name === spec.name && m.status !== "killed")) {
+          throw new Error(`Legion member "${spec.name}" already exists in "${params.legionId}".`);
+        }
       }
-      saveMembers(params.legionId, freshMembers, home);
-      added.push(member);
-      tasks.push(task);
-
-      if (task.status === "running") {
-        this.attachCompletionWatcher(params.legionId, member.name, task.taskId);
-      } else {
-        appendBoardMessage(
+      const mergedChannels = freshLegion.channels.map((c) => ({
+        ...c,
+        members: [...c.members],
+      }));
+      for (const ch of nextChannels) {
+        const existing = mergedChannels.find((c) => c.name === ch.name);
+        if (!existing) {
+          mergedChannels.push(ch);
+        } else {
+          for (const m of ch.members) {
+            if (!existing.members.includes(m)) existing.members.push(m);
+          }
+        }
+      }
+      for (const { spec, member } of preparedSpecs) {
+        const idx = freshMembers.findIndex((m) => m.name === spec.name);
+        if (idx >= 0) {
+          freshMembers[idx] = member;
+        } else {
+          freshMembers.push(member);
+        }
+        const briefMsg = appendBoardMessage(
           params.legionId,
           {
-            author: member.name,
-            channel: "main",
-            text: formatTaskOutcomeSnippet(task),
-            mentions: [],
+            author: "coordinator",
+            channel: primaryChannel,
+            text: `@${spec.name} ${spec.brief}`,
+            mentions: [spec.name],
             channelMentions: [],
             citations: [],
-            tags:
-              task.status === "completed"
-                ? ["done"]
-                : task.status === "timed_out"
-                  ? ["stall"]
-                  : isQuotaErrorText(task.error)
-                    ? ["quota"]
-                    : ["checkpoint"],
+            tags: [],
             screenshots: [],
-            taskId: task.taskId,
-            timestamp: new Date().toISOString(),
-            kind: task.status === "timed_out" ? "stall" : "completion",
+            timestamp: now,
+            kind: "brief",
           },
           home
         );
+        reservedBriefs.set(spec.name, briefMsg);
       }
+      saveMembers(params.legionId, freshMembers, home);
+      this.touchLegion({ ...freshLegion, channels: mergedChannels });
+    });
+
+    // Launch all reserved workers in the batch concurrently via Promise.all.
+    const results = await Promise.all(
+      preparedSpecs.map(async ({ spec, worktreeBranch, member }) => {
+        const briefMsg = reservedBriefs.get(spec.name)!;
+        let task: TaskRecord;
+        try {
+          task = await this.runner.run({
+            cwd: targetCwd,
+            prompt: this.buildWorkerPrompt({
+              legion,
+              member,
+              brief: spec.brief,
+              forkContext,
+            }),
+            executor: executorName,
+            model: params.model,
+            effort: params.effort,
+            sandbox: params.sandbox,
+            worktree: workspaceMode === "share" || workspaceMode === "branch",
+            worktreeBranch,
+            waitMs: params.waitMs ?? 0,
+            timeoutMs: params.timeoutMs,
+            legionContext: {
+              legionId: legion.legionId,
+              memberName: member.name,
+              primaryChannel,
+            },
+          });
+        } catch (err) {
+          // Roll back reserved slot cleanly on spawn failure.
+          await this.withLegionLock(params.legionId, () => {
+            const freshMembers = loadMembers(params.legionId, home);
+            const idx = freshMembers.findIndex((m) => m.name === spec.name);
+            if (idx >= 0 && freshMembers[idx]!.taskIds.length === 0) {
+              freshMembers.splice(idx, 1);
+              saveMembers(params.legionId, freshMembers, home);
+            }
+          });
+          throw err;
+        }
+
+        member.currentTaskId = task.status === "running" ? task.taskId : undefined;
+        member.lastTaskId = task.taskId;
+        member.sessionId = task.sessionId;
+        member.worktreePath = task.worktreePath;
+        member.taskIds.push(task.taskId);
+        if (task.status !== "running") {
+          member.status = task.status === "completed" && task.sessionId ? "waiting" : "stopped";
+        }
+
+        let killedDuringSpawn = false;
+        let shouldPostImmediateDone = false;
+        await this.withLegionLock(params.legionId, () => {
+          const freshMembers = loadMembers(params.legionId, home);
+          const freshIdx = freshMembers.findIndex((m) => m.name === spec.name);
+          if (freshIdx >= 0 && freshMembers[freshIdx]!.status === "killed") {
+            killedDuringSpawn = true;
+            return;
+          }
+          if (freshIdx >= 0) {
+            freshMembers[freshIdx] = member;
+          } else {
+            freshMembers.push(member);
+          }
+          saveMembers(params.legionId, freshMembers, home);
+          if (task.status !== "running") {
+            shouldPostImmediateDone = !this.hasWorkerPostedDoneDuringTask(
+              params.legionId,
+              member.name,
+              task,
+              home
+            );
+          }
+        });
+
+        if (killedDuringSpawn) {
+          if (task.status === "running" && this.runner.isActive(task.taskId)) {
+            await this.runner.cancel(task.taskId).catch(() => undefined);
+          }
+          return { member: { ...member, status: "killed" as const }, briefMsg, task };
+        }
+
+        if (task.status === "running") {
+          this.attachCompletionWatcher(params.legionId, member.name, task.taskId);
+        } else if (shouldPostImmediateDone) {
+          await this.withLegionLock(params.legionId, () => {
+            appendBoardMessage(
+              params.legionId,
+              {
+                author: member.name,
+                channel: primaryChannel,
+                text: formatTaskOutcomeSnippet(task),
+                mentions: [],
+                channelMentions: [],
+                citations: [],
+                tags:
+                  task.status === "completed"
+                    ? ["done"]
+                    : task.status === "timed_out"
+                      ? ["stall"]
+                      : isQuotaErrorText(task.error)
+                        ? ["quota"]
+                        : ["checkpoint"],
+                screenshots: [],
+                taskId: task.taskId,
+                timestamp: new Date().toISOString(),
+                kind: task.status === "timed_out" ? "stall" : "completion",
+              },
+              home
+            );
+          });
+        }
+
+        return { member, briefMsg, task };
+      })
+    );
+
+    for (const r of results) {
+      added.push(r.member);
+      briefMessages.push(r.briefMsg);
+      tasks.push(r.task);
     }
 
-    const updatedLegion = this.touchLegion({ ...legion, channels: nextChannels });
+    if (role === "monitor") {
+      this.startStallMonitor(params.legionId, {
+        intervalMs: legion.monitorIntervalMs,
+      });
+    }
+
+    const updatedLegion = this.requireLegion(params.legionId);
     return { legion: updatedLegion, added, briefMessages, tasks };
   }
 
-  switchModel(params: {
+  async switchModel(params: {
     legionId: string;
     name: string;
     executor?: string;
     model?: string;
     effort?: EffortLevel;
-  }): { member: LegionMember; message: LegionBoardMessage } {
+    wake?: boolean;
+    reason?: string;
+  }): Promise<{ member: LegionMember; message: LegionBoardMessage; woken: string[] }> {
     const home = this.getHome();
-    const legion = this.requireLegion(params.legionId);
-    const members = loadMembers(params.legionId, home);
-    const idx = members.findIndex((m) => m.name === params.name);
-    if (idx === -1) {
-      throw new Error(`Legion member "${params.name}" not found in "${params.legionId}".`);
-    }
-    const current = members[idx]!;
-    if (current.status === "killed") {
-      throw new Error(`Cannot switch model for killed member "${params.name}".`);
-    }
-    const cfg = loadConfig(this.getConfigPath());
-    const nextExecutor = params.executor ?? current.executor;
-    const nextProfile = nextExecutor ? cfg.executors[nextExecutor] : undefined;
-    const now = new Date().toISOString();
-    const updated: LegionMember = {
-      ...current,
-      executor: nextExecutor,
-      adapter: nextProfile?.adapter ?? current.adapter,
-      model: params.model !== undefined ? params.model : current.model,
-      effort: params.effort !== undefined ? params.effort : current.effort,
-      // Strictly preserve session identity for warm resume!
-      sessionId: current.sessionId,
-      lastTaskId: current.lastTaskId,
-      updatedAt: now,
-    };
-    members[idx] = updated;
-    saveMembers(params.legionId, members, home);
+    let updated!: LegionMember;
+    let postChannel = "main";
+    let switchedCrossExecutor = false;
+
+    await this.withLegionLock(params.legionId, () => {
+      const legion = this.requireLegion(params.legionId);
+      const members = loadMembers(params.legionId, home);
+      const idx = members.findIndex((m) => m.name === params.name);
+      if (idx === -1) {
+        throw new Error(`Legion member "${params.name}" not found in "${params.legionId}".`);
+      }
+      const current = members[idx]!;
+      if (current.status === "killed") {
+        throw new Error(`Cannot switch model for killed member "${params.name}".`);
+      }
+      if (current.status === "working") {
+        throw new Error(
+          `Cannot switch model while "${params.name}" is actively working (${current.currentTaskId ?? "active task"}). Wait for it to settle or cancel/kill first.`
+        );
+      }
+      const cfg = loadConfig(this.getConfigPath());
+      const nextExecutor = params.executor ?? current.executor;
+      const nextProfile = nextExecutor ? cfg.executors[nextExecutor] : undefined;
+      if (params.executor !== undefined) {
+        if (!nextProfile) {
+          throw new Error(
+            `Unknown executor "${params.executor}". Configured executors: ${Object.keys(cfg.executors).join(", ")}.`
+          );
+        }
+        if (!nextProfile.enabled) {
+          throw new Error(`Executor "${params.executor}" is disabled in MarshAI config.`);
+        }
+      }
+      const nextAdapter = nextProfile?.adapter ?? current.adapter;
+      switchedCrossExecutor =
+        Boolean(nextExecutor && current.executor && nextExecutor !== current.executor) ||
+        Boolean(nextAdapter && current.adapter && nextAdapter !== current.adapter);
+
+      const now = new Date().toISOString();
+      const handoff = switchedCrossExecutor
+        ? this.buildHandoffContext(params.legionId, current, home)
+        : current.pendingHandoff;
+
+      updated = {
+        ...current,
+        executor: nextExecutor,
+        adapter: nextAdapter,
+        // On cross-executor switch, adopt the target profile's defaults instead of leaking incompatible model/effort from the prior adapter.
+        model:
+          params.model !== undefined
+            ? params.model
+            : switchedCrossExecutor
+              ? nextProfile?.model
+              : current.model,
+        effort:
+          params.effort !== undefined
+            ? params.effort
+            : switchedCrossExecutor
+              ? nextProfile?.effort
+              : current.effort,
+        sandbox: switchedCrossExecutor
+          ? nextProfile?.sandbox ?? current.sandbox
+          : current.sandbox,
+        // Preserve session identity on same-executor switch; clear incompatible session & attach handoff on cross-adapter switch.
+        sessionId: switchedCrossExecutor ? undefined : current.sessionId,
+        lastTaskId: current.lastTaskId,
+        pendingHandoff: handoff,
+        updatedAt: now,
+      };
+      members[idx] = updated;
+      saveMembers(params.legionId, members, home);
+      postChannel = this.resolveMemberPostChannel(legion, updated);
+      this.touchLegion(legion);
+    });
+
     const desc = [
       updated.executor ? `executor=${updated.executor}` : null,
       updated.model ? `model=${updated.model}` : null,
@@ -644,79 +1263,133 @@ export class LegionEngine {
     ]
       .filter(Boolean)
       .join(", ");
-    const message = appendBoardMessage(
-      params.legionId,
-      {
-        author: "coordinator",
-        channel: "main",
-        text: `@${updated.name} switched configuration (${desc}).`,
-        mentions: [updated.name],
-        channelMentions: [],
-        citations: [],
-        tags: [],
-        screenshots: [],
-        timestamp: now,
-        kind: "model_switch",
-      },
-      home
-    );
-    this.touchLegion(legion);
-    return { member: updated, message };
+    const reasonSuffix = params.reason?.trim() ? ` Reason: ${params.reason.trim()}` : "";
+    const handoffNote = switchedCrossExecutor
+      ? " (cross-adapter handoff context prepared)"
+      : "";
+    const text = `@${updated.name} switched configuration (${desc})${handoffNote}.${reasonSuffix}`;
+
+    const posted = await this.postMessageInternal({
+      legionId: params.legionId,
+      author: "coordinator",
+      channel: postChannel,
+      text,
+      kind: "model_switch",
+      wake: params.wake === true,
+    });
+    const woken = await posted.wakePromise;
+    const latestMember =
+      woken.length > 0
+        ? loadMembers(params.legionId, home).find((m) => m.name === params.name) ?? updated
+        : updated;
+    return { member: latestMember, message: posted.message, woken };
   }
 
   async killMember(params: {
     legionId: string;
     name: string;
     force?: boolean;
-  }): Promise<{ member: LegionMember; cancelled: boolean; message: LegionBoardMessage }> {
+  }): Promise<{
+    member: LegionMember;
+    cancelled: boolean;
+    worktreeCleaned: boolean;
+    message: LegionBoardMessage;
+  }> {
     const home = this.getHome();
-    const legion = this.requireLegion(params.legionId);
-    const members = loadMembers(params.legionId, home);
-    const idx = members.findIndex((m) => m.name === params.name);
-    if (idx === -1) {
-      throw new Error(`Legion member "${params.name}" not found in "${params.legionId}".`);
-    }
-    const current = members[idx]!;
-    if (current.worktreePath && !params.force && hasDirtyWorktree(current.worktreePath)) {
-      throw new Error(
-        `Refusing to kill "${params.name}": managed worktree "${current.worktreePath}" has uncommitted changes. Commit/stash them or pass force=true.`
-      );
-    }
+    const now = new Date().toISOString();
+    let activeTaskId: string | undefined;
+    let worktreePath: string | null | undefined;
+    let memberCwd = "";
+    let updated!: LegionMember;
+
+    // Atomically validate dirty-worktree guard & mark status="killed" BEFORE cancel/cleanup so completion watchers cannot race or post spurious messages.
+    await this.withLegionLock(params.legionId, () => {
+      const freshLegion = this.requireLegion(params.legionId);
+      const freshMembers = loadMembers(params.legionId, home);
+      const idx = freshMembers.findIndex((m) => m.name === params.name);
+      if (idx === -1) {
+        throw new Error(`Legion member "${params.name}" not found in "${params.legionId}".`);
+      }
+      const current = freshMembers[idx]!;
+      if (current.worktreePath && !params.force && hasDirtyWorktree(current.worktreePath)) {
+        throw new Error(
+          `Refusing to kill "${params.name}": managed worktree "${current.worktreePath}" has uncommitted changes. Commit/stash them or pass force=true.`
+        );
+      }
+      activeTaskId = current.currentTaskId;
+      worktreePath = current.worktreePath;
+      memberCwd = current.cwd || freshLegion.cwd;
+      updated = {
+        ...current,
+        status: "killed",
+        currentTaskId: undefined,
+        updatedAt: now,
+        lastSeenAt: now,
+      };
+      freshMembers[idx] = updated;
+      saveMembers(params.legionId, freshMembers, home);
+      this.touchLegion(freshLegion);
+    });
 
     let cancelled = false;
-    if (current.currentTaskId && this.runner.isActive(current.currentTaskId)) {
-      const res = await this.runner.cancel(current.currentTaskId);
+    if (activeTaskId && this.runner.isActive(activeTaskId)) {
+      const res = await this.runner.cancel(activeTaskId);
       cancelled = res.signalSent;
     }
 
-    const now = new Date().toISOString();
-    const updated: LegionMember = {
-      ...current,
-      status: "killed",
-      currentTaskId: undefined,
-      updatedAt: now,
-      lastSeenAt: now,
-    };
-    members[idx] = updated;
-    saveMembers(params.legionId, members, home);
-    const message = appendBoardMessage(
-      params.legionId,
-      {
-        author: "coordinator",
-        channel: "main",
-        text: `Member @${updated.name} killed${cancelled ? " (active task cancelled)" : ""}.`,
-        mentions: [updated.name],
-        channelMentions: [],
-        citations: [],
-        tags: [],
-        screenshots: [],
-        timestamp: now,
-        kind: "system",
-      },
-      home
-    );
-    this.touchLegion(legion);
-    return { member: updated, cancelled, message };
+    let worktreeCleaned = false;
+    // Only remove the managed worktree once the active process has actually exited.
+    if (worktreePath && (!activeTaskId || !this.runner.isActive(activeTaskId))) {
+      try {
+        worktreeCleaned = removeManagedWorktreeSafe(worktreePath, memberCwd, home);
+      } catch (err) {
+        console.error(
+          `[marshai-legion] failed to clean worktree for @${params.name}: ${
+            err instanceof Error ? err.message : String(err)
+          }`
+        );
+      }
+    }
+
+    let message!: LegionBoardMessage;
+    await this.withLegionLock(params.legionId, () => {
+      const freshLegion = this.requireLegion(params.legionId);
+      if (worktreeCleaned) {
+        const freshMembers = loadMembers(params.legionId, home);
+        const idx = freshMembers.findIndex((m) => m.name === params.name);
+        if (idx >= 0) {
+          updated = {
+            ...freshMembers[idx]!,
+            worktreePath: null,
+            updatedAt: new Date().toISOString(),
+          };
+          freshMembers[idx] = updated;
+          saveMembers(params.legionId, freshMembers, home);
+        }
+      }
+      const details = [
+        cancelled ? "active task cancelled" : null,
+        worktreeCleaned ? "worktree removed" : null,
+      ].filter(Boolean);
+      message = appendBoardMessage(
+        params.legionId,
+        {
+          author: "coordinator",
+          channel: "main",
+          text: `Member @${updated.name} killed${details.length ? ` (${details.join(", ")})` : ""}.`,
+          mentions: [updated.name],
+          channelMentions: [],
+          citations: [],
+          tags: [],
+          screenshots: [],
+          timestamp: now,
+          kind: "system",
+        },
+        home
+      );
+      this.touchLegion(freshLegion);
+    });
+    return { member: updated, cancelled, worktreeCleaned, message };
   }
 
   manageChannel(params: ManageChannelParams): {
@@ -724,53 +1397,59 @@ export class LegionEngine {
     channel?: LegionChannelRecord;
   } {
     const home = this.getHome();
-    const legion = this.requireLegion(params.legionId);
-    const channels = legion.channels.map((c) => ({ ...c, members: [...c.members] }));
-    const now = new Date().toISOString();
-
     if (params.action === "list") {
-      return { channels };
+      const legion = this.requireLegion(params.legionId);
+      return { channels: legion.channels.map((c) => ({ ...c, members: [...c.members] })) };
     }
-    if (!params.name) {
-      throw new Error(`Channel action "${params.action}" requires "name".`);
-    }
-    const name = validateChannelName(params.name);
+    return withLegionFileLockSync(
+      params.legionId,
+      () => {
+        const legion = this.requireLegion(params.legionId);
+        const channels = legion.channels.map((c) => ({ ...c, members: [...c.members] }));
+        const now = new Date().toISOString();
+        if (!params.name) {
+          throw new Error(`Channel action "${params.action}" requires "name".`);
+        }
+        const name = validateChannelName(params.name);
 
-    if (params.action === "create") {
-      if (channels.some((c) => c.name === name)) {
-        throw new Error(`Channel "${name}" already exists.`);
-      }
-      const created: LegionChannelRecord = {
-        name,
-        ...(params.description ? { description: params.description } : {}),
-        createdAt: now,
-        members: params.member ? [params.member] : [],
-      };
-      channels.push(created);
-      saveLegion({ ...legion, channels, updatedAt: now }, home);
-      return { channels, channel: created };
-    }
+        if (params.action === "create") {
+          if (channels.some((c) => c.name === name)) {
+            throw new Error(`Channel "${name}" already exists.`);
+          }
+          const created: LegionChannelRecord = {
+            name,
+            ...(params.description ? { description: params.description } : {}),
+            createdAt: now,
+            members: params.member ? [params.member] : [],
+          };
+          channels.push(created);
+          saveLegion({ ...legion, channels, updatedAt: now }, home);
+          return { channels, channel: created };
+        }
 
-    const ch = channels.find((c) => c.name === name);
-    if (!ch) {
-      throw new Error(`Channel "${name}" not found.`);
-    }
+        const ch = channels.find((c) => c.name === name);
+        if (!ch) {
+          throw new Error(`Channel "${name}" not found.`);
+        }
 
-    if (params.action === "archive") {
-      if (name === "main") {
-        throw new Error('Cannot archive default channel "main".');
-      }
-      ch.archived = true;
-    } else if (params.action === "subscribe") {
-      if (!params.member) throw new Error('Channel "subscribe" requires "member".');
-      if (!ch.members.includes(params.member)) ch.members.push(params.member);
-    } else if (params.action === "unsubscribe") {
-      if (!params.member) throw new Error('Channel "unsubscribe" requires "member".');
-      ch.members = ch.members.filter((m) => m !== params.member);
-    }
+        if (params.action === "archive") {
+          if (name === "main") {
+            throw new Error('Cannot archive default channel "main".');
+          }
+          ch.archived = true;
+        } else if (params.action === "subscribe") {
+          if (!params.member) throw new Error('Channel "subscribe" requires "member".');
+          if (!ch.members.includes(params.member)) ch.members.push(params.member);
+        } else if (params.action === "unsubscribe") {
+          if (!params.member) throw new Error('Channel "unsubscribe" requires "member".');
+          ch.members = ch.members.filter((m) => m !== params.member);
+        }
 
-    saveLegion({ ...legion, channels, updatedAt: now }, home);
-    return { channels, channel: ch };
+        saveLegion({ ...legion, channels, updatedAt: now }, home);
+        return { channels, channel: ch };
+      },
+      home
+    );
   }
 
   updatePlan(params: {
@@ -780,102 +1459,114 @@ export class LegionEngine {
     view?: Omit<LegionView, "updatedAt">;
   }): { plan: LegionPlan; view: LegionView | null; message: LegionBoardMessage } {
     const home = this.getHome();
-    const legion = this.requireLegion(params.legionId);
-    const now = new Date().toISOString();
-    const existingPlan = loadPlan(params.legionId, home);
-    const plan: LegionPlan = {
-      goal: params.goal ?? existingPlan?.goal ?? legion.goal ?? legion.title,
-      steps: params.steps ?? existingPlan?.steps ?? [],
-      updatedAt: now,
-    };
-    savePlan(params.legionId, plan, home);
-
-    let view: LegionView | null = loadView(params.legionId, home);
-    if (params.view) {
-      view = { ...params.view, updatedAt: now };
-      saveView(params.legionId, view, home);
-    }
-
-    if (params.goal && params.goal !== legion.goal) {
-      saveLegion({ ...legion, goal: params.goal, updatedAt: now }, home);
-    } else {
-      this.touchLegion(legion);
-    }
-
-    const done = plan.steps.filter((s) => s.status === "done").length;
-    const message = appendBoardMessage(
+    return withLegionFileLockSync(
       params.legionId,
-      {
-        author: "coordinator",
-        channel: "main",
-        text: `Plan updated: ${done}/${plan.steps.length} steps done — ${plan.goal}`,
-        mentions: [],
-        channelMentions: [],
-        citations: [],
-        tags: [],
-        screenshots: [],
-        timestamp: now,
-        kind: "plan",
+      () => {
+        const legion = this.requireLegion(params.legionId);
+        const now = new Date().toISOString();
+        const existingPlan = loadPlan(params.legionId, home);
+        const plan: LegionPlan = {
+          goal: params.goal ?? existingPlan?.goal ?? legion.goal ?? legion.title,
+          steps: params.steps ?? existingPlan?.steps ?? [],
+          updatedAt: now,
+        };
+        savePlan(params.legionId, plan, home);
+
+        let view: LegionView | null = loadView(params.legionId, home);
+        if (params.view) {
+          view = { ...params.view, updatedAt: now };
+          saveView(params.legionId, view, home);
+        }
+
+        if (params.goal && params.goal !== legion.goal) {
+          saveLegion({ ...legion, goal: params.goal, updatedAt: now }, home);
+        } else {
+          this.touchLegion(legion);
+        }
+
+        const done = plan.steps.filter((s) => s.status === "done").length;
+        const message = appendBoardMessage(
+          params.legionId,
+          {
+            author: "coordinator",
+            channel: "main",
+            text: `Plan updated: ${done}/${plan.steps.length} steps done — ${plan.goal}`,
+            mentions: [],
+            channelMentions: [],
+            citations: [],
+            tags: [],
+            screenshots: [],
+            timestamp: now,
+            kind: "plan",
+          },
+          home
+        );
+        return { plan, view, message };
       },
       home
     );
-    return { plan, view, message };
   }
 
-  private postMessageInternal(
+  private async postMessageInternal(
     params: PostMessageParams & { hopIncrement?: boolean }
-  ): {
+  ): Promise<{
     message: LegionBoardMessage;
     recipients: string[];
     wakePromise: Promise<string[]>;
-  } {
+  }> {
     const home = this.getHome();
-    const legion = this.requireLegion(params.legionId);
-    const channel = params.channel ? validateChannelName(params.channel) : "main";
-    if (!legion.channels.some((c) => c.name === channel)) {
-      throw new Error(`Unknown channel "${channel}" in legion "${params.legionId}".`);
-    }
-    const parsed = parseBoardMessage(params.text);
-    assertNoMainChannelMention(parsed.channelMentions);
+    let legion!: LegionRecord;
+    let message!: LegionBoardMessage;
+    let recipients: string[] = [];
 
-    const now = new Date().toISOString();
-    const message = appendBoardMessage(
-      params.legionId,
-      {
-        author: params.author,
-        channel,
-        text: params.text,
-        mentions: parsed.mentions,
-        channelMentions: parsed.channelMentions,
-        citations: parsed.citations,
-        tags: parsed.tags,
-        screenshots: parsed.screenshots,
-        ...(params.taskId ? { taskId: params.taskId } : {}),
-        timestamp: now,
-        kind: params.kind ?? "message",
-      },
-      home
-    );
+    await this.withLegionLock(params.legionId, () => {
+      legion = this.requireLegion(params.legionId);
+      const channel = params.channel ? validateChannelName(params.channel) : "main";
+      if (!legion.channels.some((c) => c.name === channel)) {
+        throw new Error(`Unknown channel "${channel}" in legion "${params.legionId}".`);
+      }
+      const parsed = parseBoardMessage(params.text);
+      assertNoMainChannelMention(parsed.channelMentions);
 
-    const members = loadMembers(params.legionId, home);
-    const authorIdx = members.findIndex((m) => m.name === params.author);
-    if (authorIdx >= 0) {
-      members[authorIdx] = {
-        ...members[authorIdx]!,
-        lastPostedSeq: message.seq,
-        lastSeenAt: now,
-        updatedAt: now,
-      };
-      saveMembers(params.legionId, members, home);
-    }
+      const now = new Date().toISOString();
+      message = appendBoardMessage(
+        params.legionId,
+        {
+          author: params.author,
+          channel,
+          text: params.text,
+          mentions: parsed.mentions,
+          channelMentions: parsed.channelMentions,
+          citations: parsed.citations,
+          tags: parsed.tags,
+          screenshots: parsed.screenshots,
+          ...(params.taskId ? { taskId: params.taskId } : {}),
+          timestamp: now,
+          kind: params.kind ?? "message",
+        },
+        home
+      );
 
-    const recipients = resolveMentionRecipients(
-      parsed,
-      members,
-      legion.channels,
-      params.author
-    );
-    this.touchLegion(legion);
+      const members = loadMembers(params.legionId, home);
+      const authorIdx = members.findIndex((m) => m.name === params.author);
+      if (authorIdx >= 0) {
+        members[authorIdx] = {
+          ...members[authorIdx]!,
+          lastPostedSeq: message.seq,
+          lastSeenAt: now,
+          updatedAt: now,
+        };
+        saveMembers(params.legionId, members, home);
+      }
+
+      recipients = resolveMentionRecipients(
+        parsed,
+        members,
+        legion.channels,
+        params.author
+      );
+      this.touchLegion(legion);
+    });
 
     const wakePromise =
       params.wake === false || recipients.length === 0
@@ -900,27 +1591,50 @@ export class LegionEngine {
     const woken: string[] = [];
 
     for (const targetName of recipients) {
-      const members = loadMembers(legion.legionId, home);
-      const idx = members.findIndex((m) => m.name === targetName);
-      if (idx === -1) continue;
-      const member = members[idx]!;
-      if (
-        member.role === "coordinator" ||
-        member.status === "killed" ||
-        member.status === "working"
-      ) {
-        continue;
-      }
-      const nextHops = hopIncrement ? (member.autoWakeHops ?? 0) + 1 : 0;
-      if (hopIncrement && nextHops > legion.maxAutoWakeHops) {
-        continue;
-      }
+      // Atomically claim status="working" under lock BEFORE spawning to prevent duplicate wakes, concurrent switchModel, or resurrection.
+      let claimed: { member: LegionMember; nextHops: number } | null = null;
+      await this.withLegionLock(legion.legionId, () => {
+        const members = loadMembers(legion.legionId, home);
+        const idx = members.findIndex((m) => m.name === targetName);
+        if (idx === -1) return;
+        const member = members[idx]!;
+        if (
+          member.role === "coordinator" ||
+          member.status === "killed" ||
+          member.status === "working"
+        ) {
+          return;
+        }
+        const nextHops = hopIncrement ? (member.autoWakeHops ?? 0) + 1 : 0;
+        if (hopIncrement && nextHops > legion.maxAutoWakeHops) {
+          return;
+        }
+        const claimNow = new Date().toISOString();
+        members[idx] = {
+          ...member,
+          status: "working",
+          autoWakeHops: nextHops,
+          updatedAt: claimNow,
+          lastSeenAt: claimNow,
+        };
+        saveMembers(legion.legionId, members, home);
+        claimed = { member, nextHops };
+      });
+
+      if (!claimed) continue;
+      const { member, nextHops } = claimed as { member: LegionMember; nextHops: number };
 
       const wakePrompt = `[Board message #${trigger.seq} in #${trigger.channel} from @${trigger.author}]\n${trigger.text}`;
+      const legionContext = {
+        legionId: legion.legionId,
+        memberName: member.name,
+        primaryChannel: this.resolveMemberPostChannel(legion, member),
+      };
       let task: TaskRecord | null = null;
+      let consumedHandoff = false;
 
       try {
-        if (member.sessionId && member.lastTaskId) {
+        if (member.sessionId && member.lastTaskId && !member.pendingHandoff) {
           const parentTask = loadTask(member.lastTaskId, home);
           const sameExecutor =
             !parentTask || !member.executor || parentTask.executor === member.executor;
@@ -934,22 +1648,31 @@ export class LegionEngine {
               model: member.model,
               effort: member.effort,
               waitMs: 0,
+              legionContext,
             });
           }
         }
         if (!task) {
+          const handoffContext =
+            member.pendingHandoff ??
+            (member.lastTaskId || member.brief
+              ? this.buildHandoffContext(legion.legionId, member, home)
+              : undefined);
+          consumedHandoff = true;
           task = await this.runner.run({
             cwd: member.worktreePath ?? member.cwd,
             prompt: this.buildWorkerPrompt({
               legion,
               member,
               brief: wakePrompt,
+              handoffContext,
             }),
             executor: member.executor,
             model: member.model,
             effort: member.effort,
             sandbox: member.sandbox,
             waitMs: 0,
+            legionContext,
           });
         }
       } catch (err) {
@@ -958,25 +1681,53 @@ export class LegionEngine {
             err instanceof Error ? err.message : String(err)
           }`
         );
+        // Roll back claimed "working" status unless member was killed concurrently.
+        await this.withLegionLock(legion.legionId, () => {
+          const freshMembers = loadMembers(legion.legionId, home);
+          const freshIdx = freshMembers.findIndex((m) => m.name === targetName);
+          if (freshIdx >= 0 && freshMembers[freshIdx]!.status !== "killed") {
+            freshMembers[freshIdx] = {
+              ...freshMembers[freshIdx]!,
+              status: "stopped",
+              currentTaskId: undefined,
+              updatedAt: new Date().toISOString(),
+            };
+            saveMembers(legion.legionId, freshMembers, home);
+          }
+        });
         continue;
       }
 
       const now = new Date().toISOString();
-      const freshMembers = loadMembers(legion.legionId, home);
-      const freshIdx = freshMembers.findIndex((m) => m.name === targetName);
-      if (freshIdx >= 0) {
-        freshMembers[freshIdx] = {
-          ...freshMembers[freshIdx]!,
-          status: task.status === "running" ? "working" : "waiting",
-          currentTaskId: task.status === "running" ? task.taskId : undefined,
-          lastTaskId: task.taskId,
-          sessionId: task.sessionId ?? freshMembers[freshIdx]!.sessionId,
-          taskIds: [...freshMembers[freshIdx]!.taskIds, task.taskId],
-          autoWakeHops: nextHops,
-          updatedAt: now,
-          lastSeenAt: now,
-        };
-        saveMembers(legion.legionId, freshMembers, home);
+      let killedMidWake = false;
+      await this.withLegionLock(legion.legionId, () => {
+        const freshMembers = loadMembers(legion.legionId, home);
+        const freshIdx = freshMembers.findIndex((m) => m.name === targetName);
+        if (freshIdx >= 0) {
+          if (freshMembers[freshIdx]!.status === "killed") {
+            killedMidWake = true;
+            return;
+          }
+          freshMembers[freshIdx] = {
+            ...freshMembers[freshIdx]!,
+            status: task!.status === "running" ? "working" : "waiting",
+            currentTaskId: task!.status === "running" ? task!.taskId : undefined,
+            lastTaskId: task!.taskId,
+            sessionId: task!.sessionId ?? freshMembers[freshIdx]!.sessionId,
+            ...(consumedHandoff ? { pendingHandoff: undefined } : {}),
+            taskIds: [...freshMembers[freshIdx]!.taskIds, task!.taskId],
+            autoWakeHops: nextHops,
+            updatedAt: now,
+            lastSeenAt: now,
+          };
+          saveMembers(legion.legionId, freshMembers, home);
+        }
+      });
+      if (killedMidWake) {
+        if (task.status === "running" && this.runner.isActive(task.taskId)) {
+          await this.runner.cancel(task.taskId).catch(() => undefined);
+        }
+        continue;
       }
       woken.push(targetName);
       if (task.status === "running") {
@@ -992,7 +1743,7 @@ export class LegionEngine {
     recipients: string[];
     woken: string[];
   }> {
-    const res = this.postMessageInternal(params);
+    const res = await this.postMessageInternal(params);
     const woken = await res.wakePromise;
     return { message: res.message, recipients: res.recipients, woken };
   }
@@ -1024,42 +1775,92 @@ export class LegionEngine {
     legionId: string;
     sinceSeq?: number;
     channel?: string;
+    mentionsOnly?: boolean;
+    mentionTarget?: string;
     timeoutMs?: number;
     pollIntervalMs?: number;
-  }): Promise<{
-    messages: LegionBoardMessage[];
-    latestSeq: number;
-    timedOut: boolean;
-  }> {
+    progressIntervalMs?: number;
+    signal?: AbortSignal;
+    onProgress?: (event: BoardWaitProgressEvent) => void;
+  }): Promise<WaitLegionBoardResult> {
     this.requireLegion(params.legionId);
-    const home = this.getHome();
-    const baseline = params.sinceSeq ?? readLatestBoardSeq(params.legionId, home);
-    const timeoutMs = Math.max(0, Math.min(params.timeoutMs ?? 60_000, 3_600_000));
-    const pollMs = Math.max(25, Math.min(params.pollIntervalMs ?? 200, 5_000));
-    const deadline = Date.now() + timeoutMs;
+    return waitForLegionBoard({
+      ...params,
+      marshaiHome: this.getHome(),
+    });
+  }
 
-    for (;;) {
-      const messages = readBoardMessages(
-        params.legionId,
-        { sinceSeq: baseline, channel: params.channel },
-        home
-      );
-      if (messages.length > 0) {
-        return {
-          messages,
-          latestSeq: messages[messages.length - 1]!.seq,
-          timedOut: false,
-        };
-      }
-      if (Date.now() >= deadline) {
-        return {
-          messages: [],
-          latestSeq: readLatestBoardSeq(params.legionId, home),
-          timedOut: true,
-        };
-      }
-      await new Promise((resolve) => setTimeout(resolve, pollMs));
+  /** Starts an active background stall monitor for a legion, deduplicating alerts by kind+member+seq. */
+  startStallMonitor(
+    legionId: string,
+    options?: {
+      intervalMs?: number;
+      thresholds?: LegionStallThresholds;
     }
+  ): void {
+    this.stopStallMonitor(legionId);
+    const intervalMs = Math.max(50, options?.intervalMs ?? 60_000);
+    const seen = new Set<string>();
+    this.emittedStallKeys.set(legionId, seen);
+    let inFlight = false;
+    let timer!: NodeJS.Timeout;
+
+    const tick = async () => {
+      if (inFlight || this.stallMonitors.get(legionId) !== timer) return;
+      inFlight = true;
+      try {
+        const home = this.getHome();
+        const legion = loadLegion(legionId, home);
+        if (!legion || legion.status === "finished") {
+          this.stopStallMonitor(legionId);
+          return;
+        }
+        const { stalls } = this.checkStall(legionId, options?.thresholds);
+        for (const finding of stalls) {
+          if (this.stallMonitors.get(legionId) !== timer) return;
+          const key = `${finding.kind}:${finding.member ?? ""}:${finding.seq ?? ""}`;
+          if (seen.has(key)) continue;
+          seen.add(key);
+          const mention =
+            finding.kind === "unanswered_mention" && finding.member
+              ? `@${finding.member} `
+              : "";
+          const posted = await this.postMessageInternal({
+            legionId,
+            author: "monitor",
+            channel: "main",
+            text: `[stall] ${mention}${finding.message} ${finding.recommendedAction}`,
+            kind: "stall",
+            wake: finding.kind === "unanswered_mention",
+            hopIncrement: true,
+          });
+          await posted.wakePromise;
+        }
+      } catch (err) {
+        console.error(
+          `[marshai-legion] stall monitor alert error (${legionId}): ${
+            err instanceof Error ? err.message : String(err)
+          }`
+        );
+      } finally {
+        inFlight = false;
+      }
+    };
+
+    timer = setInterval(() => {
+      void tick();
+    }, intervalMs);
+    timer.unref();
+    this.stallMonitors.set(legionId, timer);
+  }
+
+  stopStallMonitor(legionId: string): void {
+    const existing = this.stallMonitors.get(legionId);
+    if (existing) {
+      clearInterval(existing);
+      this.stallMonitors.delete(legionId);
+    }
+    this.emittedStallKeys.delete(legionId);
   }
 
   checkStall(
@@ -1081,33 +1882,40 @@ export class LegionEngine {
   }
 
   finishLegion(legionId: string, summary?: string): LegionRecord {
+    this.stopStallMonitor(legionId);
     const home = this.getHome();
-    const legion = this.requireLegion(legionId);
-    const now = new Date().toISOString();
-    const next: LegionRecord = {
-      ...legion,
-      status: "finished",
-      finishedAt: now,
-      updatedAt: now,
-    };
-    saveLegion(next, home);
-    appendBoardMessage(
+    return withLegionFileLockSync(
       legionId,
-      {
-        author: "coordinator",
-        channel: "main",
-        text: `[done] Legion finished${summary ? `: ${summary}` : "."}`,
-        mentions: [],
-        channelMentions: [],
-        citations: [],
-        tags: ["done"] as LegionTag[],
-        screenshots: [],
-        timestamp: now,
-        kind: "system",
+      () => {
+        const legion = this.requireLegion(legionId);
+        const now = new Date().toISOString();
+        const next: LegionRecord = {
+          ...legion,
+          status: "finished",
+          finishedAt: now,
+          updatedAt: now,
+        };
+        saveLegion(next, home);
+        appendBoardMessage(
+          legionId,
+          {
+            author: "coordinator",
+            channel: "main",
+            text: `[done] Legion finished${summary ? `: ${summary}` : "."}`,
+            mentions: [],
+            channelMentions: [],
+            citations: [],
+            tags: ["done"] as LegionTag[],
+            screenshots: [],
+            timestamp: now,
+            kind: "system",
+          },
+          home
+        );
+        return next;
       },
       home
     );
-    return next;
   }
 
   private computeCounts(
