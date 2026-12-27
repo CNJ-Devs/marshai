@@ -7,12 +7,16 @@ import { AlertIcon, CheckIcon, RefreshIcon, ShieldIcon } from "./Icons";
 interface StatsHealthViewProps {
   client: DashboardClient;
   cwds: Array<{ path: string; name: string; count: number }>;
+  refreshTick?: number;
+  onRefreshingChange?: (refreshing: boolean) => void;
   onToast: (message: string, tone?: "info" | "success" | "error") => void;
 }
 
 export const StatsHealthView: React.FC<StatsHealthViewProps> = ({
   client,
   cwds,
+  refreshTick = 0,
+  onRefreshingChange,
   onToast,
 }) => {
   const [since, setSince] = useState<string>("7d");
@@ -26,6 +30,7 @@ export const StatsHealthView: React.FC<StatsHealthViewProps> = ({
   const loadData = async (checkHealth = false) => {
     if (checkHealth) setCheckingHealth(true);
     else setLoading(true);
+    onRefreshingChange?.(true);
     setError(null);
     try {
       const [s, e] = await Promise.all([
@@ -42,13 +47,20 @@ export const StatsHealthView: React.FC<StatsHealthViewProps> = ({
     } finally {
       setLoading(false);
       setCheckingHealth(false);
+      onRefreshingChange?.(false);
     }
   };
 
   useEffect(() => {
+    return () => {
+      onRefreshingChange?.(false);
+    };
+  }, [onRefreshingChange]);
+
+  useEffect(() => {
     void loadData(false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [since, cwdFilter]);
+  }, [since, cwdFilter, refreshTick]);
 
   return (
     <div className="stats-scroll">

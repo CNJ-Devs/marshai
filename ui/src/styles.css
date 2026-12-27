@@ -165,11 +165,24 @@ body,
   flex-shrink: 0;
 }
 
+.topbar-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
 .topbar-brand {
   display: flex;
   align-items: center;
   gap: 8px;
-  min-width: 0;
+  flex-shrink: 0;
+}
+
+.topbar-tabs-wrap {
+  display: flex;
+  align-items: center;
+  flex-shrink: 0;
 }
 
 .brand-name {
@@ -227,10 +240,18 @@ body,
   }
 }
 
-.topbar-nav {
+.topbar-actions {
   display: flex;
   align-items: center;
   gap: 6px;
+  flex-shrink: 0;
+}
+
+.topbar-refresh-btn {
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  flex-shrink: 0;
 }
 
 /* Segmented Controls & Buttons */
@@ -3765,9 +3786,19 @@ body,
     padding: 2px 6px;
     font-size: 10.5px;
   }
-  .topbar-nav .segmented button {
+  .topbar-left {
+    gap: 6px;
+  }
+  .topbar-tabs button {
     padding: 3px 7px;
     font-size: 11px;
+  }
+  .topbar-actions {
+    gap: 4px;
+  }
+  .topbar-refresh-btn {
+    width: 24px;
+    height: 24px;
   }
   .legion-header {
     padding: 8px 10px 0;
@@ -4108,7 +4139,7 @@ body,
 
 .sw-utab.active {
   color: var(--marsh-text-primary);
-  font-weight: 600;
+  font-weight: 500;
 }
 
 .sw-utab.active::after {
@@ -4118,7 +4149,7 @@ body,
 
 .sw-utab-count {
   font-size: 11px;
-  font-weight: 400;
+  font-weight: 500;
   font-variant-numeric: tabular-nums;
   color: var(--marsh-text-muted);
 }
@@ -5518,7 +5549,7 @@ body,
 
 .sw-utab.active .sw-utab-count {
   color: var(--marsh-king);
-  font-weight: 600;
+  font-weight: 500;
 }
 
 /* MarshAI Signature Command Deck (Overview Hero) */
