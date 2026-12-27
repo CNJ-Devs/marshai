@@ -11,7 +11,7 @@ import {
   loadConfig,
   resolveActiveStrategy,
 } from "./config.js";
-import { type ProgressCallback, TaskRunner } from "./runner.js";
+import { assertDelegationAllowed, type ProgressCallback, TaskRunner } from "./runner.js";
 import {
   inspectServerRuntime,
   MARSHAI_VERSION,
@@ -21,12 +21,20 @@ import { readLogTail } from "./store.js";
 import { resolveStrategyInfo } from "./strategy.js";
 import type { TaskRecord } from "./types.js";
 import {
+  CANCEL_ANNOTATIONS,
+  confirmHighRiskAction,
   createDefaultHostRegistry,
+  emitServerLog,
   genericFallbackHostAdapter,
   type HostAdapterRegistry,
   type HostSignals,
   MARSHAI_HOST_ENV,
   normalizeHostId,
+  READ_ONLY_ANNOTATIONS,
+  registerUniversalPromptsAndResources,
+  REVIEW_ANNOTATIONS,
+  WORKSPACE_MUTATING_ANNOTATIONS,
+  WorkspaceRootsTracker,
 } from "./hosts/index.js";
 import { DASHBOARD_RESOURCE_URI, registerDashboardMcpApp } from "./ui/mcp-app.js";
 import { MarshaiDashboardService } from "./ui/service.js";
@@ -148,6 +156,23 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
     }
   };
 
+  const resolveEffectiveSandbox = (
+    executorName: string | undefined,
+    sandboxOverride: "read-only" | "workspace-write" | "danger-full-access" | undefined
+  ): "read-only" | "workspace-write" | "danger-full-access" | undefined => {
+    if (sandboxOverride) {
+      return sandboxOverride;
+    }
+    try {
+      const cfgPath = resolvedConfigPath ?? getConfigPath();
+      const cfg = loadConfig(cfgPath);
+      const profile = cfg.executors[executorName || cfg.defaultExecutor];
+      return profile?.sandbox;
+    } catch {
+      return undefined;
+    }
+  };
+
   const startupSignals: HostSignals = {
     explicitHost: serverEnv[MARSHAI_HOST_ENV],
     env: serverEnv,
@@ -161,6 +186,9 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
       version: MARSHAI_VERSION,
     },
     {
+      capabilities: {
+        logging: {},
+      },
       instructions: startupAdapter.getServerInstructions(startupSignals),
     }
   );
@@ -198,6 +226,7 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
   });
 
   if (!options.dashboardOnly) {
+  const rootsTracker = new WorkspaceRootsTracker(server, getHostSignals);
   server.registerTool(
     "marshai_list",
     {
@@ -210,6 +239,7 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
           .optional()
           .describe("Run auth-aware CLI health checks (ready / needs_auth / unavailable) for configured profiles."),
       },
+      annotations: READ_ONLY_ANNOTATIONS,
     },
     async ({ check_health }) => {
       try {
@@ -248,6 +278,7 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
         const session = runner.getSessionContext();
         const serverRuntime = getRuntimeInfo();
         const hostDescriptor = hostRegistry.describe(getHostSignals());
+        const detectedRoots = await rootsTracker.getRootsAsync();
         return jsonTextResult({
           config_path: configPath,
           default_executor: cfg.defaultExecutor,
@@ -255,6 +286,7 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
           default_timeout_ms: cfg.defaultTimeoutMs,
           server: serverRuntime,
           host: hostDescriptor,
+          detected_roots: detectedRoots,
           session: {
             role: session.role,
             depth: session.depth,
@@ -326,9 +358,30 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
           .optional()
           .describe("Hard execution timeout in milliseconds (0 disables timeout; defaults to config.defaultTimeoutMs)."),
       },
+      annotations: WORKSPACE_MUTATING_ANNOTATIONS,
     },
     async (args, extra) => {
       try {
+        const sessionCtx = runner.getSessionContext();
+        if (sessionCtx.depth >= sessionCtx.maxDepth) {
+          assertDelegationAllowed({
+            MARSHAI_ROLE: sessionCtx.role,
+            MARSHAI_DEPTH: String(sessionCtx.depth),
+            MARSHAI_MAX_DEPTH: String(sessionCtx.maxDepth),
+            ...(sessionCtx.taskId ? { MARSHAI_TASK_ID: sessionCtx.taskId } : {}),
+          });
+        }
+        if (resolveEffectiveSandbox(args.executor, args.sandbox) === "danger-full-access") {
+          const check = await confirmHighRiskAction(server, getHostSignals(), {
+            action: "marshai_run(sandbox=danger-full-access)",
+            message: `Allow running "${args.executor || "default"}" in ${args.cwd} with sandbox="danger-full-access"?`,
+            detail: "danger-full-access disables workspace sandbox containment for the executor CLI.",
+            signal: extra?.signal,
+          });
+          if (!check.allowed) {
+            return jsonTextResult({ error: check.reason ?? "Action declined." }, true);
+          }
+        }
         const record = await runner.run({
           cwd: args.cwd,
           prompt: args.prompt,
@@ -344,6 +397,18 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
           timeoutMs: args.timeout_ms,
           onProgress: createProgressReporter(extra),
         });
+        emitServerLog(
+          server,
+          record.status === "failed" || record.status === "timed_out" ? "warning" : "info",
+          "marshai.runner",
+          {
+            event: "marshai_run",
+            task_id: record.taskId,
+            executor: record.executor,
+            status: record.status,
+            duration_ms: record.durationMs,
+          }
+        );
         return jsonTextResult(
           formatOutcomePayload(record),
           record.status === "failed" || record.status === "timed_out"
@@ -400,6 +465,7 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
           .optional()
           .describe("Hard execution timeout in milliseconds (0 disables timeout)."),
       },
+      annotations: WORKSPACE_MUTATING_ANNOTATIONS,
     },
     async (args, extra) => {
       try {
@@ -418,6 +484,19 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
           timeoutMs: args.timeout_ms,
           onProgress: createProgressReporter(extra),
         });
+        emitServerLog(
+          server,
+          record.status === "failed" || record.status === "timed_out" ? "warning" : "info",
+          "marshai.runner",
+          {
+            event: "marshai_resume",
+            task_id: record.taskId,
+            parent_task_id: record.parentTaskId,
+            executor: record.executor,
+            status: record.status,
+            duration_ms: record.durationMs,
+          }
+        );
         return jsonTextResult(
           formatOutcomePayload(record),
           record.status === "failed" || record.status === "timed_out"
@@ -467,6 +546,7 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
           .optional()
           .describe("Hard execution timeout in milliseconds (0 disables timeout)."),
       },
+      annotations: REVIEW_ANNOTATIONS,
     },
     async (args, extra) => {
       try {
@@ -486,6 +566,18 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
           timeoutMs: args.timeout_ms,
           onProgress: createProgressReporter(extra),
         });
+        emitServerLog(
+          server,
+          record.status === "failed" || record.status === "timed_out" ? "warning" : "info",
+          "marshai.review",
+          {
+            event: "marshai_review",
+            task_id: record.taskId,
+            executor: record.executor,
+            status: record.status,
+            duration_ms: record.durationMs,
+          }
+        );
         return jsonTextResult(
           formatOutcomePayload(record),
           record.status === "failed" || record.status === "timed_out"
@@ -542,6 +634,7 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
           .optional()
           .describe("Maximum number of recent tasks to list when task_id is omitted."),
       },
+      annotations: READ_ONLY_ANNOTATIONS,
     },
     async ({ task_id, wait_ms, tail_lines, include_raw, limit }, extra) => {
       try {
@@ -613,10 +706,17 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
       inputSchema: {
         task_id: z.string().min(1).describe("The running task_id to cancel."),
       },
+      annotations: CANCEL_ANNOTATIONS,
     },
     async ({ task_id }) => {
       try {
         const outcome = await runner.cancel(task_id);
+        emitServerLog(server, "notice", "marshai.runner", {
+          event: "marshai_cancel",
+          task_id,
+          signal_sent: outcome.signalSent,
+          status: outcome.task.status,
+        });
         return jsonTextResult({
           signal_sent: outcome.signalSent,
           message: outcome.message,
@@ -630,7 +730,16 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
       }
     }
   );
-  registerLegionTools(server, legionEngine);
+  registerLegionTools(server, legionEngine, {
+    confirmHighRiskAction: (req) => confirmHighRiskAction(server, getHostSignals(), req),
+    resolveEffectiveSandbox,
+    onLifecycleLog: (level, data) => emitServerLog(server, level, "marshai.legion", data),
+  });
+  registerUniversalPromptsAndResources(server, {
+    marshaiHome: options.marshaiHome,
+    configPath: resolvedConfigPath,
+    rootsTracker,
+  });
   }
 
   const explicitStartupHost = normalizeHostId(serverEnv[MARSHAI_HOST_ENV]);

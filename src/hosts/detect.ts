@@ -153,3 +153,13 @@ export function isElicitationSupported(signals: HostSignals = {}): boolean {
     capabilities.elicitation !== false
   );
 }
+
+/** True only when the client advertises MCP form elicitation (`capabilities.elicitation.form`). */
+export function isFormElicitationSupported(signals: HostSignals = {}): boolean {
+  const capabilities = signals.capabilities;
+  if (!isPlainRecord(capabilities) || !isPlainRecord(capabilities.elicitation)) {
+    return false;
+  }
+  const form = capabilities.elicitation.form;
+  return form != null && form !== false;
+}
