@@ -20,7 +20,7 @@ import { MARSHAI_VERSION, inspectServerRuntime } from "./runtime.js";
 import { createMarshaiServer } from "./server.js";
 import { startDashboardHttpServer } from "./ui/http-server.js";
 import { MarshaiDashboardService } from "./ui/service.js";
-import { SwarmEngine } from "./swarm/engine.js";
+import { LegionEngine } from "./legion/engine.js";
 import { spawn } from "node:child_process";
 import { runSetup, SUPPORTED_HOSTS, type SupportedHost } from "./setup.js";
 import { computeTaskStats, formatStatsReport } from "./stats.js";
@@ -1028,7 +1028,7 @@ async function cmdUi(args: string[]): Promise<void> {
 Options:
   --port <n>     Port to listen on (default: 4318, use 0 for auto)
   --host <host>  Loopback host to bind (default: 127.0.0.1)
-  --interactive  Enable local swarm creation, posting, worker dispatch, and model switching
+  --interactive  Enable local legion creation, posting, worker dispatch, and model switching
   --open         Open the dashboard URL in your default browser`);
     return;
   }
@@ -1048,12 +1048,12 @@ Options:
   const interactive = args.includes("--interactive");
 
   const runner = interactive ? new TaskRunner() : undefined;
-  const swarmEngine = interactive && runner ? new SwarmEngine({ runner }) : undefined;
+  const legionEngine = interactive && runner ? new LegionEngine({ runner }) : undefined;
 
   const service = new MarshaiDashboardService({
     mode: "http",
     runner,
-    swarmEngine,
+    legionEngine,
     allowMutations: interactive,
     runtimeInfoFn: () => inspectServerRuntime(),
   });
@@ -1061,8 +1061,8 @@ Options:
   console.log(`MarshAI Dashboard listening at ${running.url}`);
   console.log(
     interactive
-      ? "Mode: interactive local console (swarm actions enabled; loopback-only)."
-      : "Mode: read-only live monitor (pass --interactive for swarm actions; use marshai_cancel in your Commander host to stop tasks)."
+      ? "Mode: interactive local console (legion actions enabled; loopback-only)."
+      : "Mode: read-only live monitor (pass --interactive for legion actions; use marshai_cancel in your Commander host to stop tasks)."
   );
 
   if (shouldOpen) {

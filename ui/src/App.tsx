@@ -5,7 +5,7 @@ import {
   BarChartIcon,
   FolderIcon,
   GitBranchIcon,
-  HexagonIcon,
+  CrownIcon,
   LayersIcon,
   MarshLogo,
   MonitorIcon,
@@ -15,7 +15,7 @@ import {
   SunIcon,
 } from "./components/Icons";
 import { StatsHealthView } from "./components/StatsHealthView";
-import { SwarmView } from "./components/SwarmView";
+import { LegionView } from "./components/LegionView";
 import { TaskDetail } from "./components/TaskDetail";
 import {
   initThemeController,
@@ -49,10 +49,10 @@ const NARROW_BREAKPOINT = 780;
 
 export const App: React.FC = () => {
   const [client, setClient] = useState<DashboardClient | null>(null);
-  const [view, setView] = useState<MainView>("swarms");
-  const [initialSwarmId, setInitialSwarmId] = useState<string | null>(null);
-  const [swarmActiveCount, setSwarmActiveCount] = useState(0);
-  const [swarmWorkingCount, setSwarmWorkingCount] = useState(0);
+  const [view, setView] = useState<MainView>("legions");
+  const [initialLegionId, setInitialLegionId] = useState<string | null>(null);
+  const [legionActiveCount, setLegionActiveCount] = useState(0);
+  const [legionWorkingCount, setLegionWorkingCount] = useState(0);
   const [statusFilter, setStatusFilter] = useState<TaskStatus | "all">("all");
   const [executorFilter, setExecutorFilter] = useState<string>("");
   const [cwdFilter, setCwdFilter] = useState<string>("");
@@ -134,10 +134,10 @@ export const App: React.FC = () => {
       c.onBootstrap((payload) => {
         if (!active) return;
         setView(payload.initial_view);
-        if (payload.initial_swarm_id) setInitialSwarmId(payload.initial_swarm_id);
-        if (payload.swarms_summary) {
-          setSwarmActiveCount(payload.swarms_summary.active);
-          setSwarmWorkingCount(payload.swarms_summary.working_members);
+        if (payload.initial_legion_id) setInitialLegionId(payload.initial_legion_id);
+        if (payload.legions_summary) {
+          setLegionActiveCount(payload.legions_summary.active);
+          setLegionWorkingCount(payload.legions_summary.working_members);
         }
         if (payload.initial_cwd) setCwdFilter(payload.initial_cwd);
         if (payload.initial_status) setStatusFilter(payload.initial_status);
@@ -150,21 +150,21 @@ export const App: React.FC = () => {
           setSelectedTaskId((prev) => prev ?? payload.snapshot.tasks[0]!.task_id);
         }
       });
-      // In HTTP mode (no bootstrap push), default to Swarms if any exist.
+      // In HTTP mode (no bootstrap push), land on Legions if active or workspace is fresh; otherwise Tasks.
       void c
-        .listSwarms(10)
+        .listLegions(10)
         .then((sw) => {
           if (!active) return;
-          const act = sw.swarms.filter((s) => s.status === "active").length;
-          const wrk = sw.swarms.reduce((acc, s) => acc + s.counts.working, 0);
-          setSwarmActiveCount(act);
-          setSwarmWorkingCount(wrk);
-          if (sw.swarms.length === 0) {
-            setView((prev) => (prev === "swarms" ? "tasks" : prev));
+          const act = sw.legions.filter((s) => s.status === "active").length;
+          const wrk = sw.legions.reduce((acc, s) => acc + s.counts.working, 0);
+          setLegionActiveCount(act);
+          setLegionWorkingCount(wrk);
+          if (act === 0 && sw.legions.length === 0) {
+            setView((prev) => (prev === "legions" ? "tasks" : prev));
           }
         })
         .catch(() => {
-          if (active) setView((prev) => (prev === "swarms" ? "tasks" : prev));
+          if (active) setView((prev) => (prev === "legions" ? "tasks" : prev));
         });
       setClient(c);
     });
@@ -241,6 +241,24 @@ export const App: React.FC = () => {
   const tasks = snapshot?.tasks ?? [];
   const selectedIndex = tasks.findIndex((t) => t.task_id === selectedTaskId);
   const selectedTask = selectedIndex >= 0 ? tasks[selectedIndex]! : null;
+  const hasActiveFilters = Boolean(
+    statusFilter !== "all" || executorFilter || cwdFilter || searchQuery.trim()
+  );
+
+  // On wide viewports, keep the latest visible task selected so the right detail pane is never left blank.
+  useEffect(() => {
+    if (isNarrow || view !== "tasks" || tasks.length === 0) return;
+    if (!selectedTaskId || !tasks.some((t) => t.task_id === selectedTaskId)) {
+      setSelectedTaskId(tasks[0]!.task_id);
+    }
+  }, [isNarrow, view, tasks, selectedTaskId]);
+
+  const resetTaskFilters = useCallback(() => {
+    setStatusFilter("all");
+    setExecutorFilter("");
+    setCwdFilter("");
+    setSearchQuery("");
+  }, []);
 
   const selectTask = useCallback((taskId: string) => {
     setSelectedTaskId(taskId);
@@ -407,12 +425,12 @@ export const App: React.FC = () => {
           <div className="segmented xs">
             <button
               type="button"
-              className={view === "swarms" ? "active" : ""}
-              onClick={() => setView("swarms")}
+              className={view === "legions" ? "active" : ""}
+              onClick={() => setView("legions")}
             >
-              <HexagonIcon size={11} />
-              <span>Swarms</span>
-              {swarmActiveCount > 0 && <span className="chip-count">{swarmActiveCount}</span>}
+              <CrownIcon size={11} />
+              <span>Legions</span>
+              {legionActiveCount > 0 && <span className="chip-count">{legionActiveCount}</span>}
             </button>
             <button
               type="button"
@@ -485,10 +503,10 @@ export const App: React.FC = () => {
             )}
           </div>
           <span
-            className={`live-ping-pill ${hasRunning || swarmWorkingCount > 0 ? "is-live" : "is-idle"}`}
+            className={`live-ping-pill ${hasRunning || legionWorkingCount > 0 ? "is-live" : "is-idle"}`}
             title={
-              swarmWorkingCount > 0
-                ? `${swarmWorkingCount} active workers`
+              legionWorkingCount > 0
+                ? `${legionWorkingCount} active workers`
                 : hasRunning
                   ? `${counts.running} running tasks`
                   : "Idle — watching automatically"
@@ -496,14 +514,14 @@ export const App: React.FC = () => {
           >
             <span className="ping-dot" aria-hidden="true" />
             <span className="ping-text">
-              {swarmWorkingCount > 0
-                ? `${swarmWorkingCount} live`
+              {legionWorkingCount > 0
+                ? `${legionWorkingCount} live`
                 : hasRunning
                   ? `${counts.running} live`
                   : "Idle"}
             </span>
           </span>
-          {view !== "swarms" && (
+          {view !== "legions" && (
             <button
               type="button"
               className="icon-btn ghost xs"
@@ -517,17 +535,17 @@ export const App: React.FC = () => {
       </header>
 
       {/* Main Content with smooth view enter transitions */}
-      {view === "swarms" && client ? (
-        <div key="view-swarms" className="view-stage">
-          <SwarmView
+      {view === "legions" && client ? (
+        <div key="view-legions" className="view-stage">
+          <LegionView
             client={client}
-            initialSwarmId={initialSwarmId}
+            initialLegionId={initialLegionId}
             isNarrow={isNarrow}
             nowMs={nowMs}
             liveByTaskId={liveByTaskId}
-            onSwarmsMeta={(act, wrk) => {
-              setSwarmActiveCount(act);
-              setSwarmWorkingCount(wrk);
+            onLegionsMeta={(act, wrk) => {
+              setLegionActiveCount(act);
+              setLegionWorkingCount(wrk);
             }}
             onJumpToTask={(taskId) => {
               setView("tasks");
@@ -547,7 +565,8 @@ export const App: React.FC = () => {
           />
         </div>
       ) : (
-        <main key="view-tasks" className={`workspace view-stage ${isNarrow ? "narrow" : "split"}`}>
+        <div key="view-tasks" className="view-stage">
+          <main className={`workspace ${isNarrow ? "narrow" : "split"}`}>
           {showListColumn && (
             <aside className="list-pane">
               {/* Macro Progress Bar when running */}
@@ -646,24 +665,32 @@ export const App: React.FC = () => {
                     <span className="spinner-xs" /> Loading MarshAI tasks…
                   </div>
                 ) : tasks.length === 0 ? (
-                  <div className="empty-state">
-                    <LayersIcon size={22} />
-                    <div>No tasks match current filters.</div>
-                    {(statusFilter !== "all" || executorFilter || cwdFilter || searchQuery) && (
-                      <button
-                        type="button"
-                        className="btn xs ghost"
-                        onClick={() => {
-                          setStatusFilter("all");
-                          setExecutorFilter("");
-                          setCwdFilter("");
-                          setSearchQuery("");
-                        }}
-                      >
-                        Reset filters
-                      </button>
-                    )}
-                  </div>
+                  isNarrow ? (
+                    <div className="empty-state">
+                      <LayersIcon size={20} />
+                      <div>{hasActiveFilters ? "No tasks match current filters." : "No tasks yet."}</div>
+                      {hasActiveFilters && (
+                        <button
+                          type="button"
+                          className="btn xs ghost"
+                          onClick={resetTaskFilters}
+                        >
+                          Reset filters
+                        </button>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="sidebar-empty-note">
+                      <div className="sidebar-empty-title">
+                        {hasActiveFilters ? "No matching tasks" : "No tasks yet"}
+                      </div>
+                      <div className="muted xs">
+                        {hasActiveFilters
+                          ? "Adjust or reset filters to view task history."
+                          : "Tasks dispatched via marshai_run appear here."}
+                      </div>
+                    </div>
+                  )
                 ) : groupedTasks ? (
                   <div className="task-groups">
                     {groupedTasks.map((g) => (
@@ -721,15 +748,44 @@ export const App: React.FC = () => {
               />
             ) : (
               <section className="detail-empty">
-                <MarshLogo size={36} />
-                <div className="detail-empty-title">Select a task to inspect</div>
-                <div className="muted sm">
-                  Live JSONL activity timeline, structured results, Markdown reports, and Git diffs.
+                <div className="empty-emblem">
+                  <LayersIcon size={22} />
                 </div>
+                {listLoading && !snapshot ? (
+                  <>
+                    <div className="detail-empty-title">Loading tasks…</div>
+                    <div className="muted sm">Fetching MarshAI execution history and live status.</div>
+                  </>
+                ) : tasks.length === 0 && hasActiveFilters ? (
+                  <>
+                    <div className="detail-empty-title">No matching tasks</div>
+                    <div className="muted sm">
+                      Adjust or clear the filters on the left to inspect task timelines, Markdown reports, and Git diffs.
+                    </div>
+                    <button type="button" className="btn sm ghost" onClick={resetTaskFilters}>
+                      Reset filters
+                    </button>
+                  </>
+                ) : tasks.length === 0 ? (
+                  <>
+                    <div className="detail-empty-title">No tasks recorded yet</div>
+                    <div className="muted sm">
+                      Dispatch a task with <code>marshai_run</code> to inspect live JSONL activity timelines, Markdown outputs, and Git diffs here.
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <div className="detail-empty-title">Select a task to inspect</div>
+                    <div className="muted sm">
+                      Live JSONL activity timeline, structured results, Markdown reports, and Git diffs.
+                    </div>
+                  </>
+                )}
               </section>
             )
           )}
-        </main>
+          </main>
+        </div>
       )}
 
       {toast && (

@@ -2,21 +2,21 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { ChessPieceTile } from "../chess-pieces";
 import type { DashboardClient } from "../client";
 import type {
-  SwarmBoardMessage,
-  SwarmChannelRecord,
-  SwarmMember,
-  SwarmTag,
+  LegionBoardMessage,
+  LegionChannelRecord,
+  LegionMember,
+  LegionTag,
 } from "../types";
 import { MarkdownView } from "../markdown";
 import { formatRelativeAge } from "../utils";
 import { ImageIcon, SearchIcon, SendIcon } from "./Icons";
 
-interface SwarmBoardTabProps {
+interface LegionBoardTabProps {
   client: DashboardClient;
-  swarmId: string;
-  channels: SwarmChannelRecord[];
-  members: SwarmMember[];
-  messages: SwarmBoardMessage[];
+  legionId: string;
+  channels: LegionChannelRecord[];
+  members: LegionMember[];
+  messages: LegionBoardMessage[];
   initialChannel?: string;
   composerPrefill?: string;
   canMutate: boolean;
@@ -26,9 +26,9 @@ interface SwarmBoardTabProps {
   onToast: (msg: string, tone?: "info" | "success" | "error") => void;
 }
 
-export const SwarmBoardTab: React.FC<SwarmBoardTabProps> = ({
+export const LegionBoardTab: React.FC<LegionBoardTabProps> = ({
   client,
-  swarmId,
+  legionId,
   channels,
   members,
   messages,
@@ -43,7 +43,7 @@ export const SwarmBoardTab: React.FC<SwarmBoardTabProps> = ({
   const [activeChannel, setActiveChannel] = useState<string>(initialChannel || "");
   const [search, setSearch] = useState("");
   const [authorFilter, setAuthorFilter] = useState("");
-  const [tagFilter, setTagFilter] = useState<"" | SwarmTag>("");
+  const [tagFilter, setTagFilter] = useState<"" | LegionTag>("");
   const [follow, setFollow] = useState(true);
   const [showFilters, setShowFilters] = useState(false);
 
@@ -96,9 +96,9 @@ export const SwarmBoardTab: React.FC<SwarmBoardTabProps> = ({
     if (!trimmed || sending) return;
     setSending(true);
     try {
-      await client.runSwarmAction({
+      await client.runLegionAction({
         action: "post",
-        swarm_id: swarmId,
+        legion_id: legionId,
         author: "coordinator",
         channel: draftChannel,
         text: trimmed,
@@ -119,10 +119,10 @@ export const SwarmBoardTab: React.FC<SwarmBoardTabProps> = ({
   };
 
   return (
-    <div className="swarm-board-pane">
-      {/* Compact Swarm-style Toolbar */}
+    <div className="legion-board-pane">
+      {/* Compact Tactical Toolbar */}
       <div className="board-toolbar">
-        <div className="swarm-col board-toolbar-inner">
+        <div className="legion-col board-toolbar-inner">
           <div className="board-search-row">
             <div className="search-wrap">
               <SearchIcon size={13} className="search-icon" />
@@ -190,7 +190,7 @@ export const SwarmBoardTab: React.FC<SwarmBoardTabProps> = ({
                 <select
                   className="select xs"
                   value={tagFilter}
-                  onChange={(e) => setTagFilter(e.target.value as "" | SwarmTag)}
+                  onChange={(e) => setTagFilter(e.target.value as "" | LegionTag)}
                   aria-label="Filter by tag"
                 >
                   <option value="">Any tag</option>
@@ -218,9 +218,9 @@ export const SwarmBoardTab: React.FC<SwarmBoardTabProps> = ({
         </div>
       </div>
 
-      {/* Dense Swarm-style Messages Feed */}
+      {/* Dense Tactical Messages Feed */}
       <div className="board-feed">
-        <div className="swarm-col board-feed-list">
+        <div className="legion-col board-feed-list">
           {filtered.length === 0 ? (
             <div className="empty-state">
               <div>No board messages match current filters.</div>
@@ -311,7 +311,7 @@ export const SwarmBoardTab: React.FC<SwarmBoardTabProps> = ({
       {/* Interactive Composer */}
       {canMutate && (
         <div className="board-composer">
-          <div className="swarm-col board-composer-inner">
+          <div className="legion-col board-composer-inner">
             <div className="composer-chips">
               <select
                 className="select xs"
@@ -364,7 +364,7 @@ export const SwarmBoardTab: React.FC<SwarmBoardTabProps> = ({
               <textarea
                 className="composer-textarea"
                 rows={2}
-                placeholder="Post to swarm board (Cmd/Ctrl+Enter to send)…"
+                placeholder="Post to legion board (Cmd/Ctrl+Enter to send)…"
                 value={draftText}
                 onChange={(e) => setDraftText(e.target.value)}
                 onKeyDown={(e) => {

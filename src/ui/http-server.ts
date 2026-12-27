@@ -1,13 +1,13 @@
 import http from "node:http";
 import type { AddressInfo } from "node:net";
-import type { SwarmTag } from "../swarm/types.js";
+import type { LegionTag } from "../legion/types.js";
 import type { TaskKind, TaskStatus } from "../types.js";
 import { loadDashboardHtml } from "./html.js";
 import type { LogReadMode } from "./log-reader.js";
 import type {
   MarshaiDashboardService,
-  SwarmActionRequest,
-  SwarmRawFileKind,
+  LegionActionRequest,
+  LegionRawFileKind,
 } from "./service.js";
 
 const VALID_STATUSES = new Set<string>([
@@ -21,8 +21,8 @@ const VALID_STATUSES = new Set<string>([
 
 const VALID_KINDS = new Set<string>(["run", "resume", "review"]);
 const VALID_LOG_MODES = new Set<string>(["timeline", "raw", "both"]);
-const VALID_SWARM_RAW = new Set<string>(["meta", "members", "board", "plan", "view"]);
-const VALID_SWARM_TAGS = new Set<string>(["done", "checkpoint", "stall", "quota"]);
+const VALID_LEGION_RAW = new Set<string>(["meta", "members", "board", "plan", "view"]);
+const VALID_LEGION_TAGS = new Set<string>(["done", "checkpoint", "stall", "quota"]);
 const MAX_POST_BODY_BYTES = 256 * 1024;
 
 const ALLOWED_LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
@@ -266,15 +266,15 @@ export async function startDashboardHttpServer(
         return;
       }
 
-      if (method === "GET" && pathname === "/api/swarms") {
-        const data = options.service.listSwarms(
+      if (method === "GET" && pathname === "/api/legions") {
+        const data = options.service.listLegions(
           parseIntParam(parsedUrl.searchParams.get("limit"))
         );
         sendJson(res, 200, data);
         return;
       }
 
-      if (method === "POST" && pathname === "/api/swarms/action") {
+      if (method === "POST" && pathname === "/api/legions/action") {
         const ct = (req.headers["content-type"] ?? "").toLowerCase();
         if (!ct.includes("application/json")) {
           sendJson(res, 415, { error: "Expected Content-Type: application/json." });
@@ -282,11 +282,11 @@ export async function startDashboardHttpServer(
         }
         const body = (await readJsonBody(req)) as Record<string, unknown>;
         if (!body || typeof body.action !== "string") {
-          sendJson(res, 400, { error: "Invalid swarm action payload: missing action." });
+          sendJson(res, 400, { error: "Invalid legion action payload: missing action." });
           return;
         }
         try {
-          const data = await options.service.runSwarmAction(body as unknown as SwarmActionRequest);
+          const data = await options.service.runLegionAction(body as unknown as LegionActionRequest);
           sendJson(res, 200, data);
         } catch (err) {
           const message = err instanceof Error ? err.message : String(err);
@@ -305,26 +305,26 @@ export async function startDashboardHttpServer(
         return;
       }
 
-      const swarmRoute = /^\/api\/swarms\/([^/]+)\/(overview|board|raw)$/.exec(pathname);
-      if (swarmRoute && method === "GET") {
-        let swarmId: string;
+      const legionRoute = /^\/api\/legions\/([^/]+)\/(overview|board|raw)$/.exec(pathname);
+      if (legionRoute && method === "GET") {
+        let legionId: string;
         try {
-          swarmId = decodeURIComponent(swarmRoute[1] ?? "");
+          legionId = decodeURIComponent(legionRoute[1] ?? "");
         } catch {
-          sendJson(res, 400, { error: "Invalid swarm_id encoding." });
+          sendJson(res, 400, { error: "Invalid legion_id encoding." });
           return;
         }
-        const sub = swarmRoute[2];
+        const sub = legionRoute[2];
         if (sub === "overview") {
-          const data = options.service.getSwarmOverview(swarmId);
+          const data = options.service.getLegionOverview(legionId);
           sendJson(res, 200, data);
           return;
         }
         if (sub === "board") {
           const rawTag = parsedUrl.searchParams.get("tag");
           const tag =
-            rawTag && VALID_SWARM_TAGS.has(rawTag) ? (rawTag as SwarmTag) : undefined;
-          const data = options.service.getSwarmBoard(swarmId, {
+            rawTag && VALID_LEGION_TAGS.has(rawTag) ? (rawTag as LegionTag) : undefined;
+          const data = options.service.getLegionBoard(legionId, {
             channel: parsedUrl.searchParams.get("channel") ?? undefined,
             sinceSeq: parseIntParam(parsedUrl.searchParams.get("since_seq")),
             author: parsedUrl.searchParams.get("author") ?? undefined,
@@ -337,11 +337,11 @@ export async function startDashboardHttpServer(
         }
         if (sub === "raw") {
           const rawFile = parsedUrl.searchParams.get("file") ?? "members";
-          if (!VALID_SWARM_RAW.has(rawFile)) {
-            sendJson(res, 400, { error: `Invalid swarm raw file "${rawFile}".` });
+          if (!VALID_LEGION_RAW.has(rawFile)) {
+            sendJson(res, 400, { error: `Invalid legion raw file "${rawFile}".` });
             return;
           }
-          const data = options.service.getSwarmRaw(swarmId, rawFile as SwarmRawFileKind);
+          const data = options.service.getLegionRaw(legionId, rawFile as LegionRawFileKind);
           sendJson(res, 200, data);
           return;
         }
@@ -351,7 +351,7 @@ export async function startDashboardHttpServer(
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       const status =
-        message.startsWith("Task not found:") || message.startsWith("Swarm not found:")
+        message.startsWith("Task not found:") || message.startsWith("Legion not found:")
           ? 404
           : message.startsWith("Payload too large:")
             ? 413

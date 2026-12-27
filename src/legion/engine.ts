@@ -13,39 +13,39 @@ import {
   validateChannelName,
   validateMemberName,
 } from "./mentions.js";
-import { detectSwarmStall, type SwarmStallThresholds } from "./monitor.js";
+import { detectLegionStall, type LegionStallThresholds } from "./monitor.js";
 import {
   appendBoardMessage,
-  createSwarmId,
-  listSwarms as listStoredSwarms,
+  createLegionId,
+  listLegions as listStoredLegions,
   loadMembers,
   loadPlan,
-  loadSwarm,
+  loadLegion,
   loadView,
   readBoardMessages,
   readLatestBoardSeq,
   saveMembers,
   savePlan,
-  saveSwarm,
+  saveLegion,
   saveView,
 } from "./store.js";
 import type {
-  SwarmBoardMessage,
-  SwarmChannelRecord,
-  SwarmMember,
-  SwarmMemberRole,
-  SwarmOverview,
-  SwarmPlan,
-  SwarmPlanStep,
-  SwarmRecord,
-  SwarmScreenshotRef,
-  SwarmStallFinding,
-  SwarmTag,
-  SwarmView,
-  SwarmWorkspaceMode,
+  LegionBoardMessage,
+  LegionChannelRecord,
+  LegionMember,
+  LegionMemberRole,
+  LegionOverview,
+  LegionPlan,
+  LegionPlanStep,
+  LegionRecord,
+  LegionScreenshotRef,
+  LegionStallFinding,
+  LegionTag,
+  LegionView,
+  LegionWorkspaceMode,
 } from "./types.js";
 
-export interface SwarmEngineOptions {
+export interface LegionEngineOptions {
   marshaiHome?: string;
   configPath?: string;
   runner: TaskRunner;
@@ -53,16 +53,16 @@ export interface SwarmEngineOptions {
 }
 
 export interface AddWorkerParams {
-  swarmId: string;
+  legionId: string;
   name: string;
-  role?: SwarmMemberRole;
+  role?: LegionMemberRole;
   brief: string;
   executor?: string;
   model?: string;
   effort?: EffortLevel;
   sandbox?: SandboxMode;
   cwd?: string;
-  workspace?: SwarmWorkspaceMode;
+  workspace?: LegionWorkspaceMode;
   fork?: string;
   n?: number;
   tasks?: string[];
@@ -72,17 +72,17 @@ export interface AddWorkerParams {
 }
 
 export interface PostMessageParams {
-  swarmId: string;
+  legionId: string;
   author: string;
   text: string;
   channel?: string;
   wake?: boolean;
-  kind?: SwarmBoardMessage["kind"];
+  kind?: LegionBoardMessage["kind"];
   taskId?: string;
 }
 
 export interface ManageChannelParams {
-  swarmId: string;
+  legionId: string;
   action: "create" | "list" | "subscribe" | "unsubscribe" | "archive";
   name?: string;
   description?: string;
@@ -134,14 +134,14 @@ function formatTaskOutcomeSnippet(task: TaskRecord): string {
   return `${tags.join(" ")} Task \`${task.taskId}\` (${task.status}): ${summary}`;
 }
 
-export class SwarmEngine {
+export class LegionEngine {
   private readonly marshaiHomeOverride?: string;
   private readonly configPathOverride?: string;
   private readonly runner: TaskRunner;
   private readonly defaultMaxAutoWakeHops: number;
   private readonly watchers = new Set<Promise<void>>();
 
-  constructor(options: SwarmEngineOptions) {
+  constructor(options: LegionEngineOptions) {
     this.marshaiHomeOverride = options.marshaiHome;
     this.configPathOverride = options.configPath;
     this.runner = options.runner;
@@ -164,39 +164,39 @@ export class SwarmEngine {
     );
   }
 
-  private requireSwarm(swarmId: string): SwarmRecord {
-    const swarm = loadSwarm(swarmId, this.getHome());
-    if (!swarm) {
-      throw new Error(`Swarm "${swarmId}" not found.`);
+  private requireLegion(legionId: string): LegionRecord {
+    const legion = loadLegion(legionId, this.getHome());
+    if (!legion) {
+      throw new Error(`Legion "${legionId}" not found.`);
     }
-    return swarm;
+    return legion;
   }
 
-  private touchSwarm(swarm: SwarmRecord): SwarmRecord {
-    const next: SwarmRecord = {
-      ...swarm,
+  private touchLegion(legion: LegionRecord): LegionRecord {
+    const next: LegionRecord = {
+      ...legion,
       updatedAt: new Date().toISOString(),
     };
-    saveSwarm(next, this.getHome());
+    saveLegion(next, this.getHome());
     return next;
   }
 
-  createSwarm(params: {
+  createLegion(params: {
     title: string;
     goal?: string;
     cwd: string;
     maxAutoWakeHops?: number;
-  }): { swarm: SwarmRecord; members: SwarmMember[] } {
+  }): { legion: LegionRecord; members: LegionMember[] } {
     const home = this.getHome();
     const resolvedCwd = path.resolve(params.cwd);
     if (!fs.existsSync(resolvedCwd) || !fs.statSync(resolvedCwd).isDirectory()) {
-      throw new Error(`Swarm cwd is not an existing directory: ${resolvedCwd}`);
+      throw new Error(`Legion cwd is not an existing directory: ${resolvedCwd}`);
     }
     const now = new Date().toISOString();
-    const swarmId = createSwarmId();
-    const swarm: SwarmRecord = {
-      swarmId,
-      title: params.title.trim() || "Untitled Swarm",
+    const legionId = createLegionId();
+    const legion: LegionRecord = {
+      legionId,
+      title: params.title.trim() || "Untitled Legion",
       ...(params.goal?.trim() ? { goal: params.goal.trim() } : {}),
       cwd: resolvedCwd,
       status: "active",
@@ -206,13 +206,13 @@ export class SwarmEngine {
       channels: [
         {
           name: "main",
-          description: "Default swarm coordination board",
+          description: "Default legion coordination board",
           createdAt: now,
           members: ["coordinator"],
         },
       ],
     };
-    const coordinator: SwarmMember = {
+    const coordinator: LegionMember = {
       name: "coordinator",
       role: "coordinator",
       status: "waiting",
@@ -224,55 +224,55 @@ export class SwarmEngine {
       lastSeenAt: now,
       autoWakeHops: 0,
     };
-    saveSwarm(swarm, home);
-    saveMembers(swarmId, [coordinator], home);
-    if (swarm.goal) {
+    saveLegion(legion, home);
+    saveMembers(legionId, [coordinator], home);
+    if (legion.goal) {
       savePlan(
-        swarmId,
-        { goal: swarm.goal, updatedAt: now, steps: [] },
+        legionId,
+        { goal: legion.goal, updatedAt: now, steps: [] },
         home
       );
     }
-    return { swarm, members: [coordinator] };
+    return { legion, members: [coordinator] };
   }
 
-  listSwarms(limit = 50): SwarmRecord[] {
-    return listStoredSwarms(limit, this.getHome());
+  listLegions(limit = 50): LegionRecord[] {
+    return listStoredLegions(limit, this.getHome());
   }
 
-  getStatus(swarmId: string, thresholds?: SwarmStallThresholds): {
-    swarm: SwarmRecord;
-    members: SwarmMember[];
-    plan: SwarmPlan | null;
-    view: SwarmView | null;
-    counts: SwarmOverview["counts"];
-    stalls: SwarmStallFinding[];
+  getStatus(legionId: string, thresholds?: LegionStallThresholds): {
+    legion: LegionRecord;
+    members: LegionMember[];
+    plan: LegionPlan | null;
+    view: LegionView | null;
+    counts: LegionOverview["counts"];
+    stalls: LegionStallFinding[];
   } {
     const home = this.getHome();
-    const swarm = this.requireSwarm(swarmId);
-    const members = loadMembers(swarmId, home);
-    const plan = loadPlan(swarmId, home);
-    const view = loadView(swarmId, home);
-    const messages = readBoardMessages(swarmId, undefined, home);
-    const stalls = detectSwarmStall({
+    const legion = this.requireLegion(legionId);
+    const members = loadMembers(legionId, home);
+    const plan = loadPlan(legionId, home);
+    const view = loadView(legionId, home);
+    const messages = readBoardMessages(legionId, undefined, home);
+    const stalls = detectLegionStall({
       members,
       messages,
-      channels: swarm.channels,
+      channels: legion.channels,
       thresholds,
     });
     const counts = this.computeCounts(members, messages);
-    return { swarm, members, plan, view, counts, stalls };
+    return { legion, members, plan, view, counts, stalls };
   }
 
-  setTitle(swarmId: string, title: string, goal?: string): SwarmRecord {
-    const swarm = this.requireSwarm(swarmId);
-    const next: SwarmRecord = {
-      ...swarm,
-      title: title.trim() || swarm.title,
+  setTitle(legionId: string, title: string, goal?: string): LegionRecord {
+    const legion = this.requireLegion(legionId);
+    const next: LegionRecord = {
+      ...legion,
+      title: title.trim() || legion.title,
       ...(goal !== undefined ? { goal: goal.trim() || undefined } : {}),
       updatedAt: new Date().toISOString(),
     };
-    saveSwarm(next, this.getHome());
+    saveLegion(next, this.getHome());
     return next;
   }
 
@@ -296,14 +296,14 @@ export class SwarmEngine {
     };
   }
 
-  private buildForkContext(swarmId: string, forkFrom: string): string {
+  private buildForkContext(legionId: string, forkFrom: string): string {
     const home = this.getHome();
-    const members = loadMembers(swarmId, home);
+    const members = loadMembers(legionId, home);
     const source = members.find((m) => m.name === forkFrom);
     if (!source) {
       throw new Error(`Cannot fork from unknown member "${forkFrom}".`);
     }
-    const recentMsgs = readBoardMessages(swarmId, { limit: 12 }, home);
+    const recentMsgs = readBoardMessages(legionId, { limit: 12 }, home);
     const parts: string[] = [
       `[Forked context from @${source.name}${source.role ? ` (${source.role})` : ""}]`,
     ];
@@ -333,14 +333,14 @@ export class SwarmEngine {
   }
 
   private buildWorkerPrompt(params: {
-    swarm: SwarmRecord;
-    member: SwarmMember;
+    legion: LegionRecord;
+    member: LegionMember;
     brief: string;
     forkContext?: string;
   }): string {
     const lines = [
-      `[MarshAI Swarm Context: swarm_id=${params.swarm.swarmId}, title="${params.swarm.title}", member=@${params.member.name}, role=${params.member.role}, workspace=${params.member.workspaceMode}]`,
-      `You are @${params.member.name} in a coordinated MarshAI swarm. Complete your assigned brief and end with a concise summary.`,
+      `[MarshAI Legion Context: legion_id=${params.legion.legionId}, title="${params.legion.title}", member=@${params.member.name}, role=${params.member.role}, workspace=${params.member.workspaceMode}]`,
+      `You are @${params.member.name} in a coordinated MarshAI legion. Complete your assigned brief and end with a concise summary.`,
     ];
     if (params.forkContext) {
       lines.push(params.forkContext);
@@ -350,7 +350,7 @@ export class SwarmEngine {
   }
 
   private attachCompletionWatcher(
-    swarmId: string,
+    legionId: string,
     memberName: string,
     taskId: string
   ): void {
@@ -359,7 +359,7 @@ export class SwarmEngine {
         const waited = await this.runner.waitForTask(taskId, 3_600_000 * 24);
         const task = waited.task;
         const home = this.getHome();
-        const members = loadMembers(swarmId, home);
+        const members = loadMembers(legionId, home);
         const idx = members.findIndex((m) => m.name === memberName);
         if (idx === -1) return;
         const current = members[idx]!;
@@ -367,9 +367,9 @@ export class SwarmEngine {
         if (current.status === "killed") {
           return;
         }
-        const nextStatus: SwarmMember["status"] =
+        const nextStatus: LegionMember["status"] =
           task.status === "completed" && task.sessionId ? "waiting" : "stopped";
-        const updated: SwarmMember = {
+        const updated: LegionMember = {
           ...current,
           status: nextStatus,
           currentTaskId: undefined,
@@ -380,13 +380,13 @@ export class SwarmEngine {
           lastSeenAt: now,
         };
         members[idx] = updated;
-        saveMembers(swarmId, members, home);
+        saveMembers(legionId, members, home);
 
         const text = formatTaskOutcomeSnippet(task);
-        const kind: SwarmBoardMessage["kind"] =
+        const kind: LegionBoardMessage["kind"] =
           task.status === "timed_out" ? "stall" : "completion";
         const msg = this.postMessageInternal({
-          swarmId,
+          legionId,
           author: memberName,
           text,
           channel: "main",
@@ -398,7 +398,7 @@ export class SwarmEngine {
         await msg.wakePromise;
       } catch (err) {
         console.error(
-          `[marshai-swarm] completion watcher error (${swarmId}/${memberName}/${taskId}): ${
+          `[marshai-legion] completion watcher error (${legionId}/${memberName}/${taskId}): ${
             err instanceof Error ? err.message : String(err)
           }`
         );
@@ -419,25 +419,25 @@ export class SwarmEngine {
   }
 
   async addWorker(params: AddWorkerParams): Promise<{
-    swarm: SwarmRecord;
-    added: SwarmMember[];
-    briefMessages: SwarmBoardMessage[];
+    legion: LegionRecord;
+    added: LegionMember[];
+    briefMessages: LegionBoardMessage[];
     tasks: TaskRecord[];
   }> {
     const home = this.getHome();
-    const swarm = this.requireSwarm(params.swarmId);
+    const legion = this.requireLegion(params.legionId);
     const baseName = validateMemberName(params.name);
-    const role: SwarmMemberRole = params.role ?? "worker";
-    const workspaceMode: SwarmWorkspaceMode = params.workspace ?? "inherit";
-    const targetCwd = params.cwd ? path.resolve(params.cwd) : swarm.cwd;
-    const members = loadMembers(params.swarmId, home);
+    const role: LegionMemberRole = params.role ?? "worker";
+    const workspaceMode: LegionWorkspaceMode = params.workspace ?? "inherit";
+    const targetCwd = params.cwd ? path.resolve(params.cwd) : legion.cwd;
+    const members = loadMembers(params.legionId, home);
     const cfg = loadConfig(this.getConfigPath());
 
     if (params.fork) {
-      this.buildForkContext(params.swarmId, params.fork); // validate eagerly
+      this.buildForkContext(params.legionId, params.fork); // validate eagerly
     }
     const forkContext = params.fork
-      ? this.buildForkContext(params.swarmId, params.fork)
+      ? this.buildForkContext(params.legionId, params.fork)
       : undefined;
 
     const specs: Array<{ name: string; slice?: string; brief: string }> = [];
@@ -461,17 +461,17 @@ export class SwarmEngine {
 
     for (const s of specs) {
       if (members.some((m) => m.name === s.name && m.status !== "killed")) {
-        throw new Error(`Swarm member "${s.name}" already exists in "${params.swarmId}".`);
+        throw new Error(`Legion member "${s.name}" already exists in "${params.legionId}".`);
       }
     }
 
     const executorName = params.executor ?? cfg.defaultExecutor;
     const profile = cfg.executors[executorName];
     const now = new Date().toISOString();
-    const added: SwarmMember[] = [];
-    const briefMessages: SwarmBoardMessage[] = [];
+    const added: LegionMember[] = [];
+    const briefMessages: LegionBoardMessage[] = [];
     const tasks: TaskRecord[] = [];
-    const nextChannels = [...swarm.channels];
+    const nextChannels = [...legion.channels];
 
     for (const chName of params.channels ?? []) {
       const normalized = validateChannelName(chName);
@@ -492,7 +492,7 @@ export class SwarmEngine {
     }
 
     for (const spec of specs) {
-      const member: SwarmMember = {
+      const member: LegionMember = {
         name: spec.name,
         role,
         status: "working",
@@ -514,7 +514,7 @@ export class SwarmEngine {
       };
 
       const briefMsg = appendBoardMessage(
-        params.swarmId,
+        params.legionId,
         {
           author: "coordinator",
           channel: "main",
@@ -534,7 +534,7 @@ export class SwarmEngine {
       const task = await this.runner.run({
         cwd: targetCwd,
         prompt: this.buildWorkerPrompt({
-          swarm,
+          legion,
           member,
           brief: spec.brief,
           forkContext,
@@ -557,22 +557,22 @@ export class SwarmEngine {
         member.status = task.status === "completed" && task.sessionId ? "waiting" : "stopped";
       }
 
-      const freshMembers = loadMembers(params.swarmId, home);
+      const freshMembers = loadMembers(params.legionId, home);
       const freshIdx = freshMembers.findIndex((m) => m.name === spec.name);
       if (freshIdx >= 0) {
         freshMembers[freshIdx] = member;
       } else {
         freshMembers.push(member);
       }
-      saveMembers(params.swarmId, freshMembers, home);
+      saveMembers(params.legionId, freshMembers, home);
       added.push(member);
       tasks.push(task);
 
       if (task.status === "running") {
-        this.attachCompletionWatcher(params.swarmId, member.name, task.taskId);
+        this.attachCompletionWatcher(params.legionId, member.name, task.taskId);
       } else {
         appendBoardMessage(
-          params.swarmId,
+          params.legionId,
           {
             author: member.name,
             channel: "main",
@@ -598,23 +598,23 @@ export class SwarmEngine {
       }
     }
 
-    const updatedSwarm = this.touchSwarm({ ...swarm, channels: nextChannels });
-    return { swarm: updatedSwarm, added, briefMessages, tasks };
+    const updatedLegion = this.touchLegion({ ...legion, channels: nextChannels });
+    return { legion: updatedLegion, added, briefMessages, tasks };
   }
 
   switchModel(params: {
-    swarmId: string;
+    legionId: string;
     name: string;
     executor?: string;
     model?: string;
     effort?: EffortLevel;
-  }): { member: SwarmMember; message: SwarmBoardMessage } {
+  }): { member: LegionMember; message: LegionBoardMessage } {
     const home = this.getHome();
-    const swarm = this.requireSwarm(params.swarmId);
-    const members = loadMembers(params.swarmId, home);
+    const legion = this.requireLegion(params.legionId);
+    const members = loadMembers(params.legionId, home);
     const idx = members.findIndex((m) => m.name === params.name);
     if (idx === -1) {
-      throw new Error(`Swarm member "${params.name}" not found in "${params.swarmId}".`);
+      throw new Error(`Legion member "${params.name}" not found in "${params.legionId}".`);
     }
     const current = members[idx]!;
     if (current.status === "killed") {
@@ -624,7 +624,7 @@ export class SwarmEngine {
     const nextExecutor = params.executor ?? current.executor;
     const nextProfile = nextExecutor ? cfg.executors[nextExecutor] : undefined;
     const now = new Date().toISOString();
-    const updated: SwarmMember = {
+    const updated: LegionMember = {
       ...current,
       executor: nextExecutor,
       adapter: nextProfile?.adapter ?? current.adapter,
@@ -636,7 +636,7 @@ export class SwarmEngine {
       updatedAt: now,
     };
     members[idx] = updated;
-    saveMembers(params.swarmId, members, home);
+    saveMembers(params.legionId, members, home);
     const desc = [
       updated.executor ? `executor=${updated.executor}` : null,
       updated.model ? `model=${updated.model}` : null,
@@ -645,7 +645,7 @@ export class SwarmEngine {
       .filter(Boolean)
       .join(", ");
     const message = appendBoardMessage(
-      params.swarmId,
+      params.legionId,
       {
         author: "coordinator",
         channel: "main",
@@ -660,21 +660,21 @@ export class SwarmEngine {
       },
       home
     );
-    this.touchSwarm(swarm);
+    this.touchLegion(legion);
     return { member: updated, message };
   }
 
   async killMember(params: {
-    swarmId: string;
+    legionId: string;
     name: string;
     force?: boolean;
-  }): Promise<{ member: SwarmMember; cancelled: boolean; message: SwarmBoardMessage }> {
+  }): Promise<{ member: LegionMember; cancelled: boolean; message: LegionBoardMessage }> {
     const home = this.getHome();
-    const swarm = this.requireSwarm(params.swarmId);
-    const members = loadMembers(params.swarmId, home);
+    const legion = this.requireLegion(params.legionId);
+    const members = loadMembers(params.legionId, home);
     const idx = members.findIndex((m) => m.name === params.name);
     if (idx === -1) {
-      throw new Error(`Swarm member "${params.name}" not found in "${params.swarmId}".`);
+      throw new Error(`Legion member "${params.name}" not found in "${params.legionId}".`);
     }
     const current = members[idx]!;
     if (current.worktreePath && !params.force && hasDirtyWorktree(current.worktreePath)) {
@@ -690,7 +690,7 @@ export class SwarmEngine {
     }
 
     const now = new Date().toISOString();
-    const updated: SwarmMember = {
+    const updated: LegionMember = {
       ...current,
       status: "killed",
       currentTaskId: undefined,
@@ -698,9 +698,9 @@ export class SwarmEngine {
       lastSeenAt: now,
     };
     members[idx] = updated;
-    saveMembers(params.swarmId, members, home);
+    saveMembers(params.legionId, members, home);
     const message = appendBoardMessage(
-      params.swarmId,
+      params.legionId,
       {
         author: "coordinator",
         channel: "main",
@@ -715,17 +715,17 @@ export class SwarmEngine {
       },
       home
     );
-    this.touchSwarm(swarm);
+    this.touchLegion(legion);
     return { member: updated, cancelled, message };
   }
 
   manageChannel(params: ManageChannelParams): {
-    channels: SwarmChannelRecord[];
-    channel?: SwarmChannelRecord;
+    channels: LegionChannelRecord[];
+    channel?: LegionChannelRecord;
   } {
     const home = this.getHome();
-    const swarm = this.requireSwarm(params.swarmId);
-    const channels = swarm.channels.map((c) => ({ ...c, members: [...c.members] }));
+    const legion = this.requireLegion(params.legionId);
+    const channels = legion.channels.map((c) => ({ ...c, members: [...c.members] }));
     const now = new Date().toISOString();
 
     if (params.action === "list") {
@@ -740,14 +740,14 @@ export class SwarmEngine {
       if (channels.some((c) => c.name === name)) {
         throw new Error(`Channel "${name}" already exists.`);
       }
-      const created: SwarmChannelRecord = {
+      const created: LegionChannelRecord = {
         name,
         ...(params.description ? { description: params.description } : {}),
         createdAt: now,
         members: params.member ? [params.member] : [],
       };
       channels.push(created);
-      saveSwarm({ ...swarm, channels, updatedAt: now }, home);
+      saveLegion({ ...legion, channels, updatedAt: now }, home);
       return { channels, channel: created };
     }
 
@@ -769,42 +769,42 @@ export class SwarmEngine {
       ch.members = ch.members.filter((m) => m !== params.member);
     }
 
-    saveSwarm({ ...swarm, channels, updatedAt: now }, home);
+    saveLegion({ ...legion, channels, updatedAt: now }, home);
     return { channels, channel: ch };
   }
 
   updatePlan(params: {
-    swarmId: string;
+    legionId: string;
     goal?: string;
-    steps?: SwarmPlanStep[];
-    view?: Omit<SwarmView, "updatedAt">;
-  }): { plan: SwarmPlan; view: SwarmView | null; message: SwarmBoardMessage } {
+    steps?: LegionPlanStep[];
+    view?: Omit<LegionView, "updatedAt">;
+  }): { plan: LegionPlan; view: LegionView | null; message: LegionBoardMessage } {
     const home = this.getHome();
-    const swarm = this.requireSwarm(params.swarmId);
+    const legion = this.requireLegion(params.legionId);
     const now = new Date().toISOString();
-    const existingPlan = loadPlan(params.swarmId, home);
-    const plan: SwarmPlan = {
-      goal: params.goal ?? existingPlan?.goal ?? swarm.goal ?? swarm.title,
+    const existingPlan = loadPlan(params.legionId, home);
+    const plan: LegionPlan = {
+      goal: params.goal ?? existingPlan?.goal ?? legion.goal ?? legion.title,
       steps: params.steps ?? existingPlan?.steps ?? [],
       updatedAt: now,
     };
-    savePlan(params.swarmId, plan, home);
+    savePlan(params.legionId, plan, home);
 
-    let view: SwarmView | null = loadView(params.swarmId, home);
+    let view: LegionView | null = loadView(params.legionId, home);
     if (params.view) {
       view = { ...params.view, updatedAt: now };
-      saveView(params.swarmId, view, home);
+      saveView(params.legionId, view, home);
     }
 
-    if (params.goal && params.goal !== swarm.goal) {
-      saveSwarm({ ...swarm, goal: params.goal, updatedAt: now }, home);
+    if (params.goal && params.goal !== legion.goal) {
+      saveLegion({ ...legion, goal: params.goal, updatedAt: now }, home);
     } else {
-      this.touchSwarm(swarm);
+      this.touchLegion(legion);
     }
 
     const done = plan.steps.filter((s) => s.status === "done").length;
     const message = appendBoardMessage(
-      params.swarmId,
+      params.legionId,
       {
         author: "coordinator",
         channel: "main",
@@ -825,22 +825,22 @@ export class SwarmEngine {
   private postMessageInternal(
     params: PostMessageParams & { hopIncrement?: boolean }
   ): {
-    message: SwarmBoardMessage;
+    message: LegionBoardMessage;
     recipients: string[];
     wakePromise: Promise<string[]>;
   } {
     const home = this.getHome();
-    const swarm = this.requireSwarm(params.swarmId);
+    const legion = this.requireLegion(params.legionId);
     const channel = params.channel ? validateChannelName(params.channel) : "main";
-    if (!swarm.channels.some((c) => c.name === channel)) {
-      throw new Error(`Unknown channel "${channel}" in swarm "${params.swarmId}".`);
+    if (!legion.channels.some((c) => c.name === channel)) {
+      throw new Error(`Unknown channel "${channel}" in legion "${params.legionId}".`);
     }
     const parsed = parseBoardMessage(params.text);
     assertNoMainChannelMention(parsed.channelMentions);
 
     const now = new Date().toISOString();
     const message = appendBoardMessage(
-      params.swarmId,
+      params.legionId,
       {
         author: params.author,
         channel,
@@ -857,7 +857,7 @@ export class SwarmEngine {
       home
     );
 
-    const members = loadMembers(params.swarmId, home);
+    const members = loadMembers(params.legionId, home);
     const authorIdx = members.findIndex((m) => m.name === params.author);
     if (authorIdx >= 0) {
       members[authorIdx] = {
@@ -866,22 +866,22 @@ export class SwarmEngine {
         lastSeenAt: now,
         updatedAt: now,
       };
-      saveMembers(params.swarmId, members, home);
+      saveMembers(params.legionId, members, home);
     }
 
     const recipients = resolveMentionRecipients(
       parsed,
       members,
-      swarm.channels,
+      legion.channels,
       params.author
     );
-    this.touchSwarm(swarm);
+    this.touchLegion(legion);
 
     const wakePromise =
       params.wake === false || recipients.length === 0
         ? Promise.resolve([])
         : this.wakeRecipients(
-            swarm,
+            legion,
             recipients,
             message,
             Boolean(params.hopIncrement)
@@ -891,16 +891,16 @@ export class SwarmEngine {
   }
 
   private async wakeRecipients(
-    swarm: SwarmRecord,
+    legion: LegionRecord,
     recipients: string[],
-    trigger: SwarmBoardMessage,
+    trigger: LegionBoardMessage,
     hopIncrement: boolean
   ): Promise<string[]> {
     const home = this.getHome();
     const woken: string[] = [];
 
     for (const targetName of recipients) {
-      const members = loadMembers(swarm.swarmId, home);
+      const members = loadMembers(legion.legionId, home);
       const idx = members.findIndex((m) => m.name === targetName);
       if (idx === -1) continue;
       const member = members[idx]!;
@@ -912,7 +912,7 @@ export class SwarmEngine {
         continue;
       }
       const nextHops = hopIncrement ? (member.autoWakeHops ?? 0) + 1 : 0;
-      if (hopIncrement && nextHops > swarm.maxAutoWakeHops) {
+      if (hopIncrement && nextHops > legion.maxAutoWakeHops) {
         continue;
       }
 
@@ -941,7 +941,7 @@ export class SwarmEngine {
           task = await this.runner.run({
             cwd: member.worktreePath ?? member.cwd,
             prompt: this.buildWorkerPrompt({
-              swarm,
+              legion,
               member,
               brief: wakePrompt,
             }),
@@ -954,7 +954,7 @@ export class SwarmEngine {
         }
       } catch (err) {
         console.error(
-          `[marshai-swarm] failed to wake @${targetName}: ${
+          `[marshai-legion] failed to wake @${targetName}: ${
             err instanceof Error ? err.message : String(err)
           }`
         );
@@ -962,7 +962,7 @@ export class SwarmEngine {
       }
 
       const now = new Date().toISOString();
-      const freshMembers = loadMembers(swarm.swarmId, home);
+      const freshMembers = loadMembers(legion.legionId, home);
       const freshIdx = freshMembers.findIndex((m) => m.name === targetName);
       if (freshIdx >= 0) {
         freshMembers[freshIdx] = {
@@ -976,11 +976,11 @@ export class SwarmEngine {
           updatedAt: now,
           lastSeenAt: now,
         };
-        saveMembers(swarm.swarmId, freshMembers, home);
+        saveMembers(legion.legionId, freshMembers, home);
       }
       woken.push(targetName);
       if (task.status === "running") {
-        this.attachCompletionWatcher(swarm.swarmId, targetName, task.taskId);
+        this.attachCompletionWatcher(legion.legionId, targetName, task.taskId);
       }
     }
 
@@ -988,7 +988,7 @@ export class SwarmEngine {
   }
 
   async postMessage(params: PostMessageParams): Promise<{
-    message: SwarmBoardMessage;
+    message: LegionBoardMessage;
     recipients: string[];
     woken: string[];
   }> {
@@ -998,16 +998,16 @@ export class SwarmEngine {
   }
 
   readBoard(params: {
-    swarmId: string;
+    legionId: string;
     channel?: string;
     sinceSeq?: number;
     author?: string;
     limit?: number;
-  }): { messages: SwarmBoardMessage[]; latestSeq: number } {
-    this.requireSwarm(params.swarmId);
+  }): { messages: LegionBoardMessage[]; latestSeq: number } {
+    this.requireLegion(params.legionId);
     const home = this.getHome();
     const messages = readBoardMessages(
-      params.swarmId,
+      params.legionId,
       {
         channel: params.channel,
         sinceSeq: params.sinceSeq,
@@ -1016,31 +1016,31 @@ export class SwarmEngine {
       },
       home
     );
-    const latestSeq = readLatestBoardSeq(params.swarmId, home);
+    const latestSeq = readLatestBoardSeq(params.legionId, home);
     return { messages, latestSeq };
   }
 
   async waitBoard(params: {
-    swarmId: string;
+    legionId: string;
     sinceSeq?: number;
     channel?: string;
     timeoutMs?: number;
     pollIntervalMs?: number;
   }): Promise<{
-    messages: SwarmBoardMessage[];
+    messages: LegionBoardMessage[];
     latestSeq: number;
     timedOut: boolean;
   }> {
-    this.requireSwarm(params.swarmId);
+    this.requireLegion(params.legionId);
     const home = this.getHome();
-    const baseline = params.sinceSeq ?? readLatestBoardSeq(params.swarmId, home);
+    const baseline = params.sinceSeq ?? readLatestBoardSeq(params.legionId, home);
     const timeoutMs = Math.max(0, Math.min(params.timeoutMs ?? 60_000, 3_600_000));
     const pollMs = Math.max(25, Math.min(params.pollIntervalMs ?? 200, 5_000));
     const deadline = Date.now() + timeoutMs;
 
     for (;;) {
       const messages = readBoardMessages(
-        params.swarmId,
+        params.legionId,
         { sinceSeq: baseline, channel: params.channel },
         home
       );
@@ -1054,7 +1054,7 @@ export class SwarmEngine {
       if (Date.now() >= deadline) {
         return {
           messages: [],
-          latestSeq: readLatestBoardSeq(params.swarmId, home),
+          latestSeq: readLatestBoardSeq(params.legionId, home),
           timedOut: true,
         };
       }
@@ -1063,44 +1063,44 @@ export class SwarmEngine {
   }
 
   checkStall(
-    swarmId: string,
-    thresholds?: SwarmStallThresholds
-  ): { stalls: SwarmStallFinding[] } {
+    legionId: string,
+    thresholds?: LegionStallThresholds
+  ): { stalls: LegionStallFinding[] } {
     const home = this.getHome();
-    const swarm = this.requireSwarm(swarmId);
-    const members = loadMembers(swarmId, home);
-    const messages = readBoardMessages(swarmId, undefined, home);
+    const legion = this.requireLegion(legionId);
+    const members = loadMembers(legionId, home);
+    const messages = readBoardMessages(legionId, undefined, home);
     return {
-      stalls: detectSwarmStall({
+      stalls: detectLegionStall({
         members,
         messages,
-        channels: swarm.channels,
+        channels: legion.channels,
         thresholds,
       }),
     };
   }
 
-  finishSwarm(swarmId: string, summary?: string): SwarmRecord {
+  finishLegion(legionId: string, summary?: string): LegionRecord {
     const home = this.getHome();
-    const swarm = this.requireSwarm(swarmId);
+    const legion = this.requireLegion(legionId);
     const now = new Date().toISOString();
-    const next: SwarmRecord = {
-      ...swarm,
+    const next: LegionRecord = {
+      ...legion,
       status: "finished",
       finishedAt: now,
       updatedAt: now,
     };
-    saveSwarm(next, home);
+    saveLegion(next, home);
     appendBoardMessage(
-      swarmId,
+      legionId,
       {
         author: "coordinator",
         channel: "main",
-        text: `[done] Swarm finished${summary ? `: ${summary}` : "."}`,
+        text: `[done] Legion finished${summary ? `: ${summary}` : "."}`,
         mentions: [],
         channelMentions: [],
         citations: [],
-        tags: ["done"] as SwarmTag[],
+        tags: ["done"] as LegionTag[],
         screenshots: [],
         timestamp: now,
         kind: "system",
@@ -1111,9 +1111,9 @@ export class SwarmEngine {
   }
 
   private computeCounts(
-    members: readonly SwarmMember[],
-    messages: readonly SwarmBoardMessage[]
-  ): SwarmOverview["counts"] {
+    members: readonly LegionMember[],
+    messages: readonly LegionBoardMessage[]
+  ): LegionOverview["counts"] {
     const workers = members.filter((m) => m.role !== "coordinator");
     return {
       total: workers.length,
@@ -1126,18 +1126,18 @@ export class SwarmEngine {
     };
   }
 
-  buildOverview(swarmId: string): SwarmOverview {
+  buildOverview(legionId: string): LegionOverview {
     const home = this.getHome();
-    const swarm = this.requireSwarm(swarmId);
-    const members = loadMembers(swarmId, home);
-    const plan = loadPlan(swarmId, home);
-    const view = loadView(swarmId, home);
-    const messages = readBoardMessages(swarmId, undefined, home);
+    const legion = this.requireLegion(legionId);
+    const members = loadMembers(legionId, home);
+    const plan = loadPlan(legionId, home);
+    const view = loadView(legionId, home);
+    const messages = readBoardMessages(legionId, undefined, home);
     const counts = this.computeCounts(members, messages);
-    const stalls = detectSwarmStall({
+    const stalls = detectLegionStall({
       members,
       messages,
-      channels: swarm.channels,
+      channels: legion.channels,
     });
 
     let progressPct = 0;
@@ -1146,14 +1146,14 @@ export class SwarmEngine {
         (s) => s.status === "done" || s.status === "skipped"
       ).length;
       progressPct = Math.round((completed / plan.steps.length) * 100);
-    } else if (swarm.status === "finished") {
+    } else if (legion.status === "finished") {
       progressPct = 100;
     } else if (counts.total > 0) {
       const inactive = counts.waiting + counts.stopped + counts.killed;
       progressPct = Math.min(99, Math.round((inactive / counts.total) * 100));
     }
 
-    const recentScreenshots: SwarmScreenshotRef[] = [];
+    const recentScreenshots: LegionScreenshotRef[] = [];
     for (let i = messages.length - 1; i >= 0 && recentScreenshots.length < 12; i -= 1) {
       for (const shot of messages[i]!.screenshots) {
         recentScreenshots.push(shot);
@@ -1162,7 +1162,7 @@ export class SwarmEngine {
     }
 
     return {
-      swarm,
+      legion,
       plan,
       view,
       members,

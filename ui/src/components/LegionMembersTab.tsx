@@ -4,10 +4,10 @@ import type { DashboardClient } from "../client";
 import type {
   DashboardExecutorEntry,
   EffortLevel,
-  SwarmBoardMessage,
-  SwarmMember,
-  SwarmMemberRole,
-  SwarmWorkspaceMode,
+  LegionBoardMessage,
+  LegionMember,
+  LegionMemberRole,
+  LegionWorkspaceMode,
 } from "../types";
 import { formatRelativeAge } from "../utils";
 import {
@@ -19,13 +19,13 @@ import {
   StopIcon,
   TerminalIcon,
 } from "./Icons";
-import type { LiveTaskSummaryMap } from "./SwarmView";
+import type { LiveTaskSummaryMap } from "./LegionView";
 
-interface SwarmMembersTabProps {
+interface LegionMembersTabProps {
   client: DashboardClient;
-  swarmId: string;
-  members: SwarmMember[];
-  messages: SwarmBoardMessage[];
+  legionId: string;
+  members: LegionMember[];
+  messages: LegionBoardMessage[];
   liveByTaskId: LiveTaskSummaryMap;
   highlightedMember?: string | null;
   canMutate: boolean;
@@ -43,9 +43,9 @@ function shortPath(p: string): string {
   return segs.length > 2 ? `…/${segs.slice(-2).join("/")}` : p;
 }
 
-export const SwarmMembersTab: React.FC<SwarmMembersTabProps> = ({
+export const LegionMembersTab: React.FC<LegionMembersTabProps> = ({
   client,
-  swarmId,
+  legionId,
   members,
   messages,
   liveByTaskId,
@@ -63,11 +63,11 @@ export const SwarmMembersTab: React.FC<SwarmMembersTabProps> = ({
   const [showRetired, setShowRetired] = useState(false);
 
   const [name, setName] = useState("");
-  const [role, setRole] = useState<SwarmMemberRole>("worker");
+  const [role, setRole] = useState<LegionMemberRole>("worker");
   const [executor, setExecutor] = useState("");
   const [model, setModel] = useState("");
   const [effort, setEffort] = useState<"" | EffortLevel>("");
-  const [workspace, setWorkspace] = useState<SwarmWorkspaceMode>("inherit");
+  const [workspace, setWorkspace] = useState<LegionWorkspaceMode>("inherit");
   const [fork, setFork] = useState("");
   const [shardMode, setShardMode] = useState<"single" | "clones" | "tasks">("single");
   const [cloneCount, setCloneCount] = useState(2);
@@ -117,7 +117,7 @@ export const SwarmMembersTab: React.FC<SwarmMembersTabProps> = ({
   }, [messages]);
 
   const q = search.trim().toLowerCase();
-  const matchesQuery = (m: SwarmMember) => {
+  const matchesQuery = (m: LegionMember) => {
     if (!q) return true;
     const hay = `${m.name} ${m.role} ${m.executor ?? ""} ${m.model ?? ""} ${m.brief ?? ""} ${m.status}`.toLowerCase();
     return hay.includes(q);
@@ -167,9 +167,9 @@ export const SwarmMembersTab: React.FC<SwarmMembersTabProps> = ({
               .map((l) => l.trim())
               .filter(Boolean)
           : undefined;
-      await client.runSwarmAction({
+      await client.runLegionAction({
         action: "add_worker",
-        swarm_id: swarmId,
+        legion_id: legionId,
         name: name.trim(),
         role,
         brief: brief.trim(),
@@ -194,7 +194,7 @@ export const SwarmMembersTab: React.FC<SwarmMembersTabProps> = ({
     }
   };
 
-  const openSwitchModel = (m: SwarmMember) => {
+  const openSwitchModel = (m: LegionMember) => {
     setSwitchingName(m.name);
     setSwExecutor(m.executor ?? "");
     setSwModel(m.model ?? "");
@@ -203,9 +203,9 @@ export const SwarmMembersTab: React.FC<SwarmMembersTabProps> = ({
 
   const submitSwitchModel = async (memberName: string) => {
     try {
-      await client.runSwarmAction({
+      await client.runLegionAction({
         action: "switch_model",
-        swarm_id: swarmId,
+        legion_id: legionId,
         name: memberName,
         ...(swExecutor ? { executor: swExecutor } : {}),
         ...(swModel.trim() ? { model: swModel.trim() } : {}),
@@ -221,9 +221,9 @@ export const SwarmMembersTab: React.FC<SwarmMembersTabProps> = ({
 
   const submitKill = async (memberName: string) => {
     try {
-      await client.runSwarmAction({
+      await client.runLegionAction({
         action: "kill_member",
-        swarm_id: swarmId,
+        legion_id: legionId,
         name: memberName,
         confirm: true,
         force: forceKill,
@@ -237,7 +237,7 @@ export const SwarmMembersTab: React.FC<SwarmMembersTabProps> = ({
     }
   };
 
-  const renderRow = (m: SwarmMember, isCoord: boolean) => {
+  const renderRow = (m: LegionMember, isCoord: boolean) => {
     const isHighlighted = highlightedMember === m.name;
     const activeTask = m.currentTaskId ?? m.lastTaskId;
     const liveTask = activeTask ? liveByTaskId[activeTask] : undefined;
@@ -440,8 +440,8 @@ export const SwarmMembersTab: React.FC<SwarmMembersTabProps> = ({
   };
 
   return (
-    <div className="swarm-members-pane">
-      <div className="swarm-col">
+    <div className="legion-members-pane">
+      <div className="legion-col">
         <div className="members-toolbar">
           <div className="search-wrap">
             <SearchIcon size={13} className="search-icon" />
@@ -485,7 +485,7 @@ export const SwarmMembersTab: React.FC<SwarmMembersTabProps> = ({
                     <select
                       className="select sm full"
                       value={role}
-                      onChange={(e) => setRole(e.target.value as SwarmMemberRole)}
+                      onChange={(e) => setRole(e.target.value as LegionMemberRole)}
                     >
                       <option value="worker">worker</option>
                       <option value="monitor">monitor</option>
@@ -535,7 +535,7 @@ export const SwarmMembersTab: React.FC<SwarmMembersTabProps> = ({
                     <select
                       className="select sm full"
                       value={workspace}
-                      onChange={(e) => setWorkspace(e.target.value as SwarmWorkspaceMode)}
+                      onChange={(e) => setWorkspace(e.target.value as LegionWorkspaceMode)}
                     >
                       <option value="inherit">inherit (shared cwd)</option>
                       <option value="share">share (isolated worktree)</option>
@@ -605,7 +605,7 @@ export const SwarmMembersTab: React.FC<SwarmMembersTabProps> = ({
                   <textarea
                     className="composer-textarea"
                     rows={2}
-                    placeholder="Deterministic brief posted publicly to the swarm board…"
+                    placeholder="Deterministic brief posted publicly to the legion board…"
                     value={brief}
                     onChange={(e) => setBrief(e.target.value)}
                     required
@@ -625,10 +625,44 @@ export const SwarmMembersTab: React.FC<SwarmMembersTabProps> = ({
           </div>
         </div>
 
-        {/* Swarm-style separated high-density roster groups */}
+        {/* Separated high-density roster groups */}
         {coordinator && matchesQuery(coordinator) && (
           <section className="mgroup mgroup-coord">{renderRow(coordinator, true)}</section>
         )}
+
+        {activeWorkers.length === 0 &&
+          standbyWorkers.length === 0 &&
+          retiredWorkers.length === 0 &&
+          (!coordinator || !matchesQuery(coordinator)) && (
+            <div className="empty-state">
+              <div>
+                {search.trim()
+                  ? `No members match "${search.trim()}".`
+                  : "No members in this legion yet."}
+              </div>
+              {search.trim() && (
+                <button
+                  type="button"
+                  className="btn xs ghost"
+                  onClick={() => setSearch("")}
+                >
+                  Clear search
+                </button>
+              )}
+            </div>
+          )}
+
+        {!search.trim() &&
+          coordinator &&
+          activeWorkers.length === 0 &&
+          standbyWorkers.length === 0 &&
+          retiredWorkers.length === 0 && (
+            <div className="empty-state compact">
+              <div className="muted xs">
+                No specialists deployed yet — add a worker above or via <code>marshai_legion</code>.
+              </div>
+            </div>
+          )}
 
         {activeWorkers.length > 0 && (
           <section className="mgroup">

@@ -1,16 +1,16 @@
 import React, { useEffect, useState } from "react";
 import type { DashboardClient } from "../client";
-import type { DashboardSwarmRawResponse, SwarmRawFileKind } from "../types";
+import type { DashboardLegionRawResponse, LegionRawFileKind } from "../types";
 import { formatBytes } from "../utils";
 import { CopyIcon, RefreshIcon } from "./Icons";
 
-interface SwarmRawTabProps {
+interface LegionRawTabProps {
   client: DashboardClient;
-  swarmId: string;
+  legionId: string;
   onToast: (msg: string, tone?: "info" | "success" | "error") => void;
 }
 
-const RAW_FILES: Array<{ key: SwarmRawFileKind; label: string }> = [
+const RAW_FILES: Array<{ key: LegionRawFileKind; label: string }> = [
   { key: "members", label: "members.json" },
   { key: "board", label: "board.jsonl" },
   { key: "meta", label: "meta.json" },
@@ -18,17 +18,17 @@ const RAW_FILES: Array<{ key: SwarmRawFileKind; label: string }> = [
   { key: "view", label: "view.json" },
 ];
 
-export const SwarmRawTab: React.FC<SwarmRawTabProps> = ({ client, swarmId, onToast }) => {
-  const [file, setFile] = useState<SwarmRawFileKind>("members");
-  const [data, setData] = useState<DashboardSwarmRawResponse | null>(null);
+export const LegionRawTab: React.FC<LegionRawTabProps> = ({ client, legionId, onToast }) => {
+  const [file, setFile] = useState<LegionRawFileKind>("members");
+  const [data, setData] = useState<DashboardLegionRawResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const load = async (target: SwarmRawFileKind) => {
+  const load = async (target: LegionRawFileKind) => {
     setLoading(true);
     setError(null);
     try {
-      const res = await client.getSwarmRaw(swarmId, target);
+      const res = await client.getLegionRaw(legionId, target);
       setData(res);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -40,7 +40,7 @@ export const SwarmRawTab: React.FC<SwarmRawTabProps> = ({ client, swarmId, onToa
   useEffect(() => {
     void load(file);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [client, swarmId, file]);
+  }, [client, legionId, file]);
 
   const handleCopy = () => {
     if (!data?.content) return;
@@ -53,7 +53,7 @@ export const SwarmRawTab: React.FC<SwarmRawTabProps> = ({ client, swarmId, onToa
   const lineCount = data?.content ? data.content.split(/\r?\n/).length : 0;
 
   return (
-    <div className="swarm-raw-pane">
+    <div className="legion-raw-pane">
       <div className="raw-toolbar">
         <div className="segmented xs">
           {RAW_FILES.map((item) => (
@@ -102,8 +102,8 @@ export const SwarmRawTab: React.FC<SwarmRawTabProps> = ({ client, swarmId, onToa
       {error ? (
         <div className="callout err margin-sm">{error}</div>
       ) : (
-        <pre className="swarm-raw-pre mono">
-          {data?.exists ? data.content : `(No ${file} file yet for this swarm.)`}
+        <pre className="legion-raw-pre mono">
+          {data?.exists ? data.content : `(No ${file} file yet for this legion.)`}
         </pre>
       )}
     </div>

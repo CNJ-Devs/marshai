@@ -216,48 +216,48 @@ describe("MCP App dashboard & UI backend service", () => {
     expect(okCancel.isError).toBeUndefined();
     expect((okCancel.structuredContent as { signal_sent: boolean }).signal_sent).toBe(true);
 
-    // 5. Swarm app-only tools (create, post, list, overview, board, raw, kill guard, finish)
-    const createdSwarm = await client.callTool({
-      name: "marshai_app_swarm_action",
-      arguments: { action: "create", title: "UI Swarm", goal: "Ship it", cwd: repo },
+    // 5. Legion app-only tools (create, post, list, overview, board, raw, kill guard, finish)
+    const createdLegion = await client.callTool({
+      name: "marshai_app_legion_action",
+      arguments: { action: "create", title: "UI Legion", goal: "Ship it", cwd: repo },
     });
-    expect(createdSwarm.isError).toBeUndefined();
-    const swarmId = (createdSwarm.structuredContent as { swarm: { swarmId: string } }).swarm.swarmId;
+    expect(createdLegion.isError).toBeUndefined();
+    const legionId = (createdLegion.structuredContent as { legion: { legionId: string } }).legion.legionId;
 
     const postRes = await client.callTool({
-      name: "marshai_app_swarm_action",
-      arguments: { action: "post", swarm_id: swarmId, text: "Hello board [checkpoint]", wake: false },
+      name: "marshai_app_legion_action",
+      arguments: { action: "post", legion_id: legionId, text: "Hello board [checkpoint]", wake: false },
     });
     expect(postRes.isError).toBeUndefined();
 
-    const swarmsList = await client.callTool({ name: "marshai_app_swarms", arguments: {} });
-    expect((swarmsList.structuredContent as { swarms: Array<{ swarm_id: string }> }).swarms[0]?.swarm_id).toBe(swarmId);
+    const legionsList = await client.callTool({ name: "marshai_app_legions", arguments: {} });
+    expect((legionsList.structuredContent as { legions: Array<{ legion_id: string }> }).legions[0]?.legion_id).toBe(legionId);
 
     const ovRes = await client.callTool({
-      name: "marshai_app_swarm_overview",
-      arguments: { swarm_id: swarmId },
+      name: "marshai_app_legion_overview",
+      arguments: { legion_id: legionId },
     });
-    expect((ovRes.structuredContent as { swarm: { title: string } }).swarm.title).toBe("UI Swarm");
+    expect((ovRes.structuredContent as { legion: { title: string } }).legion.title).toBe("UI Legion");
 
     const boardRes = await client.callTool({
-      name: "marshai_app_swarm_board",
-      arguments: { swarm_id: swarmId, tag: "checkpoint" },
+      name: "marshai_app_legion_board",
+      arguments: { legion_id: legionId, tag: "checkpoint" },
     });
     expect((boardRes.structuredContent as { messages: Array<{ text: string }> }).messages).toHaveLength(1);
 
     const rawRes = await client.callTool({
-      name: "marshai_app_swarm_raw",
-      arguments: { swarm_id: swarmId, file: "board" },
+      name: "marshai_app_legion_raw",
+      arguments: { legion_id: legionId, file: "board" },
     });
     expect((rawRes.structuredContent as { content: string }).content).toContain("Hello board");
 
-    // Bootstrap defaults to swarms view when an active swarm exists
-    const dashSwarm = await client.callTool({ name: "marshai_dashboard", arguments: {} });
-    expect((dashSwarm.structuredContent as { initial_view: string }).initial_view).toBe("swarms");
+    // Bootstrap defaults to legions view when an active legion exists
+    const dashLegion = await client.callTool({ name: "marshai_dashboard", arguments: {} });
+    expect((dashLegion.structuredContent as { initial_view: string }).initial_view).toBe("legions");
 
     const finishRes = await client.callTool({
-      name: "marshai_app_swarm_action",
-      arguments: { action: "finish", swarm_id: swarmId, summary: "Done" },
+      name: "marshai_app_legion_action",
+      arguments: { action: "finish", legion_id: legionId, summary: "Done" },
     });
     expect(finishRes.isError).toBeUndefined();
   });

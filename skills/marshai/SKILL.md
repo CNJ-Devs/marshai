@@ -77,7 +77,7 @@ When a task returns `status: "running"`, **never tight-poll `marshai_status` wit
 2. **Long-wait fallback**: Call `marshai_status(task_id: "...", wait_ms: 120000)` to wait in a single call with MCP `notifications/progress` heartbeats.
 - Use `marshai_cancel` to abort an active background task.
 - When running parallel or long-running tasks in hosts that support MCP Apps (such as Antigravity), call `marshai_dashboard` (all arguments optional) to open or focus the live visual status panel without polluting model context. In CLI/other hosts, run `marshai ui` for the read-only local web dashboard.
-- For coordinated multi-agent swarms with shared message boards, channels, shard groups, warm resumes, fork context, model switching, and stall detection, use `marshai_swarm` and `marshai_board`. Custom CLI worker plugins can use `adapter: "custom"` in `config.json` with placeholder templates (`{{prompt}}`, `{{session_id}}`, `{{model}}`, `{{effort}}`, etc.) or `registerAdapter()`.
+- For coordinated multi-agent legions with shared message boards, channels, shard groups, warm resumes, fork context, model switching, and stall detection, use `marshai_legion` and `marshai_board`. Custom CLI worker plugins can use `adapter: "custom"` in `config.json` with placeholder templates (`{{prompt}}`, `{{session_id}}`, `{{model}}`, `{{effort}}`, etc.) or `registerAdapter()`.
 
 ### 4. Inspect Execution Facts, Resume & Review
 When `marshai_run`, `marshai_resume`, or `marshai wait` completes:

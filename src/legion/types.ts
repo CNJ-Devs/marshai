@@ -1,19 +1,19 @@
 import type { AdapterKind, EffortLevel, SandboxMode } from "../types.js";
 
-export type SwarmMemberRole = "coordinator" | "worker" | "monitor" | "narrator";
+export type LegionMemberRole = "coordinator" | "worker" | "monitor" | "narrator";
 
-export type SwarmMemberStatus = "working" | "waiting" | "stopped" | "killed";
+export type LegionMemberStatus = "working" | "waiting" | "stopped" | "killed";
 
-export type SwarmWorkspaceMode = "inherit" | "share" | "branch";
+export type LegionWorkspaceMode = "inherit" | "share" | "branch";
 
-export type SwarmTag = "done" | "checkpoint" | "stall" | "quota";
+export type LegionTag = "done" | "checkpoint" | "stall" | "quota";
 
-export interface SwarmScreenshotRef {
+export interface LegionScreenshotRef {
   path: string;
   caption?: string;
 }
 
-export interface SwarmChannelRecord {
+export interface LegionChannelRecord {
   name: string;
   description?: string;
   createdAt: string;
@@ -21,17 +21,17 @@ export interface SwarmChannelRecord {
   members: string[];
 }
 
-export interface SwarmMember {
+export interface LegionMember {
   name: string;
-  role: SwarmMemberRole;
-  status: SwarmMemberStatus;
+  role: LegionMemberRole;
+  status: LegionMemberStatus;
   executor?: string;
   adapter?: AdapterKind;
   model?: string;
   effort?: EffortLevel;
   sandbox?: SandboxMode;
   cwd: string;
-  workspaceMode: SwarmWorkspaceMode;
+  workspaceMode: LegionWorkspaceMode;
   worktreePath?: string | null;
   forkedFrom?: string;
   currentTaskId?: string;
@@ -47,7 +47,7 @@ export interface SwarmMember {
   slice?: string;
 }
 
-export type SwarmMessageKind =
+export type LegionMessageKind =
   | "brief"
   | "message"
   | "system"
@@ -56,58 +56,58 @@ export type SwarmMessageKind =
   | "plan"
   | "model_switch";
 
-export interface SwarmBoardMessage {
+export interface LegionBoardMessage {
   seq: number;
-  swarmId: string;
+  legionId: string;
   author: string;
   channel: string;
   text: string;
   mentions: string[];
   channelMentions: string[];
   citations: number[];
-  tags: SwarmTag[];
-  screenshots: SwarmScreenshotRef[];
+  tags: LegionTag[];
+  screenshots: LegionScreenshotRef[];
   taskId?: string;
   timestamp: string;
-  kind?: SwarmMessageKind;
+  kind?: LegionMessageKind;
 }
 
-export type SwarmPlanStepStatus =
+export type LegionPlanStepStatus =
   | "pending"
   | "in_progress"
   | "done"
   | "blocked"
   | "skipped";
 
-export interface SwarmPlanStep {
+export interface LegionPlanStep {
   title: string;
-  status: SwarmPlanStepStatus;
+  status: LegionPlanStepStatus;
   owner?: string;
 }
 
-export interface SwarmPlan {
+export interface LegionPlan {
   goal: string;
   updatedAt: string;
-  steps: SwarmPlanStep[];
+  steps: LegionPlanStep[];
 }
 
-export interface SwarmViewGroup {
+export interface LegionViewGroup {
   id: string;
   label: string;
   members: string[];
   status: "pending" | "active" | "done" | "blocked";
 }
 
-export interface SwarmView {
+export interface LegionView {
   title?: string;
   goal?: string;
   summary?: string;
-  groups: SwarmViewGroup[];
+  groups: LegionViewGroup[];
   updatedAt: string;
 }
 
-export interface SwarmRecord {
-  swarmId: string;
+export interface LegionRecord {
+  legionId: string;
   title: string;
   goal?: string;
   cwd: string;
@@ -116,17 +116,17 @@ export interface SwarmRecord {
   createdAt: string;
   updatedAt: string;
   finishedAt?: string;
-  channels: SwarmChannelRecord[];
+  channels: LegionChannelRecord[];
 }
 
-export type SwarmStallKind =
+export type LegionStallKind =
   | "silent_working"
   | "unanswered_mention"
   | "no_coordinator_activity"
   | "stuck_wait";
 
-export interface SwarmStallFinding {
-  kind: SwarmStallKind;
+export interface LegionStallFinding {
+  kind: LegionStallKind;
   member?: string;
   seq?: number;
   ageMs: number;
@@ -134,7 +134,7 @@ export interface SwarmStallFinding {
   recommendedAction: string;
 }
 
-export interface SwarmOverviewCounts {
+export interface LegionOverviewCounts {
   total: number;
   working: number;
   waiting: number;
@@ -144,14 +144,14 @@ export interface SwarmOverviewCounts {
   doneCount: number;
 }
 
-export interface SwarmOverview {
-  swarm: SwarmRecord;
-  plan: SwarmPlan | null;
-  view: SwarmView | null;
-  members: SwarmMember[];
-  counts: SwarmOverviewCounts;
+export interface LegionOverview {
+  legion: LegionRecord;
+  plan: LegionPlan | null;
+  view: LegionView | null;
+  members: LegionMember[];
+  counts: LegionOverviewCounts;
   progressPct: number;
-  recentScreenshots: SwarmScreenshotRef[];
-  stalls: SwarmStallFinding[];
-  latestMessages: SwarmBoardMessage[];
+  recentScreenshots: LegionScreenshotRef[];
+  stalls: LegionStallFinding[];
+  latestMessages: LegionBoardMessage[];
 }

@@ -1,12 +1,12 @@
 import { parseBoardMessage, resolveMentionRecipients } from "./mentions.js";
 import type {
-  SwarmBoardMessage,
-  SwarmChannelRecord,
-  SwarmMember,
-  SwarmStallFinding,
+  LegionBoardMessage,
+  LegionChannelRecord,
+  LegionMember,
+  LegionStallFinding,
 } from "./types.js";
 
-export interface SwarmStallThresholds {
+export interface LegionStallThresholds {
   workingSilentThresholdMs?: number;
   unansweredMentionThresholdMs?: number;
   coordinatorIdleThresholdMs?: number;
@@ -25,19 +25,19 @@ function parseTimeMs(iso: string | undefined): number {
 }
 
 /**
- * Deterministic 4-class swarm stall detector:
+ * Deterministic 4-class legion stall detector:
  * 1. `silent_working`: working member silent past threshold
  * 2. `unanswered_mention`: waiting/stopped member has unanswered @mention past threshold
  * 3. `no_coordinator_activity`: worker posted [done]/[checkpoint]/[stall] with no coordinator follow-up
- * 4. `stuck_wait`: idle swarm with waiting member(s) and zero working members past threshold
+ * 4. `stuck_wait`: idle legion with waiting member(s) and zero working members past threshold
  */
-export function detectSwarmStall(params: {
-  members: readonly SwarmMember[];
-  messages: readonly SwarmBoardMessage[];
-  channels?: readonly SwarmChannelRecord[];
+export function detectLegionStall(params: {
+  members: readonly LegionMember[];
+  messages: readonly LegionBoardMessage[];
+  channels?: readonly LegionChannelRecord[];
   nowMs?: number;
-  thresholds?: SwarmStallThresholds;
-}): SwarmStallFinding[] {
+  thresholds?: LegionStallThresholds;
+}): LegionStallFinding[] {
   const nowMs = params.nowMs ?? Date.now();
   const workingSilentMs =
     params.thresholds?.workingSilentThresholdMs ?? DEFAULT_WORKING_SILENT_MS;
@@ -52,7 +52,7 @@ export function detectSwarmStall(params: {
   const messages = params.messages;
   const channels = params.channels ?? [];
   const memberByName = new Map(members.map((m) => [m.name, m]));
-  const findings: SwarmStallFinding[] = [];
+  const findings: LegionStallFinding[] = [];
 
   const lastPostSeqByAuthor = new Map<string, number>();
   const lastPostTimeByAuthor = new Map<string, number>();
@@ -82,7 +82,7 @@ export function detectSwarmStall(params: {
   }
 
   // 2. unanswered_mention (only latest unanswered mention per recipient)
-  const latestUnansweredByRecipient = new Map<string, SwarmBoardMessage>();
+  const latestUnansweredByRecipient = new Map<string, LegionBoardMessage>();
   for (const msg of messages) {
     const parsed = parseBoardMessage(msg.text);
     const recipients = resolveMentionRecipients(parsed, members, channels, msg.author);
@@ -132,7 +132,7 @@ export function detectSwarmStall(params: {
           seq: latestWorkerSignal.seq,
           ageMs,
           message: `Coordinator has not responded to #${latestWorkerSignal.seq} (${latestWorkerSignal.author}) for ${Math.round(ageMs / 1000)}s.`,
-          recommendedAction: "Review the latest board update and coordinate next steps or finish the swarm.",
+          recommendedAction: "Review the latest board update and coordinate next steps or finish the legion.",
         });
       }
     }

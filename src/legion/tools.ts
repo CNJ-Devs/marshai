@@ -1,7 +1,7 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { EffortLevelSchema } from "../config.js";
-import type { SwarmEngine } from "./engine.js";
+import type { LegionEngine } from "./engine.js";
 
 function jsonResult(payload: unknown, isError = false) {
   return {
@@ -28,17 +28,17 @@ const ViewGroupSchema = z.object({
   status: z.enum(["pending", "active", "done", "blocked"]),
 });
 
-/** Registers `marshai_swarm` and `marshai_board` MCP tools for multi-agent swarm orchestration. */
-export function registerSwarmTools(
+/** Registers `marshai_legion` and `marshai_board` MCP tools for multi-agent legion orchestration. */
+export function registerLegionTools(
   server: McpServer,
-  engine: SwarmEngine
+  engine: LegionEngine
 ): void {
   server.registerTool(
-    "marshai_swarm",
+    "marshai_legion",
     {
-      title: "Manage Multi-Agent Swarm",
+      title: "Manage Multi-Agent Legion",
       description:
-        "Create, inspect, and orchestrate a persistent multi-agent MarshAI swarm (workers, shard groups, fork, warm model switching, channels, plans, stall checks, and overview).",
+        "Create, inspect, and orchestrate a persistent multi-agent MarshAI legion (workers, shard groups, fork, warm model switching, channels, plans, stall checks, and overview).",
       inputSchema: {
         action: z
           .enum([
@@ -56,17 +56,17 @@ export function registerSwarmTools(
             "finish",
             "overview",
           ])
-          .describe("Swarm operation to execute."),
-        swarm_id: z.string().optional().describe("Target swarm ID (required for most actions except create/list/models)."),
-        title: z.string().optional().describe("Swarm title (for create/title)."),
-        goal: z.string().optional().describe("Swarm goal description."),
+          .describe("Legion operation to execute."),
+        legion_id: z.string().optional().describe("Target legion ID (required for most actions except create/list/models)."),
+        title: z.string().optional().describe("Legion title (for create/title)."),
+        goal: z.string().optional().describe("Legion goal description."),
         cwd: z.string().optional().describe("Working directory path (required for create; optional override for add)."),
         name: z.string().optional().describe("Member name or channel name."),
         role: z
           .enum(["coordinator", "worker", "monitor", "narrator"])
           .optional()
           .describe("Role for newly added member."),
-        brief: z.string().optional().describe("Public assignment brief posted on the swarm board."),
+        brief: z.string().optional().describe("Public assignment brief posted on the legion board."),
         executor: z.string().optional().describe("Executor profile name."),
         model: z.string().optional().describe("Model override."),
         effort: EffortLevelSchema.optional().describe("Reasoning/effort level override."),
@@ -92,7 +92,7 @@ export function registerSwarmTools(
         view_groups: z.array(ViewGroupSchema).optional().describe("Optional UI overview groups when action='plan'."),
         summary: z.string().optional().describe("Summary message for finish or view."),
         force: z.boolean().optional().describe("Force kill even when managed worktree has uncommitted changes."),
-        limit: z.number().int().min(1).max(100).optional().describe("Max swarms to return for list."),
+        limit: z.number().int().min(1).max(100).optional().describe("Max legions to return for list."),
         wait_ms: z.number().int().min(0).optional().describe("Optional initial wait_ms when adding worker(s)."),
         timeout_ms: z
           .number()
@@ -108,7 +108,7 @@ export function registerSwarmTools(
       try {
         switch (args.action) {
           case "list":
-            return jsonResult({ swarms: engine.listSwarms(args.limit ?? 50) });
+            return jsonResult({ legions: engine.listLegions(args.limit ?? 50) });
           case "models":
             return jsonResult(engine.listModels());
           case "create": {
@@ -116,7 +116,7 @@ export function registerSwarmTools(
               throw new Error('action="create" requires "title" and "cwd".');
             }
             return jsonResult(
-              engine.createSwarm({
+              engine.createLegion({
                 title: args.title,
                 goal: args.goal,
                 cwd: args.cwd,
@@ -125,22 +125,22 @@ export function registerSwarmTools(
             );
           }
           case "status": {
-            if (!args.swarm_id) throw new Error('action="status" requires "swarm_id".');
-            return jsonResult(engine.getStatus(args.swarm_id));
+            if (!args.legion_id) throw new Error('action="status" requires "legion_id".');
+            return jsonResult(engine.getStatus(args.legion_id));
           }
           case "title": {
-            if (!args.swarm_id || !args.title) {
-              throw new Error('action="title" requires "swarm_id" and "title".');
+            if (!args.legion_id || !args.title) {
+              throw new Error('action="title" requires "legion_id" and "title".');
             }
-            return jsonResult({ swarm: engine.setTitle(args.swarm_id, args.title, args.goal) });
+            return jsonResult({ legion: engine.setTitle(args.legion_id, args.title, args.goal) });
           }
           case "add": {
-            if (!args.swarm_id || !args.name || !args.brief) {
-              throw new Error('action="add" requires "swarm_id", "name", and "brief".');
+            if (!args.legion_id || !args.name || !args.brief) {
+              throw new Error('action="add" requires "legion_id", "name", and "brief".');
             }
             return jsonResult(
               await engine.addWorker({
-                swarmId: args.swarm_id,
+                legionId: args.legion_id,
                 name: args.name,
                 role: args.role,
                 brief: args.brief,
@@ -160,12 +160,12 @@ export function registerSwarmTools(
             );
           }
           case "switch_model": {
-            if (!args.swarm_id || !args.name) {
-              throw new Error('action="switch_model" requires "swarm_id" and "name".');
+            if (!args.legion_id || !args.name) {
+              throw new Error('action="switch_model" requires "legion_id" and "name".');
             }
             return jsonResult(
               engine.switchModel({
-                swarmId: args.swarm_id,
+                legionId: args.legion_id,
                 name: args.name,
                 executor: args.executor,
                 model: args.model,
@@ -174,24 +174,24 @@ export function registerSwarmTools(
             );
           }
           case "kill": {
-            if (!args.swarm_id || !args.name) {
-              throw new Error('action="kill" requires "swarm_id" and "name".');
+            if (!args.legion_id || !args.name) {
+              throw new Error('action="kill" requires "legion_id" and "name".');
             }
             return jsonResult(
               await engine.killMember({
-                swarmId: args.swarm_id,
+                legionId: args.legion_id,
                 name: args.name,
                 force: args.force,
               })
             );
           }
           case "channel": {
-            if (!args.swarm_id || !args.channel_action) {
-              throw new Error('action="channel" requires "swarm_id" and "channel_action".');
+            if (!args.legion_id || !args.channel_action) {
+              throw new Error('action="channel" requires "legion_id" and "channel_action".');
             }
             return jsonResult(
               engine.manageChannel({
-                swarmId: args.swarm_id,
+                legionId: args.legion_id,
                 action: args.channel_action,
                 name: args.name,
                 description: args.description,
@@ -200,10 +200,10 @@ export function registerSwarmTools(
             );
           }
           case "plan": {
-            if (!args.swarm_id) throw new Error('action="plan" requires "swarm_id".');
+            if (!args.legion_id) throw new Error('action="plan" requires "legion_id".');
             return jsonResult(
               engine.updatePlan({
-                swarmId: args.swarm_id,
+                legionId: args.legion_id,
                 goal: args.goal,
                 steps: args.steps,
                 ...(args.view_groups
@@ -220,16 +220,16 @@ export function registerSwarmTools(
             );
           }
           case "stall": {
-            if (!args.swarm_id) throw new Error('action="stall" requires "swarm_id".');
-            return jsonResult(engine.checkStall(args.swarm_id));
+            if (!args.legion_id) throw new Error('action="stall" requires "legion_id".');
+            return jsonResult(engine.checkStall(args.legion_id));
           }
           case "finish": {
-            if (!args.swarm_id) throw new Error('action="finish" requires "swarm_id".');
-            return jsonResult({ swarm: engine.finishSwarm(args.swarm_id, args.summary) });
+            if (!args.legion_id) throw new Error('action="finish" requires "legion_id".');
+            return jsonResult({ legion: engine.finishLegion(args.legion_id, args.summary) });
           }
           case "overview": {
-            if (!args.swarm_id) throw new Error('action="overview" requires "swarm_id".');
-            return jsonResult(engine.buildOverview(args.swarm_id));
+            if (!args.legion_id) throw new Error('action="overview" requires "legion_id".');
+            return jsonResult(engine.buildOverview(args.legion_id));
           }
         }
       } catch (err) {
@@ -244,12 +244,12 @@ export function registerSwarmTools(
   server.registerTool(
     "marshai_board",
     {
-      title: "Swarm Message Board",
+      title: "Legion Message Board",
       description:
         "Post messages (supporting @member, @all, @#channel, #seq, [done]/[checkpoint]/[stall]/[quota], Screenshot: refs), read board history, or wait for new board updates.",
       inputSchema: {
         action: z.enum(["post", "read", "wait"]).describe("Board action."),
-        swarm_id: z.string().min(1).describe("Target swarm ID."),
+        legion_id: z.string().min(1).describe("Target legion ID."),
         author: z.string().optional().describe("Message author (default: 'coordinator')."),
         text: z.string().optional().describe("Message body when action='post'."),
         channel: z.string().optional().describe("Board channel (default: 'main')."),
@@ -266,7 +266,7 @@ export function registerSwarmTools(
             if (!args.text) throw new Error('action="post" requires "text".');
             return jsonResult(
               await engine.postMessage({
-                swarmId: args.swarm_id,
+                legionId: args.legion_id,
                 author: args.author ?? "coordinator",
                 text: args.text,
                 channel: args.channel,
@@ -277,7 +277,7 @@ export function registerSwarmTools(
           case "read":
             return jsonResult(
               engine.readBoard({
-                swarmId: args.swarm_id,
+                legionId: args.legion_id,
                 channel: args.channel,
                 sinceSeq: args.since_seq,
                 author: args.author,
@@ -287,7 +287,7 @@ export function registerSwarmTools(
           case "wait":
             return jsonResult(
               await engine.waitBoard({
-                swarmId: args.swarm_id,
+                legionId: args.legion_id,
                 sinceSeq: args.since_seq,
                 channel: args.channel,
                 timeoutMs: args.timeout_ms,

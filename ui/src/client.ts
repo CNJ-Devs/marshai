@@ -7,17 +7,17 @@ import {
 import type {
   DashboardBootstrapPayload,
   DashboardExecutorsResponse,
-  DashboardSwarmBoardResponse,
-  DashboardSwarmRawResponse,
-  DashboardSwarmsResponse,
+  DashboardLegionBoardResponse,
+  DashboardLegionRawResponse,
+  DashboardLegionsResponse,
   DashboardTaskDetail,
   DashboardTaskItem,
   DashboardTasksResponse,
   HostCapabilitiesSummary,
-  SwarmActionRequest,
-  SwarmOverview,
-  SwarmRawFileKind,
-  SwarmTag,
+  LegionActionRequest,
+  LegionOverview,
+  LegionRawFileKind,
+  LegionTag,
   TaskGitDiffReport,
   TaskKind,
   TaskLogResponse,
@@ -50,13 +50,13 @@ export interface GetStatsParams {
   cwd?: string;
 }
 
-export interface GetSwarmBoardParams {
-  swarmId: string;
+export interface GetLegionBoardParams {
+  legionId: string;
   channel?: string;
   sinceSeq?: number;
   author?: string;
   query?: string;
-  tag?: SwarmTag;
+  tag?: LegionTag;
   limit?: number;
 }
 
@@ -72,11 +72,11 @@ export interface DashboardClient {
   cancelTask(
     taskId: string
   ): Promise<{ ok: boolean; signal_sent: boolean; message: string; task: DashboardTaskItem }>;
-  listSwarms(limit?: number): Promise<DashboardSwarmsResponse>;
-  getSwarmOverview(swarmId: string): Promise<SwarmOverview>;
-  getSwarmBoard(params: GetSwarmBoardParams): Promise<DashboardSwarmBoardResponse>;
-  getSwarmRaw(swarmId: string, file: SwarmRawFileKind): Promise<DashboardSwarmRawResponse>;
-  runSwarmAction(req: SwarmActionRequest): Promise<Record<string, unknown>>;
+  listLegions(limit?: number): Promise<DashboardLegionsResponse>;
+  getLegionOverview(legionId: string): Promise<LegionOverview>;
+  getLegionBoard(params: GetLegionBoardParams): Promise<DashboardLegionBoardResponse>;
+  getLegionRaw(legionId: string, file: LegionRawFileKind): Promise<DashboardLegionRawResponse>;
+  runLegionAction(req: LegionActionRequest): Promise<Record<string, unknown>>;
   openFileInPane(absPath: string): Promise<boolean>;
   attachContextToChat(label: string, text: string): Promise<boolean>;
   openExternalLink(url: string): Promise<boolean>;
@@ -102,7 +102,7 @@ class HttpDashboardClient implements DashboardClient {
     canSendMessage: false,
     canOpenExternalLink: true,
     canCancelTasks: false,
-    canMutateSwarms: false,
+    canMutateLegions: false,
   };
 
   private mediaQuery: MediaQueryList | null = null;
@@ -183,17 +183,17 @@ class HttpDashboardClient implements DashboardClient {
     );
   }
 
-  async listSwarms(limit = 50): Promise<DashboardSwarmsResponse> {
-    const res = await this.getJson<DashboardSwarmsResponse>(`/api/swarms?limit=${limit}`);
-    this.capabilities = { ...this.capabilities, canMutateSwarms: res.can_mutate_swarms };
+  async listLegions(limit = 50): Promise<DashboardLegionsResponse> {
+    const res = await this.getJson<DashboardLegionsResponse>(`/api/legions?limit=${limit}`);
+    this.capabilities = { ...this.capabilities, canMutateLegions: res.can_mutate_legions };
     return res;
   }
 
-  async getSwarmOverview(swarmId: string): Promise<SwarmOverview> {
-    return this.getJson<SwarmOverview>(`/api/swarms/${encodeURIComponent(swarmId)}/overview`);
+  async getLegionOverview(legionId: string): Promise<LegionOverview> {
+    return this.getJson<LegionOverview>(`/api/legions/${encodeURIComponent(legionId)}/overview`);
   }
 
-  async getSwarmBoard(params: GetSwarmBoardParams): Promise<DashboardSwarmBoardResponse> {
+  async getLegionBoard(params: GetLegionBoardParams): Promise<DashboardLegionBoardResponse> {
     const qs = new URLSearchParams();
     if (params.channel) qs.set("channel", params.channel);
     if (params.sinceSeq !== undefined) qs.set("since_seq", String(params.sinceSeq));
@@ -201,19 +201,19 @@ class HttpDashboardClient implements DashboardClient {
     if (params.query) qs.set("query", params.query);
     if (params.tag) qs.set("tag", params.tag);
     if (params.limit) qs.set("limit", String(params.limit));
-    return this.getJson<DashboardSwarmBoardResponse>(
-      `/api/swarms/${encodeURIComponent(params.swarmId)}/board?${qs.toString()}`
+    return this.getJson<DashboardLegionBoardResponse>(
+      `/api/legions/${encodeURIComponent(params.legionId)}/board?${qs.toString()}`
     );
   }
 
-  async getSwarmRaw(swarmId: string, file: SwarmRawFileKind): Promise<DashboardSwarmRawResponse> {
-    return this.getJson<DashboardSwarmRawResponse>(
-      `/api/swarms/${encodeURIComponent(swarmId)}/raw?file=${encodeURIComponent(file)}`
+  async getLegionRaw(legionId: string, file: LegionRawFileKind): Promise<DashboardLegionRawResponse> {
+    return this.getJson<DashboardLegionRawResponse>(
+      `/api/legions/${encodeURIComponent(legionId)}/raw?file=${encodeURIComponent(file)}`
     );
   }
 
-  async runSwarmAction(req: SwarmActionRequest): Promise<Record<string, unknown>> {
-    const res = await fetch("/api/swarms/action", {
+  async runLegionAction(req: LegionActionRequest): Promise<Record<string, unknown>> {
+    const res = await fetch("/api/legions/action", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(req),
@@ -221,7 +221,7 @@ class HttpDashboardClient implements DashboardClient {
     });
     const data = (await res.json().catch(() => ({}))) as Record<string, unknown> & { error?: string };
     if (!res.ok) {
-      throw new Error(data.error || `Swarm action failed (${res.status})`);
+      throw new Error(data.error || `Legion action failed (${res.status})`);
     }
     return data;
   }
@@ -257,7 +257,7 @@ class McpAppDashboardClient implements DashboardClient {
     canSendMessage: false,
     canOpenExternalLink: false,
     canCancelTasks: true,
-    canMutateSwarms: true,
+    canMutateLegions: true,
   };
 
   private constructor(app: App) {
@@ -296,7 +296,7 @@ class McpAppDashboardClient implements DashboardClient {
       canSendMessage: Boolean(hostCaps?.message),
       canOpenExternalLink: Boolean(hostCaps?.openLinks),
       canCancelTasks: true,
-      canMutateSwarms: true,
+      canMutateLegions: true,
     };
 
     return client;
@@ -387,19 +387,19 @@ class McpAppDashboardClient implements DashboardClient {
     });
   }
 
-  async listSwarms(limit = 50): Promise<DashboardSwarmsResponse> {
-    return this.callAppTool<DashboardSwarmsResponse>("marshai_app_swarms", { limit });
+  async listLegions(limit = 50): Promise<DashboardLegionsResponse> {
+    return this.callAppTool<DashboardLegionsResponse>("marshai_app_legions", { limit });
   }
 
-  async getSwarmOverview(swarmId: string): Promise<SwarmOverview> {
-    return this.callAppTool<SwarmOverview>("marshai_app_swarm_overview", {
-      swarm_id: swarmId,
+  async getLegionOverview(legionId: string): Promise<LegionOverview> {
+    return this.callAppTool<LegionOverview>("marshai_app_legion_overview", {
+      legion_id: legionId,
     });
   }
 
-  async getSwarmBoard(params: GetSwarmBoardParams): Promise<DashboardSwarmBoardResponse> {
-    return this.callAppTool<DashboardSwarmBoardResponse>("marshai_app_swarm_board", {
-      swarm_id: params.swarmId,
+  async getLegionBoard(params: GetLegionBoardParams): Promise<DashboardLegionBoardResponse> {
+    return this.callAppTool<DashboardLegionBoardResponse>("marshai_app_legion_board", {
+      legion_id: params.legionId,
       ...(params.channel ? { channel: params.channel } : {}),
       ...(params.sinceSeq !== undefined ? { since_seq: params.sinceSeq } : {}),
       ...(params.author ? { author: params.author } : {}),
@@ -409,16 +409,16 @@ class McpAppDashboardClient implements DashboardClient {
     });
   }
 
-  async getSwarmRaw(swarmId: string, file: SwarmRawFileKind): Promise<DashboardSwarmRawResponse> {
-    return this.callAppTool<DashboardSwarmRawResponse>("marshai_app_swarm_raw", {
-      swarm_id: swarmId,
+  async getLegionRaw(legionId: string, file: LegionRawFileKind): Promise<DashboardLegionRawResponse> {
+    return this.callAppTool<DashboardLegionRawResponse>("marshai_app_legion_raw", {
+      legion_id: legionId,
       file,
     });
   }
 
-  async runSwarmAction(req: SwarmActionRequest): Promise<Record<string, unknown>> {
+  async runLegionAction(req: LegionActionRequest): Promise<Record<string, unknown>> {
     return this.callAppTool<Record<string, unknown>>(
-      "marshai_app_swarm_action",
+      "marshai_app_legion_action",
       req as unknown as Record<string, unknown>
     );
   }

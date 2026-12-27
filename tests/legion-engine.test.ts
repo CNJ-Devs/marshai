@@ -7,13 +7,13 @@ import { execFileSync, type ChildProcess } from "node:child_process";
 import { afterEach, describe, expect, it } from "vitest";
 import { getDefaultConfig, saveConfig } from "../src/config.js";
 import { TaskRunner } from "../src/runner.js";
-import { SwarmEngine } from "../src/swarm/engine.js";
-import { assertSafeSwarmId, getSwarmPaths } from "../src/swarm/store.js";
+import { LegionEngine } from "../src/legion/engine.js";
+import { assertSafeLegionId, getLegionPaths } from "../src/legion/store.js";
 import type { SpawnFn } from "../src/types.js";
 
 const tempDirs: string[] = [];
 
-function makeTempDir(prefix = "marshai-swarm-"): string {
+function makeTempDir(prefix = "marshai-legion-"): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
   tempDirs.push(dir);
   return dir;
@@ -49,31 +49,31 @@ afterEach(() => {
   }
 });
 
-describe("SwarmEngine & store safety", () => {
-  it("rejects path traversal and symlink escapes in swarm store", () => {
-    const home = makeTempDir("marshai-swarm-sec-");
-    expect(() => assertSafeSwarmId("../escape")).toThrow();
-    expect(() => assertSafeSwarmId("a/b")).toThrow();
-    expect(() => assertSafeSwarmId("..")).toThrow();
+describe("LegionEngine & store safety", () => {
+  it("rejects path traversal and symlink escapes in legion store", () => {
+    const home = makeTempDir("marshai-legion-sec-");
+    expect(() => assertSafeLegionId("../escape")).toThrow();
+    expect(() => assertSafeLegionId("a/b")).toThrow();
+    expect(() => assertSafeLegionId("..")).toThrow();
 
-    const swarmsRoot = path.join(home, "swarms");
-    fs.mkdirSync(swarmsRoot, { recursive: true });
+    const legionsRoot = path.join(home, "legions");
+    fs.mkdirSync(legionsRoot, { recursive: true });
     const outside = makeTempDir("marshai-outside-");
-    fs.symlinkSync(outside, path.join(swarmsRoot, "swm_sym"));
+    fs.symlinkSync(outside, path.join(legionsRoot, "lgn_sym"));
 
     const configPath = path.join(home, "config.json");
     saveConfig(getDefaultConfig(), configPath);
     const runner = new TaskRunner({ marshaiHome: home, configPath });
-    const engine = new SwarmEngine({ marshaiHome: home, configPath, runner });
-    expect(() => engine.getStatus("swm_sym")).toThrow(/symlink/i);
-    expect(getSwarmPaths("swm_ok", home).swarmDir).toContain(path.join("swarms", "swm_ok"));
+    const engine = new LegionEngine({ marshaiHome: home, configPath, runner });
+    expect(() => engine.getStatus("lgn_sym")).toThrow(/symlink/i);
+    expect(getLegionPaths("lgn_ok", home).legionDir).toContain(path.join("legions", "lgn_ok"));
 
-    // Symlinked swarms root itself must be rejected
-    const homeSymRoot = makeTempDir("marshai-swarm-root-sym-");
-    fs.symlinkSync(outside, path.join(homeSymRoot, "swarms"));
+    // Symlinked legions root itself must be rejected
+    const homeSymRoot = makeTempDir("marshai-legion-root-sym-");
+    fs.symlinkSync(outside, path.join(homeSymRoot, "legions"));
     const runner2 = new TaskRunner({ marshaiHome: homeSymRoot, configPath });
-    const engine2 = new SwarmEngine({ marshaiHome: homeSymRoot, configPath, runner: runner2 });
-    expect(() => engine2.getStatus("swm_any")).toThrow(/symlink/i);
+    const engine2 = new LegionEngine({ marshaiHome: homeSymRoot, configPath, runner: runner2 });
+    expect(() => engine2.getStatus("lgn_any")).toThrow(/symlink/i);
   });
 
   it("supports create, sharded add, warm resume post, switchModel, channels, plan, fork, overview, and finish", async () => {
@@ -122,20 +122,20 @@ describe("SwarmEngine & store safety", () => {
     };
 
     const runner = new TaskRunner({ marshaiHome: home, configPath, spawnFn: fakeSpawn });
-    const engine = new SwarmEngine({ marshaiHome: home, configPath, runner });
+    const engine = new LegionEngine({ marshaiHome: home, configPath, runner });
 
-    const { swarm } = engine.createSwarm({
-      title: "Demo Swarm",
-      goal: "Ship Super-Swarm",
+    const { legion } = engine.createLegion({
+      title: "Demo Legion",
+      goal: "Ship Legion",
       cwd: repo,
     });
-    expect(engine.listSwarms()).toHaveLength(1);
-    expect(engine.setTitle(swarm.swarmId, "Renamed Swarm").title).toBe("Renamed Swarm");
+    expect(engine.listLegions()).toHaveLength(1);
+    expect(engine.setTitle(legion.legionId, "Renamed Legion").title).toBe("Renamed Legion");
     expect(engine.listModels().default_executor).toBe("codex");
 
     // Sharded add (2 workers)
     const addRes = await engine.addWorker({
-      swarmId: swarm.swarmId,
+      legionId: legion.legionId,
       name: "coder",
       brief: "Implement core module",
       tasks: ["part A", "part B"],
@@ -145,12 +145,12 @@ describe("SwarmEngine & store safety", () => {
     expect(addRes.added.map((m) => m.name)).toEqual(["coder-1", "coder-2"]);
     await engine.flushBackgroundWatchers();
 
-    const firstSession = engine.getStatus(swarm.swarmId).members.find((m) => m.name === "coder-1")?.sessionId;
+    const firstSession = engine.getStatus(legion.legionId).members.find((m) => m.name === "coder-1")?.sessionId;
     expect(firstSession).toBeTruthy();
 
     // Switch model preserves sessionId
     const switched = engine.switchModel({
-      swarmId: swarm.swarmId,
+      legionId: legion.legionId,
       name: "coder-1",
       model: "gpt-custom",
       effort: "xhigh",
@@ -161,12 +161,12 @@ describe("SwarmEngine & store safety", () => {
 
     // Reject @#main
     await expect(
-      engine.postMessage({ swarmId: swarm.swarmId, author: "coordinator", text: "@#main hello" })
+      engine.postMessage({ legionId: legion.legionId, author: "coordinator", text: "@#main hello" })
     ).rejects.toThrow(/@#main/);
 
     // Post @coder-1 triggers warm resume with switched model
     const postRes = await engine.postMessage({
-      swarmId: swarm.swarmId,
+      legionId: legion.legionId,
       author: "coordinator",
       text: "@coder-1 please polish tests\nScreenshot: /tmp/snap.png | UI ready",
     });
@@ -178,7 +178,7 @@ describe("SwarmEngine & store safety", () => {
 
     // Fork from coder-1
     const forked = await engine.addWorker({
-      swarmId: swarm.swarmId,
+      legionId: legion.legionId,
       name: "reviewer",
       role: "worker",
       brief: "Audit coder-1 work",
@@ -190,31 +190,31 @@ describe("SwarmEngine & store safety", () => {
 
     // Channel lifecycle
     const ch = engine.manageChannel({
-      swarmId: swarm.swarmId,
+      legionId: legion.legionId,
       action: "create",
       name: "ui",
       member: "reviewer",
     });
     expect(ch.channel?.name).toBe("ui");
-    engine.manageChannel({ swarmId: swarm.swarmId, action: "unsubscribe", name: "ui", member: "reviewer" });
-    engine.manageChannel({ swarmId: swarm.swarmId, action: "archive", name: "ui" });
+    engine.manageChannel({ legionId: legion.legionId, action: "unsubscribe", name: "ui", member: "reviewer" });
+    engine.manageChannel({ legionId: legion.legionId, action: "archive", name: "ui" });
 
     // Plan & overview
     engine.updatePlan({
-      swarmId: swarm.swarmId,
-      goal: "Ship Super-Swarm",
+      legionId: legion.legionId,
+      goal: "Ship Legion",
       steps: [
         { title: "Build engine", status: "done", owner: "coder-1" },
         { title: "Review", status: "in_progress", owner: "reviewer" },
       ],
     });
-    const overview = engine.buildOverview(swarm.swarmId);
+    const overview = engine.buildOverview(legion.legionId);
     expect(overview.progressPct).toBe(50);
     expect(overview.recentScreenshots).toEqual([{ path: "/tmp/snap.png", caption: "UI ready" }]);
 
     // waitBoard immediate hit
     const waitRes = await engine.waitBoard({
-      swarmId: swarm.swarmId,
+      legionId: legion.legionId,
       sinceSeq: 0,
       timeoutMs: 200,
     });
@@ -222,7 +222,7 @@ describe("SwarmEngine & store safety", () => {
     expect(waitRes.messages.length).toBeGreaterThan(0);
 
     // Finish
-    const finished = engine.finishSwarm(swarm.swarmId, "All slices complete");
+    const finished = engine.finishLegion(legion.legionId, "All slices complete");
     expect(finished.status).toBe("finished");
   });
 
@@ -247,11 +247,11 @@ describe("SwarmEngine & store safety", () => {
     };
 
     const runner = new TaskRunner({ marshaiHome: home, configPath, spawnFn: fakeSpawn });
-    const engine = new SwarmEngine({ marshaiHome: home, configPath, runner });
-    const { swarm } = engine.createSwarm({ title: "WT Swarm", cwd: repo });
+    const engine = new LegionEngine({ marshaiHome: home, configPath, runner });
+    const { legion } = engine.createLegion({ title: "WT Legion", cwd: repo });
 
     const added = await engine.addWorker({
-      swarmId: swarm.swarmId,
+      legionId: legion.legionId,
       name: "wt-worker",
       brief: "Edit in worktree",
       workspace: "share",
@@ -265,11 +265,11 @@ describe("SwarmEngine & store safety", () => {
     fs.writeFileSync(path.join(wtPath!, "untracked.txt"), "dirty\n", "utf8");
 
     await expect(
-      engine.killMember({ swarmId: swarm.swarmId, name: "wt-worker" })
+      engine.killMember({ legionId: legion.legionId, name: "wt-worker" })
     ).rejects.toThrow(/uncommitted changes/);
 
     const forced = await engine.killMember({
-      swarmId: swarm.swarmId,
+      legionId: legion.legionId,
       name: "wt-worker",
       force: true,
     });
