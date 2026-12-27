@@ -5732,7 +5732,11 @@ body,
 }
 
 .ws-map-wrap {
-  gap: 24px;
+  gap: 32px;
+}
+
+.ws-cluster-grid {
+  margin-bottom: 16px;
 }
 
 .ws-beam-path.tone-ambient {
