@@ -7,7 +7,7 @@ import { getDefaultConfig, saveConfig } from "../src/config.js";
 import { inspectServerRuntime } from "../src/runtime.js";
 import { TaskRunner } from "../src/runner.js";
 import { saveTask } from "../src/store.js";
-import { SwarmEngine } from "../src/swarm/engine.js";
+import { LegionEngine } from "../src/legion/engine.js";
 import type { TaskRecord } from "../src/types.js";
 import { startDashboardHttpServer } from "../src/ui/http-server.js";
 import { MarshaiDashboardService } from "../src/ui/service.js";
@@ -147,20 +147,20 @@ describe("MarshAI HTTP UI server", () => {
       expect(statsRes.status).toBe(200);
       expect(JSON.parse(statsRes.body).summary.total_tasks).toBe(1);
 
-      const swarmReadonly = await requestWithHost(running.port, "/api/swarms/action", {
+      const legionReadonly = await requestWithHost(running.port, "/api/legions/action", {
         method: "POST",
         body: { action: "create", title: "Blocked", cwd: home },
       });
-      expect(swarmReadonly.status).toBe(409);
+      expect(legionReadonly.status).toBe(409);
 
-      const badOrigin = await requestWithHost(running.port, "/api/swarms/action", {
+      const badOrigin = await requestWithHost(running.port, "/api/legions/action", {
         method: "POST",
         origin: "https://evil.example",
         body: { action: "create", title: "Evil", cwd: home },
       });
       expect(badOrigin.status).toBe(403);
 
-      const crossPortOrigin = await requestWithHost(running.port, "/api/swarms/action", {
+      const crossPortOrigin = await requestWithHost(running.port, "/api/legions/action", {
         method: "POST",
         origin: `http://localhost:${running.port + 1}`,
         body: { action: "create", title: "CrossPort", cwd: home },
@@ -172,24 +172,24 @@ describe("MarshAI HTTP UI server", () => {
       });
       expect(badHostPort.status).toBe(403);
 
-      const badRaw = await requestWithHost(running.port, `/api/swarms/swm_x/raw?file=secret`);
+      const badRaw = await requestWithHost(running.port, `/api/legions/lgn_x/raw?file=secret`);
       expect(badRaw.status).toBe(400);
     } finally {
       await running.close();
     }
   });
 
-  it("supports interactive swarm HTTP endpoints when allowMutations is enabled", async () => {
+  it("supports interactive legion HTTP endpoints when allowMutations is enabled", async () => {
     const home = makeTempDir();
     const configPath = path.join(home, "config.json");
     saveConfig(getDefaultConfig(), configPath);
     const runner = new TaskRunner({ marshaiHome: home, configPath });
-    const swarmEngine = new SwarmEngine({ marshaiHome: home, configPath, runner });
+    const legionEngine = new LegionEngine({ marshaiHome: home, configPath, runner });
     const service = new MarshaiDashboardService({
       marshaiHome: home,
       configPath,
       runner,
-      swarmEngine,
+      legionEngine,
       allowMutations: true,
       mode: "http",
       runtimeInfoFn: () => inspectServerRuntime(),
@@ -201,39 +201,39 @@ describe("MarshAI HTTP UI server", () => {
       htmlLoader: () => "<!doctype html><html><body>Interactive</body></html>",
     });
     try {
-      const createRes = await requestWithHost(running.port, "/api/swarms/action", {
+      const createRes = await requestWithHost(running.port, "/api/legions/action", {
         method: "POST",
         origin: `http://127.0.0.1:${running.port}`,
-        body: { action: "create", title: "HTTP Swarm", cwd: home },
+        body: { action: "create", title: "HTTP Legion", cwd: home },
       });
       expect(createRes.status).toBe(200);
-      const swarmId = JSON.parse(createRes.body).swarm.swarmId as string;
+      const legionId = JSON.parse(createRes.body).legion.legionId as string;
 
-      const listRes = await requestWithHost(running.port, "/api/swarms");
+      const listRes = await requestWithHost(running.port, "/api/legions");
       expect(listRes.status).toBe(200);
       const listed = JSON.parse(listRes.body);
-      expect(listed.can_mutate_swarms).toBe(true);
-      expect(listed.swarms[0].swarm_id).toBe(swarmId);
+      expect(listed.can_mutate_legions).toBe(true);
+      expect(listed.legions[0].legion_id).toBe(legionId);
 
-      const postRes = await requestWithHost(running.port, "/api/swarms/action", {
+      const postRes = await requestWithHost(running.port, "/api/legions/action", {
         method: "POST",
-        body: { action: "post", swarm_id: swarmId, text: "Ping [done]", wake: false },
+        body: { action: "post", legion_id: legionId, text: "Ping [done]", wake: false },
       });
       expect(postRes.status).toBe(200);
 
-      const ovRes = await requestWithHost(running.port, `/api/swarms/${swarmId}/overview`);
+      const ovRes = await requestWithHost(running.port, `/api/legions/${legionId}/overview`);
       expect(ovRes.status).toBe(200);
       expect(JSON.parse(ovRes.body).counts.doneCount).toBe(1);
 
-      const boardRes = await requestWithHost(running.port, `/api/swarms/${swarmId}/board?tag=done`);
+      const boardRes = await requestWithHost(running.port, `/api/legions/${legionId}/board?tag=done`);
       expect(boardRes.status).toBe(200);
       expect(JSON.parse(boardRes.body).messages).toHaveLength(1);
 
-      const rawRes = await requestWithHost(running.port, `/api/swarms/${swarmId}/raw?file=board`);
+      const rawRes = await requestWithHost(running.port, `/api/legions/${legionId}/raw?file=board`);
       expect(rawRes.status).toBe(200);
       expect(JSON.parse(rawRes.body).content).toContain("Ping [done]");
 
-      const badRaw = await requestWithHost(running.port, `/api/swarms/${swarmId}/raw?file=secret`);
+      const badRaw = await requestWithHost(running.port, `/api/legions/${legionId}/raw?file=secret`);
       expect(badRaw.status).toBe(400);
     } finally {
       await running.close();

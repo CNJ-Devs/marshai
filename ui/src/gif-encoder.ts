@@ -1,4 +1,4 @@
-// Zero-dependency GIF89a animated encoder for MarshAI Swarm Graph replay export.
+// Zero-dependency GIF89a animated encoder for MarshAI Legion Graph replay export.
 // Exact palette fast path (<= 255 colors) with 6x6x6 uniform quantization fallback,
 // variable-width LSB-first LZW compression, and NETSCAPE2.0 looping.
 

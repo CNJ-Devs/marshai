@@ -193,9 +193,10 @@ export const ShieldIcon: React.FC<IconProps> = ({ size, className }) => (
   </svg>
 );
 
-export const HexagonIcon: React.FC<IconProps> = ({ size, className }) => (
+export const CrownIcon: React.FC<IconProps> = ({ size, className }) => (
   <svg {...base(size, className)}>
-    <path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z" />
+    <path d="M3 18h18" />
+    <path d="M4 15l1.8-9.5L10 9.5 12 4.5l2 5 4.2-4L20 15H4z" />
   </svg>
 );
 

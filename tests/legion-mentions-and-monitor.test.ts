@@ -5,15 +5,15 @@ import {
   resolveMentionRecipients,
   validateChannelName,
   validateMemberName,
-} from "../src/swarm/mentions.js";
-import { detectSwarmStall } from "../src/swarm/monitor.js";
+} from "../src/legion/mentions.js";
+import { detectLegionStall } from "../src/legion/monitor.js";
 import type {
-  SwarmBoardMessage,
-  SwarmChannelRecord,
-  SwarmMember,
-} from "../src/swarm/types.js";
+  LegionBoardMessage,
+  LegionChannelRecord,
+  LegionMember,
+} from "../src/legion/types.js";
 
-function makeMember(overrides: Partial<SwarmMember> & { name: string }): SwarmMember {
+function makeMember(overrides: Partial<LegionMember> & { name: string }): LegionMember {
   const now = new Date("2026-01-01T00:00:00.000Z").toISOString();
   return {
     role: "worker",
@@ -29,10 +29,10 @@ function makeMember(overrides: Partial<SwarmMember> & { name: string }): SwarmMe
 }
 
 function makeMsg(
-  overrides: Partial<SwarmBoardMessage> & { seq: number; author: string; text: string }
-): SwarmBoardMessage {
+  overrides: Partial<LegionBoardMessage> & { seq: number; author: string; text: string }
+): LegionBoardMessage {
   return {
-    swarmId: "swm_test",
+    legionId: "lgn_test",
     channel: "main",
     mentions: [],
     channelMentions: [],
@@ -44,7 +44,7 @@ function makeMsg(
   };
 }
 
-describe("swarm mentions & message parser", () => {
+describe("legion mentions & message parser", () => {
   it("validates member and channel names and rejects reserved names", () => {
     expect(validateMemberName("worker-1")).toBe("worker-1");
     expect(() => validateMemberName("All")).toThrow();
@@ -75,14 +75,14 @@ describe("swarm mentions & message parser", () => {
   });
 
   it("expands @all, numbered shard groups, and @#channel while skipping author & killed", () => {
-    const members: SwarmMember[] = [
+    const members: LegionMember[] = [
       makeMember({ name: "coordinator", role: "coordinator" }),
       makeMember({ name: "coder-1" }),
       makeMember({ name: "coder-2" }),
       makeMember({ name: "dead", status: "killed" }),
       makeMember({ name: "reviewer" }),
     ];
-    const channels: SwarmChannelRecord[] = [
+    const channels: LegionChannelRecord[] = [
       {
         name: "main",
         createdAt: "2026-01-01T00:00:00.000Z",
@@ -105,12 +105,12 @@ describe("swarm mentions & message parser", () => {
   });
 });
 
-describe("detectSwarmStall (4 deterministic classes)", () => {
+describe("detectLegionStall (4 deterministic classes)", () => {
   const baseMs = Date.parse("2026-01-01T00:00:00.000Z");
 
   it("detects silent_working, unanswered_mention, no_coordinator_activity, and stuck_wait", () => {
     // Case 1: silent_working + unanswered_mention + no_coordinator_activity
-    const members1: SwarmMember[] = [
+    const members1: LegionMember[] = [
       makeMember({ name: "coordinator", role: "coordinator", lastSeenAt: new Date(baseMs).toISOString() }),
       makeMember({
         name: "worker-a",
@@ -126,7 +126,7 @@ describe("detectSwarmStall (4 deterministic classes)", () => {
         lastSeenAt: new Date(baseMs).toISOString(),
       }),
     ];
-    const msgs1: SwarmBoardMessage[] = [
+    const msgs1: LegionBoardMessage[] = [
       makeMsg({
         seq: 1,
         author: "coordinator",
@@ -142,7 +142,7 @@ describe("detectSwarmStall (4 deterministic classes)", () => {
       }),
     ];
 
-    const findings1 = detectSwarmStall({
+    const findings1 = detectLegionStall({
       members: members1,
       messages: msgs1,
       nowMs: baseMs + 11 * 60_000,
@@ -153,7 +153,7 @@ describe("detectSwarmStall (4 deterministic classes)", () => {
     expect(kinds1).toContain("no_coordinator_activity");
 
     // Case 2: stuck_wait when no one is working past 15m
-    const members2: SwarmMember[] = [
+    const members2: LegionMember[] = [
       makeMember({ name: "coordinator", role: "coordinator" }),
       makeMember({
         name: "worker-idle",
@@ -162,7 +162,7 @@ describe("detectSwarmStall (4 deterministic classes)", () => {
         lastSeenAt: new Date(baseMs).toISOString(),
       }),
     ];
-    const findings2 = detectSwarmStall({
+    const findings2 = detectLegionStall({
       members: members2,
       messages: [],
       nowMs: baseMs + 16 * 60_000,

@@ -1,8 +1,8 @@
 import type {
-  SwarmChannelRecord,
-  SwarmMember,
-  SwarmScreenshotRef,
-  SwarmTag,
+  LegionChannelRecord,
+  LegionMember,
+  LegionScreenshotRef,
+  LegionTag,
 } from "./types.js";
 
 const MEMBER_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,23}$/;
@@ -17,19 +17,19 @@ export interface ParsedBoardText {
   mentions: string[];
   channelMentions: string[];
   citations: number[];
-  tags: SwarmTag[];
-  screenshots: SwarmScreenshotRef[];
+  tags: LegionTag[];
+  screenshots: LegionScreenshotRef[];
 }
 
 export function validateMemberName(raw: string): string {
   const name = raw.trim();
   if (!MEMBER_NAME_RE.test(name)) {
     throw new Error(
-      `Invalid swarm member name "${raw}". Expected lowercase [a-z0-9][a-z0-9_-]{0,23}.`
+      `Invalid legion member name "${raw}". Expected lowercase [a-z0-9][a-z0-9_-]{0,23}.`
     );
   }
   if (name === "all") {
-    throw new Error(`Reserved swarm member name "${name}" cannot be used.`);
+    throw new Error(`Reserved legion member name "${name}" cannot be used.`);
   }
   return name;
 }
@@ -38,7 +38,7 @@ export function validateChannelName(raw: string): string {
   const name = raw.trim().toLowerCase();
   if (!CHANNEL_NAME_RE.test(name)) {
     throw new Error(
-      `Invalid swarm channel name "${raw}". Expected lowercase [a-z0-9][a-z0-9_-]{0,31}.`
+      `Invalid legion channel name "${raw}". Expected lowercase [a-z0-9][a-z0-9_-]{0,31}.`
     );
   }
   return name;
@@ -77,15 +77,15 @@ export function parseBoardMessage(text: string): ParsedBoardText {
     }
   }
 
-  const tagSet = new Set<SwarmTag>();
+  const tagSet = new Set<LegionTag>();
   for (const match of text.matchAll(TAG_RE)) {
-    const tag = match[1]?.toLowerCase() as SwarmTag | undefined;
+    const tag = match[1]?.toLowerCase() as LegionTag | undefined;
     if (tag) {
       tagSet.add(tag);
     }
   }
 
-  const screenshots: SwarmScreenshotRef[] = [];
+  const screenshots: LegionScreenshotRef[] = [];
   for (const match of text.matchAll(SCREENSHOT_RE)) {
     const rawPath = match[1]?.trim();
     if (!rawPath) continue;
@@ -108,8 +108,8 @@ export function parseBoardMessage(text: string): ParsedBoardText {
 /** Expands direct mentions, `@all`, and `@#channel` into unique non-killed recipient names. */
 export function resolveMentionRecipients(
   parsed: ParsedBoardText,
-  members: readonly SwarmMember[],
-  channels: readonly SwarmChannelRecord[],
+  members: readonly LegionMember[],
+  channels: readonly LegionChannelRecord[],
   author: string
 ): string[] {
   const memberByName = new Map(members.map((m) => [m.name, m]));

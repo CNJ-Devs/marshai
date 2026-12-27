@@ -1,59 +1,59 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import type { DashboardClient } from "../client";
 import type {
-  DashboardSwarmBoardResponse,
-  DashboardSwarmListItem,
-  SwarmOverview,
+  DashboardLegionBoardResponse,
+  DashboardLegionListItem,
+  LegionOverview,
 } from "../types";
 import { formatRelativeAge } from "../utils";
 import {
   AlertIcon,
   CheckIcon,
   CloseIcon,
-  HexagonIcon,
+  CrownIcon,
   PlusIcon,
   RefreshIcon,
 } from "./Icons";
-import { SwarmBoardTab } from "./SwarmBoardTab";
-import { SwarmGraphTab } from "./SwarmGraphTab";
-import { SwarmMembersTab } from "./SwarmMembersTab";
-import { SwarmOverviewTab } from "./SwarmOverviewTab";
-import { SwarmRawTab } from "./SwarmRawTab";
+import { LegionBoardTab } from "./LegionBoardTab";
+import { LegionGraphTab } from "./LegionGraphTab";
+import { LegionMembersTab } from "./LegionMembersTab";
+import { LegionOverviewTab } from "./LegionOverviewTab";
+import { LegionRawTab } from "./LegionRawTab";
 
-type SwarmTab = "overview" | "board" | "members" | "graph" | "raw";
+type LegionTab = "overview" | "board" | "members" | "graph" | "raw";
 
 export type LiveTaskSummaryMap = Record<
   string,
   { headline?: string; liveness?: string; startedAt?: string }
 >;
 
-interface SwarmViewProps {
+interface LegionViewProps {
   client: DashboardClient;
-  initialSwarmId?: string | null;
+  initialLegionId?: string | null;
   isNarrow: boolean;
   nowMs: number;
   liveByTaskId: LiveTaskSummaryMap;
   onJumpToTask: (taskId: string) => void;
-  onSwarmsMeta?: (activeCount: number, workingCount: number) => void;
+  onLegionsMeta?: (activeCount: number, workingCount: number) => void;
   onToast: (msg: string, tone?: "info" | "success" | "error") => void;
 }
 
-export const SwarmView: React.FC<SwarmViewProps> = ({
+export const LegionView: React.FC<LegionViewProps> = ({
   client,
-  initialSwarmId,
+  initialLegionId,
   isNarrow,
   nowMs,
   liveByTaskId,
   onJumpToTask,
-  onSwarmsMeta,
+  onLegionsMeta,
   onToast,
 }) => {
-  const [swarms, setSwarms] = useState<DashboardSwarmListItem[]>([]);
-  const [canMutate, setCanMutate] = useState(client.capabilities.canMutateSwarms);
-  const [selectedId, setSelectedId] = useState<string | null>(initialSwarmId ?? null);
-  const [tab, setTab] = useState<SwarmTab>("overview");
-  const [overview, setOverview] = useState<SwarmOverview | null>(null);
-  const [board, setBoard] = useState<DashboardSwarmBoardResponse | null>(null);
+  const [legions, setLegions] = useState<DashboardLegionListItem[]>([]);
+  const [canMutate, setCanMutate] = useState(client.capabilities.canMutateLegions);
+  const [selectedId, setSelectedId] = useState<string | null>(initialLegionId ?? null);
+  const [tab, setTab] = useState<LegionTab>("overview");
+  const [overview, setOverview] = useState<LegionOverview | null>(null);
+  const [board, setBoard] = useState<DashboardLegionBoardResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -62,7 +62,7 @@ export const SwarmView: React.FC<SwarmViewProps> = ({
   const [composerPrefill, setComposerPrefill] = useState<string | undefined>(undefined);
   const [highlightedMember, setHighlightedMember] = useState<string | null>(null);
 
-  // Create swarm modal
+  // Create legion modal
   const [showCreate, setShowCreate] = useState(false);
   const [newTitle, setNewTitle] = useState("");
   const [newGoal, setNewGoal] = useState("");
@@ -72,23 +72,23 @@ export const SwarmView: React.FC<SwarmViewProps> = ({
   const inFlightRef = useRef(false);
 
   const refreshAll = useCallback(
-    async (opts?: { silent?: boolean; forceSwarmId?: string }) => {
+    async (opts?: { silent?: boolean; forceLegionId?: string }) => {
       if (inFlightRef.current) return;
       inFlightRef.current = true;
       if (!opts?.silent) setRefreshing(true);
       try {
-        const listRes = await client.listSwarms(50);
-        setSwarms(listRes.swarms);
-        setCanMutate(listRes.can_mutate_swarms);
-        const activeCount = listRes.swarms.filter((s) => s.status === "active").length;
-        const workingCount = listRes.swarms.reduce((acc, s) => acc + s.counts.working, 0);
-        onSwarmsMeta?.(activeCount, workingCount);
+        const listRes = await client.listLegions(50);
+        setLegions(listRes.legions);
+        setCanMutate(listRes.can_mutate_legions);
+        const activeCount = listRes.legions.filter((s) => s.status === "active").length;
+        const workingCount = listRes.legions.reduce((acc, s) => acc + s.counts.working, 0);
+        onLegionsMeta?.(activeCount, workingCount);
 
         const targetId =
-          opts?.forceSwarmId ??
-          (selectedId && listRes.swarms.some((s) => s.swarm_id === selectedId)
+          opts?.forceLegionId ??
+          (selectedId && listRes.legions.some((s) => s.legion_id === selectedId)
             ? selectedId
-            : listRes.swarms[0]?.swarm_id ?? null);
+            : listRes.legions[0]?.legion_id ?? null);
 
         if (targetId !== selectedId) {
           setSelectedId(targetId);
@@ -96,8 +96,8 @@ export const SwarmView: React.FC<SwarmViewProps> = ({
 
         if (targetId) {
           const [ovRes, bdRes] = await Promise.all([
-            client.getSwarmOverview(targetId),
-            client.getSwarmBoard({ swarmId: targetId, limit: 300 }),
+            client.getLegionOverview(targetId),
+            client.getLegionBoard({ legionId: targetId, limit: 300 }),
           ]);
           setOverview(ovRes);
           setBoard(bdRes);
@@ -114,20 +114,20 @@ export const SwarmView: React.FC<SwarmViewProps> = ({
         setRefreshing(false);
       }
     },
-    [client, onSwarmsMeta, selectedId]
+    [client, onLegionsMeta, selectedId]
   );
 
   useEffect(() => {
-    void refreshAll({ forceSwarmId: initialSwarmId ?? undefined });
+    void refreshAll({ forceLegionId: initialLegionId ?? undefined });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [client, initialSwarmId]);
+  }, [client, initialLegionId]);
 
   useEffect(() => {
     if (!selectedId) return;
     let cancelled = false;
     void Promise.all([
-      client.getSwarmOverview(selectedId),
-      client.getSwarmBoard({ swarmId: selectedId, limit: 300 }),
+      client.getLegionOverview(selectedId),
+      client.getLegionBoard({ legionId: selectedId, limit: 300 }),
     ])
       .then(([ovRes, bdRes]) => {
         if (cancelled) return;
@@ -144,7 +144,7 @@ export const SwarmView: React.FC<SwarmViewProps> = ({
   }, [client, selectedId]);
 
   // Adaptive polling: 2.5s when any worker working, 10s otherwise
-  const hasWorking = swarms.some((s) => s.counts.working > 0);
+  const hasWorking = legions.some((s) => s.counts.working > 0);
   useEffect(() => {
     const ms = hasWorking ? 2500 : 10000;
     const t = window.setInterval(() => {
@@ -154,23 +154,23 @@ export const SwarmView: React.FC<SwarmViewProps> = ({
     return () => window.clearInterval(t);
   }, [hasWorking, refreshAll]);
 
-  const handleCreateSwarm = async (e: React.FormEvent) => {
+  const handleCreateLegion = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newTitle.trim() || !newCwd.trim() || creating) return;
     setCreating(true);
     try {
-      const res = (await client.runSwarmAction({
+      const res = (await client.runLegionAction({
         action: "create",
         title: newTitle.trim(),
         goal: newGoal.trim() || undefined,
         cwd: newCwd.trim(),
-      })) as { swarm?: { swarmId: string } };
+      })) as { legion?: { legionId: string } };
       setShowCreate(false);
       setNewTitle("");
       setNewGoal("");
       setNewCwd("");
-      onToast("Swarm created", "success");
-      await refreshAll({ forceSwarmId: res.swarm?.swarmId });
+      onToast("Legion created", "success");
+      await refreshAll({ forceLegionId: res.legion?.legionId });
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), "error");
     } finally {
@@ -181,12 +181,12 @@ export const SwarmView: React.FC<SwarmViewProps> = ({
   const handleFinish = async () => {
     if (!selectedId) return;
     try {
-      await client.runSwarmAction({
+      await client.runLegionAction({
         action: "finish",
-        swarm_id: selectedId,
+        legion_id: selectedId,
         summary: "Marked finished from MarshAI dashboard",
       });
-      onToast("Swarm marked finished", "success");
+      onToast("Legion marked finished", "success");
       await refreshAll({ silent: true });
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), "error");
@@ -199,14 +199,14 @@ export const SwarmView: React.FC<SwarmViewProps> = ({
   }, []);
 
   return (
-    <main className={`workspace swarm-workspace ${isNarrow ? "narrow" : "split"}`}>
+    <main className={`workspace legion-workspace ${isNarrow ? "narrow" : "split"}`}>
       {!isNarrow && (
-        <aside className="list-pane swarm-sidebar">
-          <div className="swarm-sidebar-head">
-            <span className="strong sm">Swarms</span>
-            <span className="mono muted xs">{swarms.length}</span>
+        <aside className="list-pane legion-sidebar">
+          <div className="legion-sidebar-head">
+            <span className="strong sm">Legions</span>
+            <span className="mono muted xs">{legions.length}</span>
             <span className="meta-spacer" />
-            {canMutate && (
+            {canMutate && legions.length > 0 && (
               <button
                 type="button"
                 className="btn xs ghost"
@@ -218,32 +218,25 @@ export const SwarmView: React.FC<SwarmViewProps> = ({
           </div>
 
           <div className="task-list-scroll">
-            {loading && swarms.length === 0 ? (
+            {loading && legions.length === 0 ? (
               <div className="panel-loading">
-                <span className="spinner-xs" /> Loading swarms…
+                <span className="spinner-xs" /> Loading legions…
               </div>
-            ) : swarms.length === 0 ? (
-              <div className="empty-state">
-                <HexagonIcon size={22} />
-                <div>No swarms yet.</div>
-                {canMutate && (
-                  <button
-                    type="button"
-                    className="btn xs primary"
-                    onClick={() => setShowCreate(true)}
-                  >
-                    <PlusIcon size={12} /> Create Swarm
-                  </button>
-                )}
+            ) : legions.length === 0 ? (
+              <div className="sidebar-empty-note">
+                <div className="sidebar-empty-title">No legions yet</div>
+                <div className="muted xs">
+                  Active and completed multi-agent legions appear here.
+                </div>
               </div>
             ) : (
               <div className="task-card-list">
-                {swarms.map((s) => (
+                {legions.map((s) => (
                   <button
-                    key={s.swarm_id}
+                    key={s.legion_id}
                     type="button"
-                    className={`task-card swarm-card ${selectedId === s.swarm_id ? "selected" : ""}`}
-                    onClick={() => setSelectedId(s.swarm_id)}
+                    className={`task-card legion-card ${selectedId === s.legion_id ? "selected" : ""}`}
+                    onClick={() => setSelectedId(s.legion_id)}
                   >
                     <div className="task-card-top">
                       <div className="task-card-title-wrap">
@@ -285,17 +278,27 @@ export const SwarmView: React.FC<SwarmViewProps> = ({
         </aside>
       )}
 
-      <section className="detail-pane swarm-detail-pane">
+      <section className="detail-pane legion-detail-pane">
         {error && <div className="callout err margin-sm">{error}</div>}
 
         {!overview ? (
           <div className="detail-empty">
-            <HexagonIcon size={28} />
-            <div className="detail-empty-title">
-              {loading ? "Loading swarm…" : "No active swarm"}
+            <div className="empty-emblem is-king">
+              <CrownIcon size={26} />
             </div>
-            <div className="muted sm">
-              Start a multi-agent swarm with <code>marshai_swarm</code> or create one here.
+            <div className="detail-empty-title">
+              {loading ? "Loading legion…" : "No active legion"}
+            </div>
+            <div className="muted sm detail-empty-sub">
+              {canMutate ? (
+                <>
+                  Launch a coordinated multi-agent legion with <code>marshai_legion</code>, or create one directly here.
+                </>
+              ) : (
+                <>
+                  Launch a coordinated multi-agent legion with <code>marshai_legion</code> in your host agent to watch live board handoffs and progress here.
+                </>
+              )}
             </div>
             {canMutate && (
               <button
@@ -303,41 +306,41 @@ export const SwarmView: React.FC<SwarmViewProps> = ({
                 className="btn sm primary"
                 onClick={() => setShowCreate(true)}
               >
-                <PlusIcon size={13} /> New Swarm
+                <PlusIcon size={13} /> New Legion
               </button>
             )}
           </div>
         ) : (
           <>
-            {/* Compact Swarm-parity header (~66px total including underline tabs) */}
-            <header className="swarm-compact-header">
-              <div className="swarm-compact-row">
-                {isNarrow && swarms.length > 1 ? (
+            {/* Compact Tactical header (~66px total including underline tabs) */}
+            <header className="legion-compact-header">
+              <div className="legion-compact-row">
+                {isNarrow && legions.length > 1 ? (
                   <select
-                    className="select xs swarm-title-select"
+                    className="select xs legion-title-select"
                     value={selectedId ?? ""}
                     onChange={(e) => setSelectedId(e.target.value)}
-                    aria-label="Select swarm"
+                    aria-label="Select legion"
                   >
-                    {swarms.map((s) => (
-                      <option key={s.swarm_id} value={s.swarm_id}>
+                    {legions.map((s) => (
+                      <option key={s.legion_id} value={s.legion_id}>
                         {s.title}
                       </option>
                     ))}
                   </select>
                 ) : (
-                  <h2 className="swarm-title">{overview.swarm.title}</h2>
+                  <h2 className="legion-title">{overview.legion.title}</h2>
                 )}
 
                 <span className="meta-spacer" />
 
-                <div className="swarm-head-actions">
-                  {canMutate && overview.swarm.status === "active" && (
+                <div className="legion-head-actions">
+                  {canMutate && overview.legion.status === "active" && (
                     <button
                       type="button"
                       className="btn xs ghost"
                       onClick={() => void handleFinish()}
-                      title="Mark swarm finished"
+                      title="Mark legion finished"
                     >
                       <CheckIcon size={11} /> Finish
                     </button>
@@ -347,8 +350,8 @@ export const SwarmView: React.FC<SwarmViewProps> = ({
                       type="button"
                       className="icon-btn ghost xs"
                       onClick={() => setShowCreate(true)}
-                      title="New Swarm"
-                      aria-label="New Swarm"
+                      title="New Legion"
+                      aria-label="New Legion"
                     >
                       <PlusIcon size={13} />
                     </button>
@@ -357,15 +360,15 @@ export const SwarmView: React.FC<SwarmViewProps> = ({
                     type="button"
                     className="icon-btn ghost xs"
                     onClick={() => void refreshAll()}
-                    title="Refresh swarm"
-                    aria-label="Refresh swarm"
+                    title="Refresh legion"
+                    aria-label="Refresh legion"
                   >
                     <RefreshIcon size={12} className={refreshing ? "spin" : ""} />
                   </button>
                 </div>
               </div>
 
-              <nav className="swarm-underline-tabs" role="tablist" aria-label="Swarm views">
+              <nav className="legion-underline-tabs" role="tablist" aria-label="Legion views">
                 {(
                   [
                     { id: "overview", label: "Overview" },
@@ -381,7 +384,7 @@ export const SwarmView: React.FC<SwarmViewProps> = ({
                     },
                     { id: "graph", label: "Flow" },
                     { id: "raw", label: "Raw" },
-                  ] as Array<{ id: SwarmTab; label: string; count?: number }>
+                  ] as Array<{ id: LegionTab; label: string; count?: number }>
                 ).map((item) => (
                   <button
                     key={item.id}
@@ -398,10 +401,10 @@ export const SwarmView: React.FC<SwarmViewProps> = ({
               </nav>
             </header>
 
-            <div className="swarm-tab-content">
+            <div className="legion-tab-content">
               <div key={tab} className="tab-transition-panel">
                 {tab === "overview" && (
-                  <SwarmOverviewTab
+                  <LegionOverviewTab
                     overview={overview}
                     nowMs={nowMs}
                     liveByTaskId={liveByTaskId}
@@ -415,10 +418,10 @@ export const SwarmView: React.FC<SwarmViewProps> = ({
                   />
                 )}
                 {tab === "board" && (
-                  <SwarmBoardTab
+                  <LegionBoardTab
                     client={client}
-                    swarmId={overview.swarm.swarmId}
-                    channels={board?.channels ?? overview.swarm.channels}
+                    legionId={overview.legion.legionId}
+                    channels={board?.channels ?? overview.legion.channels}
                     members={overview.members}
                     messages={board?.messages ?? overview.latestMessages}
                     initialChannel={boardChannel}
@@ -431,9 +434,9 @@ export const SwarmView: React.FC<SwarmViewProps> = ({
                   />
                 )}
                 {tab === "members" && (
-                  <SwarmMembersTab
+                  <LegionMembersTab
                     client={client}
-                    swarmId={overview.swarm.swarmId}
+                    legionId={overview.legion.legionId}
                     members={overview.members}
                     messages={board?.messages ?? overview.latestMessages}
                     liveByTaskId={liveByTaskId}
@@ -450,7 +453,7 @@ export const SwarmView: React.FC<SwarmViewProps> = ({
                   />
                 )}
                 {tab === "graph" && (
-                  <SwarmGraphTab
+                  <LegionGraphTab
                     overview={overview}
                     members={overview.members}
                     messages={board?.messages ?? overview.latestMessages}
@@ -461,9 +464,9 @@ export const SwarmView: React.FC<SwarmViewProps> = ({
                   />
                 )}
                 {tab === "raw" && (
-                  <SwarmRawTab
+                  <LegionRawTab
                     client={client}
-                    swarmId={overview.swarm.swarmId}
+                    legionId={overview.legion.legionId}
                     onToast={onToast}
                   />
                 )}
@@ -474,10 +477,10 @@ export const SwarmView: React.FC<SwarmViewProps> = ({
       </section>
 
       {showCreate && (
-        <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Create Swarm">
-          <form className="modal-card" onSubmit={(e) => void handleCreateSwarm(e)}>
+        <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Create Legion">
+          <form className="modal-card" onSubmit={(e) => void handleCreateLegion(e)}>
             <div className="modal-head">
-              <div className="strong">New Super-Swarm</div>
+              <div className="strong">New Legion</div>
               <button
                 type="button"
                 className="icon-btn ghost xs"
@@ -504,7 +507,7 @@ export const SwarmView: React.FC<SwarmViewProps> = ({
                 <textarea
                   className="composer-textarea"
                   rows={2}
-                  placeholder="Observable outcome for the swarm…"
+                  placeholder="Observable outcome for the legion…"
                   value={newGoal}
                   onChange={(e) => setNewGoal(e.target.value)}
                 />
@@ -526,7 +529,7 @@ export const SwarmView: React.FC<SwarmViewProps> = ({
                 Cancel
               </button>
               <button type="submit" className="btn xs primary" disabled={creating}>
-                {creating ? "Creating…" : "Create Swarm"}
+                {creating ? "Creating…" : "Create Legion"}
               </button>
             </div>
           </form>

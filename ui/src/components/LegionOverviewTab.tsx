@@ -1,6 +1,6 @@
 import React, { useMemo, useState } from "react";
 import { ChessPieceIcon, ChessPieceTile } from "../chess-pieces";
-import type { SwarmMember, SwarmOverview, SwarmPlanStep, SwarmViewGroup } from "../types";
+import type { LegionMember, LegionOverview, LegionPlanStep, LegionViewGroup } from "../types";
 import { formatRelativeAge } from "../utils";
 import {
   AlertIcon,
@@ -10,10 +10,10 @@ import {
   MessageIcon,
   TerminalIcon,
 } from "./Icons";
-import type { LiveTaskSummaryMap } from "./SwarmView";
+import type { LiveTaskSummaryMap } from "./LegionView";
 
-interface SwarmOverviewTabProps {
-  overview: SwarmOverview;
+interface LegionOverviewTabProps {
+  overview: LegionOverview;
   nowMs: number;
   liveByTaskId: LiveTaskSummaryMap;
   onJumpToBoard: (channel?: string) => void;
@@ -22,7 +22,7 @@ interface SwarmOverviewTabProps {
   onToast: (msg: string, tone?: "info" | "success" | "error") => void;
 }
 
-function stepIndicator(status: SwarmPlanStep["status"] | "running"): React.ReactNode {
+function stepIndicator(status: LegionPlanStep["status"] | "running"): React.ReactNode {
   if (status === "done") {
     return (
       <span className="step-dot is-done" aria-label="done">
@@ -39,14 +39,14 @@ function stepIndicator(status: SwarmPlanStep["status"] | "running"): React.React
   return <span className="step-dot is-pending" aria-label={status} />;
 }
 
-function copyText(text: string, label: string, onToast: SwarmOverviewTabProps["onToast"]): void {
+function copyText(text: string, label: string, onToast: LegionOverviewTabProps["onToast"]): void {
   void navigator.clipboard?.writeText(text).then(
     () => onToast(`Copied ${label}`, "success"),
     () => onToast(`Copy failed for ${label}`, "error")
   );
 }
 
-export const SwarmOverviewTab: React.FC<SwarmOverviewTabProps> = ({
+export const LegionOverviewTab: React.FC<LegionOverviewTabProps> = ({
   overview,
   nowMs,
   liveByTaskId,
@@ -55,7 +55,7 @@ export const SwarmOverviewTab: React.FC<SwarmOverviewTabProps> = ({
   onJumpToTask,
   onToast,
 }) => {
-  const { swarm, plan, view, members, counts, recentScreenshots, stalls, latestMessages } = overview;
+  const { legion, plan, view, members, counts, recentScreenshots, stalls, latestMessages } = overview;
 
   const [filterWho, setFilterWho] = useState<string | null>(null);
   const [doneOpen, setDoneOpen] = useState(false);
@@ -70,7 +70,7 @@ export const SwarmOverviewTab: React.FC<SwarmOverviewTabProps> = ({
   );
 
   const crew = useMemo(() => {
-    const rank: Record<SwarmMember["status"], number> = {
+    const rank: Record<LegionMember["status"], number> = {
       working: 0,
       stopped: 1,
       waiting: 2,
@@ -96,7 +96,7 @@ export const SwarmOverviewTab: React.FC<SwarmOverviewTabProps> = ({
     return map;
   }, [latestMessages]);
 
-  const liveActivityOf = (m: SwarmMember | undefined): string => {
+  const liveActivityOf = (m: LegionMember | undefined): string => {
     if (!m) return "";
     const taskId = m.currentTaskId ?? m.lastTaskId;
     const fromTask = taskId ? liveByTaskId[taskId]?.headline : undefined;
@@ -116,7 +116,7 @@ export const SwarmOverviewTab: React.FC<SwarmOverviewTabProps> = ({
     const rows: Array<{
       key: string;
       title: string;
-      owner?: SwarmMember;
+      owner?: LegionMember;
       activity: string;
       taskId?: string;
       blocked?: boolean;
@@ -185,7 +185,7 @@ export const SwarmOverviewTab: React.FC<SwarmOverviewTabProps> = ({
       : 0
     : counts.stopped;
 
-  // Distinct runtime engines participating in this swarm (compact 1-row summary)
+  // Distinct runtime engines participating in this legion (compact 1-row summary)
   const executorSummary = useMemo(() => {
     const set = new Set<string>();
     for (const m of crew) {
@@ -196,9 +196,9 @@ export const SwarmOverviewTab: React.FC<SwarmOverviewTabProps> = ({
   }, [crew]);
 
   const threads = useMemo<
-    Array<SwarmViewGroup & { doneN: number; runN: number; blkN: number; totN: number; nowLine: string }>
+    Array<LegionViewGroup & { doneN: number; runN: number; blkN: number; totN: number; nowLine: string }>
   >(() => {
-    const base: SwarmViewGroup[] =
+    const base: LegionViewGroup[] =
       view && view.groups.length > 0
         ? view.groups
         : (() => {
@@ -211,7 +211,7 @@ export const SwarmOverviewTab: React.FC<SwarmOverviewTabProps> = ({
             }
             return [...buckets.entries()].map(([prefix, names]) => {
               const states = names.map((n) => memberByName.get(n)?.status);
-              const status: SwarmViewGroup["status"] = states.some((s) => s === "working")
+              const status: LegionViewGroup["status"] = states.some((s) => s === "working")
                 ? "active"
                 : states.every((s) => s === "waiting" || s === "killed")
                   ? "done"
@@ -227,7 +227,7 @@ export const SwarmOverviewTab: React.FC<SwarmOverviewTabProps> = ({
       .map((g) => {
         const gMembers = g.members
           .map((n) => memberByName.get(n))
-          .filter((x): x is SwarmMember => Boolean(x));
+          .filter((x): x is LegionMember => Boolean(x));
         const gSteps = (plan?.steps ?? []).filter((s) => s.owner && g.members.includes(s.owner));
         const totN = gSteps.length > 0 ? gSteps.length : Math.max(1, gMembers.length);
         const doneN =
@@ -264,8 +264,8 @@ export const SwarmOverviewTab: React.FC<SwarmOverviewTabProps> = ({
   };
 
   return (
-    <div className="swarm-ov-scroll">
-      <div className="swarm-col">
+    <div className="legion-ov-scroll">
+      <div className="legion-col">
         {/* 1. MarshAI Signature Command Deck (Mission + Horizon Meter + Commander Bar) */}
         <section className="ov-command-deck">
           <div className="deck-head">
@@ -290,7 +290,7 @@ export const SwarmOverviewTab: React.FC<SwarmOverviewTabProps> = ({
           </div>
 
           <div className="deck-goal-title">
-            {plan?.goal || view?.goal || swarm.goal || swarm.title}
+            {plan?.goal || view?.goal || legion.goal || legion.title}
           </div>
           {view?.summary && <div className="deck-goal-sub xs">{view.summary}</div>}
 
@@ -519,7 +519,7 @@ export const SwarmOverviewTab: React.FC<SwarmOverviewTabProps> = ({
         )}
 
         {/* 4. Live Dispatch (Active Workers + Multi-CLI Badges) */}
-        {runningItems.length > 0 && swarm.status === "active" && (
+        {runningItems.length > 0 && legion.status === "active" && (
           <section className="ov-run">
             <div className="ov-run-head">
               <span className="run-ping-dot" aria-hidden="true" />
@@ -607,7 +607,7 @@ export const SwarmOverviewTab: React.FC<SwarmOverviewTabProps> = ({
                 const blkPct = (th.blkN / th.totN) * 100;
                 const thMembers = th.members
                   .map((n) => memberByName.get(n))
-                  .filter((x): x is SwarmMember => Boolean(x));
+                  .filter((x): x is LegionMember => Boolean(x));
 
                 return (
                   <div

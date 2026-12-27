@@ -3,17 +3,17 @@ import fs from "node:fs";
 import path from "node:path";
 import { getMarshaiHome } from "../config.js";
 import type {
-  SwarmBoardMessage,
-  SwarmMember,
-  SwarmPlan,
-  SwarmRecord,
-  SwarmView,
+  LegionBoardMessage,
+  LegionMember,
+  LegionPlan,
+  LegionRecord,
+  LegionView,
 } from "./types.js";
 
-const SWARM_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/;
+const LEGION_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/;
 
-export interface SwarmPaths {
-  swarmDir: string;
+export interface LegionPaths {
+  legionDir: string;
   metaPath: string;
   membersPath: string;
   planPath: string;
@@ -21,24 +21,24 @@ export interface SwarmPaths {
   boardPath: string;
 }
 
-export function createSwarmId(): string {
+export function createLegionId(): string {
   const stamp = new Date()
     .toISOString()
     .replace(/[-:]/g, "")
     .replace(/\.\d+Z$/, "Z");
   const suffix = crypto.randomBytes(3).toString("hex");
-  return `swm_${stamp}_${suffix}`;
+  return `lgn_${stamp}_${suffix}`;
 }
 
-export function assertSafeSwarmId(swarmId: string): string {
-  if (!swarmId || !SWARM_ID_RE.test(swarmId)) {
-    throw new Error(`Invalid swarm_id "${swarmId}".`);
+export function assertSafeLegionId(legionId: string): string {
+  if (!legionId || !LEGION_ID_RE.test(legionId)) {
+    throw new Error(`Invalid legion_id "${legionId}".`);
   }
-  return swarmId;
+  return legionId;
 }
 
-export function getSwarmsRoot(marshaiHome = getMarshaiHome()): string {
-  return path.join(marshaiHome, "swarms");
+export function getLegionsRoot(marshaiHome = getMarshaiHome()): string {
+  return path.join(marshaiHome, "legions");
 }
 
 function assertNotSymlinkIfExists(targetPath: string, label: string): void {
@@ -61,50 +61,50 @@ function isContained(rootDir: string, candidate: string): boolean {
   return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
 }
 
-export function getSwarmPaths(
-  swarmId: string,
+export function getLegionPaths(
+  legionId: string,
   marshaiHome = getMarshaiHome()
-): SwarmPaths {
-  const safeId = assertSafeSwarmId(swarmId);
-  const root = path.resolve(getSwarmsRoot(marshaiHome));
-  const swarmDir = path.resolve(root, safeId);
-  if (!isContained(root, swarmDir)) {
-    throw new Error(`Swarm path escapes MARSHAI_HOME: ${swarmId}`);
+): LegionPaths {
+  const safeId = assertSafeLegionId(legionId);
+  const root = path.resolve(getLegionsRoot(marshaiHome));
+  const legionDir = path.resolve(root, safeId);
+  if (!isContained(root, legionDir)) {
+    throw new Error(`Legion path escapes MARSHAI_HOME: ${legionId}`);
   }
   return {
-    swarmDir,
-    metaPath: path.join(swarmDir, "meta.json"),
-    membersPath: path.join(swarmDir, "members.json"),
-    planPath: path.join(swarmDir, "plan.json"),
-    viewPath: path.join(swarmDir, "view.json"),
-    boardPath: path.join(swarmDir, "board.jsonl"),
+    legionDir,
+    metaPath: path.join(legionDir, "meta.json"),
+    membersPath: path.join(legionDir, "members.json"),
+    planPath: path.join(legionDir, "plan.json"),
+    viewPath: path.join(legionDir, "view.json"),
+    boardPath: path.join(legionDir, "board.jsonl"),
   };
 }
 
-export function assertSafeSwarmDir(
-  swarmId: string,
+export function assertSafeLegionDir(
+  legionId: string,
   marshaiHome = getMarshaiHome()
-): SwarmPaths {
-  const root = getSwarmsRoot(marshaiHome);
-  assertSafeDir(root, "swarms root");
-  const paths = getSwarmPaths(swarmId, marshaiHome);
-  assertSafeDir(paths.swarmDir, `swarm directory "${swarmId}"`);
-  if (fs.existsSync(root) && fs.existsSync(paths.swarmDir)) {
+): LegionPaths {
+  const root = getLegionsRoot(marshaiHome);
+  assertSafeDir(root, "legions root");
+  const paths = getLegionPaths(legionId, marshaiHome);
+  assertSafeDir(paths.legionDir, `legion directory "${legionId}"`);
+  if (fs.existsSync(root) && fs.existsSync(paths.legionDir)) {
     const realRoot = fs.realpathSync.native(root);
-    const realDir = fs.realpathSync.native(paths.swarmDir);
+    const realDir = fs.realpathSync.native(paths.legionDir);
     if (!isContained(realRoot, realDir) || realRoot === realDir) {
-      throw new Error(`Swarm directory escapes MARSHAI_HOME: ${swarmId}`);
+      throw new Error(`Legion directory escapes MARSHAI_HOME: ${legionId}`);
     }
   }
   return paths;
 }
 
-function ensureSwarmDir(swarmId: string, marshaiHome = getMarshaiHome()): SwarmPaths {
-  const root = getSwarmsRoot(marshaiHome);
-  assertSafeDir(root, "swarms root");
+function ensureLegionDir(legionId: string, marshaiHome = getMarshaiHome()): LegionPaths {
+  const root = getLegionsRoot(marshaiHome);
+  assertSafeDir(root, "legions root");
   fs.mkdirSync(root, { recursive: true });
-  const paths = assertSafeSwarmDir(swarmId, marshaiHome);
-  fs.mkdirSync(paths.swarmDir, { recursive: true });
+  const paths = assertSafeLegionDir(legionId, marshaiHome);
+  fs.mkdirSync(paths.legionDir, { recursive: true });
   return paths;
 }
 
@@ -127,40 +127,40 @@ function readJsonSafe<T>(filePath: string, label: string): T | null {
   return JSON.parse(fs.readFileSync(filePath, "utf8")) as T;
 }
 
-export function saveSwarm(
-  record: SwarmRecord,
+export function saveLegion(
+  record: LegionRecord,
   marshaiHome = getMarshaiHome()
 ): void {
-  const paths = ensureSwarmDir(record.swarmId, marshaiHome);
-  writeJsonAtomic(paths.metaPath, record, "swarm meta");
+  const paths = ensureLegionDir(record.legionId, marshaiHome);
+  writeJsonAtomic(paths.metaPath, record, "legion meta");
 }
 
-export function loadSwarm(
-  swarmId: string,
+export function loadLegion(
+  legionId: string,
   marshaiHome = getMarshaiHome()
-): SwarmRecord | null {
-  const paths = assertSafeSwarmDir(swarmId, marshaiHome);
-  return readJsonSafe<SwarmRecord>(paths.metaPath, "swarm meta");
+): LegionRecord | null {
+  const paths = assertSafeLegionDir(legionId, marshaiHome);
+  return readJsonSafe<LegionRecord>(paths.metaPath, "legion meta");
 }
 
-export function listSwarms(
+export function listLegions(
   limit = 50,
   marshaiHome = getMarshaiHome()
-): SwarmRecord[] {
-  const root = getSwarmsRoot(marshaiHome);
-  assertSafeDir(root, "swarms root");
+): LegionRecord[] {
+  const root = getLegionsRoot(marshaiHome);
+  assertSafeDir(root, "legions root");
   if (!fs.existsSync(root)) {
     return [];
   }
   const entries = fs.readdirSync(root, { withFileTypes: true });
-  const results: SwarmRecord[] = [];
+  const results: LegionRecord[] = [];
   for (const entry of entries) {
     if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
     try {
-      const rec = loadSwarm(entry.name, marshaiHome);
+      const rec = loadLegion(entry.name, marshaiHome);
       if (rec) results.push(rec);
     } catch {
-      // Skip invalid or unreadable swarm directories.
+      // Skip invalid or unreadable legion directories.
     }
   }
   results.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
@@ -168,58 +168,58 @@ export function listSwarms(
 }
 
 export function saveMembers(
-  swarmId: string,
-  members: SwarmMember[],
+  legionId: string,
+  members: LegionMember[],
   marshaiHome = getMarshaiHome()
 ): void {
-  const paths = ensureSwarmDir(swarmId, marshaiHome);
-  writeJsonAtomic(paths.membersPath, members, "swarm members");
+  const paths = ensureLegionDir(legionId, marshaiHome);
+  writeJsonAtomic(paths.membersPath, members, "legion members");
 }
 
 export function loadMembers(
-  swarmId: string,
+  legionId: string,
   marshaiHome = getMarshaiHome()
-): SwarmMember[] {
-  const paths = assertSafeSwarmDir(swarmId, marshaiHome);
-  return readJsonSafe<SwarmMember[]>(paths.membersPath, "swarm members") ?? [];
+): LegionMember[] {
+  const paths = assertSafeLegionDir(legionId, marshaiHome);
+  return readJsonSafe<LegionMember[]>(paths.membersPath, "legion members") ?? [];
 }
 
 export function savePlan(
-  swarmId: string,
-  plan: SwarmPlan,
+  legionId: string,
+  plan: LegionPlan,
   marshaiHome = getMarshaiHome()
 ): void {
-  const paths = ensureSwarmDir(swarmId, marshaiHome);
-  writeJsonAtomic(paths.planPath, plan, "swarm plan");
+  const paths = ensureLegionDir(legionId, marshaiHome);
+  writeJsonAtomic(paths.planPath, plan, "legion plan");
 }
 
 export function loadPlan(
-  swarmId: string,
+  legionId: string,
   marshaiHome = getMarshaiHome()
-): SwarmPlan | null {
-  const paths = assertSafeSwarmDir(swarmId, marshaiHome);
-  return readJsonSafe<SwarmPlan>(paths.planPath, "swarm plan");
+): LegionPlan | null {
+  const paths = assertSafeLegionDir(legionId, marshaiHome);
+  return readJsonSafe<LegionPlan>(paths.planPath, "legion plan");
 }
 
 export function saveView(
-  swarmId: string,
-  view: SwarmView,
+  legionId: string,
+  view: LegionView,
   marshaiHome = getMarshaiHome()
 ): void {
-  const paths = ensureSwarmDir(swarmId, marshaiHome);
-  writeJsonAtomic(paths.viewPath, view, "swarm view");
+  const paths = ensureLegionDir(legionId, marshaiHome);
+  writeJsonAtomic(paths.viewPath, view, "legion view");
 }
 
 export function loadView(
-  swarmId: string,
+  legionId: string,
   marshaiHome = getMarshaiHome()
-): SwarmView | null {
-  const paths = assertSafeSwarmDir(swarmId, marshaiHome);
-  return readJsonSafe<SwarmView>(paths.viewPath, "swarm view");
+): LegionView | null {
+  const paths = assertSafeLegionDir(legionId, marshaiHome);
+  return readJsonSafe<LegionView>(paths.viewPath, "legion view");
 }
 
 export function readBoardMessages(
-  swarmId: string,
+  legionId: string,
   options?: {
     channel?: string;
     sinceSeq?: number;
@@ -227,25 +227,25 @@ export function readBoardMessages(
     limit?: number;
   },
   marshaiHome = getMarshaiHome()
-): SwarmBoardMessage[] {
-  const paths = assertSafeSwarmDir(swarmId, marshaiHome);
-  assertNotSymlinkIfExists(paths.boardPath, "swarm board");
+): LegionBoardMessage[] {
+  const paths = assertSafeLegionDir(legionId, marshaiHome);
+  assertNotSymlinkIfExists(paths.boardPath, "legion board");
   if (!fs.existsSync(paths.boardPath)) {
     return [];
   }
   const stat = fs.lstatSync(paths.boardPath);
   if (!stat.isFile()) {
-    throw new Error(`Expected regular file for swarm board: ${paths.boardPath}`);
+    throw new Error(`Expected regular file for legion board: ${paths.boardPath}`);
   }
   const content = fs.readFileSync(paths.boardPath, "utf8");
   if (!content) return [];
 
-  const messages: SwarmBoardMessage[] = [];
+  const messages: LegionBoardMessage[] = [];
   for (const rawLine of content.split(/\r?\n/)) {
     const line = rawLine.trim();
     if (!line) continue;
     try {
-      const parsed = JSON.parse(line) as SwarmBoardMessage;
+      const parsed = JSON.parse(line) as LegionBoardMessage;
       if (typeof parsed.seq !== "number") continue;
       if (options?.sinceSeq !== undefined && parsed.seq <= options.sinceSeq) {
         continue;
@@ -269,25 +269,25 @@ export function readBoardMessages(
 }
 
 export function readLatestBoardSeq(
-  swarmId: string,
+  legionId: string,
   marshaiHome = getMarshaiHome()
 ): number {
-  const all = readBoardMessages(swarmId, undefined, marshaiHome);
+  const all = readBoardMessages(legionId, undefined, marshaiHome);
   return all.length > 0 ? all[all.length - 1]!.seq : 0;
 }
 
 export function appendBoardMessage(
-  swarmId: string,
-  draft: Omit<SwarmBoardMessage, "seq" | "swarmId">,
+  legionId: string,
+  draft: Omit<LegionBoardMessage, "seq" | "legionId">,
   marshaiHome = getMarshaiHome()
-): SwarmBoardMessage {
-  const paths = ensureSwarmDir(swarmId, marshaiHome);
-  assertNotSymlinkIfExists(paths.boardPath, "swarm board");
-  const nextSeq = readLatestBoardSeq(swarmId, marshaiHome) + 1;
-  const entry: SwarmBoardMessage = {
+): LegionBoardMessage {
+  const paths = ensureLegionDir(legionId, marshaiHome);
+  assertNotSymlinkIfExists(paths.boardPath, "legion board");
+  const nextSeq = readLatestBoardSeq(legionId, marshaiHome) + 1;
+  const entry: LegionBoardMessage = {
     ...draft,
     seq: nextSeq,
-    swarmId,
+    legionId,
   };
   const flags =
     fs.constants.O_WRONLY |
@@ -297,7 +297,7 @@ export function appendBoardMessage(
   const fd = fs.openSync(paths.boardPath, flags, 0o600);
   try {
     if (!fs.fstatSync(fd).isFile()) {
-      throw new Error(`Expected regular file for swarm board: ${paths.boardPath}`);
+      throw new Error(`Expected regular file for legion board: ${paths.boardPath}`);
     }
     fs.writeFileSync(fd, `${JSON.stringify(entry)}\n`, "utf8");
   } finally {

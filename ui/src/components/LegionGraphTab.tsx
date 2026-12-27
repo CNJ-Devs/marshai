@@ -15,10 +15,10 @@ import {
   type NodeBox,
 } from "../graph-routing";
 import type {
-  SwarmBoardMessage,
-  SwarmMember,
-  SwarmOverview,
-  SwarmViewGroup,
+  LegionBoardMessage,
+  LegionMember,
+  LegionOverview,
+  LegionViewGroup,
 } from "../types";
 import {
   ChevronLeftIcon,
@@ -30,12 +30,12 @@ import {
   SkipStartIcon,
   TerminalIcon,
 } from "./Icons";
-import type { LiveTaskSummaryMap } from "./SwarmView";
+import type { LiveTaskSummaryMap } from "./LegionView";
 
-interface SwarmGraphTabProps {
-  overview: SwarmOverview;
-  members: SwarmMember[];
-  messages: SwarmBoardMessage[];
+interface LegionGraphTabProps {
+  overview: LegionOverview;
+  members: LegionMember[];
+  messages: LegionBoardMessage[];
   liveByTaskId: LiveTaskSummaryMap;
   onJumpToMember: (name: string) => void;
   onJumpToTask: (taskId: string) => void;
@@ -52,8 +52,8 @@ interface MentionEdge {
 interface WorkstreamCluster {
   id: string;
   label: string;
-  status: SwarmViewGroup["status"];
-  members: SwarmMember[];
+  status: LegionViewGroup["status"];
+  members: LegionMember[];
   doneN: number;
   totalN: number;
 }
@@ -75,7 +75,7 @@ interface RenderedBeam {
   animated: boolean;
 }
 
-const STATUS_DOT: Record<SwarmMember["status"], string> = {
+const STATUS_DOT: Record<LegionMember["status"], string> = {
   working: "#38bdf8",
   waiting: "#34d399",
   stopped: "#fbbf24",
@@ -83,8 +83,8 @@ const STATUS_DOT: Record<SwarmMember["status"], string> = {
 };
 
 function buildEdges(
-  messages: readonly SwarmBoardMessage[],
-  members: readonly SwarmMember[],
+  messages: readonly LegionBoardMessage[],
+  members: readonly LegionMember[],
   expandAll: boolean
 ): { edges: MentionEdge[]; selfPosts: Map<string, number>; allBroadcasts: Map<string, number> } {
   const edgeMap = new Map<string, MentionEdge>();
@@ -136,9 +136,9 @@ function renderWorkstreamGifFrame(
   ctx: CanvasRenderingContext2D,
   w: number,
   h: number,
-  coordinator: SwarmMember | null,
+  coordinator: LegionMember | null,
   clusters: readonly WorkstreamCluster[],
-  activeMsg: SwarmBoardMessage | null,
+  activeMsg: LegionBoardMessage | null,
   pulseT: number,
   isLight: boolean
 ): void {
@@ -332,7 +332,7 @@ function renderWorkstreamGifFrame(
   }
 }
 
-export const SwarmGraphTab: React.FC<SwarmGraphTabProps> = ({
+export const LegionGraphTab: React.FC<LegionGraphTabProps> = ({
   overview,
   members,
   messages,
@@ -460,7 +460,7 @@ export const SwarmGraphTab: React.FC<SwarmGraphTabProps> = ({
 
   const clusters = useMemo<WorkstreamCluster[]>(() => {
     const workers = visibleMembers.filter((m) => m !== coordinator);
-    const groups: SwarmViewGroup[] =
+    const groups: LegionViewGroup[] =
       overview.view && overview.view.groups.length > 0
         ? overview.view.groups
         : (() => {
@@ -473,7 +473,7 @@ export const SwarmGraphTab: React.FC<SwarmGraphTabProps> = ({
             }
             return [...buckets.entries()].map(([prefix, names]) => {
               const sts = names.map((n) => memberByName.get(n)?.status);
-              const status: SwarmViewGroup["status"] = sts.some((s) => s === "working")
+              const status: LegionViewGroup["status"] = sts.some((s) => s === "working")
                 ? "active"
                 : sts.every((s) => s === "waiting" || s === "killed")
                   ? "done"
@@ -488,7 +488,7 @@ export const SwarmGraphTab: React.FC<SwarmGraphTabProps> = ({
     const out: WorkstreamCluster[] = groups.map((g) => {
       const ms = g.members
         .map((n) => memberByName.get(n))
-        .filter((x): x is SwarmMember => Boolean(x));
+        .filter((x): x is LegionMember => Boolean(x));
       ms.forEach((m) => placed.add(m.name));
       const steps = (overview.plan?.steps ?? []).filter((s) => s.owner && g.members.includes(s.owner));
       const totalN = steps.length > 0 ? steps.length : Math.max(1, ms.length);
@@ -716,7 +716,7 @@ export const SwarmGraphTab: React.FC<SwarmGraphTabProps> = ({
     const rx = 185;
     const ry = 104;
     const workers = visibleMembers.filter((m) => m !== coordinator);
-    const out: Array<{ member: SwarmMember; x: number; y: number; r: number; isKing: boolean }> = [];
+    const out: Array<{ member: LegionMember; x: number; y: number; r: number; isKing: boolean }> = [];
     if (coordinator) {
       out.push({ member: coordinator, x: cx, y: cy, r: 24, isKing: true });
     }
@@ -806,10 +806,10 @@ export const SwarmGraphTab: React.FC<SwarmGraphTabProps> = ({
   };
 
   return (
-    <div className="swarm-graph-pane">
+    <div className="legion-graph-pane">
       {/* Compact 2-row replay toolbar */}
       <div className="graph-player">
-        <div className="swarm-col graph-player-inner">
+        <div className="legion-col graph-player-inner">
           <div className="player-row">
             <div className="btn-group">
               <button
@@ -978,7 +978,7 @@ export const SwarmGraphTab: React.FC<SwarmGraphTabProps> = ({
 
       {/* Port-Anchored Interactive Flow Topology */}
       <div className="graph-stage-scroll">
-        <div className="swarm-col">
+        <div className="legion-col">
           {/* Concise semantic legend so connector colors & interactions are instantly clear */}
           <div className="flow-legend xs">
             <span className="flow-legend-item">
@@ -1345,7 +1345,7 @@ export const SwarmGraphTab: React.FC<SwarmGraphTabProps> = ({
                   viewBox={`0 0 ${mentionNodes.w} ${mentionNodes.h}`}
                   className="mentions-svg compact-mentions"
                   role="img"
-                  aria-label="Swarm mention graph"
+                  aria-label="Legion mention graph"
                 >
                   <defs>
                     <marker
@@ -1519,9 +1519,9 @@ export const SwarmGraphTab: React.FC<SwarmGraphTabProps> = ({
       </div>
 
       {/* Caption */}
-      {activeMsg && (
+      {activeMsg ? (
         <div className="replay-caption">
-          <div className="swarm-col replay-caption-inner">
+          <div className="legion-col replay-caption-inner">
             <span className="mono muted xs">#{activeMsg.seq}</span>
             <span className="mono xs strong">@{activeMsg.author}</span>
             <span className="xs muted mono">#{activeMsg.channel}</span>
@@ -1529,6 +1529,14 @@ export const SwarmGraphTab: React.FC<SwarmGraphTabProps> = ({
             <span className="meta-spacer" />
             <span className="mono muted xs">
               {slicedMessages.length}/{messages.length}
+            </span>
+          </div>
+        </div>
+      ) : (
+        <div className="replay-caption">
+          <div className="legion-col replay-caption-inner">
+            <span className="xs muted">
+              No board handoffs yet — message paths and replay timeline will appear as members collaborate.
             </span>
           </div>
         </div>
@@ -1540,7 +1548,7 @@ export const SwarmGraphTab: React.FC<SwarmGraphTabProps> = ({
           <div className="modal-card">
             <div className="modal-head">
               <div>
-                <div className="strong">MarshAI Swarm Replay GIF</div>
+                <div className="strong">MarshAI Legion Replay GIF</div>
                 <div className="xs muted mono">
                   {gifModal.frames} frames · {Math.round(gifModal.bytes / 1024)} KB · GIF89a
                 </div>
@@ -1555,14 +1563,14 @@ export const SwarmGraphTab: React.FC<SwarmGraphTabProps> = ({
               </button>
             </div>
             <div className="modal-body center">
-              <img src={gifModal.url} alt="MarshAI Swarm replay GIF" className="gif-preview-img" />
+              <img src={gifModal.url} alt="MarshAI Legion replay GIF" className="gif-preview-img" />
             </div>
             <div className="modal-foot">
               <span className="xs muted">Zero-dependency client-side GIF89a export</span>
               <span className="meta-spacer" />
               <a
                 href={gifModal.url}
-                download="marshai-swarm-replay.gif"
+                download="marshai-legion-replay.gif"
                 className="btn xs primary"
               >
                 <DownloadIcon size={12} /> Download GIF

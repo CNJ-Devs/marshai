@@ -11,27 +11,27 @@ import type { ServerRuntimeInfo } from "../runtime.js";
 import { computeTaskStats, type TaskStatsReport } from "../stats.js";
 import { listTasksDetailed, loadTask } from "../store.js";
 import { resolveStrategyInfo } from "../strategy.js";
-import type { SwarmEngine } from "../swarm/engine.js";
-import { detectSwarmStall } from "../swarm/monitor.js";
+import type { LegionEngine } from "../legion/engine.js";
+import { detectLegionStall } from "../legion/monitor.js";
 import {
-  assertSafeSwarmDir,
-  assertSafeSwarmId,
-  listSwarms as listStoredSwarms,
+  assertSafeLegionDir,
+  assertSafeLegionId,
+  listLegions as listStoredLegions,
   loadMembers,
   loadPlan,
-  loadSwarm,
+  loadLegion,
   loadView,
   readBoardMessages,
-} from "../swarm/store.js";
+} from "../legion/store.js";
 import type {
-  SwarmBoardMessage,
-  SwarmChannelRecord,
-  SwarmOverview,
-  SwarmPlanStep,
-  SwarmScreenshotRef,
-  SwarmTag,
-  SwarmWorkspaceMode,
-} from "../swarm/types.js";
+  LegionBoardMessage,
+  LegionChannelRecord,
+  LegionOverview,
+  LegionPlanStep,
+  LegionScreenshotRef,
+  LegionTag,
+  LegionWorkspaceMode,
+} from "../legion/types.js";
 import type {
   AdapterHealth,
   AdapterKind,
@@ -173,12 +173,12 @@ export interface DashboardExecutorsResponse {
   executors: DashboardExecutorEntry[];
 }
 
-export type DashboardMainView = "swarms" | "tasks" | "stats";
+export type DashboardMainView = "legions" | "tasks" | "stats";
 
-export type SwarmRawFileKind = "meta" | "members" | "board" | "plan" | "view";
+export type LegionRawFileKind = "meta" | "members" | "board" | "plan" | "view";
 
-export interface DashboardSwarmListItem {
-  swarm_id: string;
+export interface DashboardLegionListItem {
+  legion_id: string;
   title: string;
   goal?: string;
   cwd: string;
@@ -188,36 +188,36 @@ export interface DashboardSwarmListItem {
   updated_at: string;
   finished_at?: string;
   channels_count: number;
-  counts: SwarmOverview["counts"];
+  counts: LegionOverview["counts"];
   progress_pct: number;
   stalls_count: number;
   active_members: string[];
 }
 
-export interface DashboardSwarmsResponse {
+export interface DashboardLegionsResponse {
   generated_at: string;
   server_mode: "mcp" | "http";
-  can_mutate_swarms: boolean;
-  swarms: DashboardSwarmListItem[];
+  can_mutate_legions: boolean;
+  legions: DashboardLegionListItem[];
 }
 
-export interface DashboardSwarmBoardResponse {
-  swarm_id: string;
+export interface DashboardLegionBoardResponse {
+  legion_id: string;
   latest_seq: number;
-  channels: SwarmChannelRecord[];
-  messages: SwarmBoardMessage[];
+  channels: LegionChannelRecord[];
+  messages: LegionBoardMessage[];
 }
 
-export interface DashboardSwarmRawResponse {
-  swarm_id: string;
-  file: SwarmRawFileKind;
+export interface DashboardLegionRawResponse {
+  legion_id: string;
+  file: LegionRawFileKind;
   exists: boolean;
   bytes: number;
   truncated: boolean;
   content: string;
 }
 
-export type SwarmActionRequest =
+export type LegionActionRequest =
   | {
       action: "create";
       title: string;
@@ -226,7 +226,7 @@ export type SwarmActionRequest =
     }
   | {
       action: "add_worker";
-      swarm_id: string;
+      legion_id: string;
       name: string;
       role?: "coordinator" | "worker" | "monitor" | "narrator";
       brief: string;
@@ -234,7 +234,7 @@ export type SwarmActionRequest =
       model?: string;
       effort?: EffortLevel;
       sandbox?: SandboxMode;
-      workspace?: SwarmWorkspaceMode;
+      workspace?: LegionWorkspaceMode;
       fork?: string;
       n?: number;
       tasks?: string[];
@@ -242,7 +242,7 @@ export type SwarmActionRequest =
     }
   | {
       action: "post";
-      swarm_id: string;
+      legion_id: string;
       author?: string;
       text: string;
       channel?: string;
@@ -250,7 +250,7 @@ export type SwarmActionRequest =
     }
   | {
       action: "switch_model";
-      swarm_id: string;
+      legion_id: string;
       name: string;
       executor?: string;
       model?: string;
@@ -258,32 +258,32 @@ export type SwarmActionRequest =
     }
   | {
       action: "kill_member";
-      swarm_id: string;
+      legion_id: string;
       name: string;
       confirm: boolean;
       force?: boolean;
     }
   | {
       action: "finish";
-      swarm_id: string;
+      legion_id: string;
       summary?: string;
     }
   | {
       action: "update_plan";
-      swarm_id: string;
+      legion_id: string;
       goal?: string;
-      steps?: SwarmPlanStep[];
+      steps?: LegionPlanStep[];
     };
 
 export interface DashboardBootstrapPayload {
   initial_view: DashboardMainView;
   initial_task_id: string | null;
-  initial_swarm_id: string | null;
+  initial_legion_id: string | null;
   initial_cwd: string | null;
   initial_status: TaskStatus | "all";
   server_mode: "mcp" | "http";
-  can_mutate_swarms: boolean;
-  swarms_summary: {
+  can_mutate_legions: boolean;
+  legions_summary: {
     total: number;
     active: number;
     working_members: number;
@@ -294,7 +294,7 @@ export interface DashboardBootstrapPayload {
 const LIVE_PROBE_TAIL_BYTES = 24 * 1024;
 const MAX_PROMPT_BYTES = 128 * 1024;
 const MAX_RAW_OUTPUT_BYTES = 256 * 1024;
-const MAX_SWARM_RAW_BYTES = 512 * 1024;
+const MAX_LEGION_RAW_BYTES = 512 * 1024;
 const HEALTH_CACHE_TTL_MS = 15_000;
 const ACTIVE_MS = 30_000;
 const WORKING_MS = 3 * 60_000;
@@ -347,7 +347,7 @@ export interface MarshaiDashboardServiceOptions {
   marshaiHome?: string;
   configPath?: string;
   runner?: TaskRunner;
-  swarmEngine?: SwarmEngine;
+  legionEngine?: LegionEngine;
   allowMutations?: boolean;
   mode: "mcp" | "http";
   runtimeInfoFn: () => ServerRuntimeInfo;
@@ -358,8 +358,8 @@ export class MarshaiDashboardService {
   private readonly marshaiHome?: string;
   private readonly configPath?: string;
   private readonly runner?: TaskRunner;
-  private readonly swarmEngine?: SwarmEngine;
-  private readonly canMutateSwarms: boolean;
+  private readonly legionEngine?: LegionEngine;
+  private readonly canMutateLegions: boolean;
   private readonly mode: "mcp" | "http";
   private readonly runtimeInfoFn: () => ServerRuntimeInfo;
   private healthCache: { atMs: number; byName: Map<string, AdapterHealth> } | null = null;
@@ -368,10 +368,10 @@ export class MarshaiDashboardService {
     this.marshaiHome = options.marshaiHome;
     this.configPath = options.configPath;
     this.runner = options.runner;
-    this.swarmEngine = options.swarmEngine;
+    this.legionEngine = options.legionEngine;
     this.mode = options.mode;
-    this.canMutateSwarms = Boolean(
-      (options.allowMutations ?? options.mode === "mcp") && options.swarmEngine
+    this.canMutateLegions = Boolean(
+      (options.allowMutations ?? options.mode === "mcp") && options.legionEngine
     );
     this.runtimeInfoFn = options.runtimeInfoFn;
   }
@@ -845,18 +845,18 @@ export class MarshaiDashboardService {
     };
   }
 
-  private buildReadOnlyOverview(swarmId: string, home: string): SwarmOverview {
-    const safeId = assertSafeSwarmId(swarmId);
-    const swarm = loadSwarm(safeId, home);
-    if (!swarm) {
-      throw new Error(`Swarm not found: ${safeId}`);
+  private buildReadOnlyOverview(legionId: string, home: string): LegionOverview {
+    const safeId = assertSafeLegionId(legionId);
+    const legion = loadLegion(safeId, home);
+    if (!legion) {
+      throw new Error(`Legion not found: ${safeId}`);
     }
     const members = loadMembers(safeId, home);
     const plan = loadPlan(safeId, home);
     const view = loadView(safeId, home);
     const messages = readBoardMessages(safeId, undefined, home);
     const workers = members.filter((m) => m.role !== "coordinator");
-    const counts: SwarmOverview["counts"] = {
+    const counts: LegionOverview["counts"] = {
       total: workers.length,
       working: workers.filter((m) => m.status === "working").length,
       waiting: workers.filter((m) => m.status === "waiting").length,
@@ -865,10 +865,10 @@ export class MarshaiDashboardService {
       messages: messages.length,
       doneCount: messages.filter((m) => m.tags.includes("done")).length,
     };
-    const stalls = detectSwarmStall({
+    const stalls = detectLegionStall({
       members,
       messages,
-      channels: swarm.channels,
+      channels: legion.channels,
     });
     let progressPct = 0;
     if (plan && plan.steps.length > 0) {
@@ -876,13 +876,13 @@ export class MarshaiDashboardService {
         (s) => s.status === "done" || s.status === "skipped"
       ).length;
       progressPct = Math.round((done / plan.steps.length) * 100);
-    } else if (swarm.status === "finished") {
+    } else if (legion.status === "finished") {
       progressPct = 100;
     } else if (counts.total > 0) {
       const inactive = counts.waiting + counts.stopped + counts.killed;
       progressPct = Math.min(99, Math.round((inactive / counts.total) * 100));
     }
-    const recentScreenshots: SwarmScreenshotRef[] = [];
+    const recentScreenshots: LegionScreenshotRef[] = [];
     for (let i = messages.length - 1; i >= 0 && recentScreenshots.length < 12; i -= 1) {
       for (const shot of messages[i]!.screenshots) {
         recentScreenshots.push(shot);
@@ -890,7 +890,7 @@ export class MarshaiDashboardService {
       }
     }
     return {
-      swarm,
+      legion,
       plan,
       view,
       members,
@@ -902,14 +902,14 @@ export class MarshaiDashboardService {
     };
   }
 
-  listSwarms(limit = 50): DashboardSwarmsResponse {
+  listLegions(limit = 50): DashboardLegionsResponse {
     const home = this.resolveHome();
     const bounded = Math.max(1, Math.min(limit, 100));
-    const records = listStoredSwarms(bounded, home);
-    const items: DashboardSwarmListItem[] = records.map((rec) => {
-      const overview = this.getSwarmOverview(rec.swarmId);
+    const records = listStoredLegions(bounded, home);
+    const items: DashboardLegionListItem[] = records.map((rec) => {
+      const overview = this.getLegionOverview(rec.legionId);
       return {
-        swarm_id: rec.swarmId,
+        legion_id: rec.legionId,
         title: rec.title,
         ...(rec.goal ? { goal: rec.goal } : {}),
         cwd: rec.cwd,
@@ -927,7 +927,7 @@ export class MarshaiDashboardService {
           .map((m) => m.name),
       };
     });
-    // Pin active swarms ahead of finished ones.
+    // Pin active legions ahead of finished ones.
     items.sort((a, b) => {
       if (a.status === "active" && b.status !== "active") return -1;
       if (a.status !== "active" && b.status === "active") return 1;
@@ -936,20 +936,20 @@ export class MarshaiDashboardService {
     return {
       generated_at: new Date().toISOString(),
       server_mode: this.mode,
-      can_mutate_swarms: this.canMutateSwarms,
-      swarms: items,
+      can_mutate_legions: this.canMutateLegions,
+      legions: items,
     };
   }
 
-  getSwarmOverview(swarmId: string): SwarmOverview {
-    const safeId = assertSafeSwarmId(swarmId);
-    if (this.swarmEngine) {
+  getLegionOverview(legionId: string): LegionOverview {
+    const safeId = assertSafeLegionId(legionId);
+    if (this.legionEngine) {
       try {
-        return this.swarmEngine.buildOverview(safeId);
+        return this.legionEngine.buildOverview(safeId);
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         if (msg.includes("not found")) {
-          throw new Error(`Swarm not found: ${safeId}`);
+          throw new Error(`Legion not found: ${safeId}`);
         }
         throw err;
       }
@@ -957,22 +957,22 @@ export class MarshaiDashboardService {
     return this.buildReadOnlyOverview(safeId, this.resolveHome());
   }
 
-  getSwarmBoard(
-    swarmId: string,
+  getLegionBoard(
+    legionId: string,
     filters?: {
       channel?: string;
       sinceSeq?: number;
       author?: string;
       query?: string;
-      tag?: SwarmTag;
+      tag?: LegionTag;
       limit?: number;
     }
-  ): DashboardSwarmBoardResponse {
-    const safeId = assertSafeSwarmId(swarmId);
+  ): DashboardLegionBoardResponse {
+    const safeId = assertSafeLegionId(legionId);
     const home = this.resolveHome();
-    const swarm = loadSwarm(safeId, home);
-    if (!swarm) {
-      throw new Error(`Swarm not found: ${safeId}`);
+    const legion = loadLegion(safeId, home);
+    if (!legion) {
+      throw new Error(`Legion not found: ${safeId}`);
     }
     const allMessages = readBoardMessages(safeId, undefined, home);
     const latestSeq = allMessages.length > 0 ? allMessages[allMessages.length - 1]!.seq : 0;
@@ -990,18 +990,18 @@ export class MarshaiDashboardService {
     });
     const limit = Math.max(1, Math.min(filters?.limit ?? 200, 500));
     return {
-      swarm_id: safeId,
+      legion_id: safeId,
       latest_seq: latestSeq,
-      channels: swarm.channels,
+      channels: legion.channels,
       messages: filtered.slice(-limit),
     };
   }
 
-  getSwarmRaw(swarmId: string, file: SwarmRawFileKind): DashboardSwarmRawResponse {
-    const safeId = assertSafeSwarmId(swarmId);
+  getLegionRaw(legionId: string, file: LegionRawFileKind): DashboardLegionRawResponse {
+    const safeId = assertSafeLegionId(legionId);
     const home = this.resolveHome();
-    const paths = assertSafeSwarmDir(safeId, home);
-    const targetMap: Record<SwarmRawFileKind, string> = {
+    const paths = assertSafeLegionDir(safeId, home);
+    const targetMap: Record<LegionRawFileKind, string> = {
       meta: paths.metaPath,
       members: paths.membersPath,
       board: paths.boardPath,
@@ -1009,13 +1009,13 @@ export class MarshaiDashboardService {
       view: paths.viewPath,
     };
     if (!Object.hasOwn(targetMap, file)) {
-      throw new Error(`Invalid swarm raw file kind: ${String(file)}`);
+      throw new Error(`Invalid legion raw file kind: ${String(file)}`);
     }
     const filePath = targetMap[file];
     const stat = statSafeRegularFile(filePath);
     if (!stat) {
       return {
-        swarm_id: safeId,
+        legion_id: safeId,
         file,
         exists: false,
         bytes: 0,
@@ -1023,9 +1023,9 @@ export class MarshaiDashboardService {
         content: "",
       };
     }
-    const read = readBoundedTextFile(filePath, MAX_SWARM_RAW_BYTES);
+    const read = readBoundedTextFile(filePath, MAX_LEGION_RAW_BYTES);
     return {
-      swarm_id: safeId,
+      legion_id: safeId,
       file,
       exists: true,
       bytes: read?.totalBytes ?? stat.size,
@@ -1034,15 +1034,15 @@ export class MarshaiDashboardService {
     };
   }
 
-  async runSwarmAction(req: SwarmActionRequest): Promise<Record<string, unknown>> {
-    if (!this.canMutateSwarms || !this.swarmEngine) {
+  async runLegionAction(req: LegionActionRequest): Promise<Record<string, unknown>> {
+    if (!this.canMutateLegions || !this.legionEngine) {
       throw new Error(
-        "Swarm mutations are disabled in read-only mode. Run `marshai ui --interactive` or use the native MarshAI MCP App."
+        "Legion mutations are disabled in read-only mode. Run `marshai ui --interactive` or use the native MarshAI MCP App."
       );
     }
     switch (req.action) {
       case "create": {
-        const res = this.swarmEngine.createSwarm({
+        const res = this.legionEngine.createLegion({
           title: req.title,
           goal: req.goal,
           cwd: req.cwd,
@@ -1050,8 +1050,8 @@ export class MarshaiDashboardService {
         return { ok: true, action: req.action, ...res };
       }
       case "add_worker": {
-        const res = await this.swarmEngine.addWorker({
-          swarmId: assertSafeSwarmId(req.swarm_id),
+        const res = await this.legionEngine.addWorker({
+          legionId: assertSafeLegionId(req.legion_id),
           name: req.name,
           role: req.role,
           brief: req.brief,
@@ -1069,8 +1069,8 @@ export class MarshaiDashboardService {
         return { ok: true, action: req.action, ...res };
       }
       case "post": {
-        const res = await this.swarmEngine.postMessage({
-          swarmId: assertSafeSwarmId(req.swarm_id),
+        const res = await this.legionEngine.postMessage({
+          legionId: assertSafeLegionId(req.legion_id),
           author: req.author?.trim() || "coordinator",
           text: req.text,
           channel: req.channel,
@@ -1079,8 +1079,8 @@ export class MarshaiDashboardService {
         return { ok: true, action: req.action, ...res };
       }
       case "switch_model": {
-        const res = this.swarmEngine.switchModel({
-          swarmId: assertSafeSwarmId(req.swarm_id),
+        const res = this.legionEngine.switchModel({
+          legionId: assertSafeLegionId(req.legion_id),
           name: req.name,
           executor: req.executor,
           model: req.model,
@@ -1090,25 +1090,25 @@ export class MarshaiDashboardService {
       }
       case "kill_member": {
         if (!req.confirm) {
-          throw new Error("Killing a swarm member requires explicit confirmation (confirm: true).");
+          throw new Error("Killing a legion member requires explicit confirmation (confirm: true).");
         }
-        const res = await this.swarmEngine.killMember({
-          swarmId: assertSafeSwarmId(req.swarm_id),
+        const res = await this.legionEngine.killMember({
+          legionId: assertSafeLegionId(req.legion_id),
           name: req.name,
           force: req.force,
         });
         return { ok: true, action: req.action, ...res };
       }
       case "finish": {
-        const swarm = this.swarmEngine.finishSwarm(
-          assertSafeSwarmId(req.swarm_id),
+        const legion = this.legionEngine.finishLegion(
+          assertSafeLegionId(req.legion_id),
           req.summary
         );
-        return { ok: true, action: req.action, swarm };
+        return { ok: true, action: req.action, legion };
       }
       case "update_plan": {
-        const res = this.swarmEngine.updatePlan({
-          swarmId: assertSafeSwarmId(req.swarm_id),
+        const res = this.legionEngine.updatePlan({
+          legionId: assertSafeLegionId(req.legion_id),
           goal: req.goal,
           steps: req.steps,
         });
@@ -1119,7 +1119,7 @@ export class MarshaiDashboardService {
 
   getBootstrapPayload(args?: {
     task_id?: string;
-    swarm_id?: string;
+    legion_id?: string;
     cwd?: string;
     status?: TaskStatus | "all";
     view?: DashboardMainView;
@@ -1127,39 +1127,41 @@ export class MarshaiDashboardService {
     const initialStatus = args?.status ?? "all";
     const initialCwd = args?.cwd?.trim() || null;
     const initialTaskId = args?.task_id ? assertSafeTaskId(args.task_id) : null;
-    const initialSwarmId = args?.swarm_id ? assertSafeSwarmId(args.swarm_id) : null;
+    const initialLegionId = args?.legion_id ? assertSafeLegionId(args.legion_id) : null;
     const snapshot = this.listTasks({
       status: initialStatus,
       cwd: initialCwd ?? undefined,
       limit: 60,
     });
-    let swarmsSummary = { total: 0, active: 0, working_members: 0 };
+    let legionsSummary = { total: 0, active: 0, working_members: 0 };
     try {
-      const sw = this.listSwarms(50);
-      swarmsSummary = {
-        total: sw.swarms.length,
-        active: sw.swarms.filter((s) => s.status === "active").length,
-        working_members: sw.swarms.reduce((acc, s) => acc + s.counts.working, 0),
+      const sw = this.listLegions(50);
+      legionsSummary = {
+        total: sw.legions.length,
+        active: sw.legions.filter((s) => s.status === "active").length,
+        working_members: sw.legions.reduce((acc, s) => acc + s.counts.working, 0),
       };
     } catch {
-      // Keep bootstrap resilient even if swarms dir cannot be inspected.
+      // Keep bootstrap resilient even if legions dir cannot be inspected.
     }
     const initialView: DashboardMainView =
       args?.view ??
       (initialTaskId
         ? "tasks"
-        : initialSwarmId || swarmsSummary.active > 0
-          ? "swarms"
-          : "tasks");
+        : initialLegionId || legionsSummary.active > 0
+          ? "legions"
+          : snapshot.tasks.length > 0
+            ? "tasks"
+            : "legions");
     return {
       initial_view: initialView,
       initial_task_id: initialTaskId,
-      initial_swarm_id: initialSwarmId,
+      initial_legion_id: initialLegionId,
       initial_cwd: initialCwd,
       initial_status: initialStatus,
       server_mode: this.mode,
-      can_mutate_swarms: this.canMutateSwarms,
-      swarms_summary: swarmsSummary,
+      can_mutate_legions: this.canMutateLegions,
+      legions_summary: legionsSummary,
       snapshot,
     };
   }

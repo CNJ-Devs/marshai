@@ -2,7 +2,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { EffortLevelSchema } from "../config.js";
 import { loadDashboardHtml } from "./html.js";
-import type { MarshaiDashboardService, SwarmActionRequest } from "./service.js";
+import type { MarshaiDashboardService, LegionActionRequest } from "./service.js";
 
 export const DASHBOARD_RESOURCE_URI = "ui://marshai/dashboard.html";
 export const MCP_APP_MIME_TYPE = "text/html;profile=mcp-app";
@@ -96,10 +96,10 @@ export function registerDashboardMcpApp(
           .string()
           .optional()
           .describe("Optional task_id to focus immediately in the dashboard."),
-        swarm_id: z
+        legion_id: z
           .string()
           .optional()
-          .describe("Optional swarm_id to focus immediately in the dashboard."),
+          .describe("Optional legion_id to focus immediately in the dashboard."),
         cwd: z
           .string()
           .optional()
@@ -108,9 +108,9 @@ export function registerDashboardMcpApp(
           "Optional initial status filter."
         ),
         view: z
-          .enum(["swarms", "tasks", "stats"])
+          .enum(["legions", "tasks", "stats"])
           .optional()
-          .describe("Optional initial view (swarms, tasks, or stats)."),
+          .describe("Optional initial view (legions, tasks, or stats)."),
       },
       _meta: DASHBOARD_TOOL_META,
     },
@@ -118,14 +118,14 @@ export function registerDashboardMcpApp(
       try {
         const bootstrap = service.getBootstrapPayload({
           task_id: args.task_id,
-          swarm_id: args.swarm_id,
+          legion_id: args.legion_id,
           cwd: args.cwd,
           status: args.status,
           view: args.view,
         });
         const counts = bootstrap.snapshot.status_counts;
-        const sw = bootstrap.swarms_summary;
-        const text = `MarshAI dashboard ready (${sw.active} active swarms, ${counts.running} running, ${counts.all} total tasks).`;
+        const sw = bootstrap.legions_summary;
+        const text = `MarshAI dashboard ready (${sw.active} active legions, ${counts.running} running, ${counts.all} total tasks).`;
         return appStructuredResult(
           text,
           bootstrap as unknown as Record<string, unknown>
@@ -318,12 +318,12 @@ export function registerDashboardMcpApp(
     }
   );
 
-  // App-only Swarm backend tools (hidden from model context).
+  // App-only Legion backend tools (hidden from model context).
   server.registerTool(
-    "marshai_app_swarms",
+    "marshai_app_legions",
     {
-      title: "Dashboard: List Swarms",
-      description: "App-only endpoint returning persistent multi-agent swarms and summary metrics.",
+      title: "Dashboard: List Legions",
+      description: "App-only endpoint returning persistent multi-agent legions and summary metrics.",
       inputSchema: {
         limit: z.number().int().min(1).max(100).optional(),
       },
@@ -331,9 +331,9 @@ export function registerDashboardMcpApp(
     },
     async ({ limit }) => {
       try {
-        const data = service.listSwarms(limit ?? 50);
+        const data = service.listLegions(limit ?? 50);
         return appStructuredResult(
-          `${data.swarms.length} swarms`,
+          `${data.legions.length} legions`,
           data as unknown as Record<string, unknown>
         );
       } catch (err) {
@@ -343,20 +343,20 @@ export function registerDashboardMcpApp(
   );
 
   server.registerTool(
-    "marshai_app_swarm_overview",
+    "marshai_app_legion_overview",
     {
-      title: "Dashboard: Swarm Overview",
-      description: "App-only endpoint returning full swarm overview, plan, members, stalls, and screenshots.",
+      title: "Dashboard: Legion Overview",
+      description: "App-only endpoint returning full legion overview, plan, members, stalls, and screenshots.",
       inputSchema: {
-        swarm_id: z.string().min(1),
+        legion_id: z.string().min(1),
       },
       _meta: APP_ONLY_META,
     },
-    async ({ swarm_id }) => {
+    async ({ legion_id }) => {
       try {
-        const data = service.getSwarmOverview(swarm_id);
+        const data = service.getLegionOverview(legion_id);
         return appStructuredResult(
-          `Swarm ${data.swarm.swarmId} (${data.counts.working} working)`,
+          `Legion ${data.legion.legionId} (${data.counts.working} working)`,
           data as unknown as Record<string, unknown>
         );
       } catch (err) {
@@ -366,12 +366,12 @@ export function registerDashboardMcpApp(
   );
 
   server.registerTool(
-    "marshai_app_swarm_board",
+    "marshai_app_legion_board",
     {
-      title: "Dashboard: Swarm Board",
-      description: "App-only endpoint returning filtered swarm board messages and channel list.",
+      title: "Dashboard: Legion Board",
+      description: "App-only endpoint returning filtered legion board messages and channel list.",
       inputSchema: {
-        swarm_id: z.string().min(1),
+        legion_id: z.string().min(1),
         channel: z.string().optional(),
         since_seq: z.number().int().min(0).optional(),
         author: z.string().optional(),
@@ -383,7 +383,7 @@ export function registerDashboardMcpApp(
     },
     async (args) => {
       try {
-        const data = service.getSwarmBoard(args.swarm_id, {
+        const data = service.getLegionBoard(args.legion_id, {
           channel: args.channel,
           sinceSeq: args.since_seq,
           author: args.author,
@@ -402,19 +402,19 @@ export function registerDashboardMcpApp(
   );
 
   server.registerTool(
-    "marshai_app_swarm_raw",
+    "marshai_app_legion_raw",
     {
-      title: "Dashboard: Swarm Raw File",
-      description: "App-only endpoint returning bounded raw contents of a swarm state file.",
+      title: "Dashboard: Legion Raw File",
+      description: "App-only endpoint returning bounded raw contents of a legion state file.",
       inputSchema: {
-        swarm_id: z.string().min(1),
+        legion_id: z.string().min(1),
         file: z.enum(["meta", "members", "board", "plan", "view"]),
       },
       _meta: APP_ONLY_META,
     },
-    async ({ swarm_id, file }) => {
+    async ({ legion_id, file }) => {
       try {
-        const data = service.getSwarmRaw(swarm_id, file);
+        const data = service.getLegionRaw(legion_id, file);
         return appStructuredResult(
           `Raw ${file} (${data.bytes} bytes)`,
           data as unknown as Record<string, unknown>
@@ -426,10 +426,10 @@ export function registerDashboardMcpApp(
   );
 
   server.registerTool(
-    "marshai_app_swarm_action",
+    "marshai_app_legion_action",
     {
-      title: "Dashboard: Swarm Action",
-      description: "App-only endpoint executing interactive swarm actions (create, add_worker, post, switch_model, kill_member, finish, update_plan).",
+      title: "Dashboard: Legion Action",
+      description: "App-only endpoint executing interactive legion actions (create, add_worker, post, switch_model, kill_member, finish, update_plan).",
       inputSchema: {
         action: z.enum([
           "create",
@@ -440,7 +440,7 @@ export function registerDashboardMcpApp(
           "finish",
           "update_plan",
         ]),
-        swarm_id: z.string().optional(),
+        legion_id: z.string().optional(),
         title: z.string().optional(),
         goal: z.string().optional(),
         cwd: z.string().optional(),
@@ -477,8 +477,8 @@ export function registerDashboardMcpApp(
     },
     async (args) => {
       try {
-        const res = await service.runSwarmAction(args as unknown as SwarmActionRequest);
-        return appStructuredResult(`Swarm action "${args.action}" completed.`, res);
+        const res = await service.runLegionAction(args as unknown as LegionActionRequest);
+        return appStructuredResult(`Legion action "${args.action}" completed.`, res);
       } catch (err) {
         return appErrorResult(err);
       }

@@ -1,5 +1,5 @@
 import React from "react";
-import type { SwarmMemberStatus } from "./types";
+import type { LegionMemberStatus } from "./types";
 
 export type ChessPieceKind = "king" | "queen" | "rook" | "knight" | "bishop" | "pawn";
 
@@ -75,7 +75,6 @@ const KNIGHT_TOKENS = new Set([
   "canvas",
   "arena",
   "board",
-  "hive",
   "css",
   "layout",
   "console",
@@ -122,7 +121,7 @@ function matchResponsibility(tokens: readonly string[]): ChessPieceKind | null {
 }
 
 /**
- * Maps a swarm member cleanly by responsibility (never by CLI brand):
+ * Maps a legion member cleanly by responsibility (never by CLI brand):
  * - King: exclusively the coordinator (command & routing)
  * - Bishop: review, audit, verification, QA, monitor, or read-only inspection
  * - Queen: architecture, planning, spec, design, narrator
@@ -251,7 +250,7 @@ interface ChessPieceTileProps {
     brief?: string;
     sandbox?: string;
     executor?: string;
-    status?: SwarmMemberStatus;
+    status?: LegionMemberStatus;
   };
   size?: "xs" | "sm" | "md" | "lg";
   showStatusDot?: boolean;
@@ -261,7 +260,7 @@ interface ChessPieceTileProps {
 }
 
 /**
- * Quiet tonal piece avatar tile inspired by native Swarm tiles:
+ * Quiet tonal piece avatar tile inspired by tactical piece tiles:
  * - King gets an unmistakable dark-etched command square with warm champagne-gold crown silhouette.
  * - Workers get quiet subtly-tinted tonal tiles with monochrome sculptural silhouettes and optional status dot.
  * - Active (`working`) pieces gently levitate so running work is immediately recognizable at a glance.

@@ -6,17 +6,17 @@ import {
   computePortRoutedEdge,
   resolveMessageTargets,
 } from "../ui/src/graph-routing.js";
-import type { SwarmBoardMessage } from "../ui/src/types.js";
+import type { LegionBoardMessage } from "../ui/src/types.js";
 
 function makeMsg(
   seq: number,
   author: string,
   mentions: string[],
   text: string
-): SwarmBoardMessage {
+): LegionBoardMessage {
   return {
     seq,
-    swarmId: "swm_test",
+    legionId: "lgn_test",
     author,
     channel: "general",
     text,
@@ -128,7 +128,7 @@ describe("UI graph port routing and handoff aggregation", () => {
 
   it("aggregates handoffs and builds spotlight trails with incoming/outgoing directions", () => {
     const known = new Set(["coordinator", "coder-1", "coder-2", "reviewer"]);
-    const messages: SwarmBoardMessage[] = [
+    const messages: LegionBoardMessage[] = [
       makeMsg(1, "coordinator", ["coder-1"], "@coder-1 Implement API routes"),
       makeMsg(2, "coder-1", ["reviewer"], "@reviewer Ready for diff review"),
       makeMsg(3, "reviewer", ["coder-1"], "@coder-1 Fix edge case in parser"),

@@ -77,12 +77,12 @@ function main(): void {
       fn: () => {
         const serverSource = readRepoFile("src/server.ts");
         const mcpAppSource = readRepoFile("src/ui/mcp-app.ts");
-        const swarmToolsSource = readRepoFile("src/swarm/tools.ts");
+        const legionToolsSource = readRepoFile("src/legion/tools.ts");
         const skillDoc = readRepoFile("skills/marshai/SKILL.md");
         const readmeDoc = readRepoFile("README.md");
 
         const modelVisibleTools = [
-          ...`${serverSource}\n${mcpAppSource}\n${swarmToolsSource}`.matchAll(
+          ...`${serverSource}\n${mcpAppSource}\n${legionToolsSource}`.matchAll(
             /registerTool\(\s*"(marshai_[a-z_]+)"/g
           ),
         ]
@@ -98,12 +98,12 @@ function main(): void {
           'Expected model-visible MCP tool "marshai_dashboard" to be registered in src/ui/mcp-app.ts'
         );
         assert.ok(
-          modelVisibleTools.includes("marshai_swarm"),
-          'Expected model-visible MCP tool "marshai_swarm" to be registered in src/swarm/tools.ts'
+          modelVisibleTools.includes("marshai_legion"),
+          'Expected model-visible MCP tool "marshai_legion" to be registered in src/legion/tools.ts'
         );
         assert.ok(
           modelVisibleTools.includes("marshai_board"),
-          'Expected model-visible MCP tool "marshai_board" to be registered in src/swarm/tools.ts'
+          'Expected model-visible MCP tool "marshai_board" to be registered in src/legion/tools.ts'
         );
 
         for (const tool of modelVisibleTools) {
@@ -185,7 +185,7 @@ function main(): void {
           path.join(REPO_ROOT, "src", "setup.ts"),
           path.join(REPO_ROOT, "src", "stats.ts"),
           ...listTsFiles(path.join(REPO_ROOT, "src", "ui")),
-          ...listTsFiles(path.join(REPO_ROOT, "src", "swarm")),
+          ...listTsFiles(path.join(REPO_ROOT, "src", "legion")),
           ...listTsFiles(path.join(REPO_ROOT, "src", "adapters")),
         ];
         for (const absPath of guardedFiles) {

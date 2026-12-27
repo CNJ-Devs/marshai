@@ -9,9 +9,9 @@ This repository follows [OFIDD](https://github.com/CNJ-Devs/ofidd). When writing
 ## Core Invariants
 
 - Preserve 100% backward compatibility and Context Firewall behavior on the existing 6 MCP tools (`marshai_list`, `marshai_run`, `marshai_resume`, `marshai_review`, `marshai_status`, `marshai_cancel`).
-- Keep stdout clean in stdio-critical modules (`src/server.ts`, `src/runner.ts`, `src/store.ts`, `src/adapters/*`, `src/ui/*`, `src/swarm/*`): never call `console.log()` there.
+- Keep stdout clean in stdio-critical modules (`src/server.ts`, `src/runner.ts`, `src/store.ts`, `src/adapters/*`, `src/ui/*`, `src/legion/*`): never call `console.log()` there.
 - Keep `dependencies` strictly minimal (`@modelcontextprotocol/sdk`, `zod`); UI and build tooling belong in `devDependencies`.
-- Enforce path-traversal and symlink containment under `MARSHAI_HOME` for all task, log, and swarm state access.
+- Enforce path-traversal and symlink containment under `MARSHAI_HOME` for all task, log, and legion state access.
 
 ## Verification Commands
 

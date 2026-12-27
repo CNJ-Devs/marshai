@@ -1,4 +1,4 @@
-import type { SwarmBoardMessage } from "./types";
+import type { LegionBoardMessage } from "./types";
 
 export interface NodeBox {
   left: number;
@@ -441,7 +441,7 @@ function cleanSnippet(text: string): string {
 
 /** Resolves explicit target member names from a message's mentions list. */
 export function resolveMessageTargets(
-  msg: SwarmBoardMessage,
+  msg: LegionBoardMessage,
   knownMembers: ReadonlySet<string>,
   expandAll: boolean
 ): Array<{ target: string; viaAll: boolean }> {
@@ -477,7 +477,7 @@ export function resolveMessageTargets(
 
 /** Aggregates directed handoffs across messages for topology + interactive piece spotlighting. */
 export function aggregateHandoffs(
-  messages: readonly SwarmBoardMessage[],
+  messages: readonly LegionBoardMessage[],
   knownMembers: ReadonlySet<string>,
   expandAll: boolean
 ): HandoffSummary[] {
@@ -511,7 +511,7 @@ export function aggregateHandoffs(
 
 /** Builds a concise, human-readable handoff trail for either a spotlighted piece or the active message. */
 export function buildHandoffTrail(
-  messages: readonly SwarmBoardMessage[],
+  messages: readonly LegionBoardMessage[],
   knownMembers: ReadonlySet<string>,
   focusMember: string | null,
   expandAll: boolean,

@@ -22,8 +22,8 @@ import { resolveStrategyInfo } from "./strategy.js";
 import type { TaskRecord } from "./types.js";
 import { registerDashboardMcpApp } from "./ui/mcp-app.js";
 import { MarshaiDashboardService } from "./ui/service.js";
-import { SwarmEngine } from "./swarm/engine.js";
-import { registerSwarmTools } from "./swarm/tools.js";
+import { LegionEngine } from "./legion/engine.js";
+import { registerLegionTools } from "./legion/tools.js";
 import {
   formatWorktreeVisibility,
   isCleanStructuredCompletion,
@@ -131,7 +131,7 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
     version: MARSHAI_VERSION,
   });
 
-  const swarmEngine = new SwarmEngine({
+  const legionEngine = new LegionEngine({
     marshaiHome: options.marshaiHome,
     configPath: resolvedConfigPath,
     runner,
@@ -141,7 +141,7 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
     marshaiHome: options.marshaiHome,
     configPath: resolvedConfigPath,
     runner,
-    swarmEngine,
+    legionEngine,
     allowMutations: true,
     mode: "mcp",
     runtimeInfoFn: getRuntimeInfo,
@@ -578,7 +578,7 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
       }
     }
   );
-  registerSwarmTools(server, swarmEngine);
+  registerLegionTools(server, legionEngine);
   }
 
   registerDashboardMcpApp(server, dashboardService);

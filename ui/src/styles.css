@@ -806,8 +806,50 @@ body,
   align-items: center;
   justify-content: center;
   gap: 10px;
-  padding: 24px;
+  padding: 28px 24px;
   text-align: center;
+  min-width: 0;
+}
+
+.detail-empty-sub {
+  max-width: 360px;
+  line-height: 1.5;
+}
+
+.empty-emblem {
+  width: 48px;
+  height: 48px;
+  border-radius: 14px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--marsh-surface-2);
+  border: 1px solid var(--marsh-border);
+  color: var(--marsh-text-muted);
+  margin-bottom: 2px;
+}
+
+.empty-emblem.is-king {
+  background: var(--marsh-king-bg);
+  border-color: var(--marsh-king-border);
+  color: var(--marsh-king);
+}
+
+.sidebar-empty-note {
+  padding: 20px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.sidebar-empty-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--marsh-text-secondary);
+}
+
+.empty-state.compact {
+  padding: 14px 12px;
 }
 
 .detail-empty-title {
@@ -1989,7 +2031,7 @@ body,
 }
 
 /* =========================
-   Super-Swarm 5-Tab Console
+   Legion 5-Tab Console
    ========================= */
 
 .strong {
@@ -2049,7 +2091,7 @@ body,
   white-space: nowrap;
 }
 
-.swarm-sidebar-head {
+.legion-sidebar-head {
   display: flex;
   align-items: center;
   gap: 7px;
@@ -2059,11 +2101,11 @@ body,
   flex-shrink: 0;
 }
 
-.swarm-header {
+.legion-header {
   padding-bottom: 0;
 }
 
-.swarm-tabs {
+.legion-tabs {
   display: flex;
   align-items: center;
   gap: 2px;
@@ -2071,11 +2113,11 @@ body,
   scrollbar-width: none;
 }
 
-.swarm-tabs::-webkit-scrollbar {
+.legion-tabs::-webkit-scrollbar {
   display: none;
 }
 
-.swarm-title {
+.legion-title {
   margin: 0;
   font-size: 14px;
   font-weight: 700;
@@ -2086,7 +2128,7 @@ body,
   max-width: 340px;
 }
 
-.swarm-header .select {
+.legion-header .select {
   max-width: 195px;
   height: 26px;
   line-height: 24px;
@@ -2097,7 +2139,7 @@ body,
   text-overflow: ellipsis;
 }
 
-.swarm-tab-content {
+.legion-tab-content {
   flex: 1;
   min-height: 0;
   display: flex;
@@ -2128,7 +2170,7 @@ body,
 }
 
 /* Overview Tab */
-.swarm-ov-scroll {
+.legion-ov-scroll {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
@@ -2138,7 +2180,7 @@ body,
   gap: 12px;
 }
 
-.swarm-hero {
+.legion-hero {
   position: relative;
   overflow: hidden;
   flex-shrink: 0;
@@ -2152,22 +2194,22 @@ body,
   padding: 16px;
 }
 
-.swarm-section {
+.legion-section {
   flex-shrink: 0;
 }
 
-.swarm-hero.is-running {
+.legion-hero.is-running {
   border-color: color-mix(in srgb, var(--marsh-accent) 42%, transparent);
 }
 
-.swarm-hero-main {
+.legion-hero-main {
   display: flex;
   align-items: flex-start;
   gap: 14px;
   flex-wrap: wrap;
 }
 
-.swarm-ring-wrap {
+.legion-ring-wrap {
   position: relative;
   width: 84px;
   height: 84px;
@@ -2191,7 +2233,7 @@ body,
   stroke: var(--marsh-info);
 }
 
-.swarm-ring-label {
+.legion-ring-label {
   position: absolute;
   inset: 0;
   display: flex;
@@ -2214,7 +2256,7 @@ body,
   margin-top: 2px;
 }
 
-.swarm-hero-body {
+.legion-hero-body {
   flex: 1;
   min-width: 185px;
   display: flex;
@@ -2222,20 +2264,20 @@ body,
   gap: 5px;
 }
 
-.swarm-hero-kicker {
+.legion-hero-kicker {
   display: flex;
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
 }
 
-.swarm-hero-goal {
+.legion-hero-goal {
   font-size: 15px;
   font-weight: 600;
   line-height: 1.35;
 }
 
-.swarm-stat-pills {
+.legion-stat-pills {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
@@ -2295,14 +2337,14 @@ body,
   color: var(--marsh-accent);
 }
 
-.swarm-ov-grid {
+.legion-ov-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
   gap: 12px;
   flex-shrink: 0;
 }
 
-.swarm-section-head {
+.legion-section-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -2503,7 +2545,7 @@ body,
 }
 
 /* Board Tab */
-.swarm-board-pane {
+.legion-board-pane {
   flex: 1;
   min-height: 0;
   display: flex;
@@ -2644,7 +2686,7 @@ body,
 }
 
 /* Members Tab */
-.swarm-members-pane {
+.legion-members-pane {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
@@ -2789,8 +2831,8 @@ body,
   background: var(--marsh-err-bg);
 }
 
-/* Graph / Hive Tab */
-.swarm-graph-pane {
+/* Flow Graph Tab */
+.legion-graph-pane {
   flex: 1;
   min-height: 0;
   display: flex;
@@ -2838,7 +2880,7 @@ body,
   padding: 8px;
 }
 
-.hive-canvas,
+.legion-canvas,
 .mentions-svg {
   width: 100%;
   height: auto;
@@ -2874,11 +2916,11 @@ body,
 }
 
 @media (max-width: 560px) {
-  .swarm-tabs .tab-btn {
+  .legion-tabs .tab-btn {
     padding: 6px 7px;
     font-size: 11px;
   }
-  .swarm-header .swarm-title {
+  .legion-header .legion-title {
     max-width: 160px;
     font-size: 13px;
   }
@@ -2888,7 +2930,7 @@ body,
   .form-grid.compact {
     grid-template-columns: 1fr;
   }
-  .hive-canvas,
+  .legion-canvas,
   .mentions-svg {
     aspect-ratio: 4 / 3;
   }
@@ -2905,7 +2947,7 @@ body,
 .board-msg,
 .kpi-card,
 .stall-card,
-.swarm-hero,
+.legion-hero,
 .modal-card {
   border-color: transparent;
 }
@@ -3067,14 +3109,14 @@ body,
   flex-shrink: 0;
 }
 
-.swarm-hero,
-.swarm-hero.is-running {
+.legion-hero,
+.legion-hero.is-running {
   border-color: transparent;
   background: var(--marsh-surface);
   border-radius: 12px;
 }
 
-.swarm-ring-wrap.compact {
+.legion-ring-wrap.compact {
   width: 62px;
   height: 62px;
 }
@@ -3084,7 +3126,7 @@ body,
   font-weight: 700;
 }
 
-.swarm-hero-top {
+.legion-hero-top {
   display: flex;
   align-items: center;
   gap: 8px;
@@ -3098,7 +3140,7 @@ body,
   color: var(--marsh-text-muted);
 }
 
-.swarm-metrics-line {
+.legion-metrics-line {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -3685,12 +3727,12 @@ body,
 }
 
 /* Sub-tab pills (clean tonal active state, zero clipped underline) */
-.swarm-tabs {
+.legion-tabs {
   gap: 4px;
   padding: 2px 0 8px;
 }
 
-.swarm-tabs .tab-btn {
+.legion-tabs .tab-btn {
   border-bottom: none;
   border-radius: 8px;
   padding: 5px 10px;
@@ -3699,12 +3741,12 @@ body,
   transition: background 0.12s, color 0.12s;
 }
 
-.swarm-tabs .tab-btn:hover {
+.legion-tabs .tab-btn:hover {
   background: var(--marsh-surface-2);
   color: var(--marsh-text-primary);
 }
 
-.swarm-tabs .tab-btn.active {
+.legion-tabs .tab-btn.active {
   background: color-mix(in srgb, var(--marsh-accent) 16%, var(--marsh-surface-2));
   color: var(--marsh-accent);
   font-weight: 600;
@@ -3727,46 +3769,46 @@ body,
     padding: 3px 7px;
     font-size: 11px;
   }
-  .swarm-header {
+  .legion-header {
     padding: 8px 10px 0;
   }
-  .swarm-header .detail-nav-row {
+  .legion-header .detail-nav-row {
     flex-wrap: nowrap;
   }
-  .swarm-header .detail-nav-left {
+  .legion-header .detail-nav-left {
     flex: 1;
     min-width: 0;
     flex-wrap: nowrap;
   }
-  .swarm-header .detail-nav-right {
+  .legion-header .detail-nav-right {
     flex-shrink: 0;
     flex-wrap: nowrap;
   }
-  .swarm-header .select {
+  .legion-header .select {
     max-width: none;
     flex: 1;
     min-width: 110px;
   }
-  .swarm-tabs {
+  .legion-tabs {
     justify-content: space-between;
     gap: 2px;
   }
-  .swarm-tabs .tab-btn {
+  .legion-tabs .tab-btn {
     flex: 1;
     justify-content: center;
     padding: 5px 4px;
     font-size: 10.5px;
     gap: 3px;
   }
-  .swarm-tabs .tab-btn .chip-count {
+  .legion-tabs .tab-btn .chip-count {
     display: none;
   }
-  .swarm-ov-scroll,
-  .swarm-members-pane,
+  .legion-ov-scroll,
+  .legion-members-pane,
   .board-feed {
     padding: 10px;
   }
-  .swarm-hero {
+  .legion-hero {
     padding: 12px;
   }
   .graph-player {
@@ -3775,7 +3817,7 @@ body,
 }
 
 /* Raw Tab */
-.swarm-raw-pane {
+.legion-raw-pane {
   flex: 1;
   min-height: 0;
   display: flex;
@@ -3803,7 +3845,7 @@ body,
   flex-shrink: 0;
 }
 
-.swarm-raw-pre {
+.legion-raw-pre {
   flex: 1;
   min-height: 0;
   margin: 0;
@@ -3865,7 +3907,7 @@ body,
 }
 
 /* =========================================================
-   Swarm-Parity High-Density Layout, Living Motion & Transitions
+   Tactical High-Density Layout, Living Motion & Transitions
    ========================================================= */
 
 .inline-flex-gap {
@@ -3874,7 +3916,7 @@ body,
   gap: 4px;
 }
 
-.swarm-col {
+.legion-col {
   width: 100%;
   max-width: 760px;
   margin: 0 auto;
@@ -3985,8 +4027,8 @@ body,
   }
 }
 
-/* Compact Swarm-Parity Header & Plain-Text Underline Tabs */
-.swarm-compact-header {
+/* Compact Tactical Header & Plain-Text Underline Tabs */
+.legion-compact-header {
   display: flex;
   flex-direction: column;
   padding: 8px 14px 0;
@@ -3995,27 +4037,27 @@ body,
   flex-shrink: 0;
 }
 
-.swarm-compact-row {
+.legion-compact-row {
   display: flex;
   align-items: center;
   gap: 8px;
   min-height: 26px;
 }
 
-.swarm-title-select {
+.legion-title-select {
   max-width: 215px;
   height: 24px;
   font-weight: 600;
 }
 
-.swarm-head-actions {
+.legion-head-actions {
   display: inline-flex;
   align-items: center;
   gap: 4px;
   flex-shrink: 0;
 }
 
-.swarm-underline-tabs {
+.legion-underline-tabs {
   display: flex;
   align-items: center;
   gap: 18px;
@@ -4024,7 +4066,7 @@ body,
   scrollbar-width: none;
 }
 
-.swarm-underline-tabs::-webkit-scrollbar {
+.legion-underline-tabs::-webkit-scrollbar {
   display: none;
 }
 
@@ -4141,7 +4183,7 @@ body,
   }
 }
 
-/* Live Shimmer Activity Text (Swarm .o2-live feel) */
+/* Live Shimmer Activity Text (Legion .o2-live feel) */
 .live-shimmer-text {
   background: linear-gradient(
     105deg,
@@ -4166,7 +4208,7 @@ body,
 }
 
 /* High-Density Overview Sections */
-.swarm-ov-scroll {
+.legion-ov-scroll {
   padding: 10px 14px 20px;
 }
 
@@ -4336,7 +4378,7 @@ body,
   animation: viewSlideIn 0.15s ease-out both;
 }
 
-/* Running Right Now Card (Swarm .o2-run) */
+/* Running Right Now Card (Legion .o2-run) */
 .ov-run {
   padding: 10px 12px;
   border-radius: 10px;
@@ -4443,7 +4485,7 @@ body,
   transform: scale(0.97);
 }
 
-/* Compact 1-Row Expandable Progress Bar (Swarm .o2-prog) */
+/* Compact 1-Row Expandable Progress Bar (Legion .o2-prog) */
 .ov-prog {
   border-radius: 10px;
   background: var(--marsh-surface);
@@ -4591,7 +4633,7 @@ body,
   border-top: 1px solid var(--marsh-border);
 }
 
-/* Compact Expandable Workstreams (Swarm .o2-threads) */
+/* Compact Expandable Workstreams (Legion .o2-threads) */
 .ov-section-h {
   display: flex;
   align-items: center;
@@ -4766,8 +4808,8 @@ body,
   background: var(--marsh-surface);
 }
 
-/* High-Density Swarm-Parity Members Rows */
-.swarm-members-pane {
+/* High-Density Tactical Members Rows */
+.legion-members-pane {
   padding: 10px 14px 20px;
 }
 
@@ -4945,7 +4987,7 @@ body,
   color: var(--marsh-err);
 }
 
-/* High-Density Swarm-Parity Board Feed Rows */
+/* High-Density Tactical Board Feed Rows */
 .board-toolbar-inner,
 .board-composer-inner,
 .graph-player-inner,
@@ -5279,7 +5321,7 @@ body,
   flex-shrink: 0;
 }
 
-.swarm-board-pane,
+.legion-board-pane,
 .board-composer,
 .board-toolbar {
   min-width: 0;
@@ -5326,10 +5368,10 @@ body,
     height: 36px;
     padding: 0 8px;
   }
-  .swarm-compact-header {
+  .legion-compact-header {
     padding: 6px 10px 0;
   }
-  .swarm-underline-tabs {
+  .legion-underline-tabs {
     gap: 12px;
     justify-content: space-between;
   }
@@ -5340,8 +5382,8 @@ body,
   .sw-utab-count {
     font-size: 10px;
   }
-  .swarm-ov-scroll,
-  .swarm-members-pane,
+  .legion-ov-scroll,
+  .legion-members-pane,
   .graph-stage-scroll {
     padding: 8px 10px 16px;
   }
@@ -5373,7 +5415,7 @@ body,
 html,
 body,
 .topbar,
-.swarm-compact-header,
+.legion-compact-header,
 .ov-command-deck,
 .ov-formation,
 .ov-run,
@@ -5432,15 +5474,15 @@ body,
   color: var(--marsh-king);
 }
 
-/* Distinct MarshAI Pill-Track Swarm Tabs (replaces plain underline clone) */
-.swarm-compact-header {
+/* Distinct MarshAI Pill-Track Legion Tabs (replaces plain underline clone) */
+.legion-compact-header {
   padding: 9px 14px 8px;
   background: var(--marsh-surface);
   border-bottom: 1px solid var(--marsh-border);
   gap: 7px;
 }
 
-.swarm-underline-tabs {
+.legion-underline-tabs {
   gap: 4px;
   margin-top: 0;
   padding: 3px;
@@ -5898,7 +5940,7 @@ body,
 }
 
 @media (max-width: 520px) {
-  .swarm-compact-header {
+  .legion-compact-header {
     padding: 7px 10px;
   }
   .sw-utab {
