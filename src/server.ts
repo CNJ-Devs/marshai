@@ -20,7 +20,15 @@ import {
 import { readLogTail } from "./store.js";
 import { resolveStrategyInfo } from "./strategy.js";
 import type { TaskRecord } from "./types.js";
-import { registerDashboardMcpApp } from "./ui/mcp-app.js";
+import {
+  createDefaultHostRegistry,
+  genericFallbackHostAdapter,
+  type HostAdapterRegistry,
+  type HostSignals,
+  MARSHAI_HOST_ENV,
+  normalizeHostId,
+} from "./hosts/index.js";
+import { DASHBOARD_RESOURCE_URI, registerDashboardMcpApp } from "./ui/mcp-app.js";
 import { MarshaiDashboardService } from "./ui/service.js";
 import { LegionEngine } from "./legion/engine.js";
 import { registerLegionTools } from "./legion/tools.js";
@@ -57,6 +65,8 @@ export interface MarshaiServerOptions {
   runner?: TaskRunner;
   runtimeInfoFn?: () => ServerRuntimeInfo;
   dashboardOnly?: boolean;
+  hostRegistry?: HostAdapterRegistry;
+  env?: NodeJS.ProcessEnv;
 }
 
 function jsonTextResult(payload: unknown, isError = false) {
@@ -126,10 +136,50 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
       : summary;
   };
 
-  const server = new McpServer({
-    name: "marshai",
-    version: MARSHAI_VERSION,
-  });
+  const serverEnv = options.env ?? process.env;
+  const hostRegistry = options.hostRegistry ?? createDefaultHostRegistry();
+
+  const readConfigFeatures = () => {
+    try {
+      const cfgPath = resolvedConfigPath ?? getConfigPath();
+      return loadConfig(cfgPath).hostFeatures;
+    } catch {
+      return undefined;
+    }
+  };
+
+  const startupSignals: HostSignals = {
+    explicitHost: serverEnv[MARSHAI_HOST_ENV],
+    env: serverEnv,
+    features: readConfigFeatures(),
+  };
+  const startupAdapter = hostRegistry.resolve(startupSignals);
+
+  const server = new McpServer(
+    {
+      name: "marshai",
+      version: MARSHAI_VERSION,
+    },
+    {
+      instructions: startupAdapter.getServerInstructions(startupSignals),
+    }
+  );
+
+  const getHostSignals = (): HostSignals => {
+    const clientVersion = server.server.getClientVersion();
+    const clientCaps = server.server.getClientCapabilities();
+    return {
+      explicitHost: serverEnv[MARSHAI_HOST_ENV],
+      env: serverEnv,
+      clientInfo: clientVersion
+        ? { name: clientVersion.name, version: clientVersion.version }
+        : undefined,
+      capabilities: clientCaps
+        ? (clientCaps as unknown as Record<string, unknown>)
+        : undefined,
+      features: readConfigFeatures(),
+    };
+  };
 
   const legionEngine = new LegionEngine({
     marshaiHome: options.marshaiHome,
@@ -197,12 +247,14 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
         );
         const session = runner.getSessionContext();
         const serverRuntime = getRuntimeInfo();
+        const hostDescriptor = hostRegistry.describe(getHostSignals());
         return jsonTextResult({
           config_path: configPath,
           default_executor: cfg.defaultExecutor,
           default_wait_ms: cfg.defaultWaitMs,
           default_timeout_ms: cfg.defaultTimeoutMs,
           server: serverRuntime,
+          host: hostDescriptor,
           session: {
             role: session.role,
             depth: session.depth,
@@ -581,7 +633,20 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
   registerLegionTools(server, legionEngine);
   }
 
-  registerDashboardMcpApp(server, dashboardService);
+  const explicitStartupHost = normalizeHostId(serverEnv[MARSHAI_HOST_ENV]);
+  const startupMetaAdapter = explicitStartupHost
+    ? hostRegistry.resolve({
+        explicitHost: explicitStartupHost,
+        env: serverEnv,
+        features: readConfigFeatures(),
+      })
+    : genericFallbackHostAdapter;
+  registerDashboardMcpApp(server, dashboardService, {
+    dashboardToolMeta: startupMetaAdapter.getDashboardToolMeta(
+      startupSignals,
+      DASHBOARD_RESOURCE_URI
+    ),
+  });
 
   return server;
 }

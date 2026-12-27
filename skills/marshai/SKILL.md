@@ -6,6 +6,9 @@ description: >-
   Codex, Claude Code, Cursor) to swappable CLI executors (Codex, Claude Code,
   Antigravity CLI) via the MarshAI MCP server. Use when bootstrapping MarshAI
   on a host agent or dispatching implementation and review work.
+metadata:
+  icon: military_tech
+  logo: logo.svg
 ---
 
 # MarshAI — Command Swappable Coding Agents

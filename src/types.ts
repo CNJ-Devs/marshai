@@ -1,4 +1,5 @@
 import type { ChildProcess, SpawnOptions } from "node:child_process";
+import type { HostFeatureFlags } from "./hosts/types.js";
 
 export type AdapterKind =
   | "codex"
@@ -67,6 +68,7 @@ export interface MarshaiConfig {
   strategy?: string;
   executors: Record<string, ExecutorProfileConfig>;
   policy?: RoutingPolicyConfig;
+  hostFeatures?: HostFeatureFlags;
 }
 
 export interface CommandRunResult {
