@@ -151,9 +151,13 @@ function extractStringEnv(envObj: unknown): Record<string, string> {
 
 function mergeLaunchEnv(
   existingEnv: unknown,
-  explicitMarshaiHome?: string
+  explicitMarshaiHome?: string,
+  host?: SupportedHost
 ): Record<string, string> | undefined {
   const base = extractStringEnv(existingEnv);
+  if (host) {
+    base.MARSHAI_HOST = host;
+  }
   if (explicitMarshaiHome) {
     base.MARSHAI_HOME = explicitMarshaiHome;
   }
@@ -407,21 +411,30 @@ function isAlreadyExistsOutput(res: { stdout: string; stderr: string }): boolean
   return text.includes("already exists");
 }
 
-function matchesExpectedMarshaiHome(
+function matchesExpectedLaunchEnv(
   entryEnv: unknown,
-  expectedMarshaiHome?: string
+  expectedMarshaiHome?: string,
+  expectedHost?: SupportedHost
 ): boolean {
-  if (!expectedMarshaiHome) {
-    return true;
+  if (expectedMarshaiHome) {
+    if (!isPlainObject(entryEnv) || entryEnv.MARSHAI_HOME !== expectedMarshaiHome) {
+      return false;
+    }
   }
-  return isPlainObject(entryEnv) && entryEnv.MARSHAI_HOME === expectedMarshaiHome;
+  if (expectedHost) {
+    if (!isPlainObject(entryEnv) || entryEnv.MARSHAI_HOST !== expectedHost) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function matchesExpectedStdioServer(
   entry: unknown,
   nodePath: string,
   entrypoint: string,
-  expectedMarshaiHome?: string
+  expectedMarshaiHome?: string,
+  expectedHost?: SupportedHost
 ): boolean {
   if (!isPlainObject(entry)) {
     return false;
@@ -438,7 +451,7 @@ function matchesExpectedStdioServer(
   if (entry.disabled === true) {
     return false;
   }
-  return matchesExpectedMarshaiHome(entry.env, expectedMarshaiHome);
+  return matchesExpectedLaunchEnv(entry.env, expectedMarshaiHome, expectedHost);
 }
 
 function matchesCodexMcpEntry(
@@ -461,13 +474,14 @@ function matchesCodexMcpEntry(
     if (t.command !== nodePath || !arraysEqual(t.args, [entrypoint])) {
       return false;
     }
-    return matchesExpectedMarshaiHome(t.env, expectedMarshaiHome);
+    return matchesExpectedLaunchEnv(t.env, expectedMarshaiHome, "codex");
   }
   return matchesExpectedStdioServer(
     parsed,
     nodePath,
     entrypoint,
-    expectedMarshaiHome
+    expectedMarshaiHome,
+    "codex"
   );
 }
 
@@ -767,7 +781,7 @@ function matchesExpectedOpenCodeServer(
   if (entry.url !== undefined) {
     return false;
   }
-  return matchesExpectedMarshaiHome(entry.environment, expectedMarshaiHome);
+  return matchesExpectedLaunchEnv(entry.environment, expectedMarshaiHome, "opencode");
 }
 
 function configureOpenCodeHost(params: {
@@ -868,7 +882,8 @@ function configureOpenCodeHost(params: {
   nextMarshai.enabled = true;
   const mergedEnv = mergeLaunchEnv(
     isPlainObject(existingMarshai) ? existingMarshai.environment : undefined,
-    explicitMarshaiHome
+    explicitMarshaiHome,
+    "opencode"
   );
   if (mergedEnv) {
     nextMarshai.environment = mergedEnv;
@@ -974,7 +989,8 @@ function configureJsonMcpHost(params: {
       existingMarshai,
       nodePath,
       entrypoint,
-      explicitMarshaiHome
+      explicitMarshaiHome,
+      host
     )
   ) {
     return {
@@ -1009,7 +1025,8 @@ function configureJsonMcpHost(params: {
   nextMarshai.args = [entrypoint];
   const mergedEnv = mergeLaunchEnv(
     isPlainObject(existingMarshai) ? existingMarshai.env : undefined,
-    explicitMarshaiHome
+    explicitMarshaiHome,
+    host
   );
   if (mergedEnv) {
     nextMarshai.env = mergedEnv;
@@ -1138,7 +1155,7 @@ async function configureCodexHost(params: {
     };
   }
 
-  const mergedEnv = mergeLaunchEnv(existingEnv, explicitMarshaiHome);
+  const mergedEnv = mergeLaunchEnv(existingEnv, explicitMarshaiHome, "codex");
   const envFlags = mergedEnv
     ? Object.entries(mergedEnv).flatMap(([k, v]) => ["--env", `${k}=${v}`])
     : [];
@@ -1356,7 +1373,8 @@ async function configureClaudeHost(params: {
             existing,
             nodePath,
             entrypoint,
-            explicitMarshaiHome
+            explicitMarshaiHome,
+            "claude"
           )
         ) {
           return {
@@ -1408,7 +1426,8 @@ async function configureClaudeHost(params: {
 
   const mergedEnv = mergeLaunchEnv(
     isPlainObject(existingEntry) ? existingEntry.env : undefined,
-    explicitMarshaiHome
+    explicitMarshaiHome,
+    "claude"
   );
   const addArgs = buildClaudeAddArgs(nodePath, entrypoint, mergedEnv);
 
@@ -1457,7 +1476,8 @@ async function configureClaudeHost(params: {
         captured,
         nodePath,
         entrypoint,
-        explicitMarshaiHome
+        explicitMarshaiHome,
+        "claude"
       )
     ) {
       return {
@@ -1472,7 +1492,8 @@ async function configureClaudeHost(params: {
     activeReadRes = reread;
     const retryMergedEnv = mergeLaunchEnv(
       isPlainObject(captured) ? captured.env : undefined,
-      explicitMarshaiHome
+      explicitMarshaiHome,
+      "claude"
     );
     const retryAddArgs = buildClaudeAddArgs(nodePath, entrypoint, retryMergedEnv);
     const rmRes = await runHostCli(

@@ -49,7 +49,8 @@ const TaskStatusFilterSchema = z.enum(["all", "running", "completed", "failed", 
 /** Registers the MarshAI MCP App resource, entrypoint tool, and app-only backend tools. */
 export function registerDashboardMcpApp(
   server: McpServer,
-  service: MarshaiDashboardService
+  service: MarshaiDashboardService,
+  options?: { dashboardToolMeta?: Record<string, unknown> }
 ): void {
   server.registerResource(
     "marshai-dashboard-app",
@@ -112,7 +113,7 @@ export function registerDashboardMcpApp(
           .optional()
           .describe("Optional initial view (legions, tasks, or stats)."),
       },
-      _meta: DASHBOARD_TOOL_META,
+      _meta: options?.dashboardToolMeta ?? DASHBOARD_TOOL_META,
     },
     async (args) => {
       try {

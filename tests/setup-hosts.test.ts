@@ -110,7 +110,7 @@ describe("setup host detection, upgrades, and rollbacks", () => {
     ]);
     expect(claudeOps).toEqual([
       ["mcp", "remove", "-s", "user", "marshai"],
-      ["mcp", "add", "-s", "user", "marshai", "--", "/new-node", entrypoint],
+      ["mcp", "add", "-s", "user", "marshai", "-e", "MARSHAI_HOST=claude", "--", "/new-node", entrypoint],
     ]);
 
     // If .claude.json had no marshai yet and `claude mcp add` says "already exists":
@@ -232,6 +232,8 @@ describe("setup host detection, upgrades, and rollbacks", () => {
       "marshai",
       "-e",
       "KEEP_ME=1",
+      "-e",
+      "MARSHAI_HOST=claude",
       "--",
       "/new-node",
       entrypoint,

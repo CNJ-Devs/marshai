@@ -83,6 +83,14 @@ export const StrategyNameSchema = z
       'Invalid strategy name. Expected "none" or lowercase alphanumeric characters with "-" or "_".',
   });
 
+export const HostFeatureFlagsSchema = z.object({
+  openaiWidgetMeta: z.boolean().optional(),
+  claudeChannels: z.boolean().optional(),
+  mcpTasks: z.boolean().optional(),
+  antigravitySidecar: z.boolean().optional(),
+  elicitations: z.boolean().optional(),
+});
+
 export const MarshaiConfigSchema = z.object({
   version: z.literal(1),
   defaultExecutor: z.string().min(1),
@@ -96,6 +104,7 @@ export const MarshaiConfigSchema = z.object({
   strategy: StrategyNameSchema.optional(),
   executors: z.record(z.string(), ExecutorProfileConfigSchema),
   policy: RoutingPolicyConfigSchema.optional(),
+  hostFeatures: HostFeatureFlagsSchema.optional(),
 });
 
 export function getMarshaiHome(): string {

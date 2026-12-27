@@ -110,12 +110,21 @@ if (args[0] === "mcp" && args[1] === "get" && args[2] === "marshai") {
   console.log(JSON.stringify({
     name: "marshai",
     enabled: true,
-    transport: { type: "stdio", command: st.mcp.command, args: st.mcp.args }
+    transport: { type: "stdio", command: st.mcp.command, args: st.mcp.args, ...(st.mcp.env ? { env: st.mcp.env } : {}) }
   }));
   process.exit(0);
 }
-if (args[0] === "mcp" && args[1] === "add" && args[2] === "marshai" && args[3] === "--") {
-  st.mcp = { command: args[4], args: args.slice(5) };
+if (args[0] === "mcp" && args[1] === "add") {
+  const sep = args.indexOf("--");
+  const envObj = {};
+  for (let i = 2; i < sep; i++) {
+    if (args[i] === "--env" && args[i + 1]) {
+      const idx = args[i + 1].indexOf("=");
+      if (idx > 0) envObj[args[i + 1].slice(0, idx)] = args[i + 1].slice(idx + 1);
+      i++;
+    }
+  }
+  st.mcp = { command: args[sep + 1], args: args.slice(sep + 2), ...(Object.keys(envObj).length ? { env: envObj } : {}) };
   writeState(st);
   process.exit(0);
 }
@@ -134,9 +143,17 @@ st.calls.push(args);
 const fsPath = ${JSON.stringify(path.join(homeDir, ".claude.json"))};
 if (args[0] === "mcp" && args[1] === "add") {
   const sep = args.indexOf("--");
+  const envObj = {};
+  for (let i = 2; i < sep; i++) {
+    if (args[i] === "-e" && args[i + 1]) {
+      const idx = args[i + 1].indexOf("=");
+      if (idx > 0) envObj[args[i + 1].slice(0, idx)] = args[i + 1].slice(idx + 1);
+      i++;
+    }
+  }
   const cfg = fs.existsSync(fsPath) ? JSON.parse(fs.readFileSync(fsPath, "utf8")) : {};
   cfg.mcpServers = cfg.mcpServers || {};
-  cfg.mcpServers.marshai = { type: "stdio", command: args[sep + 1], args: args.slice(sep + 2) };
+  cfg.mcpServers.marshai = { type: "stdio", command: args[sep + 1], args: args.slice(sep + 2), ...(Object.keys(envObj).length ? { env: envObj } : {}) };
   fs.writeFileSync(fsPath, JSON.stringify(cfg, null, 2));
   writeState(st);
   process.exit(0);
@@ -221,7 +238,7 @@ process.exit(2);
     expect(agyAfter.mcpServers.marshai).toEqual({
       command: nodePath,
       args: [entrypoint],
-      env: { MARSHAI_HOME: "/custom/home" },
+      env: { MARSHAI_HOME: "/custom/home", MARSHAI_HOST: "antigravity" },
     });
 
     // Verify Cursor JSON created
@@ -231,6 +248,7 @@ process.exit(2);
     expect(cursorAfter.mcpServers.marshai).toEqual({
       command: nodePath,
       args: [entrypoint],
+      env: { MARSHAI_HOST: "cursor" },
     });
 
     // Verify OpenCode JSON merged safely preserving sibling MCP entries
@@ -247,9 +265,10 @@ process.exit(2);
       type: "local",
       command: [nodePath, entrypoint],
       enabled: true,
+      environment: { MARSHAI_HOST: "opencode" },
     });
 
-    // Verify Claude received `-s user`
+    // Verify Claude received `-s user` and `-e MARSHAI_HOST=claude`
     const claudeCalls = (JSON.parse(fs.readFileSync(claudeState, "utf8")) as any).calls as string[][];
     expect(claudeCalls[0]).toEqual([
       "mcp",
@@ -257,6 +276,8 @@ process.exit(2);
       "-s",
       "user",
       "marshai",
+      "-e",
+      "MARSHAI_HOST=claude",
       "--",
       nodePath,
       entrypoint,
