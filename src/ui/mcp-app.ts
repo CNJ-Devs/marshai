@@ -1,6 +1,11 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { EffortLevelSchema } from "../config.js";
+import {
+  CANCEL_ANNOTATIONS,
+  READ_ONLY_ANNOTATIONS,
+  WORKSPACE_MUTATING_ANNOTATIONS,
+} from "../hosts/primitives.js";
 import { loadDashboardHtml } from "./html.js";
 import type { MarshaiDashboardService, LegionActionRequest } from "./service.js";
 
@@ -92,6 +97,7 @@ export function registerDashboardMcpApp(
       title: "MarshAI",
       description:
         "Open or focus the live MarshAI visual dashboard (task fleet status, real-time activity timeline, structured/Markdown output viewer, worktree diff, and executor health). All arguments are optional.",
+      annotations: READ_ONLY_ANNOTATIONS,
       inputSchema: {
         task_id: z
           .string()
@@ -143,6 +149,7 @@ export function registerDashboardMcpApp(
     {
       title: "Dashboard: List Tasks",
       description: "App-only endpoint returning filtered MarshAI tasks, facet counts, and live tail headlines.",
+      annotations: READ_ONLY_ANNOTATIONS,
       inputSchema: {
         status: TaskStatusFilterSchema.optional(),
         executor: z.string().optional(),
@@ -170,6 +177,7 @@ export function registerDashboardMcpApp(
     {
       title: "Dashboard: Task Detail",
       description: "App-only endpoint returning bounded prompt, structured result, raw/Markdown output, and resume lineage.",
+      annotations: READ_ONLY_ANNOTATIONS,
       inputSchema: {
         task_id: z.string().min(1),
       },
@@ -193,6 +201,7 @@ export function registerDashboardMcpApp(
     {
       title: "Dashboard: Task Log Window",
       description: "App-only endpoint returning bounded incremental activity timeline events and/or raw log lines.",
+      annotations: READ_ONLY_ANNOTATIONS,
       inputSchema: {
         task_id: z.string().min(1),
         mode: z.enum(["timeline", "raw", "both"]).optional(),
@@ -226,6 +235,7 @@ export function registerDashboardMcpApp(
     {
       title: "Dashboard: Task Git Diff",
       description: "App-only on-demand read-only Git status and bounded unified diff for a task worktree or cwd.",
+      annotations: READ_ONLY_ANNOTATIONS,
       inputSchema: {
         task_id: z.string().min(1),
         max_diff_bytes: z.number().int().min(4096).max(131072).optional(),
@@ -250,6 +260,7 @@ export function registerDashboardMcpApp(
     {
       title: "Dashboard: Task Stats",
       description: "App-only endpoint returning local observability stats from src/stats.ts.",
+      annotations: READ_ONLY_ANNOTATIONS,
       inputSchema: {
         since: z.string().optional(),
         executor: z.string().optional(),
@@ -276,6 +287,7 @@ export function registerDashboardMcpApp(
     {
       title: "Dashboard: Executors & Health",
       description: "App-only endpoint returning executor profiles, routing policy, strategy, and optional cached health checks.",
+      annotations: READ_ONLY_ANNOTATIONS,
       inputSchema: {
         check_health: z.boolean().optional(),
       },
@@ -299,6 +311,7 @@ export function registerDashboardMcpApp(
     {
       title: "Dashboard: Cancel Task",
       description: "App-only endpoint to cancel an active MarshAI task owned by this MCP server.",
+      annotations: CANCEL_ANNOTATIONS,
       inputSchema: {
         task_id: z.string().min(1),
         confirm: z.boolean(),
@@ -325,6 +338,7 @@ export function registerDashboardMcpApp(
     {
       title: "Dashboard: List Legions",
       description: "App-only endpoint returning persistent multi-agent legions and summary metrics.",
+      annotations: READ_ONLY_ANNOTATIONS,
       inputSchema: {
         limit: z.number().int().min(1).max(100).optional(),
       },
@@ -348,6 +362,7 @@ export function registerDashboardMcpApp(
     {
       title: "Dashboard: Legion Overview",
       description: "App-only endpoint returning full legion overview, plan, members, stalls, and screenshots.",
+      annotations: READ_ONLY_ANNOTATIONS,
       inputSchema: {
         legion_id: z.string().min(1),
       },
@@ -371,6 +386,7 @@ export function registerDashboardMcpApp(
     {
       title: "Dashboard: Legion Board",
       description: "App-only endpoint returning filtered legion board messages and channel list.",
+      annotations: READ_ONLY_ANNOTATIONS,
       inputSchema: {
         legion_id: z.string().min(1),
         channel: z.string().optional(),
@@ -407,6 +423,7 @@ export function registerDashboardMcpApp(
     {
       title: "Dashboard: Legion Raw File",
       description: "App-only endpoint returning bounded raw contents of a legion state file.",
+      annotations: READ_ONLY_ANNOTATIONS,
       inputSchema: {
         legion_id: z.string().min(1),
         file: z.enum(["meta", "members", "board", "plan", "view"]),
@@ -431,6 +448,7 @@ export function registerDashboardMcpApp(
     {
       title: "Dashboard: Legion Action",
       description: "App-only endpoint executing interactive legion actions (create, add_worker, post, switch_model, kill_member, finish, update_plan).",
+      annotations: WORKSPACE_MUTATING_ANNOTATIONS,
       inputSchema: {
         action: z.enum([
           "create",

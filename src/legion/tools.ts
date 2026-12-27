@@ -1,8 +1,14 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { RequestHandlerExtra } from "@modelcontextprotocol/sdk/shared/protocol.js";
-import type { ServerNotification, ServerRequest } from "@modelcontextprotocol/sdk/types.js";
+import type { LoggingLevel, ServerNotification, ServerRequest } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import { EffortLevelSchema } from "../config.js";
+import {
+  BOARD_ANNOTATIONS,
+  type HighRiskConfirmationRequest,
+  type HighRiskConfirmationResult,
+  WORKSPACE_MUTATING_ANNOTATIONS,
+} from "../hosts/primitives.js";
 import { MARSHAI_LEGION_ID_ENV, MARSHAI_MEMBER_NAME_ENV } from "../runner.js";
 import type { BoardWaitProgressEvent, LegionEngine } from "./engine.js";
 
@@ -54,10 +60,22 @@ const ViewGroupSchema = z.object({
   status: z.enum(["pending", "active", "done", "blocked"]),
 });
 
+export interface RegisterLegionToolsOptions {
+  confirmHighRiskAction?: (
+    req: HighRiskConfirmationRequest
+  ) => Promise<HighRiskConfirmationResult>;
+  resolveEffectiveSandbox?: (
+    executor: string | undefined,
+    sandboxOverride: "read-only" | "workspace-write" | "danger-full-access" | undefined
+  ) => "read-only" | "workspace-write" | "danger-full-access" | undefined;
+  onLifecycleLog?: (level: LoggingLevel, data: Record<string, unknown>) => void;
+}
+
 /** Registers `marshai_legion` and `marshai_board` MCP tools for multi-agent legion orchestration. */
 export function registerLegionTools(
   server: McpServer,
-  engine: LegionEngine
+  engine: LegionEngine,
+  options?: RegisterLegionToolsOptions
 ): void {
   server.registerTool(
     "marshai_legion",
@@ -65,6 +83,7 @@ export function registerLegionTools(
       title: "Manage Multi-Agent Legion",
       description:
         "Create, inspect, and orchestrate a persistent multi-agent MarshAI legion (workers, shard groups, fork, warm model switching, channels, plans, stall checks, and overview).",
+      annotations: WORKSPACE_MUTATING_ANNOTATIONS,
       inputSchema: {
         action: z
           .enum([
@@ -135,7 +154,7 @@ export function registerLegionTools(
         max_auto_wake_hops: z.number().int().min(0).max(20).optional(),
       },
     },
-    async (args) => {
+    async (args, extra) => {
       try {
         switch (args.action) {
           case "list":
@@ -149,16 +168,20 @@ export function registerLegionTools(
             if (!args.title || !args.cwd) {
               throw new Error('action="create" requires "title" and "cwd".');
             }
-            return jsonResult(
-              engine.createLegion({
-                title: args.title,
-                goal: args.goal,
-                cwd: args.cwd,
-                maxAutoWakeHops: args.max_auto_wake_hops,
-                autoMonitor: args.auto_monitor,
-                monitorIntervalMs: args.monitor_interval_ms,
-              })
-            );
+            const created = engine.createLegion({
+              title: args.title,
+              goal: args.goal,
+              cwd: args.cwd,
+              maxAutoWakeHops: args.max_auto_wake_hops,
+              autoMonitor: args.auto_monitor,
+              monitorIntervalMs: args.monitor_interval_ms,
+            });
+            options?.onLifecycleLog?.("info", {
+              event: "legion_create",
+              legion_id: created.legion.legionId,
+              title: created.legion.title,
+            });
+            return jsonResult(created);
           }
           case "status": {
             if (!args.legion_id) throw new Error('action="status" requires "legion_id".');
@@ -176,56 +199,95 @@ export function registerLegionTools(
             if (!args.legion_id || !args.name || !args.brief) {
               throw new Error('action="add" requires "legion_id", "name", and "brief".');
             }
-            return jsonResult(
-              await engine.addWorker({
-                legionId: args.legion_id,
-                name: args.name,
-                role: args.role,
-                brief: args.brief,
-                executor: args.executor,
-                model: args.model,
-                effort: args.effort,
-                sandbox: args.sandbox,
-                cwd: args.cwd,
-                workspace: args.workspace,
-                fork: args.fork,
-                n: args.n,
-                tasks: args.tasks,
-                channels: args.channels,
-                waitMs: args.wait_ms,
-                timeoutMs: args.timeout_ms,
-              })
-            );
+            const effectiveSandbox =
+              options?.resolveEffectiveSandbox?.(args.executor, args.sandbox) ?? args.sandbox;
+            if (effectiveSandbox === "danger-full-access" && options?.confirmHighRiskAction) {
+              const check = await options.confirmHighRiskAction({
+                action: "marshai_legion(add, sandbox=danger-full-access)",
+                message: `Allow adding worker "${args.name}" to legion "${args.legion_id}" with sandbox="danger-full-access"?`,
+                detail: "danger-full-access disables workspace sandbox containment for the spawned worker CLI.",
+                signal: extra?.signal,
+              });
+              if (!check.allowed) {
+                return jsonResult({ error: check.reason ?? "Action declined." }, true);
+              }
+            }
+            const added = await engine.addWorker({
+              legionId: args.legion_id,
+              name: args.name,
+              role: args.role,
+              brief: args.brief,
+              executor: args.executor,
+              model: args.model,
+              effort: args.effort,
+              sandbox: args.sandbox,
+              cwd: args.cwd,
+              workspace: args.workspace,
+              fork: args.fork,
+              n: args.n,
+              tasks: args.tasks,
+              channels: args.channels,
+              waitMs: args.wait_ms,
+              timeoutMs: args.timeout_ms,
+            });
+            options?.onLifecycleLog?.("info", {
+              event: "legion_add",
+              legion_id: args.legion_id,
+              members: added.added.map((m) => m.name),
+            });
+            return jsonResult(added);
           }
           case "switch_model": {
             engine.assertCommanderAllowed();
             if (!args.legion_id || !args.name) {
               throw new Error('action="switch_model" requires "legion_id" and "name".');
             }
-            return jsonResult(
-              await engine.switchModel({
-                legionId: args.legion_id,
-                name: args.name,
-                executor: args.executor,
-                model: args.model,
-                effort: args.effort,
-                wake: args.wake,
-                reason: args.reason,
-              })
-            );
+            const switched = await engine.switchModel({
+              legionId: args.legion_id,
+              name: args.name,
+              executor: args.executor,
+              model: args.model,
+              effort: args.effort,
+              wake: args.wake,
+              reason: args.reason,
+            });
+            options?.onLifecycleLog?.("info", {
+              event: "legion_switch_model",
+              legion_id: args.legion_id,
+              member: args.name,
+              executor: switched.member.executor,
+              model: switched.member.model,
+            });
+            return jsonResult(switched);
           }
           case "kill": {
             engine.assertCommanderAllowed();
             if (!args.legion_id || !args.name) {
               throw new Error('action="kill" requires "legion_id" and "name".');
             }
-            return jsonResult(
-              await engine.killMember({
-                legionId: args.legion_id,
-                name: args.name,
-                force: args.force,
-              })
-            );
+            if (args.force === true && options?.confirmHighRiskAction) {
+              const check = await options.confirmHighRiskAction({
+                action: "marshai_legion(kill, force=true)",
+                message: `Force-kill legion member "${args.name}" in "${args.legion_id}"?`,
+                detail: "force=true bypasses dirty-worktree protection and removes the member's managed worktree.",
+                signal: extra?.signal,
+              });
+              if (!check.allowed) {
+                return jsonResult({ error: check.reason ?? "Action declined." }, true);
+              }
+            }
+            const killed = await engine.killMember({
+              legionId: args.legion_id,
+              name: args.name,
+              force: args.force,
+            });
+            options?.onLifecycleLog?.("notice", {
+              event: "legion_kill",
+              legion_id: args.legion_id,
+              member: args.name,
+              force: Boolean(args.force),
+            });
+            return jsonResult(killed);
           }
           case "channel": {
             if (!args.legion_id || !args.channel_action) {
@@ -272,7 +334,12 @@ export function registerLegionTools(
           case "finish": {
             engine.assertCommanderAllowed();
             if (!args.legion_id) throw new Error('action="finish" requires "legion_id".');
-            return jsonResult({ legion: engine.finishLegion(args.legion_id, args.summary) });
+            const finished = engine.finishLegion(args.legion_id, args.summary);
+            options?.onLifecycleLog?.("info", {
+              event: "legion_finish",
+              legion_id: finished.legionId,
+            });
+            return jsonResult({ legion: finished });
           }
           case "overview": {
             if (!args.legion_id) throw new Error('action="overview" requires "legion_id".');
@@ -294,6 +361,7 @@ export function registerLegionTools(
       title: "Legion Message Board",
       description:
         "Post messages (supporting @member, @all, @#channel, #seq, [done]/[checkpoint]/[stall]/[quota], Screenshot: refs), read board history, or wait for new board updates with progress heartbeats. Exempt from executor recursion depth limits so legion workers can collaborate directly.",
+      annotations: BOARD_ANNOTATIONS,
       inputSchema: {
         action: z.enum(["post", "read", "wait"]).describe("Board action."),
         legion_id: z
