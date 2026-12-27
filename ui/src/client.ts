@@ -24,6 +24,7 @@ import type {
   TaskStatsReport,
   TaskStatus,
 } from "./types";
+import { initThemeController, syncHostTheme, syncOsTheme } from "./theme";
 import { pathToFileUri } from "./utils";
 
 export interface ListTasksParams {
@@ -82,21 +83,11 @@ export interface DashboardClient {
   dispose(): void;
 }
 
-function applyOsTheme(): void {
-  const prefersDark =
-    typeof window !== "undefined" &&
-    window.matchMedia?.("(prefers-color-scheme: dark)").matches;
-  const theme = prefersDark ? "dark" : "light";
-  document.documentElement.dataset.theme = theme;
-  document.documentElement.style.colorScheme = theme;
-}
-
 function applyHostContext(ctx: McpUiHostContext | undefined): void {
   if (!ctx) return;
   if (ctx.theme) {
-    applyDocumentTheme(ctx.theme);
-    document.documentElement.dataset.theme = ctx.theme;
-    document.documentElement.style.colorScheme = ctx.theme;
+    const resolved = syncHostTheme(ctx.theme === "light" ? "light" : "dark");
+    applyDocumentTheme(resolved);
   }
   if (ctx.styles?.variables) {
     applyHostStyleVariables(ctx.styles.variables);
@@ -115,10 +106,12 @@ class HttpDashboardClient implements DashboardClient {
   };
 
   private mediaQuery: MediaQueryList | null = null;
-  private onThemeChange = () => applyOsTheme();
+  private onThemeChange = () => {
+    syncOsTheme();
+  };
 
   constructor() {
-    applyOsTheme();
+    initThemeController();
     if (typeof window !== "undefined" && window.matchMedia) {
       this.mediaQuery = window.matchMedia("(prefers-color-scheme: dark)");
       this.mediaQuery.addEventListener?.("change", this.onThemeChange);
@@ -272,6 +265,7 @@ class McpAppDashboardClient implements DashboardClient {
   }
 
   static async create(): Promise<McpAppDashboardClient> {
+    initThemeController();
     const app = new App({ name: "MarshAI Dashboard", version: "0.4.1" }, {});
     const client = new McpAppDashboardClient(app);
 

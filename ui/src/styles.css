@@ -1,61 +1,93 @@
-/* MarshAI Dashboard — Antigravity-native tokens with crisp dark & light fallbacks */
+/* MarshAI Dashboard — APCA-calibrated Obsidian & Paper tokens with explicit Light/Dark/System support */
 
 :root {
   color-scheme: dark;
-  --marsh-bg: var(--color-background-primary, #0c0e14);
-  --marsh-surface: var(--color-background-secondary, #141824);
-  --marsh-surface-2: var(--color-background-tertiary, #1c2131);
-  --marsh-surface-3: #242a3d;
-  --marsh-surface-hover: color-mix(in srgb, var(--marsh-surface-2) 85%, #ffffff 7%);
-  --marsh-text-primary: var(--color-text-primary, #edf0f7);
-  --marsh-text-secondary: var(--color-text-secondary, #a2acc2);
-  --marsh-text-muted: var(--color-text-tertiary, #737e96);
-  --marsh-border: var(--color-border-primary, rgba(255, 255, 255, 0.055));
-  --marsh-border-strong: var(--color-border-secondary, rgba(255, 255, 255, 0.12));
-  --marsh-accent: #818cf8;
-  --marsh-accent-bg: rgba(129, 140, 248, 0.14);
+  --marsh-bg: var(--color-background-primary, #080b11);
+  --marsh-surface: var(--color-background-secondary, #111622);
+  --marsh-surface-2: var(--color-background-tertiary, #1a2233);
+  --marsh-surface-3: #253048;
+  --marsh-surface-hover: #212b40;
+  --marsh-text-primary: var(--color-text-primary, #f4f7fc);
+  --marsh-text-secondary: var(--color-text-secondary, #c1cde0);
+  --marsh-text-muted: var(--color-text-tertiary, #93a3bd);
+  --marsh-border: var(--color-border-primary, rgba(148, 163, 184, 0.13));
+  --marsh-border-strong: var(--color-border-secondary, rgba(148, 163, 184, 0.24));
+  --marsh-accent: #38bdf8;
+  --marsh-accent-bg: rgba(56, 189, 248, 0.16);
   --marsh-ok: #34d399;
-  --marsh-ok-bg: rgba(52, 211, 153, 0.13);
+  --marsh-ok-bg: rgba(52, 211, 153, 0.16);
   --marsh-warn: #fbbf24;
-  --marsh-warn-bg: rgba(251, 191, 36, 0.14);
-  --marsh-err: #f87171;
-  --marsh-err-bg: rgba(248, 113, 113, 0.14);
-  --marsh-info: #60a5fa;
-  --marsh-info-bg: rgba(96, 165, 250, 0.14);
-  --marsh-king: #e5c07b;
-  --marsh-king-bright: #f5deb3;
-  --marsh-king-bg: rgba(229, 192, 123, 0.12);
+  --marsh-warn-bg: rgba(251, 191, 36, 0.16);
+  --marsh-err: #fb7185;
+  --marsh-err-bg: rgba(251, 113, 133, 0.16);
+  --marsh-info: #38bdf8;
+  --marsh-info-bg: rgba(56, 189, 248, 0.16);
+  --marsh-king: #f0c46b;
+  --marsh-king-bright: #fce4a8;
+  --marsh-king-bg: rgba(240, 196, 107, 0.15);
+  --marsh-card-shadow: 0 1px 0 rgba(255, 255, 255, 0.03) inset, 0 4px 16px rgba(0, 0, 0, 0.24);
   --marsh-font: var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif);
   --marsh-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
-  --marsh-radius: 8px;
+  --marsh-radius: 9px;
   --marsh-radius-sm: 6px;
+}
+
+/* Explicit Dark override (ignores opposite-mode host variables when user selects Dark) */
+:root[data-theme="dark"][data-theme-mode="dark"] {
+  color-scheme: dark;
+  --marsh-bg: #080b11;
+  --marsh-surface: #111622;
+  --marsh-surface-2: #1a2233;
+  --marsh-surface-3: #253048;
+  --marsh-surface-hover: #212b40;
+  --marsh-text-primary: #f4f7fc;
+  --marsh-text-secondary: #c1cde0;
+  --marsh-text-muted: #93a3bd;
+  --marsh-border: rgba(148, 163, 184, 0.13);
+  --marsh-border-strong: rgba(148, 163, 184, 0.24);
 }
 
 :root[data-theme="light"] {
   color-scheme: light;
-  --marsh-bg: var(--color-background-primary, #f1f3f7);
+  --marsh-bg: var(--color-background-primary, #eef1f6);
   --marsh-surface: var(--color-background-secondary, #ffffff);
-  --marsh-surface-2: var(--color-background-tertiary, #e9ecf3);
-  --marsh-surface-3: #dfe4ee;
-  --marsh-surface-hover: #e2e6ef;
-  --marsh-text-primary: var(--color-text-primary, #141821);
-  --marsh-text-secondary: var(--color-text-secondary, #4b5568);
-  --marsh-text-muted: var(--color-text-tertiary, #6e788d);
-  --marsh-border: var(--color-border-primary, rgba(20, 24, 33, 0.06));
-  --marsh-border-strong: var(--color-border-secondary, rgba(20, 24, 33, 0.13));
-  --marsh-accent: #4f46e5;
-  --marsh-accent-bg: rgba(79, 70, 229, 0.1);
-  --marsh-ok: #059669;
-  --marsh-ok-bg: rgba(5, 150, 105, 0.1);
+  --marsh-surface-2: var(--color-background-tertiary, #e4e9f2);
+  --marsh-surface-3: #d4dceb;
+  --marsh-surface-hover: #dce2ee;
+  --marsh-text-primary: var(--color-text-primary, #0f172a);
+  --marsh-text-secondary: var(--color-text-secondary, #334155);
+  --marsh-text-muted: var(--color-text-tertiary, #526077);
+  --marsh-border: var(--color-border-primary, rgba(15, 23, 42, 0.1));
+  --marsh-border-strong: var(--color-border-secondary, rgba(15, 23, 42, 0.2));
+  --marsh-accent: #0284c7;
+  --marsh-accent-bg: rgba(2, 132, 199, 0.12);
+  --marsh-ok: #047857;
+  --marsh-ok-bg: rgba(4, 120, 87, 0.12);
   --marsh-warn: #b45309;
-  --marsh-warn-bg: rgba(180, 83, 9, 0.1);
-  --marsh-err: #dc2626;
-  --marsh-err-bg: rgba(220, 38, 38, 0.1);
-  --marsh-info: #2563eb;
-  --marsh-info-bg: rgba(37, 99, 235, 0.1);
-  --marsh-king: #9a6b16;
-  --marsh-king-bright: #f3d595;
-  --marsh-king-bg: rgba(154, 107, 22, 0.11);
+  --marsh-warn-bg: rgba(180, 83, 9, 0.12);
+  --marsh-err: #be123c;
+  --marsh-err-bg: rgba(190, 18, 60, 0.11);
+  --marsh-info: #0284c7;
+  --marsh-info-bg: rgba(2, 132, 199, 0.12);
+  --marsh-king: #9a6708;
+  --marsh-king-bright: #fce4a8;
+  --marsh-king-bg: rgba(154, 103, 8, 0.13);
+  --marsh-card-shadow: 0 1px 2px rgba(15, 23, 42, 0.06), 0 4px 12px rgba(15, 23, 42, 0.04);
+}
+
+/* Explicit Light override (ignores dark host variables when user selects Light) */
+:root[data-theme="light"][data-theme-mode="light"] {
+  color-scheme: light;
+  --marsh-bg: #eef1f6;
+  --marsh-surface: #ffffff;
+  --marsh-surface-2: #e4e9f2;
+  --marsh-surface-3: #d4dceb;
+  --marsh-surface-hover: #dce2ee;
+  --marsh-text-primary: #0f172a;
+  --marsh-text-secondary: #334155;
+  --marsh-text-muted: #526077;
+  --marsh-border: rgba(15, 23, 42, 0.1);
+  --marsh-border-strong: rgba(15, 23, 42, 0.2);
 }
 
 *,
@@ -5333,6 +5365,559 @@ body,
   }
 }
 
+/* =========================================================
+   PR #18: MarshAI Tactical Editorial Identity, Theme Switcher,
+   APCA Contrast Separation & Port-Routed Interactive Flow
+   ========================================================= */
+
+html,
+body,
+.topbar,
+.swarm-compact-header,
+.ov-command-deck,
+.ov-formation,
+.ov-run,
+.ov-thread,
+.ws-cluster,
+.ws-handoff-strip {
+  transition: background-color 0.18s ease, border-color 0.18s ease, color 0.16s ease;
+}
+
+/* Explicit Topbar Theme Switcher (System / Light / Dark) */
+.theme-switcher {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  gap: 1px;
+  border-radius: 7px;
+  background: var(--marsh-surface-2);
+  border: 1px solid var(--marsh-border);
+  flex-shrink: 0;
+}
+
+.theme-switcher button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 20px;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--marsh-text-muted);
+  cursor: pointer;
+  transition: background-color 0.14s ease, color 0.14s ease, transform 0.1s ease;
+}
+
+.theme-switcher button:hover {
+  color: var(--marsh-text-primary);
+  background: color-mix(in srgb, var(--marsh-surface-3) 65%, transparent);
+}
+
+.theme-switcher button.active {
+  background: var(--marsh-surface);
+  color: var(--marsh-king);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.22);
+}
+
+.theme-switcher .theme-cycle-btn {
+  width: 24px;
+  height: 20px;
+  color: var(--marsh-text-secondary);
+}
+
+.theme-switcher .theme-cycle-btn[data-theme-pref="light"],
+.theme-switcher .theme-cycle-btn[data-theme-pref="dark"] {
+  color: var(--marsh-king);
+}
+
+/* Distinct MarshAI Pill-Track Swarm Tabs (replaces plain underline clone) */
+.swarm-compact-header {
+  padding: 9px 14px 8px;
+  background: var(--marsh-surface);
+  border-bottom: 1px solid var(--marsh-border);
+  gap: 7px;
+}
+
+.swarm-underline-tabs {
+  gap: 4px;
+  margin-top: 0;
+  padding: 3px;
+  border-radius: 9px;
+  background: var(--marsh-bg);
+  border: 1px solid var(--marsh-border);
+}
+
+.sw-utab {
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 6px;
+  font-size: 12px;
+  color: var(--marsh-text-secondary);
+}
+
+.sw-utab::after {
+  display: none;
+}
+
+.sw-utab:hover {
+  background: var(--marsh-surface-2);
+  color: var(--marsh-text-primary);
+}
+
+.sw-utab.active {
+  background: var(--marsh-surface);
+  color: var(--marsh-text-primary);
+  box-shadow:
+    inset 0 -2px 0 var(--marsh-king),
+    0 1px 3px rgba(0, 0, 0, 0.22);
+}
+
+.sw-utab.active .sw-utab-count {
+  color: var(--marsh-king);
+  font-weight: 600;
+}
+
+/* MarshAI Signature Command Deck (Overview Hero) */
+.ov-command-deck {
+  position: relative;
+  padding: 12px 13px 11px 15px;
+  border-radius: 11px;
+  background: var(--marsh-surface);
+  border: 1px solid var(--marsh-border);
+  box-shadow: var(--marsh-card-shadow);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  overflow: hidden;
+}
+
+.ov-command-deck::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 3px;
+  background: linear-gradient(180deg, var(--marsh-king), var(--marsh-accent));
+}
+
+.deck-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.deck-kicker {
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--marsh-king);
+}
+
+.deck-execs {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.deck-exec-pill {
+  font-size: 10px;
+  line-height: 16px;
+  padding: 0 6px;
+  border-radius: 5px;
+  background: var(--marsh-surface-2);
+  border: 1px solid var(--marsh-border);
+  color: var(--marsh-text-secondary);
+}
+
+.worker-exec-tag {
+  font-size: 9.5px;
+  padding: 0 5px;
+  border-radius: 4px;
+  background: var(--marsh-surface-3);
+  color: var(--marsh-text-secondary);
+}
+
+.deck-goal-title {
+  font-size: 14px;
+  font-weight: 650;
+  line-height: 1.38;
+  color: var(--marsh-text-primary);
+  letter-spacing: -0.01em;
+}
+
+.deck-goal-sub {
+  color: var(--marsh-text-secondary);
+  line-height: 1.42;
+}
+
+.deck-horizon-btn {
+  width: 100%;
+  padding: 7px 9px;
+  border-radius: 8px;
+  border: 1px solid var(--marsh-border);
+  background: var(--marsh-bg);
+  color: var(--marsh-text-primary);
+  font: inherit;
+  text-align: left;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  cursor: pointer;
+  transition: background-color 0.14s ease, border-color 0.14s ease;
+}
+
+.deck-horizon-btn:hover {
+  background: var(--marsh-surface-2);
+  border-color: var(--marsh-border-strong);
+}
+
+.deck-horizon-top {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.deck-horizon-stat {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  font-size: 12px;
+}
+
+.deck-horizon-stat strong {
+  color: var(--marsh-text-primary);
+  font-weight: 700;
+}
+
+.deck-horizon-frac {
+  font-size: 11px;
+  color: var(--marsh-text-secondary);
+}
+
+.deck-mini-tag {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+
+.deck-mini-tag.is-live {
+  background: var(--marsh-info-bg);
+  color: var(--marsh-info);
+}
+
+.deck-mini-tag.is-warn {
+  background: var(--marsh-warn-bg);
+  color: var(--marsh-warn);
+}
+
+.deck-horizon-track {
+  display: flex;
+  gap: 2px;
+  height: 5px;
+  border-radius: 999px;
+  background: var(--marsh-surface-3);
+  overflow: hidden;
+}
+
+.deck-horizon-track i {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  transition: width 0.35s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.deck-horizon-track i.is-done {
+  background: var(--marsh-ok);
+}
+
+.deck-horizon-track i.is-running {
+  background: var(--marsh-accent);
+}
+
+.deck-horizon-track i.is-blocked {
+  background: var(--marsh-warn);
+}
+
+.deck-checklist {
+  padding: 4px 2px 2px;
+}
+
+.lead-strip.deck-lead {
+  background: color-mix(in srgb, var(--marsh-king) 10%, var(--marsh-surface-2));
+  border: 1px solid color-mix(in srgb, var(--marsh-king) 28%, var(--marsh-border));
+}
+
+.lead-strip-note {
+  color: var(--marsh-text-secondary);
+}
+
+/* Elevated Surface Contrast & APCA Readability Refinements */
+.ov-formation,
+.ov-run,
+.ov-thread,
+.ws-cluster,
+.ws-detail-card,
+.ws-handoff-strip,
+.milestone-item.compact,
+.shot-row {
+  border: 1px solid var(--marsh-border);
+  box-shadow: var(--marsh-card-shadow);
+}
+
+.live-shimmer-text {
+  background: linear-gradient(
+    105deg,
+    var(--marsh-text-secondary) 24%,
+    var(--marsh-text-primary) 48%,
+    var(--marsh-text-secondary) 72%
+  );
+  background-size: 220% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: textShimmer 2.5s linear infinite;
+}
+
+/* Upgraded Interactive Port-Routed Flow UX */
+.flow-legend {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 5px 10px;
+  border-radius: 8px;
+  background: var(--marsh-surface);
+  border: 1px solid var(--marsh-border);
+  color: var(--marsh-text-secondary);
+}
+
+.flow-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.leg-swatch {
+  width: 14px;
+  height: 2.5px;
+  border-radius: 999px;
+  display: inline-block;
+}
+
+.leg-swatch.is-king {
+  background: var(--marsh-king);
+}
+
+.leg-swatch.is-worker {
+  background: var(--marsh-accent);
+}
+
+.leg-swatch.is-in {
+  background: var(--marsh-ok);
+}
+
+.flow-legend-hint {
+  color: var(--marsh-text-muted);
+  font-size: 10.5px;
+}
+
+.ws-map-wrap {
+  gap: 24px;
+}
+
+.ws-beam-path.tone-ambient {
+  stroke: var(--marsh-text-muted);
+  stroke-width: 1.15;
+  stroke-opacity: 0.24;
+  stroke-dasharray: 3 4;
+}
+
+.ws-beam-path.tone-king {
+  stroke: var(--marsh-king);
+  stroke-width: 2.1;
+  stroke-opacity: 0.92;
+}
+
+.ws-beam-path.tone-worker {
+  stroke: var(--marsh-accent);
+  stroke-width: 2.1;
+  stroke-opacity: 0.92;
+}
+
+.ws-beam-path.tone-incoming {
+  stroke: var(--marsh-ok);
+  stroke-width: 2.1;
+  stroke-opacity: 0.92;
+}
+
+.ws-beam-port.tone-king {
+  fill: var(--marsh-king);
+}
+
+.ws-beam-port.tone-worker {
+  fill: var(--marsh-accent);
+}
+
+.ws-beam-port.tone-incoming {
+  fill: var(--marsh-ok);
+}
+
+.ws-beam-orb.tone-king {
+  fill: #fef3c7;
+  filter: drop-shadow(0 0 4px var(--marsh-king));
+}
+
+.ws-beam-orb.tone-worker {
+  fill: #e0f2fe;
+  filter: drop-shadow(0 0 4px var(--marsh-accent));
+}
+
+.ws-beam-orb.tone-incoming {
+  fill: #d1fae5;
+  filter: drop-shadow(0 0 4px var(--marsh-ok));
+}
+
+.ws-beam-badge-bg {
+  fill: var(--marsh-surface);
+  stroke-width: 1.25;
+}
+
+.ws-beam-badge-bg.tone-king {
+  stroke: var(--marsh-king);
+}
+
+.ws-beam-badge-bg.tone-worker {
+  stroke: var(--marsh-accent);
+}
+
+.ws-beam-badge-bg.tone-incoming {
+  stroke: var(--marsh-ok);
+}
+
+.ws-beam-badge-txt {
+  fill: var(--marsh-text-primary);
+  font-family: var(--marsh-mono);
+  font-size: 9px;
+  font-weight: 700;
+}
+
+.ws-hub-card.is-spotlight,
+.ws-piece-btn.is-spotlight .piece-tile {
+  box-shadow:
+    0 0 0 2px var(--marsh-accent),
+    0 0 18px color-mix(in srgb, var(--marsh-accent) 28%, transparent);
+}
+
+.ws-hub-card.is-dimmed,
+.ws-piece-btn.is-dimmed {
+  opacity: 0.34;
+}
+
+/* Synchronized Handoff Trail Inspector */
+.ws-handoff-strip {
+  position: relative;
+  z-index: 2;
+  padding: 9px 11px;
+  border-radius: 10px;
+  background: var(--marsh-surface);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ws-handoff-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.ws-handoff-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.ws-handoff-row {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 8px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: var(--marsh-bg);
+  color: var(--marsh-text-primary);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 0.13s ease, border-color 0.13s ease;
+}
+
+.ws-handoff-row:hover {
+  background: var(--marsh-surface-2);
+  border-color: var(--marsh-border-strong);
+}
+
+.ws-handoff-row.is-current {
+  border-color: color-mix(in srgb, var(--marsh-accent) 60%, transparent);
+  background: color-mix(in srgb, var(--marsh-accent) 10%, var(--marsh-surface-2));
+}
+
+.ws-handoff-row.dir-in .ws-handoff-route {
+  color: var(--marsh-ok);
+}
+
+.ws-handoff-row.dir-out .ws-handoff-route {
+  color: var(--marsh-king);
+}
+
+.ws-handoff-route {
+  font-weight: 600;
+  color: var(--marsh-accent);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.ws-handoff-msg {
+  color: var(--marsh-text-secondary);
+  min-width: 0;
+}
+
+@media (max-width: 520px) {
+  .swarm-compact-header {
+    padding: 7px 10px;
+  }
+  .sw-utab {
+    padding: 0 7px;
+    font-size: 11.5px;
+    height: 25px;
+  }
+  .ov-command-deck {
+    padding: 10px 10px 10px 13px;
+  }
+  .flow-legend {
+    gap: 7px;
+    padding: 4px 8px;
+  }
+  .flow-legend-hint {
+    display: none;
+  }
+  .ws-handoff-row {
+    gap: 5px;
+    padding: 5px 6px;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .view-stage,
   .tab-transition-panel,
@@ -5351,6 +5936,9 @@ body,
   .live-shimmer-text {
     background: none;
     color: var(--marsh-text-secondary);
+  }
+  .ws-beam-orb {
+    display: none;
   }
   .collapse-wrap {
     transition: none;
