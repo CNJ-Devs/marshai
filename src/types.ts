@@ -176,6 +176,7 @@ export interface ResumeRequest {
   prompt: string;
   model?: string;
   effort?: EffortLevel;
+  sandbox?: SandboxMode;
   worktree?: boolean;
   skipGitRepoCheck?: boolean;
   useOutputSchema?: boolean;
@@ -243,6 +244,8 @@ export interface ExecutorAdapter {
     stdout: string;
     stderr: string;
     outputPath: string;
+    logPath?: string;
+    stdoutTruncated?: boolean;
   }): ParsedFinalOutput;
 }
 

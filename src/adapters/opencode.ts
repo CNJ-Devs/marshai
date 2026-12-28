@@ -1,5 +1,6 @@
 import type {
   AdapterHealth,
+  EffortLevel,
   ExecutorAdapter,
   ExecutorProfileConfig,
   ParsedFinalOutput,
@@ -21,9 +22,42 @@ import {
 } from "./healthcheck.js";
 import {
   buildGitReviewPrompt,
+  extractDeniedActions,
   extractTokensUsed,
+  formatDeniedActionsError,
   isStructuredTaskResult,
+  readErrorString,
+  stripFlagFromExtraArgs,
 } from "./parse.js";
+
+function appendVariantAndExtraArgs(
+  args: string[],
+  profile: ExecutorProfileConfig,
+  effort?: EffortLevel
+): string[] {
+  const { beforeDoubleDash, afterDoubleDash } = profile.extraArgs?.length
+    ? stripFlagFromExtraArgs(profile.extraArgs, ["--variant"], Boolean(effort))
+    : { beforeDoubleDash: [], afterDoubleDash: [] };
+  if (beforeDoubleDash.length) {
+    args.push(...beforeDoubleDash);
+  }
+  if (effort) {
+    args.push("--variant", effort);
+  }
+  return afterDoubleDash;
+}
+
+function appendOpenCodePrompt(
+  args: string[],
+  finalPrompt: string,
+  afterDoubleDash: readonly string[]
+): void {
+  if (afterDoubleDash.length > 0) {
+    args.push("--", ...afterDoubleDash.slice(1), finalPrompt);
+  } else {
+    args.push("--", finalPrompt);
+  }
+}
 
 const PROVIDER_ENV_KEYS = [
   "OPENAI_API_KEY",
@@ -265,15 +299,10 @@ export class OpenCodeAdapter implements ExecutorAdapter {
     if (model) {
       args.push("-m", model);
     }
-    if (effort) {
-      args.push("--variant", effort);
-    }
-    if (profile.extraArgs?.length) {
-      args.push(...profile.extraArgs);
-    }
+    const afterDoubleDash = appendVariantAndExtraArgs(args, profile, effort);
 
     const finalPrompt = appendStructuredSuffix(req.prompt, useSchema);
-    args.push("--", finalPrompt);
+    appendOpenCodePrompt(args, finalPrompt, afterDoubleDash);
 
     return {
       command: profile.command,
@@ -288,24 +317,23 @@ export class OpenCodeAdapter implements ExecutorAdapter {
     profile: ExecutorProfileConfig,
     _paths: TaskPaths
   ): SpawnSpec {
+    const sandbox = req.sandbox ?? profile.sandbox;
     const useSchema = req.useOutputSchema ?? profile.useOutputSchema ?? true;
     const model = req.model ?? profile.model;
     const effort = req.effort ?? profile.effort;
 
     const args: string[] = ["run", "--format", "json", "-s", req.sessionId];
+    if (sandbox) {
+      args.push("--agent", mapSandboxToOpenCodeAgent(sandbox));
+    }
 
     if (model) {
       args.push("-m", model);
     }
-    if (effort) {
-      args.push("--variant", effort);
-    }
-    if (profile.extraArgs?.length) {
-      args.push(...profile.extraArgs);
-    }
+    const afterDoubleDash = appendVariantAndExtraArgs(args, profile, effort);
 
     const finalPrompt = appendStructuredSuffix(req.prompt, useSchema);
-    args.push("--", finalPrompt);
+    appendOpenCodePrompt(args, finalPrompt, afterDoubleDash);
 
     return {
       command: profile.command,
@@ -330,18 +358,13 @@ export class OpenCodeAdapter implements ExecutorAdapter {
     if (model) {
       args.push("-m", model);
     }
-    if (effort) {
-      args.push("--variant", effort);
-    }
-    if (profile.extraArgs?.length) {
-      args.push(...profile.extraArgs);
-    }
+    const afterDoubleDash = appendVariantAndExtraArgs(args, profile, effort);
 
     const reviewPrompt = appendStructuredSuffix(
-      buildGitReviewPrompt(req, { env }),
+      buildGitReviewPrompt(req, { env, noShell: true, maxInlineBytes: 48_000 }),
       useSchema
     );
-    args.push("--", reviewPrompt);
+    appendOpenCodePrompt(args, reviewPrompt, afterDoubleDash);
 
     return {
       command: profile.command,
@@ -380,6 +403,7 @@ export class OpenCodeAdapter implements ExecutorAdapter {
     let totalTokens = 0;
     let sawTokens = false;
     const textChunks: string[] = [];
+    const deniedActions: string[] = [];
     let error: string | undefined;
 
     for (const rawLine of input.stdout.split(/\r?\n/)) {
@@ -405,6 +429,12 @@ export class OpenCodeAdapter implements ExecutorAdapter {
         sawTokens = true;
       }
 
+      for (const label of extractDeniedActions(obj)) {
+        if (!deniedActions.includes(label)) {
+          deniedActions.push(label);
+        }
+      }
+
       const type = typeof obj.type === "string" ? obj.type : undefined;
       const part =
         obj.part && typeof obj.part === "object" && !Array.isArray(obj.part)
@@ -414,24 +444,10 @@ export class OpenCodeAdapter implements ExecutorAdapter {
       if (type === "text" && typeof part?.text === "string" && part.text.trim()) {
         textChunks.push(part.text.trim());
       } else if (type === "error") {
-        const errObj =
-          obj.error && typeof obj.error === "object" && !Array.isArray(obj.error)
-            ? (obj.error as Record<string, unknown>)
-            : undefined;
-        const errData =
-          errObj?.data &&
-          typeof errObj.data === "object" &&
-          !Array.isArray(errObj.data)
-            ? (errObj.data as Record<string, unknown>)
-            : undefined;
-        const msg =
-          (typeof errData?.message === "string" && errData.message.trim()) ||
-          (typeof errObj?.message === "string" && errObj.message.trim()) ||
-          (typeof obj.message === "string" && obj.message.trim()) ||
-          (typeof obj.error === "string" && obj.error.trim());
-        if (msg) {
-          error = msg;
-        }
+        error =
+          readErrorString(obj.error) ??
+          readErrorString(obj.message) ??
+          "OpenCode execution error";
       }
     }
 
@@ -442,6 +458,10 @@ export class OpenCodeAdapter implements ExecutorAdapter {
     const result =
       (lastChunk ? tryParseStructuredFromText(lastChunk) : undefined) ??
       (joinedText ? tryParseStructuredFromText(joinedText) : undefined);
+
+    if (!error && deniedActions.length > 0 && (!result || result.status === "failed")) {
+      error = formatDeniedActionsError(deniedActions);
+    }
 
     return {
       sessionId,

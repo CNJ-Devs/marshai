@@ -3,7 +3,7 @@ import { once } from "node:events";
 import fs from "node:fs";
 import path from "node:path";
 import { getAdapter } from "./adapters/index.js";
-import { isStructuredTaskResult } from "./adapters/parse.js";
+import { parseOutputFile } from "./adapters/parse.js";
 import { getMarshaiHome, loadConfig, resolveExecutorProfile } from "./config.js";
 import {
   captureCurrentProcessIdentity,
@@ -111,16 +111,27 @@ export interface ExecutorLegionContext {
   primaryChannel?: string;
 }
 
+const NO_SHELL_PLAN_ADAPTERS = new Set(["antigravity", "claude", "cursor", "opencode"]);
+
 /** Prepends an explicit worker-identity header so dispatched sessions recognize they are Executors, not the Commander. */
 export function wrapExecutorPrompt(
   prompt: string,
-  context: { taskId: string; executor: string; depth: number; legion?: ExecutorLegionContext }
+  context: {
+    taskId: string;
+    executor: string;
+    depth: number;
+    legion?: ExecutorLegionContext;
+    noShellReadOnly?: boolean;
+  }
 ): string {
+  const noShellNote = context.noShellReadOnly
+    ? " Shell/Bash commands are disabled or restricted in read-only plan mode; use file-read/search tools only."
+    : "";
   if (context.legion) {
     const ch = context.legion.primaryChannel ?? "main";
-    return `[MarshAI Executor Context: role=executor, task_id=${context.taskId}, executor=${context.executor}, depth=${context.depth}, legion_id=${context.legion.legionId}, member=@${context.legion.memberName}, channel=#${ch}. You are a specialist worker inside a MarshAI Legion. Execute your task directly in cwd. You MAY use marshai_board (read/post) to ask questions, coordinate with @peers, or share [checkpoint]/[done] updates on #${ch}, but do NOT spawn nested tasks via marshai_run, marshai_resume, marshai_review, or marshai_legion.]\n\n${prompt}`;
+    return `[MarshAI Executor Context: role=executor, task_id=${context.taskId}, executor=${context.executor}, depth=${context.depth}, legion_id=${context.legion.legionId}, member=@${context.legion.memberName}, channel=#${ch}. You are a specialist worker inside a MarshAI Legion. Execute your task directly in cwd. You MAY use marshai_board (read/post) to ask questions, coordinate with @peers, or share [checkpoint]/[done] updates on #${ch}, but do NOT spawn nested tasks via marshai_run, marshai_resume, marshai_review, or marshai_legion.${noShellNote}]\n\n${prompt}`;
   }
-  return `[MarshAI Executor Context: role=executor, task_id=${context.taskId}, executor=${context.executor}, depth=${context.depth}. You are an execution worker dispatched by a Commander, not the Commander. Execute this task directly in cwd and do NOT delegate back through marshai_* tools.]\n\n${prompt}`;
+  return `[MarshAI Executor Context: role=executor, task_id=${context.taskId}, executor=${context.executor}, depth=${context.depth}. You are an execution worker dispatched by a Commander, not the Commander. Execute this task directly in cwd and do NOT delegate back through marshai_* tools.${noShellNote}]\n\n${prompt}`;
 }
 
 function startProgressHeartbeat(
@@ -284,19 +295,6 @@ function assertValidCwd(cwd: string): string {
   const stat = fs.statSync(resolved);
   if (!stat.isDirectory()) throw new Error(`Working directory is not a directory: ${resolved}`);
   return resolved;
-}
-
-function parseOutputFile(outputPath: string): ParsedFinalOutput {
-  if (!fs.existsSync(outputPath)) return {};
-  const raw = fs.readFileSync(outputPath, "utf8").trim();
-  if (!raw) return {};
-  try {
-    const parsed: unknown = JSON.parse(raw);
-    if (isStructuredTaskResult(parsed)) return { result: parsed, rawLastMessage: raw };
-  } catch {
-    // Fall back to returning the plain text message.
-  }
-  return { rawLastMessage: raw };
 }
 
 async function terminateAndReap(child: ChildProcess): Promise<void> {
@@ -488,6 +486,8 @@ export class TaskRunner {
           executor: executorName,
           depth: nextDepth,
           legion: params.legionContext,
+          noShellReadOnly:
+            sandbox === "read-only" && NO_SHELL_PLAN_ADAPTERS.has(profile.adapter),
         }),
         model: params.model,
         effort: params.effort,
@@ -588,6 +588,10 @@ export class TaskRunner {
     const adapter = this.getAdapterFn(profile.adapter);
     const effectiveModel = params.model ?? parentTask?.model;
     const effectiveEffort = params.effort ?? parentTask?.effort;
+    const effectiveSandbox =
+      params.executor !== undefined && params.executor !== parentTask?.executor
+        ? (profile.sandbox ?? parentTask?.sandbox)
+        : (parentTask?.sandbox ?? profile.sandbox);
     const useOutputSchema =
       params.useOutputSchema ?? parentTask?.useOutputSchema ?? profile.useOutputSchema ?? true;
     const schemaPath = useOutputSchema ? ensureRuntimeSchemaFile(home) : undefined;
@@ -604,9 +608,12 @@ export class TaskRunner {
           executor: executorName,
           depth: nextDepth,
           legion: params.legionContext,
+          noShellReadOnly:
+            effectiveSandbox === "read-only" && NO_SHELL_PLAN_ADAPTERS.has(profile.adapter),
         }),
         model: effectiveModel,
         effort: effectiveEffort,
+        sandbox: effectiveSandbox,
         skipGitRepoCheck: params.skipGitRepoCheck,
         useOutputSchema,
       }, profile, paths);
@@ -618,6 +625,7 @@ export class TaskRunner {
         adapter,
         model: effectiveModel ?? profile.model,
         effort: effectiveEffort ?? profile.effort,
+        sandbox: effectiveSandbox,
         useOutputSchema,
         prompt: params.prompt,
         sessionOwner: extractSessionOwner(profile),
@@ -1108,11 +1116,18 @@ export class TaskRunner {
     const MAX_CAPTURE_BYTES = 2 * 1024 * 1024;
     let stdoutBuffer = "", stderrBuffer = "";
     let fullStdout = "", fullStderr = "";
+    let stdoutTruncated = false;
     let lastStderrLine = "";
 
-    const appendCaptured = (current: string, chunkText: string): string => {
-      if (current.length >= MAX_CAPTURE_BYTES) return current;
+    const appendCaptured = (current: string, chunkText: string, onTruncate?: () => void): string => {
+      if (current.length >= MAX_CAPTURE_BYTES) {
+        if (chunkText.length > 0) onTruncate?.();
+        return current;
+      }
       const remaining = MAX_CAPTURE_BYTES - current.length;
+      if (chunkText.length > remaining) {
+        onTruncate?.();
+      }
       return current + chunkText.slice(0, remaining);
     };
 
@@ -1148,7 +1163,9 @@ export class TaskRunner {
       if (logStream.destroyed || ioError) return;
       const text = chunk.toString();
       logStream.write(text);
-      fullStdout = appendCaptured(fullStdout, text);
+      fullStdout = appendCaptured(fullStdout, text, () => {
+        stdoutTruncated = true;
+      });
       stdoutBuffer += text;
       const lines = stdoutBuffer.split(/\r?\n/);
       stdoutBuffer = lines.pop() ?? "";
@@ -1198,13 +1215,15 @@ export class TaskRunner {
             stdout: fullStdout,
             stderr: fullStderr,
             outputPath: input.outputPath,
+            logPath: input.logPath,
+            stdoutTruncated,
           })
         : parseOutputFile(input.outputPath);
 
       if (parsedFinal.sessionId && !record.sessionId) {
         record.sessionId = parsedFinal.sessionId;
       }
-      if (parsedFinal.tokensUsed !== undefined) {
+      if (parsedFinal.tokensUsed !== undefined && (!stdoutTruncated || record.tokensUsed === undefined)) {
         record.tokensUsed = parsedFinal.tokensUsed;
       }
       let status: TaskRecord["status"];
@@ -1222,12 +1241,14 @@ export class TaskRunner {
       } else if (ioError) {
         status = "failed";
         errorMsg = ioError.message;
+      } else if (parsedFinal.error) {
+        status = "failed";
+        errorMsg = parsedFinal.error;
       } else if (exitCode === 0) {
         status = "completed";
       } else {
         status = "failed";
         errorMsg =
-          parsedFinal.error ||
           lastStderrLine ||
           `Executor exited with code ${exitCode ?? "null"}.`;
       }

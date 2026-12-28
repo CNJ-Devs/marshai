@@ -1,6 +1,7 @@
 import { ensureRuntimeSchemaFile } from "../schema.js";
 import type {
   AdapterHealth,
+  EffortLevel,
   ExecutorAdapter,
   ExecutorProfileConfig,
   ParsedFinalOutput,
@@ -22,7 +23,36 @@ import {
 import {
   buildGitReviewPrompt,
   parseJsonEnvelopeOutput,
+  stripFlagFromExtraArgs,
 } from "./parse.js";
+
+const UNSUPPORTED_AGY_EFFORTS = new Set<EffortLevel>(["ultra", "persistent"]);
+
+function assertSupportedAgyEffort(effort?: EffortLevel): void {
+  if (effort && UNSUPPORTED_AGY_EFFORTS.has(effort)) {
+    throw new Error(
+      `The "antigravity" adapter does not support effort="${effort}". Supported values: low, medium, high, xhigh, max.`
+    );
+  }
+}
+
+function appendEffortAndExtraArgs(
+  args: string[],
+  profile: ExecutorProfileConfig,
+  effort?: EffortLevel
+): string[] {
+  assertSupportedAgyEffort(effort);
+  const { beforeDoubleDash, afterDoubleDash } = profile.extraArgs?.length
+    ? stripFlagFromExtraArgs(profile.extraArgs, ["--effort"], Boolean(effort))
+    : { beforeDoubleDash: [], afterDoubleDash: [] };
+  if (beforeDoubleDash.length) {
+    args.push(...beforeDoubleDash);
+  }
+  if (effort) {
+    args.push("--effort", effort);
+  }
+  return afterDoubleDash;
+}
 
 function mapSandboxToAgyMode(sandbox: SandboxMode): string {
   switch (sandbox) {
@@ -216,13 +246,8 @@ export class AntigravityAdapter implements ExecutorAdapter {
     if (model) {
       args.push("--model", model);
     }
-    if (effort) {
-      args.push("--effort", effort);
-    }
-    if (profile.extraArgs?.length) {
-      args.push(...profile.extraArgs);
-    }
-    args.push("-p", req.prompt);
+    const afterDoubleDash = appendEffortAndExtraArgs(args, profile, effort);
+    args.push("-p", req.prompt, ...afterDoubleDash);
 
     return {
       command: profile.command,
@@ -237,17 +262,16 @@ export class AntigravityAdapter implements ExecutorAdapter {
     profile: ExecutorProfileConfig,
     paths: TaskPaths
   ): SpawnSpec {
-
+    const sandbox = req.sandbox ?? profile.sandbox;
     const useSchema = req.useOutputSchema ?? profile.useOutputSchema ?? true;
     const model = req.model ?? profile.model;
     const effort = req.effort ?? profile.effort;
 
-    const args: string[] = [
-      "--resume",
-      req.sessionId,
-      "--output-format",
-      "json",
-    ];
+    const args: string[] = [];
+    if (sandbox) {
+      args.push("--mode", mapSandboxToAgyMode(sandbox));
+    }
+    args.push("--resume", req.sessionId, "--output-format", "json");
 
     if (useSchema) {
       args.push("--json-schema", this.resolveSchemaPath(paths));
@@ -255,13 +279,8 @@ export class AntigravityAdapter implements ExecutorAdapter {
     if (model) {
       args.push("--model", model);
     }
-    if (effort) {
-      args.push("--effort", effort);
-    }
-    if (profile.extraArgs?.length) {
-      args.push(...profile.extraArgs);
-    }
-    args.push("-p", req.prompt);
+    const afterDoubleDash = appendEffortAndExtraArgs(args, profile, effort);
+    args.push("-p", req.prompt, ...afterDoubleDash);
 
     return {
       command: profile.command,
@@ -289,13 +308,12 @@ export class AntigravityAdapter implements ExecutorAdapter {
     if (model) {
       args.push("--model", model);
     }
-    if (effort) {
-      args.push("--effort", effort);
-    }
-    if (profile.extraArgs?.length) {
-      args.push(...profile.extraArgs);
-    }
-    args.push("-p", buildGitReviewPrompt(req, { env }));
+    const afterDoubleDash = appendEffortAndExtraArgs(args, profile, effort);
+    args.push(
+      "-p",
+      buildGitReviewPrompt(req, { env, noShell: true, maxInlineBytes: 48_000 }),
+      ...afterDoubleDash
+    );
 
     return {
       command: profile.command,

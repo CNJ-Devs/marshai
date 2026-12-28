@@ -1,5 +1,6 @@
 import type {
   AdapterHealth,
+  EffortLevel,
   ExecutorAdapter,
   ExecutorProfileConfig,
   ParsedFinalOutput,
@@ -22,7 +23,38 @@ import {
   buildGitReviewPrompt,
   loadTaskResultSchemaText,
   parseJsonEnvelopeOutput,
+  stripFlagFromExtraArgs,
 } from "./parse.js";
+
+const UNSUPPORTED_CLAUDE_EFFORTS = new Set<EffortLevel>(["ultra", "persistent"]);
+
+function assertSupportedClaudeEffort(effort?: EffortLevel): void {
+  if (effort && UNSUPPORTED_CLAUDE_EFFORTS.has(effort)) {
+    throw new Error(
+      `The "claude" adapter does not support effort="${effort}". Supported values: low, medium, high, xhigh, max.`
+    );
+  }
+}
+
+function appendEffortAndExtraArgs(
+  args: string[],
+  profile: ExecutorProfileConfig,
+  effort?: EffortLevel
+): void {
+  assertSupportedClaudeEffort(effort);
+  const { beforeDoubleDash, afterDoubleDash } = profile.extraArgs?.length
+    ? stripFlagFromExtraArgs(profile.extraArgs, ["--effort"], Boolean(effort))
+    : { beforeDoubleDash: [], afterDoubleDash: [] };
+  if (beforeDoubleDash.length) {
+    args.push(...beforeDoubleDash);
+  }
+  if (effort) {
+    args.push("--effort", effort);
+  }
+  if (afterDoubleDash.length) {
+    args.push(...afterDoubleDash);
+  }
+}
 
 function mapSandboxToPermissionMode(sandbox: SandboxMode): string {
   switch (sandbox) {
@@ -159,15 +191,10 @@ export class ClaudeAdapter implements ExecutorAdapter {
     if (model) {
       args.push("--model", model);
     }
-    if (effort) {
-      args.push("--effort", effort);
-    }
     if (req.ephemeral) {
       args.push("--no-session-persistence");
     }
-    if (profile.extraArgs?.length) {
-      args.push(...profile.extraArgs);
-    }
+    appendEffortAndExtraArgs(args, profile, effort);
 
     return {
       command: profile.command,
@@ -183,6 +210,7 @@ export class ClaudeAdapter implements ExecutorAdapter {
     profile: ExecutorProfileConfig,
     _paths: TaskPaths
   ): SpawnSpec {
+    const sandbox = req.sandbox ?? profile.sandbox;
     const useSchema = req.useOutputSchema ?? profile.useOutputSchema ?? true;
     const model = req.model ?? profile.model;
     const effort = req.effort ?? profile.effort;
@@ -194,6 +222,9 @@ export class ClaudeAdapter implements ExecutorAdapter {
       "--output-format",
       "json",
     ];
+    if (sandbox) {
+      args.push("--permission-mode", mapSandboxToPermissionMode(sandbox));
+    }
 
     if (useSchema) {
       args.push("--json-schema", this.getSchemaText());
@@ -201,12 +232,7 @@ export class ClaudeAdapter implements ExecutorAdapter {
     if (model) {
       args.push("--model", model);
     }
-    if (effort) {
-      args.push("--effort", effort);
-    }
-    if (profile.extraArgs?.length) {
-      args.push(...profile.extraArgs);
-    }
+    appendEffortAndExtraArgs(args, profile, effort);
 
     return {
       command: profile.command,
@@ -241,19 +267,14 @@ export class ClaudeAdapter implements ExecutorAdapter {
     if (model) {
       args.push("--model", model);
     }
-    if (effort) {
-      args.push("--effort", effort);
-    }
-    if (profile.extraArgs?.length) {
-      args.push(...profile.extraArgs);
-    }
+    appendEffortAndExtraArgs(args, profile, effort);
 
     return {
       command: profile.command,
       args,
       cwd: req.cwd,
       env,
-      stdin: buildGitReviewPrompt(req, { env }),
+      stdin: buildGitReviewPrompt(req, { env, noShell: true, maxInlineBytes: 120_000 }),
     };
   }
 

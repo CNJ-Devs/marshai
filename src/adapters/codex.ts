@@ -7,6 +7,7 @@ import type {
   EffortLevel,
   ExecutorAdapter,
   ExecutorProfileConfig,
+  ParsedFinalOutput,
   ParsedStdoutEvent,
   ResumeRequest,
   ReviewRequest,
@@ -22,7 +23,11 @@ import {
   isTransientProbeError,
   runCliProbe,
 } from "./healthcheck.js";
-import { buildGitReviewPrompt } from "./parse.js";
+import {
+  buildGitReviewPrompt,
+  parseOutputFile,
+  readErrorString,
+} from "./parse.js";
 
 const MODEL_REASONING_EFFORT_ASSIGN_RE =
   /^(?:"model_reasoning_effort"|'model_reasoning_effort'|model_reasoning_effort)\s*=/;
@@ -164,6 +169,78 @@ function readReviewModel(env: NodeJS.ProcessEnv): string | undefined {
     }
   }
   return undefined;
+}
+
+function extractCodexLineFields(obj: Record<string, unknown>): ParsedStdoutEvent {
+  const thread =
+    obj.thread && typeof obj.thread === "object"
+      ? (obj.thread as Record<string, unknown>)
+      : undefined;
+  const rawSession =
+    obj.thread_id ?? obj.session_id ?? thread?.id ?? undefined;
+  const sessionId = typeof rawSession === "string" ? rawSession : undefined;
+
+  const worktreeObj =
+    obj.worktree && typeof obj.worktree === "object"
+      ? (obj.worktree as Record<string, unknown>)
+      : undefined;
+  const rawWorktree =
+    obj.worktree_path ??
+    obj.worktreePath ??
+    worktreeObj?.path ??
+    thread?.worktree_path ??
+    undefined;
+  const worktreePath =
+    typeof rawWorktree === "string" && rawWorktree.length > 0
+      ? rawWorktree
+      : undefined;
+
+  let tokensUsed: number | undefined;
+  if (obj.usage && typeof obj.usage === "object") {
+    const usage = obj.usage as Record<string, unknown>;
+    if (typeof usage.total_tokens === "number") {
+      tokensUsed = usage.total_tokens;
+    } else if (
+      typeof usage.input_tokens === "number" ||
+      typeof usage.output_tokens === "number"
+    ) {
+      const input =
+        typeof usage.input_tokens === "number" ? usage.input_tokens : 0;
+      const output =
+        typeof usage.output_tokens === "number" ? usage.output_tokens : 0;
+      tokensUsed = input + output;
+    }
+  }
+
+  return { sessionId, tokensUsed, worktreePath };
+}
+
+const CODEX_LOG_TAIL_BYTES = 512 * 1024;
+
+function readLogTailText(logPath: string, maxBytes = CODEX_LOG_TAIL_BYTES): string | null {
+  if (!logPath) return null;
+  try {
+    const stat = fs.statSync(logPath);
+    if (stat.size <= 0) return "";
+    const start = Math.max(0, stat.size - maxBytes);
+    const len = stat.size - start;
+    const buf = Buffer.allocUnsafe(len);
+    const fd = fs.openSync(logPath, "r");
+    let bytesRead = 0;
+    try {
+      bytesRead = fs.readSync(fd, buf, 0, len, start);
+    } finally {
+      fs.closeSync(fd);
+    }
+    let text = buf.subarray(0, bytesRead).toString("utf8");
+    if (start > 0) {
+      const nl = text.indexOf("\n");
+      text = nl >= 0 ? text.slice(nl + 1) : "";
+    }
+    return text;
+  } catch {
+    return null;
+  }
 }
 
 export class CodexAdapter implements ExecutorAdapter {
@@ -322,49 +399,86 @@ export class CodexAdapter implements ExecutorAdapter {
     }
     try {
       const obj = JSON.parse(trimmed) as Record<string, unknown>;
-      const thread =
-        obj.thread && typeof obj.thread === "object"
-          ? (obj.thread as Record<string, unknown>)
-          : undefined;
-      const rawSession =
-        obj.thread_id ?? obj.session_id ?? thread?.id ?? undefined;
-      const sessionId = typeof rawSession === "string" ? rawSession : undefined;
-
-      const worktreeObj =
-        obj.worktree && typeof obj.worktree === "object"
-          ? (obj.worktree as Record<string, unknown>)
-          : undefined;
-      const rawWorktree =
-        obj.worktree_path ??
-        obj.worktreePath ??
-        worktreeObj?.path ??
-        thread?.worktree_path ??
-        undefined;
-      const worktreePath =
-        typeof rawWorktree === "string" && rawWorktree.length > 0
-          ? rawWorktree
-          : undefined;
-
-      let tokensUsed: number | undefined;
-      if (obj.usage && typeof obj.usage === "object") {
-        const usage = obj.usage as Record<string, unknown>;
-        if (typeof usage.total_tokens === "number") {
-          tokensUsed = usage.total_tokens;
-        } else if (
-          typeof usage.input_tokens === "number" ||
-          typeof usage.output_tokens === "number"
-        ) {
-          const input =
-            typeof usage.input_tokens === "number" ? usage.input_tokens : 0;
-          const output =
-            typeof usage.output_tokens === "number" ? usage.output_tokens : 0;
-          tokensUsed = input + output;
-        }
-      }
-
-      return { sessionId, tokensUsed, worktreePath };
+      return extractCodexLineFields(obj);
     } catch {
       return {};
     }
+  }
+
+  parseFinalOutput(input: {
+    stdout: string;
+    stderr: string;
+    outputPath: string;
+    logPath?: string;
+    stdoutTruncated?: boolean;
+  }): ParsedFinalOutput {
+    const fileParsed = parseOutputFile(input.outputPath);
+    let sessionId: string | undefined;
+    let tokensUsed: number | undefined;
+    let worktreePath: string | undefined;
+    let turnFailedError: string | undefined;
+    let streamError: string | undefined;
+    let sawTurnCompleted = false;
+
+    const tailText =
+      input.stdoutTruncated && input.logPath
+        ? readLogTailText(input.logPath)
+        : null;
+    const scanText = tailText ?? input.stdout;
+    const scanningTruncatedHeadOnly = Boolean(input.stdoutTruncated && tailText === null);
+
+    for (const rawLine of scanText.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line.startsWith("{")) continue;
+      let obj: Record<string, unknown>;
+      try {
+        const parsed: unknown = JSON.parse(line);
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          continue;
+        }
+        obj = parsed as Record<string, unknown>;
+      } catch {
+        continue;
+      }
+
+      const lineEv = extractCodexLineFields(obj);
+      if (lineEv.sessionId) sessionId = lineEv.sessionId;
+      if (lineEv.tokensUsed !== undefined) tokensUsed = lineEv.tokensUsed;
+      if (lineEv.worktreePath) worktreePath = lineEv.worktreePath;
+
+      const type = typeof obj.type === "string" ? obj.type : undefined;
+      if (type === "turn.started") {
+        sawTurnCompleted = false;
+        turnFailedError = undefined;
+        streamError = undefined;
+      } else if (type === "turn.completed") {
+        sawTurnCompleted = true;
+        turnFailedError = undefined;
+        streamError = undefined;
+      } else if (type === "turn.failed") {
+        turnFailedError =
+          readErrorString(obj.error) ??
+          readErrorString(obj.message) ??
+          "Codex turn failed.";
+      } else if (type === "error") {
+        streamError =
+          readErrorString(obj.error) ??
+          readErrorString(obj.message) ??
+          "Codex stream error.";
+      }
+    }
+
+    const hasOutputContent = Boolean(fileParsed.result || fileParsed.rawLastMessage);
+    const error =
+      turnFailedError ??
+      (!sawTurnCompleted && !hasOutputContent ? streamError : undefined);
+
+    return {
+      ...fileParsed,
+      ...(sessionId ? { sessionId } : {}),
+      ...(!scanningTruncatedHeadOnly && tokensUsed !== undefined ? { tokensUsed } : {}),
+      ...(worktreePath ? { worktreePath } : {}),
+      ...(error ? { error } : {}),
+    };
   }
 }

@@ -118,6 +118,8 @@ describe("OpenCodeAdapter", () => {
       "json",
       "-s",
       "ses_opencode_123",
+      "--agent",
+      "build",
       "-m",
       "openai/gpt-5",
       "--variant",

@@ -17,7 +17,10 @@ import type {
 import { checkCliVersion } from "./healthcheck.js";
 import {
   buildGitReviewPrompt,
+  extractDeniedActions,
+  extractExplicitEnvelopeError,
   extractTokensUsed,
+  formatDeniedActionsError,
   isStructuredTaskResult,
   parseJsonEnvelopeOutput,
 } from "./parse.js";
@@ -106,7 +109,9 @@ function parseJsonlFinalOutput(rawText: string): ParsedFinalOutput {
   let worktreePath: string | undefined;
   let result: StructuredTaskResult | undefined;
   let lastMessage: string | undefined;
+  const deniedActions: string[] = [];
   let error: string | undefined;
+  let sawTerminalSuccess = false;
 
   for (const rawLine of rawText.split(/\r?\n/)) {
     const line = rawLine.trim();
@@ -124,16 +129,24 @@ function parseJsonlFinalOutput(rawText: string): ParsedFinalOutput {
     if (fields.tokensUsed !== undefined) tokensUsed = fields.tokensUsed;
     if (fields.worktreePath) worktreePath = fields.worktreePath;
 
+    for (const label of extractDeniedActions(obj)) {
+      if (!deniedActions.includes(label)) {
+        deniedActions.push(label);
+      }
+    }
+
     if (isStructuredTaskResult(obj.structured_output)) {
       result = obj.structured_output;
     } else if (isStructuredTaskResult(obj)) {
       result = obj;
     }
 
+    let currentLineText: string | undefined;
     const msgCandidates = [obj.result, obj.response, obj.text, obj.message];
     for (const c of msgCandidates) {
       if (typeof c === "string" && c.trim().length > 0) {
-        lastMessage = c.trim();
+        currentLineText = c.trim();
+        lastMessage = currentLineText;
         break;
       }
     }
@@ -150,11 +163,40 @@ function parseJsonlFinalOutput(rawText: string): ParsedFinalOutput {
       lastMessage = item.text.trim();
     }
 
-    if (obj.is_error === true || obj.status === "ERROR" || obj.type === "error") {
-      if (typeof obj.error === "string" && obj.error.trim()) {
-        error = obj.error.trim();
-      } else if (typeof obj.message === "string" && obj.message.trim()) {
-        error = obj.message.trim();
+    const type = typeof obj.type === "string" ? obj.type : undefined;
+    if (type === "turn.started") {
+      sawTerminalSuccess = false;
+    } else if (type === "turn.completed") {
+      sawTerminalSuccess = true;
+      error = undefined;
+    } else if (type === "result") {
+      const envErr = extractExplicitEnvelopeError(obj, currentLineText);
+      if (envErr) {
+        error = envErr;
+        sawTerminalSuccess = false;
+      } else {
+        error = undefined;
+        sawTerminalSuccess = true;
+      }
+    } else if (
+      type === "tool_call" ||
+      type === "tool_result" ||
+      type === "tool_use" ||
+      type === "item.started" ||
+      type === "item.updated" ||
+      type === "item.completed" ||
+      type === "user" ||
+      type === "system"
+    ) {
+      // Intermediate tool/item failures may recover in later turns.
+      continue;
+    } else if (type === "error" || type === "turn.failed") {
+      error = extractExplicitEnvelopeError(obj, currentLineText);
+      sawTerminalSuccess = false;
+    } else if (!sawTerminalSuccess) {
+      const envErr = extractExplicitEnvelopeError(obj, currentLineText);
+      if (envErr) {
+        error = envErr;
       }
     }
   }
@@ -168,6 +210,10 @@ function parseJsonlFinalOutput(rawText: string): ParsedFinalOutput {
     } catch {
       // Keep plain text lastMessage.
     }
+  }
+
+  if (!error && deniedActions.length > 0 && (!result || result.status === "failed")) {
+    error = formatDeniedActionsError(deniedActions);
   }
 
   return {
@@ -255,7 +301,7 @@ export class CustomAdapter implements ExecutorAdapter {
       session_id: req.sessionId,
       output_path: paths.outputPath,
       schema_path: schemaPath,
-      sandbox: profile.sandbox ?? "workspace-write",
+      sandbox: req.sandbox ?? profile.sandbox ?? "workspace-write",
     });
     const shouldPipeStdin = profile.stdinPrompt ?? !usedPromptPlaceholder;
 

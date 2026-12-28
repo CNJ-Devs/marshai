@@ -23,7 +23,7 @@ import {
   MARSHAI_VERSION,
   type ServerRuntimeInfo,
 } from "./runtime.js";
-import { readLogTail } from "./store.js";
+import { loadTask, readLogTail } from "./store.js";
 import { resolveStrategyInfo } from "./strategy.js";
 import type { TaskRecord } from "./types.js";
 import {
@@ -193,6 +193,29 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
       const cfg = loadConfig(cfgPath);
       const profile = cfg.executors[executorName || cfg.defaultExecutor];
       return profile?.sandbox;
+    } catch {
+      return undefined;
+    }
+  };
+
+  const resolveResumeEffectiveSandbox = (
+    taskId: string | undefined,
+    executorName: string | undefined
+  ): "read-only" | "workspace-write" | "danger-full-access" | undefined => {
+    try {
+      const cfgPath = resolvedConfigPath ?? getConfigPath();
+      const cfg = loadConfig(cfgPath);
+      const marshaiHome =
+        options.marshaiHome ??
+        (resolvedConfigPath ? path.dirname(resolvedConfigPath) : getMarshaiHome());
+      const parentTask = taskId ? loadTask(taskId, marshaiHome) : null;
+      const targetExecutor =
+        (executorName || parentTask?.executor) || cfg.defaultExecutor;
+      const profile = cfg.executors[targetExecutor];
+      if (executorName && executorName !== parentTask?.executor) {
+        return profile?.sandbox ?? parentTask?.sandbox;
+      }
+      return parentTask?.sandbox ?? profile?.sandbox;
     } catch {
       return undefined;
     }
@@ -821,6 +844,33 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
     },
     async (args, extra) => {
       try {
+        const sessionCtx = runner.getSessionContext();
+        if (sessionCtx.depth >= sessionCtx.maxDepth) {
+          assertDelegationAllowed({
+            MARSHAI_ROLE: sessionCtx.role,
+            MARSHAI_DEPTH: String(sessionCtx.depth),
+            MARSHAI_MAX_DEPTH: String(sessionCtx.maxDepth),
+            ...(sessionCtx.taskId ? { MARSHAI_TASK_ID: sessionCtx.taskId } : {}),
+          });
+        }
+        if (
+          resolveResumeEffectiveSandbox(args.task_id, args.executor) ===
+          "danger-full-access"
+        ) {
+          const targetDesc = args.task_id
+            ? `task "${args.task_id}"`
+            : `session "${args.session_id ?? "unknown"}"`;
+          const check = await confirmHighRiskAction(server, getHostSignals(), {
+            action: "marshai_resume(sandbox=danger-full-access)",
+            message: `Allow resuming ${targetDesc} with "${args.executor || "inherited executor"}" under sandbox="danger-full-access"?`,
+            detail:
+              "danger-full-access disables workspace sandbox containment for the resumed executor CLI.",
+            signal: extra?.signal,
+          });
+          if (!check.allowed) {
+            return jsonTextResult({ error: check.reason ?? "Action declined." }, true);
+          }
+        }
         const record = await runner.resume({
           prompt: args.prompt,
           taskId: args.task_id,

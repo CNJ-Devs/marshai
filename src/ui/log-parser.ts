@@ -1,3 +1,10 @@
+import {
+  extractDeniedActions,
+  extractExplicitEnvelopeError,
+  formatDeniedActionsError,
+  isStructuredTaskResult,
+  readErrorString,
+} from "../adapters/parse.js";
 import type { AdapterKind } from "../types.js";
 
 export type TimelineEventKind =
@@ -357,8 +364,10 @@ function parseJsonLine(
     ];
   }
   if (type === "turn.failed" || type === "error") {
-    const errObj = asObject(obj.error);
-    const msg = asString(obj.message) ?? asString(errObj?.message) ?? "Execution error";
+    const msg =
+      readErrorString(obj.error) ??
+      readErrorString(obj.message) ??
+      "Execution error";
     const detailTrunc = truncateText(msg, MAX_DETAIL_CHARS);
     return [
       {
@@ -613,15 +622,36 @@ function parseJsonLine(
   ) {
     const usage = parseUsage(obj.usage);
     if (usage) onUsage(usage);
-    const isErr = obj.is_error === true || obj.status === "ERROR";
-    const text =
+    let structured = isStructuredTaskResult(obj.structured_output)
+      ? obj.structured_output
+      : isStructuredTaskResult(obj)
+        ? obj
+        : undefined;
+    const rawText =
       asString(obj.result) ??
       asString(obj.response) ??
       asString(obj.error) ??
-      (asObject(obj.structured_output)
-        ? asString((obj.structured_output as Record<string, unknown>).summary)
-        : undefined);
-    const trunc = text ? truncateText(text.trim(), MAX_DETAIL_CHARS) : null;
+      structured?.summary;
+    if (!structured && rawText) {
+      try {
+        const parsedInner: unknown = JSON.parse(rawText.trim());
+        if (isStructuredTaskResult(parsedInner)) {
+          structured = parsedInner;
+        }
+      } catch {
+        // Keep plain text rawText.
+      }
+    }
+    const explicitErr = extractExplicitEnvelopeError(obj, rawText);
+    const denied = extractDeniedActions(obj);
+    const deniedErr =
+      !explicitErr && denied.length > 0 && (!structured || structured.status === "failed")
+        ? formatDeniedActionsError(denied)
+        : undefined;
+    const errorMessage = explicitErr ?? deniedErr;
+    const isErr = Boolean(errorMessage);
+    const detailText = deniedErr && rawText ? `${deniedErr}\n\n${rawText.trim()}` : (errorMessage ?? rawText);
+    const trunc = detailText ? truncateText(detailText.trim(), MAX_DETAIL_CHARS) : null;
     const totalLabel = usage?.total_tokens !== undefined ? ` · ${usage.total_tokens.toLocaleString()} tokens` : "";
     return [
       {
@@ -630,7 +660,7 @@ function parseJsonLine(
         status: isErr ? "failed" : "completed",
         ...(isErr ? { severity: "error" as const } : {}),
         title: isErr
-          ? singleLine(text ?? "Execution error", 160)
+          ? singleLine(errorMessage ?? "Execution error", 160)
           : `Final result${totalLabel}`,
         ...(trunc ? { detail: trunc.text } : {}),
         ...(trunc?.truncated ? { detail_truncated: true } : {}),

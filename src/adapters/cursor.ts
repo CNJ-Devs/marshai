@@ -23,7 +23,10 @@ import {
 } from "./healthcheck.js";
 import {
   buildGitReviewPrompt,
+  extractDeniedActions,
+  extractExplicitEnvelopeError,
   extractTokensUsed,
+  formatDeniedActionsError,
   isStructuredTaskResult,
   parseJsonEnvelopeOutput,
 } from "./parse.js";
@@ -243,7 +246,7 @@ export class CursorAdapter implements ExecutorAdapter {
   ): SpawnSpec {
     const useSchema = req.useOutputSchema ?? profile.useOutputSchema ?? true;
     const model = req.model ?? profile.model;
-    const sandbox = profile.sandbox ?? "workspace-write";
+    const sandbox = req.sandbox ?? profile.sandbox ?? "workspace-write";
 
     const args: string[] = [
       "-p",
@@ -305,7 +308,7 @@ export class CursorAdapter implements ExecutorAdapter {
     }
 
     const reviewPrompt = appendStructuredSuffix(
-      buildGitReviewPrompt(req, { env }),
+      buildGitReviewPrompt(req, { env, noShell: true, maxInlineBytes: 48_000 }),
       useSchema
     );
     args.push("--", reviewPrompt);
@@ -357,7 +360,9 @@ export class CursorAdapter implements ExecutorAdapter {
     let resultText: string | undefined;
     let lastAssistantText: string | undefined;
     let result: StructuredTaskResult | undefined;
+    const deniedActions: string[] = [];
     let error: string | undefined;
+    let sawSuccessResult = false;
 
     for (const line of jsonLines) {
       let obj: Record<string, unknown>;
@@ -377,6 +382,12 @@ export class CursorAdapter implements ExecutorAdapter {
       const u = extractTokensUsed(obj.usage);
       if (u !== undefined) tokensUsed = u;
 
+      for (const label of extractDeniedActions(obj)) {
+        if (!deniedActions.includes(label)) {
+          deniedActions.push(label);
+        }
+      }
+
       if (isStructuredTaskResult(obj.structured_output)) {
         result = obj.structured_output;
       } else if (isStructuredTaskResult(obj)) {
@@ -388,29 +399,40 @@ export class CursorAdapter implements ExecutorAdapter {
         const txt = extractAssistantMessageText(obj);
         if (txt) lastAssistantText = txt;
       } else if (type === "result") {
-        if (typeof obj.result === "string" && obj.result.trim()) {
-          resultText = obj.result.trim();
+        const currentResultText =
+          typeof obj.result === "string" && obj.result.trim()
+            ? obj.result.trim()
+            : undefined;
+        if (currentResultText) {
+          resultText = currentResultText;
         }
-        if (obj.is_error === true || obj.subtype === "error") {
-          error =
-            (typeof obj.error === "string" && obj.error.trim()) ||
-            resultText ||
-            "Cursor Agent execution error";
+        const envErr = extractExplicitEnvelopeError(obj, currentResultText);
+        if (envErr) {
+          error = envErr;
+          sawSuccessResult = false;
+        } else {
+          // A terminal non-error result event supersedes earlier transient errors.
+          error = undefined;
+          sawSuccessResult = true;
         }
-      } else if (
-        type === "error" ||
-        obj.subtype === "error" ||
-        obj.is_error === true ||
-        obj.status === "ERROR"
-      ) {
-        error =
-          (typeof obj.error === "string" && obj.error.trim()) ||
-          (typeof obj.message === "string" && obj.message.trim()) ||
-          "Cursor Agent execution error";
-      } else if (typeof obj.result === "string" && obj.result.trim()) {
-        resultText = obj.result.trim();
-      } else if (typeof obj.response === "string" && obj.response.trim()) {
-        resultText = obj.response.trim();
+      } else if (type === "tool_call" || type === "user" || type === "system") {
+        // Intermediate tool/system events (e.g., a failing test command during TDD)
+        // must not latch a fatal task error on their own.
+        continue;
+      } else if (type === "error" || type === "turn.failed") {
+        error = extractExplicitEnvelopeError(obj);
+        sawSuccessResult = false;
+      } else {
+        const currentText =
+          (typeof obj.result === "string" && obj.result.trim()) ||
+          (typeof obj.response === "string" && obj.response.trim()) ||
+          undefined;
+        const envErr = !sawSuccessResult ? extractExplicitEnvelopeError(obj, currentText) : undefined;
+        if (envErr) {
+          error = envErr;
+        } else if (currentText) {
+          resultText = currentText;
+        }
       }
     }
 
@@ -420,6 +442,9 @@ export class CursorAdapter implements ExecutorAdapter {
       (error ? undefined : input.stdout.trim() || undefined);
     if (!result && rawLastMessage) {
       result = tryParseStructuredFromText(rawLastMessage);
+    }
+    if (!error && deniedActions.length > 0 && (!result || result.status === "failed")) {
+      error = formatDeniedActionsError(deniedActions);
     }
 
     return {
