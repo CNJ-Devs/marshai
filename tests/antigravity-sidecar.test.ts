@@ -201,12 +201,22 @@ describe("Antigravity Native Sidecar Plugin, PreInvocation Hook & Wakeup (PR #27
       invocationNum: 3,
       lastUserInput: "x".repeat(300 * 1024),
     });
-    const bigOut = execFileSync(process.execPath, [hookScript], {
-      input: oversized,
-      env: { ...process.env, MARSHAI_HOME: home },
-      encoding: "utf8",
+    const bigRes = await new Promise<{ code: number | null; stdout: string }>((resolve) => {
+      const child = spawn(process.execPath, [hookScript], {
+        env: { ...process.env, MARSHAI_HOME: home },
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+      let out = "";
+      child.stdout.on("data", (d: Buffer) => {
+        out += d.toString("utf8");
+      });
+      // Hook closes stdin immediately after >256KB cap, which can emit EPIPE on Linux writers.
+      child.stdin.on("error", () => undefined);
+      child.on("close", (code) => resolve({ code, stdout: out }));
+      child.stdin.end(oversized);
     });
-    expect(JSON.parse(bigOut)).toEqual({});
+    expect(bigRes.code).toBe(0);
+    expect(JSON.parse(bigRes.stdout)).toEqual({});
 
     // Open stdin pipe that never sends EOF MUST time out cleanly and exit < 2.5s with {}
     const startedAt = Date.now();
