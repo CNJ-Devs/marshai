@@ -548,12 +548,15 @@ export interface DashboardBootstrapPayload {
   snapshot: DashboardTasksResponse;
 }
 
+export type DisplayMode = "inline" | "fullscreen" | "pip";
+
 export interface HostCapabilitiesSummary {
-  mode: "mcp" | "http";
+  mode: "mcp" | "http" | "openai";
   canOpenFileInPane: boolean;
   canUpdateModelContext: boolean;
   canSendMessage: boolean;
   canOpenExternalLink: boolean;
   canCancelTasks: boolean;
   canMutateLegions: boolean;
+  canToggleFullscreen: boolean;
 }

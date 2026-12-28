@@ -102,7 +102,18 @@ describe("HostAdapterRegistry & 3-tier host routing", () => {
     const codexMeta = registry
       .resolve({ explicitHost: "codex" })
       .getDashboardToolMeta({ explicitHost: "codex" }, DASHBOARD_RESOURCE_URI);
-    expect(codexMeta).toEqual({ ui: { resourceUri: DASHBOARD_RESOURCE_URI } });
+    expect(codexMeta.ui).toEqual({ resourceUri: DASHBOARD_RESOURCE_URI });
+    expect(codexMeta["openai/outputTemplate"]).toBe(DASHBOARD_RESOURCE_URI);
+    expect(codexMeta["openai/widgetAccessible"]).toBe(true);
+    expect(codexMeta["com.google.antigravity/ui"]).toBeUndefined();
+
+    const codexOptOutMeta = registry
+      .resolve({ explicitHost: "codex" })
+      .getDashboardToolMeta(
+        { explicitHost: "codex", features: { openaiWidgetMeta: false } },
+        DASHBOARD_RESOURCE_URI
+      );
+    expect(codexOptOutMeta).toEqual({ ui: { resourceUri: DASHBOARD_RESOURCE_URI } });
 
     const opencodeMeta = registry
       .resolve({ explicitHost: "opencode" })

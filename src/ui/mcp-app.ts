@@ -57,6 +57,29 @@ export function registerDashboardMcpApp(
   service: MarshaiDashboardService,
   options?: { dashboardToolMeta?: Record<string, unknown> }
 ): void {
+  const effectiveDashboardToolMeta: Record<string, unknown> =
+    options?.dashboardToolMeta ?? DASHBOARD_TOOL_META;
+  const isOpenAiDualMode = typeof effectiveDashboardToolMeta["openai/outputTemplate"] === "string";
+  const appOnlyMeta: Record<string, unknown> = isOpenAiDualMode
+    ? {
+        ...APP_ONLY_META,
+        "openai/widgetAccessible": true,
+        "openai/visibility": "private",
+      }
+    : APP_ONLY_META;
+  const openAiWidgetCsp =
+    isOpenAiDualMode &&
+    effectiveDashboardToolMeta["openai/widgetCSP"] &&
+    typeof effectiveDashboardToolMeta["openai/widgetCSP"] === "object"
+      ? effectiveDashboardToolMeta["openai/widgetCSP"]
+      : undefined;
+  const dashboardResourceMeta: Record<string, unknown> = {
+    ui: {
+      prefersBorder: false,
+    },
+    ...(openAiWidgetCsp ? { "openai/widgetCSP": openAiWidgetCsp } : {}),
+  };
+
   server.registerResource(
     "marshai-dashboard-app",
     DASHBOARD_RESOURCE_URI,
@@ -64,11 +87,7 @@ export function registerDashboardMcpApp(
       title: "MarshAI Dashboard",
       description: "Live visual task dashboard, activity timeline, output viewer, and executor health panel for MarshAI.",
       mimeType: MCP_APP_MIME_TYPE,
-      _meta: {
-        ui: {
-          prefersBorder: false,
-        },
-      },
+      _meta: dashboardResourceMeta,
     },
     async () => {
       const html = loadDashboardHtml();
@@ -78,11 +97,7 @@ export function registerDashboardMcpApp(
             uri: DASHBOARD_RESOURCE_URI,
             mimeType: MCP_APP_MIME_TYPE,
             text: html,
-            _meta: {
-              ui: {
-                prefersBorder: false,
-              },
-            },
+            _meta: dashboardResourceMeta,
           },
         ],
       };
@@ -119,7 +134,7 @@ export function registerDashboardMcpApp(
           .optional()
           .describe("Optional initial view (legions, tasks, or stats)."),
       },
-      _meta: options?.dashboardToolMeta ?? DASHBOARD_TOOL_META,
+      _meta: effectiveDashboardToolMeta,
     },
     async (args) => {
       try {
@@ -157,7 +172,7 @@ export function registerDashboardMcpApp(
         query: z.string().optional(),
         limit: z.number().int().min(1).max(200).optional(),
       },
-      _meta: APP_ONLY_META,
+      _meta: appOnlyMeta,
     },
     async (args) => {
       try {
@@ -181,7 +196,7 @@ export function registerDashboardMcpApp(
       inputSchema: {
         task_id: z.string().min(1),
       },
-      _meta: APP_ONLY_META,
+      _meta: appOnlyMeta,
     },
     async ({ task_id }) => {
       try {
@@ -209,7 +224,7 @@ export function registerDashboardMcpApp(
         before_byte: z.number().int().min(0).optional(),
         max_bytes: z.number().int().min(4096).max(524288).optional(),
       },
-      _meta: APP_ONLY_META,
+      _meta: appOnlyMeta,
     },
     async (args) => {
       try {
@@ -240,7 +255,7 @@ export function registerDashboardMcpApp(
         task_id: z.string().min(1),
         max_diff_bytes: z.number().int().min(4096).max(131072).optional(),
       },
-      _meta: APP_ONLY_META,
+      _meta: appOnlyMeta,
     },
     async ({ task_id, max_diff_bytes }) => {
       try {
@@ -267,7 +282,7 @@ export function registerDashboardMcpApp(
         kind: z.enum(["run", "resume", "review"]).optional(),
         cwd: z.string().optional(),
       },
-      _meta: APP_ONLY_META,
+      _meta: appOnlyMeta,
     },
     async (args) => {
       try {
@@ -291,7 +306,7 @@ export function registerDashboardMcpApp(
       inputSchema: {
         check_health: z.boolean().optional(),
       },
-      _meta: APP_ONLY_META,
+      _meta: appOnlyMeta,
     },
     async ({ check_health }) => {
       try {
@@ -317,7 +332,7 @@ export function registerDashboardMcpApp(
         confirm: z.boolean(),
         expected_status: TaskStatusSchema.optional(),
       },
-      _meta: APP_ONLY_META,
+      _meta: appOnlyMeta,
     },
     async ({ task_id, confirm }) => {
       try {
@@ -342,7 +357,7 @@ export function registerDashboardMcpApp(
       inputSchema: {
         limit: z.number().int().min(1).max(100).optional(),
       },
-      _meta: APP_ONLY_META,
+      _meta: appOnlyMeta,
     },
     async ({ limit }) => {
       try {
@@ -366,7 +381,7 @@ export function registerDashboardMcpApp(
       inputSchema: {
         legion_id: z.string().min(1),
       },
-      _meta: APP_ONLY_META,
+      _meta: appOnlyMeta,
     },
     async ({ legion_id }) => {
       try {
@@ -396,7 +411,7 @@ export function registerDashboardMcpApp(
         tag: z.enum(["done", "checkpoint", "stall", "quota"]).optional(),
         limit: z.number().int().min(1).max(500).optional(),
       },
-      _meta: APP_ONLY_META,
+      _meta: appOnlyMeta,
     },
     async (args) => {
       try {
@@ -428,7 +443,7 @@ export function registerDashboardMcpApp(
         legion_id: z.string().min(1),
         file: z.enum(["meta", "members", "board", "plan", "view"]),
       },
-      _meta: APP_ONLY_META,
+      _meta: appOnlyMeta,
     },
     async ({ legion_id, file }) => {
       try {
@@ -492,7 +507,7 @@ export function registerDashboardMcpApp(
           )
           .optional(),
       },
-      _meta: APP_ONLY_META,
+      _meta: appOnlyMeta,
     },
     async (args) => {
       try {
