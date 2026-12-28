@@ -57,7 +57,7 @@ At session start or before routing a new task, call `marshai_list` (passing `che
 - **Policy-Driven Routing**: Use `policy` (`strategy`, `rules`, `allowSelfDelegation`) alongside executor `role`, `tags`, `model`, and `effort` (`low` | `medium` | `high` | `xhigh` | `max` | `ultra` | `persistent`) to pick a `ready` profile.
 - **Isolated Self-Delegation**: When `policy.allowSelfDelegation` is `true` and your own backing CLI is the right fit, still dispatch via `marshai_run` to keep planning context clean in an isolated worker session.
 - **Worker Identity & Recursion Guard**: Dispatched executors run with `MARSHAI_ROLE=executor`, `MARSHAI_TASK_ID`, `MARSHAI_DEPTH`, and a `[MarshAI Executor Context: ...]` prompt header. Nested `marshai_run` / `marshai_resume` / `marshai_review` calls inside executors are blocked at `MARSHAI_MAX_DEPTH` (default `1`).
-- **Read-Only vs Read-Write**: Use `*-readonly` profiles for inspections, audits, and second opinions, and read-write profiles for edits.
+- **Read-Only vs Read-Write**: Use `*-readonly` profiles for inspections, audits, and second opinions, and read-write profiles for edits. Note that `codex-readonly` allows read-only shell commands (`git`, `rg`, tests), whereas `antigravity-readonly` and `claude-readonly` run in `plan` mode (file-read/search only, no Bash/shell; `marshai_review` automatically pre-collects bounded Git diffs for plan-mode reviewers).
 - Respect the [Security & Trust Model](https://github.com/CNJ-Devs/marshai#security--trust-model): never pass `sandbox: "danger-full-access"` unless explicitly requested in a trusted/isolated environment.
 
 ### 2. Compile a Deterministic 5-Part Task Specification

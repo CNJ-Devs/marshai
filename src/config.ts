@@ -140,6 +140,8 @@ export function getDefaultPolicy(): RoutingPolicyConfig {
         when: "Read-only codebase exploration, diagnostics, or architecture second opinions",
         executor: "antigravity-readonly",
         effort: "high",
+        notes:
+          "agy --mode plan is file-read/search-only (no Bash/shell); use codex-readonly when read-only shell commands (git, rg, tests) are required.",
       },
       {
         id: "independent-review",
@@ -181,7 +183,7 @@ export function getDefaultConfig(): MarshaiConfig {
         useOutputSchema: true,
         skipGitRepoCheck: false,
         description:
-          "Read-only Codex CLI profile for inspection, audits, and dry runs",
+          "Read-only Codex CLI profile for inspection, audits, and reviews (supports read-only shell commands like git/rg/tests)",
       },
       claude: {
         adapter: "claude",
@@ -198,12 +200,12 @@ export function getDefaultConfig(): MarshaiConfig {
         adapter: "claude",
         enabled: true,
         command: "claude",
-        role: "Read-only architecture & diff reviewer",
+        role: "Read-only architecture & diff reviewer (file-read/search only)",
         tags: ["review", "audit", "readonly"],
         sandbox: "read-only",
         useOutputSchema: true,
         description:
-          "Read-only Claude Code CLI profile for planning, audits, and reviews",
+          "Read-only Claude Code CLI profile (plan mode: file-read/search only in headless runs, no unapproved Bash/shell; use codex-readonly when shell commands are needed)",
       },
       antigravity: {
         adapter: "antigravity",
@@ -220,12 +222,12 @@ export function getDefaultConfig(): MarshaiConfig {
         adapter: "antigravity",
         enabled: true,
         command: "agy",
-        role: "Read-only large-context explorer & auditor",
+        role: "Read-only large-context explorer & auditor (file-read/search only)",
         tags: ["audit", "research", "readonly"],
         sandbox: "read-only",
         useOutputSchema: true,
         description:
-          "Read-only Antigravity CLI profile for planning, audits, and reviews",
+          "Read-only Antigravity CLI profile (agy --mode plan: file-read/search only, no Bash/shell commands; use codex-readonly when shell commands are needed)",
       },
       opencode: {
         adapter: "opencode",
@@ -247,7 +249,7 @@ export function getDefaultConfig(): MarshaiConfig {
         sandbox: "read-only",
         useOutputSchema: true,
         description:
-          "Read-only OpenCode CLI profile (plan agent, no file edits)",
+          "Read-only OpenCode CLI profile (plan agent: no file edits; shell commands may be restricted in headless mode)",
       },
       cursor: {
         adapter: "cursor",
@@ -269,7 +271,7 @@ export function getDefaultConfig(): MarshaiConfig {
         sandbox: "read-only",
         useOutputSchema: true,
         description:
-          "Read-only Cursor Agent CLI profile (plan mode, stream-json)",
+          "Read-only Cursor Agent CLI profile (plan mode, stream-json: no file edits; shell commands restricted without -f)",
       },
     },
     policy: getDefaultPolicy(),
