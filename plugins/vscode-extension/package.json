@@ -1,0 +1,89 @@
+{
+  "name": "marshai-dashboard",
+  "displayName": "MarshAI Dashboard",
+  "description": "Persistent side-pane dashboard for MarshAI Legions, background executor tasks, live activity timelines, and worktree diffs across VS Code, Cursor, and Windsurf.",
+  "version": "0.4.1",
+  "publisher": "cnj-devs",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/CNJ-Devs/marshai"
+  },
+  "homepage": "https://github.com/CNJ-Devs/marshai#readme",
+  "engines": {
+    "vscode": "^1.90.0"
+  },
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false,
+      "description": "MarshAI launches a local CLI dashboard server and requires a trusted workspace."
+    }
+  },
+  "categories": [
+    "Other"
+  ],
+  "keywords": [
+    "marshai",
+    "mcp",
+    "legion",
+    "multi-agent",
+    "codex",
+    "dashboard"
+  ],
+  "main": "./out/extension.js",
+  "activationEvents": [
+    "onView:marshai.dashboardView",
+    "onCommand:marshai.openDashboard",
+    "onCommand:marshai.refreshDashboard"
+  ],
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "marshai",
+          "title": "MarshAI",
+          "icon": "assets/logo.svg"
+        }
+      ]
+    },
+    "views": {
+      "marshai": [
+        {
+          "type": "webview",
+          "id": "marshai.dashboardView",
+          "name": "MarshAI Console"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "marshai.openDashboard",
+        "title": "MarshAI: Open Dashboard"
+      },
+      {
+        "command": "marshai.refreshDashboard",
+        "title": "MarshAI: Refresh Dashboard"
+      }
+    ],
+    "configuration": {
+      "title": "MarshAI",
+      "properties": {
+        "marshai.command": {
+          "type": "string",
+          "default": "marshai",
+          "scope": "application",
+          "description": "Path or executable name for the MarshAI CLI (application/user-scoped only; workspace overrides are ignored)."
+        },
+        "marshai.interactive": {
+          "type": "boolean",
+          "default": true,
+          "scope": "application",
+          "description": "Enable interactive Legion controls on the local loopback dashboard server (application/user-scoped only)."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json"
+  }
+}

@@ -88,6 +88,7 @@ export const App: React.FC = () => {
   const [statsRefreshing, setStatsRefreshing] = useState(false);
   const [displayMode, setDisplayMode] = useState<DisplayMode>("inline");
   const [canToggleFullscreen, setCanToggleFullscreen] = useState(false);
+  const [, setCapsVersion] = useState(0);
 
   useEffect(() => {
     return subscribeTheme((pref) => setThemePref(pref));
@@ -145,6 +146,7 @@ export const App: React.FC = () => {
     let active = true;
     let instance: DashboardClient | null = null;
     let unsubDisplayMode: (() => void) | null = null;
+    let unsubCaps: (() => void) | null = null;
     void createDashboardClient().then((c) => {
       if (!active) {
         c.dispose();
@@ -157,6 +159,10 @@ export const App: React.FC = () => {
         if (!active) return;
         setDisplayMode(mode);
         setCanToggleFullscreen(canFs);
+      });
+      unsubCaps = c.onCapabilitiesChange(() => {
+        if (!active) return;
+        setCapsVersion((n) => n + 1);
       });
       c.onBootstrap((payload) => {
         if (!active) return;
@@ -228,6 +234,7 @@ export const App: React.FC = () => {
     return () => {
       active = false;
       unsubDisplayMode?.();
+      unsubCaps?.();
       instance?.dispose();
     };
   }, []);

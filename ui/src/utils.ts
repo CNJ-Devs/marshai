@@ -1,4 +1,4 @@
-import type { DashboardTaskItem, LivenessState, TaskStatus } from "./types";
+import type { DashboardTaskItem, EditorScheme, LivenessState, TaskStatus } from "./types";
 
 export function shortTaskId(taskId: string): string {
   const parts = taskId.split("_");
@@ -140,6 +140,75 @@ export function pathToFileUri(absPath: string): string {
     .map((seg) => encodeURIComponent(seg))
     .join("/");
   return normalized.startsWith("/") ? `file://${encoded}` : `file:///${encoded}`;
+}
+
+const ALLOWED_EDITOR_URI_RE = /^(cursor|vscode|vscode-insiders|zed):\/\/file\//i;
+
+export function isAllowedEditorUri(url: string): boolean {
+  if (!ALLOWED_EDITOR_URI_RE.test(url)) return false;
+  if (/[\x00-\x1f\x7f?#]/.test(url)) return false;
+  const marker = "://file/";
+  const idx = url.toLowerCase().indexOf(marker);
+  if (idx === -1) return false;
+  const afterFile = url.slice(idx + marker.length);
+  if (!afterFile) return false;
+  return !afterFile.split("/").some((seg) => seg === ".." || seg === ".");
+}
+
+/**
+ * Builds a safe OS editor deep-link (`cursor://file/...`, `vscode://file/...`,
+ * `vscode-insiders://file/...`, `zed://file/...`) after validating absolute path containment.
+ * Returns null for `antigravity-pane`, `copy`, or unsafe/relative paths.
+ */
+export function buildEditorDeepLink(
+  scheme: EditorScheme,
+  absPath: string,
+  line?: number
+): string | null {
+  if (
+    scheme !== "cursor" &&
+    scheme !== "vscode" &&
+    scheme !== "vscode-insiders" &&
+    scheme !== "zed"
+  ) {
+    return null;
+  }
+  const trimmed = absPath.trim();
+  if (!trimmed || trimmed.includes("\0")) {
+    return null;
+  }
+  if (trimmed.replace(/\\/g, "/").split("/").includes("..")) {
+    return null;
+  }
+  const parsed = normalizeSegments(trimmed);
+  if (!parsed || parsed.segments.length === 0) {
+    return null;
+  }
+  const encodedSegments = parsed.segments.map((seg) => encodeURIComponent(seg)).join("/");
+  const uriPath = parsed.isWinDrive
+    ? `/${parsed.prefix}${encodedSegments}`
+    : `/${encodedSegments}`;
+  const lineSuffix =
+    typeof line === "number" && Number.isInteger(line) && line >= 1 ? `:${line}` : "";
+  const url = `${scheme}://file${uriPath}${lineSuffix}`;
+  return isAllowedEditorUri(url) ? url : null;
+}
+
+export function editorSchemeOpenLabel(scheme: EditorScheme): string {
+  switch (scheme) {
+    case "antigravity-pane":
+      return "Open in side pane";
+    case "cursor":
+      return "Open in Cursor";
+    case "vscode":
+      return "Open in VS Code";
+    case "vscode-insiders":
+      return "Open in VS Code Insiders";
+    case "zed":
+      return "Open in Zed";
+    case "copy":
+      return "Copy";
+  }
 }
 
 function normalizeSegments(

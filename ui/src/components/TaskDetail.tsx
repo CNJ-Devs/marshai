@@ -12,6 +12,7 @@ import {
   buildResumePrompt,
   buildTriagePrompt,
   copyText,
+  editorSchemeOpenLabel,
   formatBytes,
   formatDurationMs,
   formatRelativeAge,
@@ -874,7 +875,7 @@ export const TaskDetail: React.FC<TaskDetailProps> = ({
                                   title={
                                     safePath
                                       ? canOpenFiles
-                                        ? `Open ${safePath}`
+                                        ? `${editorSchemeOpenLabel(client.capabilities.editorScheme)}: ${safePath}`
                                         : `Copy ${safePath}`
                                       : `Copy ${file} (outside workspace)`
                                   }

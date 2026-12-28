@@ -66,6 +66,20 @@ export const PLUGIN_SHELLS: readonly PluginShellSpec[] = [
   },
 ] as const;
 
+export interface CompanionExtensionSpec {
+  id: string;
+  manifestRelPath: string;
+  logoRelPath?: string;
+}
+
+export const COMPANION_EXTENSIONS: readonly CompanionExtensionSpec[] = [
+  {
+    id: "vscode-extension",
+    manifestRelPath: "plugins/vscode-extension/package.json",
+    logoRelPath: "plugins/vscode-extension/assets/logo.svg",
+  },
+] as const;
+
 export interface PluginSyncIssue {
   shell: string;
   path: string;
@@ -476,6 +490,68 @@ export function syncPluginShells(
     }
   }
 
+  // Sync companion IDE extension shells (version + brand icon)
+  for (const ext of COMPANION_EXTENSIONS) {
+    const manifestRead = readRegularJsonObject(repoRoot, ext.manifestRelPath);
+    if (manifestRead.error || !manifestRead.data) {
+      issues.push({
+        shell: ext.id,
+        path: ext.manifestRelPath,
+        reason: `manifest error: ${manifestRead.error ?? "unreadable"}`,
+      });
+    } else if (manifestRead.data.version !== version) {
+      if (checkOnly) {
+        issues.push({
+          shell: ext.id,
+          path: ext.manifestRelPath,
+          reason: `version mismatch: expected ${version}, found ${String(manifestRead.data.version)}`,
+        });
+      } else {
+        manifestRead.data.version = version;
+        fs.writeFileSync(
+          path.join(repoRoot, ext.manifestRelPath),
+          `${JSON.stringify(manifestRead.data, null, 2)}\n`,
+          "utf8"
+        );
+        updatedFiles.push(ext.manifestRelPath);
+      }
+    }
+
+    if (ext.logoRelPath) {
+      const logoContainErr = checkContainedNoSymlinks(repoRoot, ext.logoRelPath);
+      if (logoContainErr) {
+        issues.push({ shell: ext.id, path: ext.logoRelPath, reason: logoContainErr });
+      } else {
+        const logoTargetAbs = path.join(repoRoot, ext.logoRelPath);
+        const logoStat = fs.lstatSync(logoTargetAbs, { throwIfNoEntry: false });
+        if (logoStat && !logoStat.isFile()) {
+          issues.push({
+            shell: ext.id,
+            path: ext.logoRelPath,
+            reason: "expected a regular file for logo",
+          });
+        } else {
+          const existingLogo = logoStat ? fs.readFileSync(logoTargetAbs) : null;
+          if (!existingLogo || !existingLogo.equals(logoBytes)) {
+            if (checkOnly) {
+              issues.push({
+                shell: ext.id,
+                path: ext.logoRelPath,
+                reason: existingLogo
+                  ? "logo drifted from assets/icon-dark.svg"
+                  : "logo missing",
+              });
+            } else {
+              fs.mkdirSync(path.dirname(logoTargetAbs), { recursive: true });
+              fs.writeFileSync(logoTargetAbs, logoBytes);
+              updatedFiles.push(ext.logoRelPath);
+            }
+          }
+        }
+      }
+    }
+  }
+
   return { issues, updatedFiles };
 }
 
@@ -525,10 +601,12 @@ if (isDirectCliRun()) {
       );
       process.exitCode = 1;
     } else if (parsedArgs.checkOnly) {
-      console.log(`[sync:plugins] PASS (${PLUGIN_SHELLS.length} platform plugin shells in sync)`);
+      console.log(
+        `[sync:plugins] PASS (${PLUGIN_SHELLS.length} platform plugin shells + ${COMPANION_EXTENSIONS.length} companion extension(s) in sync)`
+      );
     } else {
       console.log(
-        `[sync:plugins] Synced ${PLUGIN_SHELLS.length} platform plugin shells (${result.updatedFiles.length} file update(s))`
+        `[sync:plugins] Synced ${PLUGIN_SHELLS.length} platform plugin shells + ${COMPANION_EXTENSIONS.length} companion extension(s) (${result.updatedFiles.length} file update(s))`
       );
     }
   }

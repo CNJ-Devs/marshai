@@ -298,6 +298,10 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
     allowMutations: true,
     mode: "mcp",
     runtimeInfoFn: getRuntimeInfo,
+    editorSchemeFn: () => {
+      const signals = getHostSignals();
+      return hostRegistry.resolve(signals).getEditorScheme(signals);
+    },
   });
 
   if (!options.dashboardOnly) {
