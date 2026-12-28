@@ -436,3 +436,86 @@ export function evaluateAntigravityPreInvocationHook(
     return {};
   }
 }
+
+export interface CodexHookInput {
+  hook_event_name?: string;
+  session_id?: string;
+  thread_id?: string;
+  turn_id?: string;
+  cwd?: string;
+  stop_hook_active?: boolean;
+}
+
+export interface CodexHookOutput {
+  systemMessage?: string;
+  hookSpecificOutput?: {
+    hookEventName: "UserPromptSubmit";
+    additionalContext: string;
+  };
+}
+
+/**
+ * Evaluates a Codex CLI lifecycle hook payload (`UserPromptSubmit` or `Stop`) and returns
+ * fail-open JSON (`{}` when no updates, unsupported event, `stop_hook_active === true`, or invalid input).
+ */
+export function evaluateCodexHook(
+  rawStdin: string,
+  options?: { marshaiHome?: string; seedBaselineIfMissing?: boolean }
+): CodexHookOutput {
+  try {
+    let payload: CodexHookInput = {};
+    if (rawStdin.trim()) {
+      const parsed: unknown = JSON.parse(rawStdin);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        payload = parsed as CodexHookInput;
+      } else {
+        return {};
+      }
+    }
+
+    const eventName =
+      typeof payload.hook_event_name === "string" && payload.hook_event_name.trim()
+        ? payload.hook_event_name.trim()
+        : "UserPromptSubmit";
+
+    if (eventName !== "UserPromptSubmit" && eventName !== "Stop") {
+      return {};
+    }
+
+    // Never emit on recursive Stop invocations so we cannot trigger a Stop loop.
+    if (eventName === "Stop" && payload.stop_hook_active === true) {
+      return {};
+    }
+
+    const sessionKey =
+      (typeof payload.session_id === "string" && payload.session_id.trim()) ||
+      (typeof payload.thread_id === "string" && payload.thread_id.trim()) ||
+      "default";
+
+    const digest = buildPendingDigest({
+      marshaiHome: options?.marshaiHome,
+      cursorKey: `codex-${sessionKey}`,
+      seedBaselineIfMissing: options?.seedBaselineIfMissing ?? true,
+      includeSidecarLink: false,
+    });
+
+    if (!digest.hasUpdates) {
+      return {};
+    }
+
+    if (eventName === "Stop") {
+      return {
+        systemMessage: digest.summary,
+      };
+    }
+
+    return {
+      hookSpecificOutput: {
+        hookEventName: "UserPromptSubmit",
+        additionalContext: digest.summary,
+      },
+    };
+  } catch {
+    return {};
+  }
+}

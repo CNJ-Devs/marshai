@@ -19,6 +19,7 @@
   ],
   "skills": "./skills/",
   "mcpServers": "./.mcp.json",
+  "hooks": "./hooks.json",
   "interface": {
     "displayName": "MarshAI",
     "shortDescription": "Command swappable coding agents & multi-agent Legions through one MCP server.",

@@ -8,6 +8,8 @@ import {
   CrownIcon,
   LayersIcon,
   MarshLogo,
+  MaximizeIcon,
+  MinimizeIcon,
   MonitorIcon,
   MoonIcon,
   RefreshIcon,
@@ -24,7 +26,13 @@ import {
   subscribeTheme,
   type ThemePreference,
 } from "./theme";
-import type { DashboardMainView, DashboardTaskItem, DashboardTasksResponse, TaskStatus } from "./types";
+import type {
+  DashboardMainView,
+  DashboardTaskItem,
+  DashboardTasksResponse,
+  DisplayMode,
+  TaskStatus,
+} from "./types";
 import {
   formatBytes,
   formatDurationMs,
@@ -78,6 +86,8 @@ export const App: React.FC = () => {
   const [statsRefreshTick, setStatsRefreshTick] = useState(0);
   const [legionRefreshing, setLegionRefreshing] = useState(false);
   const [statsRefreshing, setStatsRefreshing] = useState(false);
+  const [displayMode, setDisplayMode] = useState<DisplayMode>("inline");
+  const [canToggleFullscreen, setCanToggleFullscreen] = useState(false);
 
   useEffect(() => {
     return subscribeTheme((pref) => setThemePref(pref));
@@ -130,16 +140,24 @@ export const App: React.FC = () => {
     return () => window.clearInterval(timer);
   }, []);
 
-  // Connect dashboard client (MCP App iframe or standalone HTTP)
+  // Connect dashboard client (Sidecar, OpenAI Widget, MCP App iframe, or standalone HTTP)
   useEffect(() => {
     let active = true;
     let instance: DashboardClient | null = null;
+    let unsubDisplayMode: (() => void) | null = null;
     void createDashboardClient().then((c) => {
       if (!active) {
         c.dispose();
         return;
       }
       instance = c;
+      setDisplayMode(c.getDisplayMode());
+      setCanToggleFullscreen(c.capabilities.canToggleFullscreen);
+      unsubDisplayMode = c.onDisplayModeChange((mode, canFs) => {
+        if (!active) return;
+        setDisplayMode(mode);
+        setCanToggleFullscreen(canFs);
+      });
       c.onBootstrap((payload) => {
         if (!active) return;
         bootstrappedRef.current = true;
@@ -209,6 +227,7 @@ export const App: React.FC = () => {
     });
     return () => {
       active = false;
+      unsubDisplayMode?.();
       instance?.dispose();
     };
   }, []);
@@ -315,6 +334,15 @@ export const App: React.FC = () => {
       void fetchTasks();
     }
   }, [fetchTasks, view]);
+
+  const handleToggleFullscreen = useCallback(async () => {
+    if (!client || !canToggleFullscreen) return;
+    const next = displayMode === "fullscreen" ? "inline" : "fullscreen";
+    const resolved = await client.requestDisplayMode(next);
+    if (!resolved || resolved !== next) {
+      showToast("Host declined display mode change", "error");
+    }
+  }, [canToggleFullscreen, client, displayMode, showToast]);
 
   const isActiveViewRefreshing =
     view === "legions" ? legionRefreshing : view === "stats" ? statsRefreshing : listRefreshing;
@@ -586,6 +614,22 @@ export const App: React.FC = () => {
               </>
             )}
           </div>
+          {canToggleFullscreen && (
+            <button
+              type="button"
+              className="icon-btn ghost xs topbar-refresh-btn"
+              onClick={() => void handleToggleFullscreen()}
+              title={displayMode === "fullscreen" ? "Exit fullscreen" : "Expand fullscreen"}
+              aria-label={displayMode === "fullscreen" ? "Exit fullscreen" : "Expand fullscreen"}
+              aria-pressed={displayMode === "fullscreen"}
+            >
+              {displayMode === "fullscreen" ? (
+                <MinimizeIcon size={13} />
+              ) : (
+                <MaximizeIcon size={13} />
+              )}
+            </button>
+          )}
           <button
             type="button"
             className="icon-btn ghost xs topbar-refresh-btn"
@@ -786,7 +830,11 @@ export const App: React.FC = () => {
                   tasks · {hasRunning ? "live 2.5s" : "idle 15s"}
                 </span>
                 <span className="muted xs">
-                  {client?.capabilities.mode === "http" ? "local web" : "mcp app"}
+                  {client?.capabilities.mode === "http"
+                    ? "local web"
+                    : client?.capabilities.mode === "openai"
+                      ? "openai widget"
+                      : "mcp app"}
                 </span>
               </footer>
             </aside>

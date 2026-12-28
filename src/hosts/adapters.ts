@@ -46,6 +46,20 @@ function buildStandardMcpAppMeta(resourceUri: string): Record<string, unknown> {
   };
 }
 
+function buildOpenAiDualModeMeta(resourceUri: string): Record<string, unknown> {
+  return {
+    ui: { resourceUri },
+    "openai/outputTemplate": resourceUri,
+    "openai/widgetAccessible": true,
+    "openai/widgetCSP": {
+      connect_domains: [],
+      resource_domains: [],
+    },
+    "openai/toolInvocation/invoking": "Opening MarshAI dashboard…",
+    "openai/toolInvocation/invoked": "MarshAI dashboard ready",
+  };
+}
+
 function envHostOf(signals: HostSignals): HostId | undefined {
   return signals.env ? detectEnvHost(signals.env) : undefined;
 }
@@ -126,10 +140,22 @@ export const codexHostAdapter: HostAdapter = {
     }
     return envHostOf(signals) === "codex" ? 90 : false;
   },
-  getDashboardToolMeta(_signals, resourceUri) {
-    return buildStandardMcpAppMeta(resourceUri);
+  getDashboardToolMeta(signals, resourceUri) {
+    if (signals.features?.openaiWidgetMeta === false) {
+      return buildStandardMcpAppMeta(resourceUri);
+    }
+    return buildOpenAiDualModeMeta(resourceUri);
   },
-  getOpenBoardHint() {
+  getOpenBoardHint(ctx, signals) {
+    if (isMcpAppsSupported(signals)) {
+      if (ctx.legionId) {
+        return `Call marshai_dashboard({ legion_id: "${ctx.legionId}", view: "legions" }) to open the interactive MarshAI widget, or run \`marshai ui --open\` for the local web dashboard.`;
+      }
+      if (ctx.taskId) {
+        return `Call marshai_dashboard({ task_id: "${ctx.taskId}", view: "tasks" }) to open the interactive MarshAI widget, or run \`marshai ui --open\` for the local web dashboard.`;
+      }
+      return "Call marshai_dashboard({}) to open the interactive MarshAI widget, or run `marshai ui --open` for the local web dashboard.";
+    }
     return "Run `marshai ui --open` in a terminal to open the live read-only MarshAI web dashboard at http://127.0.0.1.";
   },
   getEditorScheme() {
