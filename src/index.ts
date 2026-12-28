@@ -15,6 +15,7 @@ import {
   saveConfig,
   upsertRoutingRule,
 } from "./config.js";
+import { evaluateAntigravityPreInvocationHook } from "./hosts/hooks.js";
 import { TaskRunner } from "./runner.js";
 import { MARSHAI_VERSION, inspectServerRuntime } from "./runtime.js";
 import { createMarshaiServer } from "./server.js";
@@ -72,6 +73,7 @@ Usage:
   marshai doctor                            Check runtime, config, and executor CLIs
   marshai wait <task_id...> [--any]         Wait without polling until task(s) finish
   marshai legion wait <legion_id> [opts]    Wait without polling until new legion board posts arrive
+  marshai hook <antigravity>                Evaluate a host lifecycle hook payload from stdin
   marshai config show                       Print active configuration
   marshai config set-default <profile>      Set defaultExecutor profile
   marshai config set-timeout <ms>           Set defaultTimeoutMs (0 = unlimited, or >= 1000)
@@ -144,6 +146,7 @@ Options:
   --executor <profile> Set defaultExecutor profile during setup
   --strategy <name>    Set active strategy ("edd", custom slug, or "none") and sync bundle
   --dry-run            Preview planned changes without writing files or mutating host configs
+  --plugin             Install native Antigravity plugin bundle (Sidecar + hook + MCP) instead of standalone MCP entry
   --json               Output structured JSON report
   --force              Overwrite existing config.json or conflicting non-symlink skill folders
   --skip-mcp           Skip host MCP server registration
@@ -158,6 +161,7 @@ Options:
   let executor: string | undefined;
   let strategy: string | undefined;
   let dryRun = false;
+  let plugin = false;
   let json = false;
   let force = false;
   let skipMcp = false;
@@ -201,6 +205,10 @@ Options:
     }
     if (arg === "--dry-run") {
       dryRun = true;
+      continue;
+    }
+    if (arg === "--plugin") {
+      plugin = true;
       continue;
     }
     if (arg === "--json") {
@@ -275,6 +283,7 @@ Options:
     executor,
     strategy,
     dryRun,
+    plugin,
     force,
     skipMcp,
     skipSkill,
@@ -1344,6 +1353,75 @@ Exits 0 with JSON messages, or 124 on timeout.`);
   }
 }
 
+const HOOK_STDIN_MAX_BYTES = 256 * 1024;
+const HOOK_STDIN_TIMEOUT_MS = 1_500;
+
+async function readStdinText(): Promise<string | null> {
+  if (process.stdin.isTTY) {
+    return null;
+  }
+  return new Promise((resolve) => {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    let settled = false;
+    const finish = (value: string | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      process.stdin.removeListener("data", onData);
+      process.stdin.removeListener("end", onEnd);
+      process.stdin.removeListener("error", onErr);
+      try {
+        process.stdin.pause();
+        process.stdin.destroy();
+      } catch {
+        // Ignore stream teardown errors.
+      }
+      resolve(value);
+    };
+    const onData = (chunk: Buffer) => {
+      total += chunk.length;
+      if (total > HOOK_STDIN_MAX_BYTES) {
+        finish(null);
+        return;
+      }
+      chunks.push(chunk);
+    };
+    const onEnd = () => finish(Buffer.concat(chunks).toString("utf8"));
+    const onErr = () => finish(null);
+    const timer = setTimeout(() => finish(null), HOOK_STDIN_TIMEOUT_MS);
+    process.stdin.on("data", onData);
+    process.stdin.on("end", onEnd);
+    process.stdin.on("error", onErr);
+  });
+}
+
+async function cmdHook(args: string[]): Promise<void> {
+  const target = args[0]?.trim().toLowerCase();
+  if (!target || target === "--help" || target === "-h") {
+    console.log("Usage: marshai hook <antigravity>");
+    return;
+  }
+  if (target === "antigravity") {
+    try {
+      const raw = await readStdinText();
+      if (raw === null || !raw.trim()) {
+        console.log("{}");
+        return;
+      }
+      const out = evaluateAntigravityPreInvocationHook(raw, {
+        marshaiHome: getMarshaiHome(),
+      });
+      console.log(JSON.stringify(out));
+    } catch {
+      console.log("{}");
+    }
+    return;
+  }
+  console.error(`Unknown hook host "${target}". Supported: antigravity`);
+  process.exitCode = 1;
+}
+
 async function main(): Promise<void> {
   const [, , command, ...rest] = process.argv;
 
@@ -1389,6 +1467,11 @@ async function main(): Promise<void> {
 
   if (command === "legion") {
     await cmdLegion(rest);
+    return;
+  }
+
+  if (command === "hook") {
+    await cmdHook(rest);
     return;
   }
 

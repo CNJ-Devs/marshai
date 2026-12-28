@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -105,6 +106,7 @@ export interface RunSetupOptions {
   strategy?: string;
   dryRun?: boolean;
   force?: boolean;
+  plugin?: boolean;
   skipMcp?: boolean;
   skipSkill?: boolean;
   skipStrategy?: boolean;
@@ -1743,6 +1745,309 @@ async function runDefaultDoctor(
 }
 
 /** Runs MarshAI onboarding: init config, register MCP hosts, link skill, and check executors. */
+function assertNoSymlinkAncestors(
+  rootDir: string,
+  segments: readonly string[]
+): string | null {
+  let cursor = path.resolve(rootDir);
+  const rootStat = fs.lstatSync(cursor, { throwIfNoEntry: false });
+  if (rootStat && (rootStat.isSymbolicLink() || !rootStat.isDirectory())) {
+    return `Refusing symlink or non-directory at ${cursor}`;
+  }
+  for (let i = 0; i < segments.length; i += 1) {
+    cursor = path.join(cursor, segments[i]!);
+    const stat = fs.lstatSync(cursor, { throwIfNoEntry: false });
+    if (!stat) {
+      return null;
+    }
+    if (stat.isSymbolicLink()) {
+      return `Refusing symlink at ${cursor}`;
+    }
+    if (i < segments.length - 1 && !stat.isDirectory()) {
+      return `Expected directory at ${cursor}`;
+    }
+  }
+  return null;
+}
+
+function inspectStandaloneAntigravityEntry(
+  homeDir: string,
+  mcpConfigPath: string
+): { hasDuplicate: boolean; existingMode?: number; error?: string } {
+  const ancestorErr = assertNoSymlinkAncestors(homeDir, [
+    ".gemini",
+    "config",
+    "mcp_config.json",
+  ]);
+  if (ancestorErr) {
+    return { hasDuplicate: false, error: ancestorErr };
+  }
+  const stat = fs.lstatSync(mcpConfigPath, { throwIfNoEntry: false });
+  if (!stat) {
+    return { hasDuplicate: false };
+  }
+  if (stat.isSymbolicLink() || !stat.isFile()) {
+    return { hasDuplicate: false, error: `Refusing non-regular file at ${mcpConfigPath}` };
+  }
+  try {
+    const parsed: unknown = JSON.parse(fs.readFileSync(mcpConfigPath, "utf8"));
+    if (!isPlainObject(parsed) || !isPlainObject(parsed.mcpServers)) {
+      return { hasDuplicate: false };
+    }
+    return {
+      hasDuplicate: "marshai" in parsed.mcpServers,
+      existingMode: stat.mode & 0o777,
+    };
+  } catch (err) {
+    return {
+      hasDuplicate: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+function removeStandaloneAntigravityEntry(
+  mcpConfigPath: string,
+  existingMode: number | undefined
+): { removed: boolean; error?: string } {
+  const stat = fs.lstatSync(mcpConfigPath, { throwIfNoEntry: false });
+  if (!stat) {
+    return { removed: false };
+  }
+  if (stat.isSymbolicLink() || !stat.isFile()) {
+    return { removed: false, error: `Refusing non-regular file at ${mcpConfigPath}` };
+  }
+  try {
+    const parsed: unknown = JSON.parse(fs.readFileSync(mcpConfigPath, "utf8"));
+    if (!isPlainObject(parsed) || !isPlainObject(parsed.mcpServers)) {
+      return { removed: false };
+    }
+    if (!("marshai" in parsed.mcpServers)) {
+      return { removed: false };
+    }
+    const nextServers = { ...parsed.mcpServers };
+    delete nextServers.marshai;
+    const nextRoot = { ...parsed, mcpServers: nextServers };
+    writeFileAtomically(
+      mcpConfigPath,
+      `${JSON.stringify(nextRoot, null, 2)}\n`,
+      existingMode ?? (stat.mode & 0o777)
+    );
+    return { removed: true };
+  } catch (err) {
+    return {
+      removed: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+function configureAntigravityPluginHost(params: {
+  detected: boolean;
+  explicitlyRequested: boolean;
+  homeDir: string;
+  packageRoot: string;
+  nodePath: string;
+  entrypoint: string;
+  explicitMarshaiHome?: string;
+  dryRun: boolean;
+}): HostSetupResult {
+  const pluginsParent = path.join(params.homeDir, ".gemini", "config", "plugins");
+  const pluginDir = path.join(pluginsParent, "marshai");
+  const standaloneMcpPath = path.join(params.homeDir, ".gemini", "config", "mcp_config.json");
+  const sourcePluginDir = path.join(params.packageRoot, "plugins", "antigravity");
+
+  if (!params.detected && !params.explicitlyRequested) {
+    return {
+      host: "antigravity",
+      detected: false,
+      status: "not_detected",
+      target: pluginDir,
+    };
+  }
+
+  const pluginAncestorErr = assertNoSymlinkAncestors(params.homeDir, [
+    ".gemini",
+    "config",
+    "plugins",
+    "marshai",
+  ]);
+  if (pluginAncestorErr) {
+    return {
+      host: "antigravity",
+      detected: params.detected,
+      status: "error",
+      target: pluginDir,
+      message: pluginAncestorErr,
+    };
+  }
+
+  const existingPluginStat = fs.lstatSync(pluginDir, { throwIfNoEntry: false });
+  if (existingPluginStat && !existingPluginStat.isDirectory()) {
+    return {
+      host: "antigravity",
+      detected: params.detected,
+      status: "error",
+      target: pluginDir,
+      message: `Refusing non-directory at ${pluginDir}`,
+    };
+  }
+  const existed = Boolean(existingPluginStat);
+
+  if (!fs.existsSync(path.join(sourcePluginDir, "plugin.json"))) {
+    return {
+      host: "antigravity",
+      detected: params.detected,
+      status: "error",
+      target: pluginDir,
+      message: `Bundled Antigravity plugin shell missing at ${sourcePluginDir}`,
+    };
+  }
+
+  // Validate standalone mcp_config.json read-only BEFORE mutating anything.
+  const standaloneCheck = inspectStandaloneAntigravityEntry(params.homeDir, standaloneMcpPath);
+  if (standaloneCheck.error) {
+    return {
+      host: "antigravity",
+      detected: params.detected,
+      status: "error",
+      target: pluginDir,
+      message: standaloneCheck.error,
+    };
+  }
+
+  if (params.dryRun) {
+    const dedupNote = standaloneCheck.hasDuplicate
+      ? " (would remove duplicate standalone marshai entry from mcp_config.json)"
+      : "";
+    return {
+      host: "antigravity",
+      detected: params.detected,
+      status: existed ? "would_update" : "would_create",
+      target: pluginDir,
+      restartRequired: true,
+      message: `Antigravity plugin bundle${dedupNote}`,
+    };
+  }
+
+  const nonce = `${process.pid}.${crypto.randomBytes(6).toString("hex")}`;
+  const stagingDir = path.join(pluginsParent, `.marshai.staging.${nonce}`);
+  const backupDir = path.join(pluginsParent, `.marshai.backup.${nonce}`);
+  let movedExistingToBackup = false;
+
+  try {
+    fs.mkdirSync(pluginsParent, { recursive: true });
+    fs.cpSync(sourcePluginDir, stagingDir, { recursive: true, dereference: false });
+
+    const pluginMcpEnv: Record<string, string> = {
+      MARSHAI_HOST: "antigravity",
+      MARSHAI_ANTIGRAVITY_SIDECAR: "1",
+      ...(params.explicitMarshaiHome ? { MARSHAI_HOME: params.explicitMarshaiHome } : {}),
+    };
+    const pluginMcp = {
+      mcpServers: {
+        core: {
+          command: params.nodePath,
+          args: [params.entrypoint],
+          env: pluginMcpEnv,
+        },
+      },
+    };
+    writeFileAtomically(
+      path.join(stagingDir, "mcp_config.json"),
+      `${JSON.stringify(pluginMcp, null, 2)}\n`,
+      DEFAULT_HOST_FILE_MODE
+    );
+
+    const runtimeMeta = {
+      packageRoot: params.packageRoot,
+      entrypoint: params.entrypoint,
+      nodePath: params.nodePath,
+      ...(params.explicitMarshaiHome ? { marshaiHome: params.explicitMarshaiHome } : {}),
+    };
+    writeFileAtomically(
+      path.join(stagingDir, "runtime.json"),
+      `${JSON.stringify(runtimeMeta, null, 2)}\n`,
+      DEFAULT_HOST_FILE_MODE
+    );
+
+    // Pin absolute nodePath in installed hooks.json so GUI hosts (nvm/fnm) invoke the verified runtime.
+    const stagedHooksPath = path.join(stagingDir, "hooks.json");
+    if (fs.existsSync(stagedHooksPath)) {
+      const hooksObj = JSON.parse(fs.readFileSync(stagedHooksPath, "utf8")) as Record<string, unknown>;
+      const digest = isPlainObject(hooksObj["marshai-digest"]) ? hooksObj["marshai-digest"] : null;
+      const preInv = digest && Array.isArray(digest.PreInvocation) ? digest.PreInvocation : null;
+      const firstHook = preInv && isPlainObject(preInv[0]) ? preInv[0] : null;
+      if (firstHook && typeof firstHook.command === "string") {
+        const quotedNode =
+          process.platform === "win32"
+            ? quoteWindowsCmdArg(params.nodePath)
+            : `'${params.nodePath.replace(/'/g, "'\\''")}'`;
+        firstHook.command = `${quotedNode} ./hooks/pre-invocation.mjs`;
+        writeFileAtomically(
+          stagedHooksPath,
+          `${JSON.stringify(hooksObj, null, 2)}\n`,
+          DEFAULT_HOST_FILE_MODE
+        );
+      }
+    }
+
+    // Atomic swap: move existing pluginDir to backup, move stagingDir into place, then delete backup.
+    if (existed) {
+      fs.renameSync(pluginDir, backupDir);
+      movedExistingToBackup = true;
+    }
+    fs.renameSync(stagingDir, pluginDir);
+    if (movedExistingToBackup) {
+      fs.rmSync(backupDir, { recursive: true, force: true });
+    }
+
+    // Only AFTER plugin install succeeds, remove duplicate standalone marshai entry from mcp_config.json.
+    let dedupNote = "";
+    if (standaloneCheck.hasDuplicate) {
+      const removed = removeStandaloneAntigravityEntry(
+        standaloneMcpPath,
+        standaloneCheck.existingMode
+      );
+      if (removed.removed) {
+        dedupNote = " Removed duplicate standalone marshai entry from mcp_config.json.";
+      } else if (removed.error) {
+        dedupNote = ` Warning: could not remove duplicate standalone entry (${removed.error}).`;
+      }
+    }
+
+    return {
+      host: "antigravity",
+      detected: params.detected,
+      status: existed ? "updated" : "created",
+      target: pluginDir,
+      restartRequired: true,
+      message: `Installed Antigravity MarshAI plugin (Sidecar + PreInvocation hook + MCP).${dedupNote}`,
+    };
+  } catch (err) {
+    // Roll back cleanly so an existing working plugin is never lost.
+    if (movedExistingToBackup && !fs.existsSync(pluginDir) && fs.existsSync(backupDir)) {
+      try {
+        fs.renameSync(backupDir, pluginDir);
+      } catch {
+        // Best-effort rollback.
+      }
+    }
+    try {
+      fs.rmSync(stagingDir, { recursive: true, force: true });
+    } catch {
+      // Ignore staging cleanup error.
+    }
+    return {
+      host: "antigravity",
+      detected: params.detected,
+      status: "error",
+      target: pluginDir,
+      message: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
 export async function runSetup(
   options: RunSetupOptions = {}
 ): Promise<SetupReport> {
@@ -1826,23 +2131,35 @@ export async function runSetup(
           fs.existsSync(
             path.join(homeDir, ".gemini", "config", "mcp_config.json")
           );
-        const agyResult = configureJsonMcpHost({
-          host: "antigravity",
-          detected,
-          explicitlyRequested,
-          configFilePath: path.join(
-            homeDir,
-            ".gemini",
-            "config",
-            "mcp_config.json"
-          ),
-          nodePath,
-          entrypoint,
-          explicitMarshaiHome,
-          dryRun,
-        });
+        const agyResult = options.plugin
+          ? configureAntigravityPluginHost({
+              detected,
+              explicitlyRequested,
+              homeDir,
+              packageRoot,
+              nodePath,
+              entrypoint,
+              explicitMarshaiHome,
+              dryRun,
+            })
+          : configureJsonMcpHost({
+              host: "antigravity",
+              detected,
+              explicitlyRequested,
+              configFilePath: path.join(
+                homeDir,
+                ".gemini",
+                "config",
+                "mcp_config.json"
+              ),
+              nodePath,
+              entrypoint,
+              explicitMarshaiHome,
+              dryRun,
+            });
         const allowLiveLsRefresh =
           !dryRun &&
+          !options.plugin &&
           (agyResult.status === "created" || agyResult.status === "updated") &&
           isAntigravityLsAvailable(env) &&
           (options.fetchFn !== undefined || path.resolve(homeDir) === path.resolve(os.homedir()));

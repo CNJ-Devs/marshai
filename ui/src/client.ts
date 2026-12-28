@@ -95,23 +95,43 @@ function applyHostContext(ctx: McpUiHostContext | undefined): void {
   }
 }
 
-class HttpDashboardClient implements DashboardClient {
-  capabilities: HostCapabilitiesSummary = {
-    mode: "http",
-    canOpenFileInPane: false,
-    canUpdateModelContext: false,
-    canSendMessage: false,
-    canOpenExternalLink: true,
-    canCancelTasks: false,
-    canMutateLegions: false,
+interface AntigravitySidecarBridge {
+  fetch?: (input: string, init?: RequestInit) => Promise<Response>;
+  conversationId?: string;
+  ui?: {
+    toggleAuxPane?: (opts: { tabType: string; uri: string }) => void | Promise<void>;
+    toggleConversation?: (convId: string) => void | Promise<void>;
+    openExternal?: (url: string) => void | Promise<void>;
   };
+}
+
+function getAntigravitySidecar(): AntigravitySidecarBridge | null {
+  if (typeof window === "undefined") return null;
+  const candidate = (window as unknown as { sidecar?: AntigravitySidecarBridge }).sidecar;
+  if (!candidate || typeof candidate !== "object") return null;
+  return candidate;
+}
+
+class HttpDashboardClient implements DashboardClient {
+  private readonly sidecar: AntigravitySidecarBridge | null;
+  capabilities: HostCapabilitiesSummary;
 
   private mediaQuery: MediaQueryList | null = null;
   private onThemeChange = () => {
     syncOsTheme();
   };
 
-  constructor() {
+  constructor(options?: { sidecar?: AntigravitySidecarBridge | null }) {
+    this.sidecar = options?.sidecar ?? null;
+    this.capabilities = {
+      mode: "http",
+      canOpenFileInPane: Boolean(this.sidecar?.ui?.toggleAuxPane),
+      canUpdateModelContext: false,
+      canSendMessage: false,
+      canOpenExternalLink: true,
+      canCancelTasks: false,
+      canMutateLegions: Boolean(this.sidecar),
+    };
     initThemeController();
     if (typeof window !== "undefined" && window.matchMedia) {
       this.mediaQuery = window.matchMedia("(prefers-color-scheme: dark)");
@@ -120,11 +140,18 @@ class HttpDashboardClient implements DashboardClient {
   }
 
   onBootstrap(_cb: (payload: DashboardBootstrapPayload) => void): void {
-    // HTTP mode loads directly via listTasks().
+    // HTTP and Sidecar modes load directly via listTasks() / listLegions().
+  }
+
+  private doFetch(url: string, init?: RequestInit): Promise<Response> {
+    if (this.sidecar?.fetch) {
+      return this.sidecar.fetch(url, init);
+    }
+    return fetch(url, init);
   }
 
   private async getJson<T>(url: string): Promise<T> {
-    const res = await fetch(url, { cache: "no-store" });
+    const res = await this.doFetch(url, { cache: "no-store" });
     const data = (await res.json().catch(() => ({}))) as T & { error?: string };
     if (!res.ok) {
       throw new Error(data.error || `Request failed (${res.status})`);
@@ -143,24 +170,30 @@ class HttpDashboardClient implements DashboardClient {
   }
 
   async getTaskDetail(taskId: string): Promise<DashboardTaskDetail> {
-    return this.getJson<DashboardTaskDetail>(`/api/tasks/${encodeURIComponent(taskId)}`);
+    const url = this.sidecar
+      ? `/api/task/detail?task_id=${encodeURIComponent(taskId)}`
+      : `/api/tasks/${encodeURIComponent(taskId)}`;
+    return this.getJson<DashboardTaskDetail>(url);
   }
 
   async getTaskLog(params: GetLogParams): Promise<TaskLogResponse> {
     const qs = new URLSearchParams();
+    if (this.sidecar) qs.set("task_id", params.taskId);
     if (params.mode) qs.set("mode", params.mode);
     if (params.cursorByte !== undefined) qs.set("cursor_byte", String(params.cursorByte));
     if (params.beforeByte !== undefined) qs.set("before_byte", String(params.beforeByte));
     if (params.maxBytes !== undefined) qs.set("max_bytes", String(params.maxBytes));
-    return this.getJson<TaskLogResponse>(
-      `/api/tasks/${encodeURIComponent(params.taskId)}/log?${qs.toString()}`
-    );
+    const url = this.sidecar
+      ? `/api/task/log?${qs.toString()}`
+      : `/api/tasks/${encodeURIComponent(params.taskId)}/log?${qs.toString()}`;
+    return this.getJson<TaskLogResponse>(url);
   }
 
   async getTaskDiff(taskId: string): Promise<TaskGitDiffReport> {
-    return this.getJson<TaskGitDiffReport>(
-      `/api/tasks/${encodeURIComponent(taskId)}/diff`
-    );
+    const url = this.sidecar
+      ? `/api/task/diff?task_id=${encodeURIComponent(taskId)}`
+      : `/api/tasks/${encodeURIComponent(taskId)}/diff`;
+    return this.getJson<TaskGitDiffReport>(url);
   }
 
   async getStats(params: GetStatsParams): Promise<TaskStatsReport> {
@@ -191,30 +224,36 @@ class HttpDashboardClient implements DashboardClient {
   }
 
   async getLegionOverview(legionId: string): Promise<LegionOverview> {
-    return this.getJson<LegionOverview>(`/api/legions/${encodeURIComponent(legionId)}/overview`);
+    const url = this.sidecar
+      ? `/api/legion/overview?legion_id=${encodeURIComponent(legionId)}`
+      : `/api/legions/${encodeURIComponent(legionId)}/overview`;
+    return this.getJson<LegionOverview>(url);
   }
 
   async getLegionBoard(params: GetLegionBoardParams): Promise<DashboardLegionBoardResponse> {
     const qs = new URLSearchParams();
+    if (this.sidecar) qs.set("legion_id", params.legionId);
     if (params.channel) qs.set("channel", params.channel);
     if (params.sinceSeq !== undefined) qs.set("since_seq", String(params.sinceSeq));
     if (params.author) qs.set("author", params.author);
     if (params.query) qs.set("query", params.query);
     if (params.tag) qs.set("tag", params.tag);
     if (params.limit) qs.set("limit", String(params.limit));
-    return this.getJson<DashboardLegionBoardResponse>(
-      `/api/legions/${encodeURIComponent(params.legionId)}/board?${qs.toString()}`
-    );
+    const url = this.sidecar
+      ? `/api/legion/board?${qs.toString()}`
+      : `/api/legions/${encodeURIComponent(params.legionId)}/board?${qs.toString()}`;
+    return this.getJson<DashboardLegionBoardResponse>(url);
   }
 
   async getLegionRaw(legionId: string, file: LegionRawFileKind): Promise<DashboardLegionRawResponse> {
-    return this.getJson<DashboardLegionRawResponse>(
-      `/api/legions/${encodeURIComponent(legionId)}/raw?file=${encodeURIComponent(file)}`
-    );
+    const url = this.sidecar
+      ? `/api/legion/raw?legion_id=${encodeURIComponent(legionId)}&file=${encodeURIComponent(file)}`
+      : `/api/legions/${encodeURIComponent(legionId)}/raw?file=${encodeURIComponent(file)}`;
+    return this.getJson<DashboardLegionRawResponse>(url);
   }
 
   async runLegionAction(req: LegionActionRequest): Promise<Record<string, unknown>> {
-    const res = await fetch("/api/legions/action", {
+    const res = await this.doFetch("/api/legions/action", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(req),
@@ -227,8 +266,19 @@ class HttpDashboardClient implements DashboardClient {
     return data;
   }
 
-  async openFileInPane(): Promise<boolean> {
-    return false;
+  async openFileInPane(absPath: string): Promise<boolean> {
+    if (!this.sidecar?.ui?.toggleAuxPane) {
+      return false;
+    }
+    try {
+      await this.sidecar.ui.toggleAuxPane({
+        tabType: "fileView",
+        uri: pathToFileUri(absPath),
+      });
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   async attachContextToChat(): Promise<boolean> {
@@ -241,6 +291,14 @@ class HttpDashboardClient implements DashboardClient {
 
   async openExternalLink(url: string): Promise<boolean> {
     if (!/^https?:\/\//i.test(url)) return false;
+    if (this.sidecar?.ui?.openExternal) {
+      try {
+        await this.sidecar.ui.openExternal(url);
+        return true;
+      } catch {
+        return false;
+      }
+    }
     window.open(url, "_blank", "noopener,noreferrer");
     return true;
   }
@@ -504,6 +562,11 @@ class McpAppDashboardClient implements DashboardClient {
 }
 
 export async function createDashboardClient(): Promise<DashboardClient> {
+  // Check Antigravity Sidecar bridge BEFORE generic iframe MCP App detection so sidecar frames boot instantly.
+  const sidecar = getAntigravitySidecar();
+  if (sidecar) {
+    return new HttpDashboardClient({ sidecar });
+  }
   const isEmbedded = typeof window !== "undefined" && window.parent !== window;
   if (isEmbedded) {
     try {
