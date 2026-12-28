@@ -33,6 +33,7 @@
   "files": [
     "assets",
     "dist",
+    "plugins",
     "schemas",
     "skills",
     "strategies",
@@ -51,6 +52,7 @@
     "test:e2e": "vitest run --config vitest.e2e.config.ts",
     "verify": "node --import tsx scripts/verify.ts",
     "gates": "node scripts/trust-gates/run-gates.mjs",
+    "sync:plugins": "node --import tsx scripts/sync-plugins.ts",
     "prepublishOnly": "pnpm verify",
     "dev": "tsx src/index.ts"
   },

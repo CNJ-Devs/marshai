@@ -1,0 +1,16 @@
+{
+  "name": "@marshai/opencode-plugin",
+  "version": "0.4.1",
+  "private": true,
+  "description": "OpenCode distribution shell for MarshAI — launches the Universal MarshAI MCP server with MARSHAI_HOST=opencode and bundles the /marshai Agent Skill under .opencode/skills/.",
+  "license": "MIT",
+  "homepage": "https://github.com/CNJ-Devs/marshai#readme",
+  "repository": "https://github.com/CNJ-Devs/marshai",
+  "keywords": [
+    "marshai",
+    "opencode",
+    "mcp",
+    "legion",
+    "multi-agent"
+  ]
+}

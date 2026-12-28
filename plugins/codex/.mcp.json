@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "marshai": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "marshai"
+      ],
+      "env": {
+        "MARSHAI_HOST": "codex"
+      }
+    }
+  }
+}
