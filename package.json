@@ -53,6 +53,7 @@
     "verify": "node --import tsx scripts/verify.ts",
     "gates": "node scripts/trust-gates/run-gates.mjs",
     "sync:plugins": "node --import tsx scripts/sync-plugins.ts",
+    "build:mcpb": "node --import tsx scripts/build-mcpb.ts",
     "prepublishOnly": "pnpm verify",
     "dev": "tsx src/index.ts"
   },

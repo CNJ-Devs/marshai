@@ -13,6 +13,8 @@ function resolveCandidateHtmlPaths(): string[] {
   }
   // Compiled runtime: dist/ui/html.js -> dist/ui/dashboard.html
   candidates.push(path.join(selfDir, "dashboard.html"));
+  // Bundled single-file runtime (e.g. .mcpb server/dist/index.js -> server/dist/ui/dashboard.html)
+  candidates.push(path.join(selfDir, "ui", "dashboard.html"));
   // Dev runtime via tsx: src/ui/html.ts -> dist/ui/dashboard.html
   candidates.push(path.resolve(selfDir, "..", "..", "dist", "ui", "dashboard.html"));
   return candidates;
