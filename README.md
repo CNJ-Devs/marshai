@@ -96,6 +96,23 @@ Useful flags: `--host <antigravity,codex,claude,cursor,opencode>`, `--executor <
 
 For manual registration, follow the [host-specific commands and configuration examples](./skills/marshai/references/setup-guide.md#2-register-marshai-mcp-in-your-commander-host).
 
+### Option D: One-Click IDE Install & Platform Plugin Shells
+
+MarshAI follows a **Universal MCP + Thin Platform Plugin Shell** family model (`plugins/`): every platform shell launches the same Universal MCP server with `MARSHAI_HOST=<host>` so MarshAI activates host-native affordances while falling back cleanly to standard MCP primitives everywhere else.
+
+- **Install in Cursor (one-click)**: [Add MarshAI to Cursor](https://cursor.com/en/install-mcp?name=marshai&config=eyJjb21tYW5kIjoibnB4IiwiYXJncyI6WyIteSIsIm1hcnNoYWkiXSwiZW52Ijp7Ik1BUlNIQUlfSE9TVCI6ImN1cnNvciJ9fQ%3D%3D)
+- **Install in VS Code (one-click)**: [Add MarshAI to VS Code](https://vscode.dev/redirect?url=vscode%3Amcp%2Finstall%3F%257B%2522name%2522%253A%2522marshai%2522%252C%2522type%2522%253A%2522stdio%2522%252C%2522command%2522%253A%2522npx%2522%252C%2522args%2522%253A%255B%2522-y%2522%252C%2522marshai%2522%255D%252C%2522env%2522%253A%257B%2522MARSHAI_HOST%2522%253A%2522vscode%2522%257D%257D)
+
+| Platform Shell | Path | Manifest & MCP Config | `MARSHAI_HOST` |
+| :--- | :--- | :--- | :--- |
+| **Antigravity** | [`plugins/antigravity/`](./plugins/antigravity/) | `plugin.json`, `mcp_config.json` | `antigravity` |
+| **OpenAI Codex** | [`plugins/codex/`](./plugins/codex/) | `.codex-plugin/plugin.json`, `.mcp.json` | `codex` |
+| **Claude Code** | [`plugins/claude/`](./plugins/claude/) | `.claude-plugin/plugin.json`, `.mcp.json` | `claude` |
+| **OpenCode** | [`plugins/opencode/`](./plugins/opencode/) | `package.json`, `opencode.json`, `.opencode/skills/` | `opencode` |
+| **Cursor** | [`plugins/cursor/`](./plugins/cursor/) | `.cursor-plugin/plugin.json`, `mcp.json` | `cursor` |
+
+All shells stay single-source-of-truth synced from `skills/marshai/`, `assets/icon-dark.svg`, and `package.json` via `pnpm sync:plugins`.
+
 ---
 
 ## Architecture & Workflow

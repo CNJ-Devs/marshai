@@ -1,0 +1,42 @@
+{
+  "name": "marshai",
+  "version": "0.4.1",
+  "description": "Command swappable CLI coding agents (Codex, Antigravity, OpenCode, Cursor, Claude) with persistent multi-agent Legions and a live dashboard.",
+  "author": {
+    "name": "CNJ-Devs",
+    "url": "https://github.com/CNJ-Devs"
+  },
+  "homepage": "https://github.com/CNJ-Devs/marshai#readme",
+  "repository": "https://github.com/CNJ-Devs/marshai",
+  "license": "MIT",
+  "keywords": [
+    "marshai",
+    "mcp",
+    "legion",
+    "multi-agent",
+    "codex",
+    "orchestrator"
+  ],
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json",
+  "interface": {
+    "displayName": "MarshAI",
+    "shortDescription": "Command swappable coding agents & multi-agent Legions through one MCP server.",
+    "longDescription": "Turn Codex into a Commander that orchestrates isolated multi-agent Legions, reviews, and background tasks across swappable CLI executors.",
+    "developerName": "CNJ-Devs",
+    "category": "Developer Tools",
+    "capabilities": [
+      "Interactive",
+      "Read",
+      "Write"
+    ],
+    "websiteURL": "https://github.com/CNJ-Devs/marshai",
+    "defaultPrompt": [
+      "Inspect available MarshAI executors and active legions",
+      "Start a MarshAI Legion to implement and verify this change in isolated worktrees",
+      "Run an independent MarshAI code review on uncommitted changes"
+    ],
+    "composerIcon": "./assets/logo.svg",
+    "logo": "./assets/logo.svg"
+  }
+}
