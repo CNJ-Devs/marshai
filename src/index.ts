@@ -15,10 +15,12 @@ import {
   saveConfig,
   upsertRoutingRule,
 } from "./config.js";
+import { createDefaultHostRegistry } from "./hosts/adapters.js";
 import {
   evaluateAntigravityPreInvocationHook,
   evaluateClaudeHook,
   evaluateCodexHook,
+  evaluateCursorHook,
 } from "./hosts/hooks.js";
 import { TaskRunner } from "./runner.js";
 import { MARSHAI_VERSION, inspectServerRuntime } from "./runtime.js";
@@ -77,7 +79,7 @@ Usage:
   marshai doctor                            Check runtime, config, and executor CLIs
   marshai wait <task_id...> [--any]         Wait without polling until task(s) finish
   marshai legion wait <legion_id> [opts]    Wait without polling until new legion board posts arrive
-  marshai hook <antigravity|codex|claude>   Evaluate a host lifecycle hook payload from stdin
+  marshai hook <antigravity|codex|claude|cursor>  Evaluate a host lifecycle hook payload from stdin
   marshai config show                       Print active configuration
   marshai config set-default <profile>      Set defaultExecutor profile
   marshai config set-timeout <ms>           Set defaultTimeoutMs (0 = unlimited, or >= 1000)
@@ -1064,12 +1066,17 @@ Options:
   const runner = interactive ? new TaskRunner() : undefined;
   const legionEngine = interactive && runner ? new LegionEngine({ runner }) : undefined;
 
+  const hostRegistry = createDefaultHostRegistry();
   const service = new MarshaiDashboardService({
     mode: "http",
     runner,
     legionEngine,
     allowMutations: interactive,
     runtimeInfoFn: () => inspectServerRuntime(),
+    editorSchemeFn: () => {
+      const signals = { explicitHost: process.env.MARSHAI_HOST, env: process.env };
+      return hostRegistry.resolve(signals).getEditorScheme(signals);
+    },
   });
   const running = await startDashboardHttpServer({ service, host, port });
   console.log(`MarshAI Dashboard listening at ${running.url}`);
@@ -1409,14 +1416,20 @@ async function readStdinText(): Promise<string | null> {
 async function cmdHook(args: string[]): Promise<void> {
   const target = args[0]?.trim().toLowerCase();
   if (!target || target === "--help" || target === "-h") {
-    console.log("Usage: marshai hook <antigravity|codex|claude>");
+    console.log("Usage: marshai hook <antigravity|codex|claude|cursor>");
     return;
   }
-  if (target === "antigravity" || target === "codex" || target === "claude") {
+  if (
+    target === "antigravity" ||
+    target === "codex" ||
+    target === "claude" ||
+    target === "cursor"
+  ) {
+    const fallbackOut = target === "cursor" ? '{"continue":true}' : "{}";
     try {
       const raw = await readStdinText();
       if (raw === null || !raw.trim()) {
-        console.log("{}");
+        console.log(fallbackOut);
         return;
       }
       const out =
@@ -1428,16 +1441,20 @@ async function cmdHook(args: string[]): Promise<void> {
             ? evaluateCodexHook(raw, {
                 marshaiHome: getMarshaiHome(),
               })
-            : evaluateClaudeHook(raw, {
-                marshaiHome: getMarshaiHome(),
-              });
+            : target === "claude"
+              ? evaluateClaudeHook(raw, {
+                  marshaiHome: getMarshaiHome(),
+                })
+              : evaluateCursorHook(raw, {
+                  marshaiHome: getMarshaiHome(),
+                });
       console.log(JSON.stringify(out));
     } catch {
-      console.log("{}");
+      console.log(fallbackOut);
     }
     return;
   }
-  console.error(`Unknown hook host "${target}". Supported: antigravity, codex, claude`);
+  console.error(`Unknown hook host "${target}". Supported: antigravity, codex, claude, cursor`);
   process.exitCode = 1;
 }
 

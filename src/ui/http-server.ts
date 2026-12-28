@@ -178,7 +178,11 @@ export async function startDashboardHttpServer(
       }
 
       if (method === "GET" && pathname === "/api/health") {
-        sendJson(res, 200, { ok: true, mode: "http" });
+        sendJson(res, 200, {
+          ok: true,
+          mode: "http",
+          editor_scheme: options.service.getEditorScheme(),
+        });
         return;
       }
 
@@ -457,6 +461,7 @@ export async function startDashboardHttpServer(
     close: () =>
       new Promise<void>((resolve, reject) => {
         server.close((err) => (err ? reject(err) : resolve()));
+        server.closeAllConnections?.();
       }),
   };
 }

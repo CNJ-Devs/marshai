@@ -20,5 +20,7 @@
   ],
   "logo": "./assets/logo.svg",
   "skills": "./skills/",
+  "rules": "./.cursor/rules/",
+  "hooks": "./.cursor/hooks.json",
   "mcpServers": "./mcp.json"
 }

@@ -7,6 +7,7 @@ import {
   resolveActiveStrategy,
 } from "../config.js";
 import type { TaskRunner } from "../runner.js";
+import type { EditorScheme } from "../hosts/types.js";
 import type { ServerRuntimeInfo } from "../runtime.js";
 import { computeTaskStats, type TaskStatsReport } from "../stats.js";
 import { listTasksDetailed, loadTask } from "../store.js";
@@ -197,6 +198,7 @@ export interface DashboardLegionListItem {
 export interface DashboardLegionsResponse {
   generated_at: string;
   server_mode: "mcp" | "http";
+  editor_scheme: EditorScheme;
   can_mutate_legions: boolean;
   legions: DashboardLegionListItem[];
 }
@@ -282,6 +284,7 @@ export interface DashboardBootstrapPayload {
   initial_cwd: string | null;
   initial_status: TaskStatus | "all";
   server_mode: "mcp" | "http";
+  editor_scheme: EditorScheme;
   can_mutate_legions: boolean;
   legions_summary: {
     total: number;
@@ -351,6 +354,7 @@ export interface MarshaiDashboardServiceOptions {
   allowMutations?: boolean;
   mode: "mcp" | "http";
   runtimeInfoFn: () => ServerRuntimeInfo;
+  editorSchemeFn?: () => EditorScheme;
 }
 
 /** Shared backend service backing both the native MCP App tools and `marshai ui` HTTP API. */
@@ -362,6 +366,7 @@ export class MarshaiDashboardService {
   private readonly canMutateLegions: boolean;
   private readonly mode: "mcp" | "http";
   private readonly runtimeInfoFn: () => ServerRuntimeInfo;
+  private readonly editorSchemeFn?: () => EditorScheme;
   private healthCache: { atMs: number; byName: Map<string, AdapterHealth> } | null = null;
 
   constructor(options: MarshaiDashboardServiceOptions) {
@@ -374,6 +379,15 @@ export class MarshaiDashboardService {
       (options.allowMutations ?? options.mode === "mcp") && options.legionEngine
     );
     this.runtimeInfoFn = options.runtimeInfoFn;
+    this.editorSchemeFn = options.editorSchemeFn;
+  }
+
+  getEditorScheme(): EditorScheme {
+    try {
+      return this.editorSchemeFn?.() ?? "copy";
+    } catch {
+      return "copy";
+    }
   }
 
   private resolveHome(): string {
@@ -936,6 +950,7 @@ export class MarshaiDashboardService {
     return {
       generated_at: new Date().toISOString(),
       server_mode: this.mode,
+      editor_scheme: this.getEditorScheme(),
       can_mutate_legions: this.canMutateLegions,
       legions: items,
     };
@@ -1160,6 +1175,7 @@ export class MarshaiDashboardService {
       initial_cwd: initialCwd,
       initial_status: initialStatus,
       server_mode: this.mode,
+      editor_scheme: this.getEditorScheme(),
       can_mutate_legions: this.canMutateLegions,
       legions_summary: legionsSummary,
       snapshot,

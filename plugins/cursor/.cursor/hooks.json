@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "hooks": {
+    "beforeSubmitPrompt": [
+      {
+        "command": "marshai hook cursor",
+        "timeout": 5
+      }
+    ],
+    "stop": [
+      {
+        "command": "marshai hook cursor",
+        "timeout": 5
+      }
+    ]
+  }
+}

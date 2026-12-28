@@ -14,6 +14,7 @@ import type {
   DashboardTaskItem,
   DashboardTasksResponse,
   DisplayMode,
+  EditorScheme,
   HostCapabilitiesSummary,
   LegionActionRequest,
   LegionOverview,
@@ -26,7 +27,7 @@ import type {
   TaskStatus,
 } from "./types";
 import { initThemeController, syncHostTheme, syncOsTheme } from "./theme";
-import { pathToFileUri } from "./utils";
+import { buildEditorDeepLink, isAllowedEditorUri, pathToFileUri } from "./utils";
 
 export interface ListTasksParams {
   status?: TaskStatus | "all";
@@ -78,7 +79,7 @@ export interface DashboardClient {
   getLegionBoard(params: GetLegionBoardParams): Promise<DashboardLegionBoardResponse>;
   getLegionRaw(legionId: string, file: LegionRawFileKind): Promise<DashboardLegionRawResponse>;
   runLegionAction(req: LegionActionRequest): Promise<Record<string, unknown>>;
-  openFileInPane(absPath: string): Promise<boolean>;
+  openFileInPane(absPath: string, line?: number): Promise<boolean>;
   attachContextToChat(label: string, text: string): Promise<boolean>;
   startBackgroundConversation(prompt: string): Promise<boolean>;
   openExternalLink(url: string): Promise<boolean>;
@@ -86,6 +87,7 @@ export interface DashboardClient {
   onDisplayModeChange(
     cb: (mode: DisplayMode, canToggleFullscreen: boolean) => void
   ): () => void;
+  onCapabilitiesChange(cb: (caps: HostCapabilitiesSummary) => void): () => void;
   requestDisplayMode(mode: "inline" | "fullscreen"): Promise<DisplayMode | null>;
   dispose(): void;
 }
@@ -124,6 +126,39 @@ interface AntigravitySidecarBridge {
   };
 }
 
+function normalizeEditorScheme(raw: unknown): EditorScheme | null {
+  if (
+    raw === "antigravity-pane" ||
+    raw === "cursor" ||
+    raw === "vscode" ||
+    raw === "vscode-insiders" ||
+    raw === "zed" ||
+    raw === "copy"
+  ) {
+    return raw;
+  }
+  return null;
+}
+
+function triggerEditorDeepLink(url: string): boolean {
+  if (!isAllowedEditorUri(url) || typeof document === "undefined") {
+    return false;
+  }
+  const anchor = document.createElement("a");
+  anchor.href = url;
+  anchor.rel = "noopener noreferrer";
+  anchor.style.display = "none";
+  document.body.appendChild(anchor);
+  try {
+    anchor.click();
+    return true;
+  } catch {
+    return false;
+  } finally {
+    anchor.remove();
+  }
+}
+
 function getAntigravitySidecar(): AntigravitySidecarBridge | null {
   if (typeof window === "undefined") return null;
   const candidate = (window as unknown as { sidecar?: AntigravitySidecarBridge }).sidecar;
@@ -131,8 +166,35 @@ function getAntigravitySidecar(): AntigravitySidecarBridge | null {
   return candidate;
 }
 
+const VSCODE_BRIDGE_TOKEN_RE = /^[a-f0-9]{16,64}$/;
+const LOOPBACK_HTTP_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]", "::1"]);
+
+function isLoopbackHttpLocation(): boolean {
+  if (typeof window === "undefined") return false;
+  return (
+    window.location.protocol === "http:" &&
+    LOOPBACK_HTTP_HOSTS.has(window.location.hostname.toLowerCase())
+  );
+}
+
+function getVscodeBridgeToken(): string | null {
+  if (typeof window === "undefined" || !isLoopbackHttpLocation() || window.parent === window) {
+    return null;
+  }
+  try {
+    const params = new URLSearchParams(window.location.search);
+    if (params.get("bridge") !== "vscode") return null;
+    const token = params.get("token")?.trim() ?? "";
+    return VSCODE_BRIDGE_TOKEN_RE.test(token) ? token : null;
+  } catch {
+    return null;
+  }
+}
+
 class HttpDashboardClient implements DashboardClient {
   private readonly sidecar: AntigravitySidecarBridge | null;
+  private readonly vscodeBridgeToken: string | null;
+  private readonly capListeners = new Set<(caps: HostCapabilitiesSummary) => void>();
   capabilities: HostCapabilitiesSummary;
 
   private mediaQuery: MediaQueryList | null = null;
@@ -140,13 +202,23 @@ class HttpDashboardClient implements DashboardClient {
     syncOsTheme();
   };
 
-  constructor(options?: { sidecar?: AntigravitySidecarBridge | null }) {
+  constructor(options?: {
+    sidecar?: AntigravitySidecarBridge | null;
+    vscodeBridgeToken?: string | null;
+  }) {
     this.sidecar = options?.sidecar ?? null;
+    this.vscodeBridgeToken = options?.vscodeBridgeToken ?? null;
+    const initialScheme: EditorScheme = this.sidecar?.ui?.toggleAuxPane
+      ? "antigravity-pane"
+      : this.vscodeBridgeToken
+        ? "vscode"
+        : "copy";
     this.capabilities = {
       mode: "http",
-      canOpenFileInPane: Boolean(this.sidecar?.ui?.toggleAuxPane),
+      editorScheme: initialScheme,
+      canOpenFileInPane: initialScheme !== "copy" || Boolean(this.vscodeBridgeToken),
       canUpdateModelContext: false,
-      canSendMessage: false,
+      canSendMessage: Boolean(this.vscodeBridgeToken),
       canOpenExternalLink: true,
       canCancelTasks: false,
       canMutateLegions: Boolean(this.sidecar),
@@ -156,6 +228,49 @@ class HttpDashboardClient implements DashboardClient {
     if (typeof window !== "undefined" && window.matchMedia) {
       this.mediaQuery = window.matchMedia("(prefers-color-scheme: dark)");
       this.mediaQuery.addEventListener?.("change", this.onThemeChange);
+    }
+  }
+
+  static async create(options?: {
+    sidecar?: AntigravitySidecarBridge | null;
+    vscodeBridgeToken?: string | null;
+  }): Promise<HttpDashboardClient> {
+    const client = new HttpDashboardClient(options);
+    if (!options?.sidecar) {
+      await client.probeHealthEditorScheme();
+    }
+    return client;
+  }
+
+  private emitCapabilities(): void {
+    for (const cb of this.capListeners) {
+      cb(this.capabilities);
+    }
+  }
+
+  private async probeHealthEditorScheme(): Promise<void> {
+    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), 1500) : null;
+    try {
+      const res = await this.doFetch("/api/health", {
+        cache: "no-store",
+        ...(controller ? { signal: controller.signal } : {}),
+      });
+      if (!res.ok) return;
+      const health = (await res.json().catch(() => ({}))) as { editor_scheme?: unknown };
+      const scheme = normalizeEditorScheme(health.editor_scheme);
+      if (scheme && scheme !== "antigravity-pane") {
+        this.capabilities = {
+          ...this.capabilities,
+          editorScheme: scheme,
+          canOpenFileInPane: scheme !== "copy" || Boolean(this.vscodeBridgeToken),
+        };
+        this.emitCapabilities();
+      }
+    } catch {
+      // Non-fatal: keep default scheme.
+    } finally {
+      if (timer) clearTimeout(timer);
     }
   }
 
@@ -239,7 +354,10 @@ class HttpDashboardClient implements DashboardClient {
 
   async listLegions(limit = 50): Promise<DashboardLegionsResponse> {
     const res = await this.getJson<DashboardLegionsResponse>(`/api/legions?limit=${limit}`);
-    this.capabilities = { ...this.capabilities, canMutateLegions: res.can_mutate_legions };
+    if (res.can_mutate_legions !== this.capabilities.canMutateLegions) {
+      this.capabilities = { ...this.capabilities, canMutateLegions: res.can_mutate_legions };
+      this.emitCapabilities();
+    }
     return res;
   }
 
@@ -286,26 +404,61 @@ class HttpDashboardClient implements DashboardClient {
     return data;
   }
 
-  async openFileInPane(absPath: string): Promise<boolean> {
-    if (!this.sidecar?.ui?.toggleAuxPane) {
-      return false;
+  async openFileInPane(absPath: string, line?: number): Promise<boolean> {
+    if (this.sidecar?.ui?.toggleAuxPane) {
+      try {
+        await this.sidecar.ui.toggleAuxPane({
+          tabType: "fileView",
+          uri: pathToFileUri(absPath),
+        });
+        return true;
+      } catch {
+        return false;
+      }
     }
-    try {
-      await this.sidecar.ui.toggleAuxPane({
-        tabType: "fileView",
-        uri: pathToFileUri(absPath),
-      });
-      return true;
-    } catch {
-      return false;
+    if (this.vscodeBridgeToken && typeof window !== "undefined" && window.parent !== window) {
+      try {
+        window.parent.postMessage(
+          {
+            type: "marshai:openFile",
+            token: this.vscodeBridgeToken,
+            path: absPath,
+            ...(line !== undefined ? { line } : {}),
+          },
+          "*"
+        );
+        return true;
+      } catch {
+        return false;
+      }
     }
+    const deepLink = buildEditorDeepLink(this.capabilities.editorScheme, absPath, line);
+    if (deepLink) {
+      return triggerEditorDeepLink(deepLink);
+    }
+    return false;
   }
 
   async attachContextToChat(): Promise<boolean> {
     return false;
   }
 
-  async startBackgroundConversation(): Promise<boolean> {
+  async startBackgroundConversation(prompt: string): Promise<boolean> {
+    if (this.vscodeBridgeToken && typeof window !== "undefined" && window.parent !== window) {
+      try {
+        window.parent.postMessage(
+          {
+            type: "marshai:sendToChat",
+            token: this.vscodeBridgeToken,
+            prompt,
+          },
+          "*"
+        );
+        return true;
+      } catch {
+        return false;
+      }
+    }
     return false;
   }
 
@@ -331,11 +484,19 @@ class HttpDashboardClient implements DashboardClient {
     return () => undefined;
   }
 
+  onCapabilitiesChange(cb: (caps: HostCapabilitiesSummary) => void): () => void {
+    this.capListeners.add(cb);
+    return () => {
+      this.capListeners.delete(cb);
+    };
+  }
+
   async requestDisplayMode(): Promise<DisplayMode | null> {
     return null;
   }
 
   dispose(): void {
+    this.capListeners.clear();
     this.mediaQuery?.removeEventListener?.("change", this.onThemeChange);
   }
 }
@@ -483,6 +644,7 @@ class OpenAiWidgetDashboardClient implements DashboardClient {
     }
     this.capabilities = {
       mode: "openai",
+      editorScheme: "copy",
       canOpenFileInPane: false,
       canUpdateModelContext: false,
       canSendMessage: typeof bridge.sendFollowUpMessage === "function",
@@ -653,6 +815,10 @@ class OpenAiWidgetDashboardClient implements DashboardClient {
     };
   }
 
+  onCapabilitiesChange(): () => void {
+    return () => undefined;
+  }
+
   async requestDisplayMode(mode: "inline" | "fullscreen"): Promise<DisplayMode | null> {
     if (!this.bridge.requestDisplayMode) return null;
     try {
@@ -686,8 +852,10 @@ class McpAppDashboardClient implements DashboardClient {
   private readonly displayModeListeners = new Set<
     (mode: DisplayMode, canToggleFullscreen: boolean) => void
   >();
+  private readonly capListeners = new Set<(caps: HostCapabilitiesSummary) => void>();
   capabilities: HostCapabilitiesSummary = {
     mode: "mcp",
+    editorScheme: "antigravity-pane",
     canOpenFileInPane: true,
     canUpdateModelContext: false,
     canSendMessage: false,
@@ -699,6 +867,12 @@ class McpAppDashboardClient implements DashboardClient {
 
   private constructor(app: App) {
     this.app = app;
+  }
+
+  private emitCapabilities(): void {
+    for (const cb of this.capListeners) {
+      cb(this.capabilities);
+    }
   }
 
   private emitDisplayMode(): void {
@@ -727,7 +901,24 @@ class McpAppDashboardClient implements DashboardClient {
     }
   }
 
-  static async create(): Promise<McpAppDashboardClient> {
+  private applyBootstrapEditorScheme(payload: DashboardBootstrapPayload): void {
+    const scheme = normalizeEditorScheme(payload.editor_scheme);
+    if (!scheme) return;
+    const canOpen =
+      scheme === "antigravity-pane"
+        ? this.auxPaneSupported
+        : scheme === "copy"
+          ? false
+          : this.capabilities.canOpenExternalLink;
+    this.capabilities = {
+      ...this.capabilities,
+      editorScheme: scheme,
+      canOpenFileInPane: canOpen,
+    };
+    this.emitCapabilities();
+  }
+
+  static async create(connectTimeoutMs?: number): Promise<McpAppDashboardClient> {
     initThemeController();
     const app = new App({ name: "MarshAI Dashboard", version: "0.4.1" }, {});
     const client = new McpAppDashboardClient(app);
@@ -736,6 +927,7 @@ class McpAppDashboardClient implements DashboardClient {
     app.ontoolresult = (result) => {
       const sc = result.structuredContent as DashboardBootstrapPayload | undefined;
       if (isBootstrapPayload(sc)) {
+        client.applyBootstrapEditorScheme(sc);
         if (client.bootstrapCb) {
           client.bootstrapCb(sc);
         } else {
@@ -749,7 +941,7 @@ class McpAppDashboardClient implements DashboardClient {
       client.syncHostDisplayMode(ctx);
     };
 
-    await app.connect();
+    await app.connect(undefined, connectTimeoutMs ? { timeout: connectTimeoutMs } : undefined);
     const hostCtx = app.getHostContext();
     applyHostContext(hostCtx);
 
@@ -757,12 +949,21 @@ class McpAppDashboardClient implements DashboardClient {
     const initialCanFs = Boolean(hostCtx?.availableDisplayModes?.includes("fullscreen"));
     const initialMode = normalizeDisplayMode(hostCtx?.displayMode) ?? "inline";
     client.displayMode = initialMode;
+    const canOpenExternalLink = Boolean(hostCaps?.openLinks);
+    const scheme = client.capabilities.editorScheme;
+    const canOpenFileInPane =
+      scheme === "antigravity-pane"
+        ? client.auxPaneSupported
+        : scheme === "copy"
+          ? false
+          : canOpenExternalLink;
     client.capabilities = {
       mode: "mcp",
-      canOpenFileInPane: true,
+      editorScheme: scheme,
+      canOpenFileInPane,
       canUpdateModelContext: Boolean(hostCaps?.updateModelContext),
       canSendMessage: Boolean(hostCaps?.message),
-      canOpenExternalLink: Boolean(hostCaps?.openLinks),
+      canOpenExternalLink,
       canCancelTasks: true,
       canMutateLegions: true,
       canToggleFullscreen: initialCanFs,
@@ -892,7 +1093,23 @@ class McpAppDashboardClient implements DashboardClient {
     );
   }
 
-  async openFileInPane(absPath: string): Promise<boolean> {
+  async openFileInPane(absPath: string, line?: number): Promise<boolean> {
+    const scheme = this.capabilities.editorScheme;
+    if (scheme === "copy") {
+      return false;
+    }
+    if (scheme !== "antigravity-pane") {
+      const deepLink = buildEditorDeepLink(scheme, absPath, line);
+      if (!deepLink || !this.capabilities.canOpenExternalLink) {
+        return false;
+      }
+      try {
+        const res = await this.app.openLink({ url: deepLink });
+        return !res.isError;
+      } catch {
+        return false;
+      }
+    }
     if (!this.auxPaneSupported) return false;
     try {
       const schema = {
@@ -915,6 +1132,7 @@ class McpAppDashboardClient implements DashboardClient {
     } catch {
       this.auxPaneSupported = false;
       this.capabilities = { ...this.capabilities, canOpenFileInPane: false };
+      this.emitCapabilities();
       return false;
     }
   }
@@ -975,6 +1193,13 @@ class McpAppDashboardClient implements DashboardClient {
     };
   }
 
+  onCapabilitiesChange(cb: (caps: HostCapabilitiesSummary) => void): () => void {
+    this.capListeners.add(cb);
+    return () => {
+      this.capListeners.delete(cb);
+    };
+  }
+
   async requestDisplayMode(mode: "inline" | "fullscreen"): Promise<DisplayMode | null> {
     if (!this.capabilities.canToggleFullscreen) return null;
     try {
@@ -989,31 +1214,39 @@ class McpAppDashboardClient implements DashboardClient {
   }
 
   dispose(): void {
+    this.capListeners.clear();
     this.displayModeListeners.clear();
     void this.app.close().catch(() => undefined);
   }
 }
 
+const MCP_APP_CONNECT_TIMEOUT_MS = 4000;
+
 export async function createDashboardClient(): Promise<DashboardClient> {
   // 1. Antigravity Sidecar bridge (`window.sidecar`) boots directly over authenticated sidecar fetch.
   const sidecar = getAntigravitySidecar();
   if (sidecar) {
-    return new HttpDashboardClient({ sidecar });
+    return HttpDashboardClient.create({ sidecar });
   }
   // 2. OpenAI Apps SDK widget bridge (`window.openai`).
   const openai = getOpenAiBridge();
   if (openai) {
     return new OpenAiWidgetDashboardClient(openai);
   }
-  // 3. Standard SEP-1865 MCP Apps iframe (`@modelcontextprotocol/ext-apps`).
+  // 3. VS Code / Cursor / Windsurf extension Webview iframe (`?bridge=vscode&token=<hex>`) boots directly over HTTP.
+  const vscodeBridgeToken = getVscodeBridgeToken();
+  if (vscodeBridgeToken) {
+    return HttpDashboardClient.create({ vscodeBridgeToken });
+  }
+  // 4. Standard SEP-1865 MCP Apps iframe (`@modelcontextprotocol/ext-apps`, including local loopback sandbox proxies).
   const isEmbedded = typeof window !== "undefined" && window.parent !== window;
   if (isEmbedded) {
     try {
-      return await McpAppDashboardClient.create();
+      return await McpAppDashboardClient.create(MCP_APP_CONNECT_TIMEOUT_MS);
     } catch {
-      // Fallback to HTTP mode if hosted inside a local iframe preview (e.g. dev wrapper).
+      // Fallback to HTTP mode if hosted inside a non-MCP iframe preview.
     }
   }
-  // 4. Standalone local HTTP mode (`marshai ui`).
-  return new HttpDashboardClient();
+  // 5. Standalone local HTTP mode (`marshai ui`).
+  return HttpDashboardClient.create();
 }

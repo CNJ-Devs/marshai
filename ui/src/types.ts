@@ -463,6 +463,7 @@ export interface DashboardLegionListItem {
 export interface DashboardLegionsResponse {
   generated_at: string;
   server_mode: "mcp" | "http";
+  editor_scheme?: EditorScheme;
   can_mutate_legions: boolean;
   legions: DashboardLegionListItem[];
 }
@@ -532,6 +533,14 @@ export type LegionActionRequest =
       steps?: LegionPlanStep[];
     };
 
+export type EditorScheme =
+  | "antigravity-pane"
+  | "cursor"
+  | "vscode"
+  | "vscode-insiders"
+  | "zed"
+  | "copy";
+
 export interface DashboardBootstrapPayload {
   initial_view: DashboardMainView;
   initial_task_id: string | null;
@@ -539,6 +548,7 @@ export interface DashboardBootstrapPayload {
   initial_cwd: string | null;
   initial_status: TaskStatus | "all";
   server_mode: "mcp" | "http";
+  editor_scheme?: EditorScheme;
   can_mutate_legions?: boolean;
   legions_summary?: {
     total: number;
@@ -552,6 +562,7 @@ export type DisplayMode = "inline" | "fullscreen" | "pip";
 
 export interface HostCapabilitiesSummary {
   mode: "mcp" | "http" | "openai";
+  editorScheme: EditorScheme;
   canOpenFileInPane: boolean;
   canUpdateModelContext: boolean;
   canSendMessage: boolean;

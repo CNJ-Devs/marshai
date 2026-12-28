@@ -296,7 +296,10 @@ export const vscodeHostAdapter: HostAdapter = {
   },
   getEditorScheme(signals) {
     const name = clientNameLower(signals);
-    if (name.includes("insiders")) {
+    const explicitRaw = (signals.explicitHost ?? signals.env?.MARSHAI_HOST ?? "")
+      .trim()
+      .toLowerCase();
+    if (name.includes("insiders") || explicitRaw === "vscode-insiders") {
       return "vscode-insiders";
     }
     return "vscode";

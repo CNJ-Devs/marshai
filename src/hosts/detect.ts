@@ -39,7 +39,9 @@ export function normalizeHostId(raw: string | undefined): HostId | undefined {
   if (val === "claude" || val === "claude-code" || val === "claude-desktop") return "claude";
   if (val === "cursor") return "cursor";
   if (val === "opencode") return "opencode";
-  if (val === "vscode" || val === "vs-code" || val === "copilot") return "vscode";
+  if (val === "vscode" || val === "vs-code" || val === "vscode-insiders" || val === "copilot") {
+    return "vscode";
+  }
   if (val === "windsurf" || val === "cascade") return "windsurf";
   if (val === "zed") return "zed";
   if (val === "mcp-apps" || val === "goose") return "mcp-apps";

@@ -597,3 +597,75 @@ export function evaluateClaudeHook(
     return {};
   }
 }
+
+export interface CursorHookInput {
+  version?: number;
+  hook_event_name?: string;
+  conversation_id?: string;
+  generation_id?: string;
+  workspace_roots?: string[];
+  status?: string;
+  loop_count?: number;
+}
+
+export interface CursorHookOutput {
+  continue?: boolean;
+  user_message?: string;
+}
+
+/**
+ * Evaluates a Cursor lifecycle hook payload (`beforeSubmitPrompt` or `stop`) and returns
+ * fail-open JSON (`{ continue: true }` on `beforeSubmitPrompt` so prompts are never blocked;
+ * `{}` on `stop` when `loop_count > 0`, no updates, or unknown event).
+ */
+export function evaluateCursorHook(
+  rawStdin: string,
+  options?: { marshaiHome?: string; seedBaselineIfMissing?: boolean }
+): CursorHookOutput {
+  try {
+    let payload: CursorHookInput = {};
+    if (rawStdin.trim()) {
+      const parsed: unknown = JSON.parse(rawStdin);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        payload = parsed as CursorHookInput;
+      } else {
+        return { continue: true };
+      }
+    }
+
+    const eventName =
+      typeof payload.hook_event_name === "string" && payload.hook_event_name.trim()
+        ? payload.hook_event_name.trim()
+        : "beforeSubmitPrompt";
+
+    if (eventName !== "beforeSubmitPrompt" && eventName !== "stop") {
+      return {};
+    }
+
+    if (eventName === "stop" && payload.loop_count !== undefined && payload.loop_count !== 0) {
+      return {};
+    }
+
+    const sessionKey =
+      (typeof payload.conversation_id === "string" && payload.conversation_id.trim()) ||
+      (typeof payload.generation_id === "string" && payload.generation_id.trim()) ||
+      "default";
+
+    const digest = buildPendingDigest({
+      marshaiHome: options?.marshaiHome,
+      cursorKey: `cursor-${sessionKey}`,
+      seedBaselineIfMissing: options?.seedBaselineIfMissing ?? true,
+      includeSidecarLink: false,
+    });
+
+    if (eventName === "stop") {
+      return digest.hasUpdates ? { user_message: digest.summary } : {};
+    }
+
+    return digest.hasUpdates
+      ? { continue: true, user_message: digest.summary }
+      : { continue: true };
+  } catch {
+    return { continue: true };
+  }
+}
