@@ -199,6 +199,39 @@ export async function startDashboardHttpServer(
         return;
       }
 
+      if (method === "GET" && pathname === "/api/task/detail") {
+        const taskId = parsedUrl.searchParams.get("task_id") ?? "";
+        const data = options.service.getTaskDetail(taskId);
+        sendJson(res, 200, data);
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/task/log") {
+        const taskId = parsedUrl.searchParams.get("task_id") ?? "";
+        const rawMode = parsedUrl.searchParams.get("mode");
+        const mode: LogReadMode =
+          rawMode && VALID_LOG_MODES.has(rawMode) ? (rawMode as LogReadMode) : "both";
+        const data = options.service.getTaskLog({
+          taskId,
+          mode,
+          cursorByte: parseIntParam(parsedUrl.searchParams.get("cursor_byte")),
+          beforeByte: parseIntParam(parsedUrl.searchParams.get("before_byte")),
+          maxBytes: parseIntParam(parsedUrl.searchParams.get("max_bytes")),
+        });
+        sendJson(res, 200, data);
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/task/diff") {
+        const taskId = parsedUrl.searchParams.get("task_id") ?? "";
+        const data = options.service.getTaskDiff(
+          taskId,
+          parseIntParam(parsedUrl.searchParams.get("max_diff_bytes"))
+        );
+        sendJson(res, 200, data);
+        return;
+      }
+
       const taskRoute = /^\/api\/tasks\/([^/]+)(\/log|\/diff|\/cancel)?$/.exec(pathname);
       if (taskRoute) {
         let taskId: string;
@@ -302,6 +335,42 @@ export async function startDashboardHttpServer(
                 : 500;
           sendJson(res, status, { error: message });
         }
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/legion/overview") {
+        const legionId = parsedUrl.searchParams.get("legion_id") ?? "";
+        const data = options.service.getLegionOverview(legionId);
+        sendJson(res, 200, data);
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/legion/board") {
+        const legionId = parsedUrl.searchParams.get("legion_id") ?? "";
+        const rawTag = parsedUrl.searchParams.get("tag");
+        const tag =
+          rawTag && VALID_LEGION_TAGS.has(rawTag) ? (rawTag as LegionTag) : undefined;
+        const data = options.service.getLegionBoard(legionId, {
+          channel: parsedUrl.searchParams.get("channel") ?? undefined,
+          sinceSeq: parseIntParam(parsedUrl.searchParams.get("since_seq")),
+          author: parsedUrl.searchParams.get("author") ?? undefined,
+          query: parsedUrl.searchParams.get("query") ?? undefined,
+          tag,
+          limit: parseIntParam(parsedUrl.searchParams.get("limit")),
+        });
+        sendJson(res, 200, data);
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/legion/raw") {
+        const legionId = parsedUrl.searchParams.get("legion_id") ?? "";
+        const rawFile = parsedUrl.searchParams.get("file") ?? "members";
+        if (!VALID_LEGION_RAW.has(rawFile)) {
+          sendJson(res, 400, { error: `Invalid legion raw file "${rawFile}".` });
+          return;
+        }
+        const data = options.service.getLegionRaw(legionId, rawFile as LegionRawFileKind);
+        sendJson(res, 200, data);
         return;
       }
 

@@ -187,11 +187,16 @@ describe("Platform plugin thin shells & SSOT sync (PR #25)", () => {
     fs.cpSync(path.join(REPO_ROOT, "skills"), path.join(sandbox, "skills"), { recursive: true });
     fs.cpSync(path.join(REPO_ROOT, "plugins"), path.join(sandbox, "plugins"), { recursive: true });
 
-    // 1. Repairable drift: version mismatch, drifted logo, modified skill, missing skill, nested stale file + dir
+    // 1. Repairable drift: version mismatch (root + nested sidecar package.json), drifted logo, modified skill, missing skill, nested stale file + dir
     const agyManifestPath = path.join(sandbox, "plugins/antigravity/plugin.json");
     const agyManifest = JSON.parse(fs.readFileSync(agyManifestPath, "utf8")) as Record<string, unknown>;
     agyManifest.version = "0.0.1";
     fs.writeFileSync(agyManifestPath, JSON.stringify(agyManifest, null, 2), "utf8");
+
+    const sidecarPkgPath = path.join(sandbox, "plugins/antigravity/sidecars/dashboard/package.json");
+    const sidecarPkg = JSON.parse(fs.readFileSync(sidecarPkgPath, "utf8")) as Record<string, unknown>;
+    sidecarPkg.version = "0.0.1";
+    fs.writeFileSync(sidecarPkgPath, JSON.stringify(sidecarPkg, null, 2), "utf8");
 
     fs.writeFileSync(path.join(sandbox, "plugins/codex/assets/logo.svg"), "<svg>drifted</svg>", "utf8");
     fs.writeFileSync(

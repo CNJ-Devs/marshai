@@ -10,6 +10,7 @@ export interface PluginShellSpec {
   mcpConfigRelPath: string;
   mcpServerKey: string;
   logoRelPath?: string;
+  extraVersionJsonRelPaths?: readonly string[];
   skillDirRelPath: string;
 }
 
@@ -22,6 +23,7 @@ export const PLUGIN_SHELLS: readonly PluginShellSpec[] = [
     mcpConfigRelPath: "plugins/antigravity/mcp_config.json",
     mcpServerKey: "core",
     logoRelPath: "plugins/antigravity/assets/logo.svg",
+    extraVersionJsonRelPaths: ["plugins/antigravity/sidecars/dashboard/package.json"],
     skillDirRelPath: "plugins/antigravity/skills/marshai",
   },
   {
@@ -284,6 +286,34 @@ export function syncPluginShells(
           "utf8"
         );
         updatedFiles.push(shell.manifestRelPath);
+      }
+    }
+
+    // 1b. Sync extra nested package manifests (e.g. Antigravity sidecar package.json)
+    for (const extraRel of shell.extraVersionJsonRelPaths ?? []) {
+      const extraRead = readRegularJsonObject(repoRoot, extraRel);
+      if (extraRead.error || !extraRead.data) {
+        issues.push({
+          shell: shell.id,
+          path: extraRel,
+          reason: `nested manifest error: ${extraRead.error ?? "unreadable"}`,
+        });
+      } else if (extraRead.data.version !== version) {
+        if (checkOnly) {
+          issues.push({
+            shell: shell.id,
+            path: extraRel,
+            reason: `version mismatch: expected ${version}, found ${String(extraRead.data.version)}`,
+          });
+        } else {
+          extraRead.data.version = version;
+          fs.writeFileSync(
+            path.join(repoRoot, extraRel),
+            `${JSON.stringify(extraRead.data, null, 2)}\n`,
+            "utf8"
+          );
+          updatedFiles.push(extraRel);
+        }
       }
     }
 

@@ -57,6 +57,19 @@ function explicitHostOf(signals: HostSignals): HostId | undefined {
   );
 }
 
+export function isAntigravitySidecarActive(signals: HostSignals = {}): boolean {
+  if (signals.features?.antigravitySidecar === false) {
+    return false;
+  }
+  const env = signals.env;
+  if (!env) return false;
+  const flag = env.MARSHAI_ANTIGRAVITY_SIDECAR?.trim().toLowerCase();
+  if (flag === "0" || flag === "false") {
+    return false;
+  }
+  return flag === "1" || flag === "true" || Boolean(env.PLUGIN_ROOT?.trim());
+}
+
 export const antigravityHostAdapter: HostAdapter = {
   id: "antigravity",
   tier: "host",
@@ -75,14 +88,17 @@ export const antigravityHostAdapter: HostAdapter = {
   getDashboardToolMeta(_signals, resourceUri) {
     return buildAntigravityMeta(resourceUri);
   },
-  getOpenBoardHint(ctx) {
+  getOpenBoardHint(ctx, signals) {
+    const sidecarPill = isAntigravitySidecarActive(signals)
+      ? "[Open MarshAI UI](sidecar://marshai/dashboard/) — "
+      : "";
     if (ctx.legionId) {
-      return `Call marshai_dashboard({ legion_id: "${ctx.legionId}", view: "legions" }) to open or focus the live MarshAI side pane for this legion.`;
+      return `${sidecarPill}Call marshai_dashboard({ legion_id: "${ctx.legionId}", view: "legions" }) to open or focus the live MarshAI side pane for this legion.`;
     }
     if (ctx.taskId) {
-      return `Call marshai_dashboard({ task_id: "${ctx.taskId}", view: "tasks" }) to open or focus the live MarshAI side pane for this task.`;
+      return `${sidecarPill}Call marshai_dashboard({ task_id: "${ctx.taskId}", view: "tasks" }) to open or focus the live MarshAI side pane for this task.`;
     }
-    return "Call marshai_dashboard({}) to open or focus the live MarshAI side pane.";
+    return `${sidecarPill}Call marshai_dashboard({}) to open or focus the live MarshAI side pane.`;
   },
   getEditorScheme() {
     return "antigravity-pane";
