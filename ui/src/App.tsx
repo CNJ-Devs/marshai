@@ -50,7 +50,10 @@ const NARROW_BREAKPOINT = 780;
 export const App: React.FC = () => {
   const [client, setClient] = useState<DashboardClient | null>(null);
   const [view, setView] = useState<MainView>("legions");
-  const [initialLegionId, setInitialLegionId] = useState<string | null>(null);
+  const [focusLegionRequest, setFocusLegionRequest] = useState<{
+    legionId: string;
+    nonce: number;
+  } | null>(null);
   const [legionActiveCount, setLegionActiveCount] = useState(0);
   const [legionWorkingCount, setLegionWorkingCount] = useState(0);
   const [statusFilter, setStatusFilter] = useState<TaskStatus | "all">("all");
@@ -81,6 +84,8 @@ export const App: React.FC = () => {
   }, []);
 
   const listInFlightRef = useRef(false);
+  const bootstrappedRef = useRef(false);
+  const focusNonceRef = useRef(0);
   const toastTimerRef = useRef<number | null>(null);
   const filtersRef = useRef({
     status: statusFilter,
@@ -137,14 +142,39 @@ export const App: React.FC = () => {
       instance = c;
       c.onBootstrap((payload) => {
         if (!active) return;
+        bootstrappedRef.current = true;
         setView(payload.initial_view);
-        if (payload.initial_legion_id) setInitialLegionId(payload.initial_legion_id);
+        if (payload.initial_legion_id) {
+          focusNonceRef.current += 1;
+          setFocusLegionRequest({
+            legionId: payload.initial_legion_id,
+            nonce: focusNonceRef.current,
+          });
+        } else {
+          setFocusLegionRequest(null);
+          if (payload.initial_view === "legions") {
+            setLegionRefreshTick((v) => v + 1);
+          }
+        }
         if (payload.legions_summary) {
           setLegionActiveCount(payload.legions_summary.active);
           setLegionWorkingCount(payload.legions_summary.working_members);
         }
-        if (payload.initial_cwd) setCwdFilter(payload.initial_cwd);
-        if (payload.initial_status) setStatusFilter(payload.initial_status);
+        if (payload.initial_cwd !== undefined) {
+          setCwdFilter(payload.initial_cwd ?? "");
+        }
+        if (payload.initial_status !== undefined) {
+          setStatusFilter(payload.initial_status ?? "all");
+        }
+        // Clear stale client-side task filters so focused tasks/snapshots are never hidden by prior filters.
+        if (
+          payload.initial_task_id ||
+          payload.initial_cwd !== undefined ||
+          payload.initial_status !== undefined
+        ) {
+          setExecutorFilter("");
+          setSearchQuery("");
+        }
         setSnapshot(payload.snapshot);
         setListLoading(false);
         if (payload.initial_task_id) {
@@ -153,12 +183,15 @@ export const App: React.FC = () => {
         } else if (window.innerWidth >= NARROW_BREAKPOINT && payload.snapshot.tasks[0]) {
           setSelectedTaskId((prev) => prev ?? payload.snapshot.tasks[0]!.task_id);
         }
+        if (payload.initial_view === "stats") {
+          setStatsRefreshTick((v) => v + 1);
+        }
       });
       // In HTTP mode (no bootstrap push), land on Legions if active or workspace is fresh; otherwise Tasks.
       void c
         .listLegions(10)
         .then((sw) => {
-          if (!active) return;
+          if (!active || bootstrappedRef.current) return;
           const act = sw.legions.filter((s) => s.status === "active").length;
           const wrk = sw.legions.reduce((acc, s) => acc + s.counts.working, 0);
           setLegionActiveCount(act);
@@ -168,7 +201,9 @@ export const App: React.FC = () => {
           }
         })
         .catch(() => {
-          if (active) setView((prev) => (prev === "legions" ? "tasks" : prev));
+          if (active && !bootstrappedRef.current) {
+            setView((prev) => (prev === "legions" ? "tasks" : prev));
+          }
         });
       setClient(c);
     });
@@ -568,7 +603,7 @@ export const App: React.FC = () => {
         <div key="view-legions" className="view-stage">
           <LegionView
             client={client}
-            initialLegionId={initialLegionId}
+            focusRequest={focusLegionRequest}
             isNarrow={isNarrow}
             nowMs={nowMs}
             liveByTaskId={liveByTaskId}

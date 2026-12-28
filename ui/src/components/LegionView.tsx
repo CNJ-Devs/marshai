@@ -26,9 +26,14 @@ export type LiveTaskSummaryMap = Record<
   { headline?: string; liveness?: string; startedAt?: string }
 >;
 
+export interface FocusLegionRequest {
+  legionId: string;
+  nonce: number;
+}
+
 interface LegionViewProps {
   client: DashboardClient;
-  initialLegionId?: string | null;
+  focusRequest?: FocusLegionRequest | null;
   isNarrow: boolean;
   nowMs: number;
   liveByTaskId: LiveTaskSummaryMap;
@@ -41,7 +46,7 @@ interface LegionViewProps {
 
 export const LegionView: React.FC<LegionViewProps> = ({
   client,
-  initialLegionId,
+  focusRequest,
   isNarrow,
   nowMs,
   liveByTaskId,
@@ -53,7 +58,7 @@ export const LegionView: React.FC<LegionViewProps> = ({
 }) => {
   const [legions, setLegions] = useState<DashboardLegionListItem[]>([]);
   const [canMutate, setCanMutate] = useState(client.capabilities.canMutateLegions);
-  const [selectedId, setSelectedId] = useState<string | null>(initialLegionId ?? null);
+  const [selectedId, setSelectedId] = useState<string | null>(focusRequest?.legionId ?? null);
   const [tab, setTab] = useState<LegionTab>("overview");
   const [overview, setOverview] = useState<LegionOverview | null>(null);
   const [board, setBoard] = useState<DashboardLegionBoardResponse | null>(null);
@@ -72,27 +77,46 @@ export const LegionView: React.FC<LegionViewProps> = ({
   const [creating, setCreating] = useState(false);
 
   const inFlightRef = useRef(false);
+  const mountedRef = useRef(true);
+  const selectedIdRef = useRef<string | null>(selectedId);
+  selectedIdRef.current = selectedId;
+  const pendingForceRef = useRef<{ silent?: boolean; forceLegionId?: string } | null>(null);
+  const refreshAllRef = useRef<
+    (opts?: { silent?: boolean; forceLegionId?: string }) => Promise<void>
+  >(async () => undefined);
 
   const refreshAll = useCallback(
     async (opts?: { silent?: boolean; forceLegionId?: string }) => {
-      if (inFlightRef.current) return;
+      if (!mountedRef.current) return;
+      if (inFlightRef.current) {
+        if (opts?.forceLegionId || !opts?.silent) {
+          pendingForceRef.current = {
+            silent: opts?.silent,
+            forceLegionId: opts?.forceLegionId ?? pendingForceRef.current?.forceLegionId,
+          };
+        }
+        return;
+      }
       inFlightRef.current = true;
       if (!opts?.silent) onRefreshingChange?.(true);
       try {
         const listRes = await client.listLegions(50);
+        if (!mountedRef.current) return;
         setLegions(listRes.legions);
         setCanMutate(listRes.can_mutate_legions);
         const activeCount = listRes.legions.filter((s) => s.status === "active").length;
         const workingCount = listRes.legions.reduce((acc, s) => acc + s.counts.working, 0);
         onLegionsMeta?.(activeCount, workingCount);
 
+        const currentSelected = selectedIdRef.current;
         const targetId =
           opts?.forceLegionId ??
-          (selectedId && listRes.legions.some((s) => s.legion_id === selectedId)
-            ? selectedId
+          (currentSelected && listRes.legions.some((s) => s.legion_id === currentSelected)
+            ? currentSelected
             : listRes.legions[0]?.legion_id ?? null);
 
-        if (targetId !== selectedId) {
+        if (targetId !== currentSelected) {
+          selectedIdRef.current = targetId;
           setSelectedId(targetId);
         }
 
@@ -101,6 +125,7 @@ export const LegionView: React.FC<LegionViewProps> = ({
             client.getLegionOverview(targetId),
             client.getLegionBoard({ legionId: targetId, limit: 300 }),
           ]);
+          if (!mountedRef.current || selectedIdRef.current !== targetId) return;
           setOverview(ovRes);
           setBoard(bdRes);
         } else {
@@ -109,22 +134,56 @@ export const LegionView: React.FC<LegionViewProps> = ({
         }
         setError(null);
       } catch (err) {
+        if (!mountedRef.current) return;
         setError(err instanceof Error ? err.message : String(err));
       } finally {
         inFlightRef.current = false;
-        setLoading(false);
-        onRefreshingChange?.(false);
+        if (mountedRef.current) {
+          setLoading(false);
+          onRefreshingChange?.(false);
+          const queued = pendingForceRef.current;
+          if (queued) {
+            pendingForceRef.current = null;
+            void refreshAllRef.current(queued);
+          }
+        } else {
+          pendingForceRef.current = null;
+        }
       }
     },
-    [client, onLegionsMeta, onRefreshingChange, selectedId]
+    [client, onLegionsMeta, onRefreshingChange]
   );
+  refreshAllRef.current = refreshAll;
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
+      pendingForceRef.current = null;
       onRefreshingChange?.(false);
     };
   }, [onRefreshingChange]);
 
+  // Initial load on mount / client change.
+  const lastFocusNonceRef = useRef<number | null>(focusRequest?.nonce ?? null);
+  useEffect(() => {
+    lastFocusNonceRef.current = focusRequest?.nonce ?? null;
+    void refreshAll({ forceLegionId: focusRequest?.legionId });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [client]);
+
+  // Explicit focus requests from repeat marshai_dashboard({ legion_id }) calls.
+  useEffect(() => {
+    if (!focusRequest) {
+      lastFocusNonceRef.current = null;
+      return;
+    }
+    if (focusRequest.nonce === lastFocusNonceRef.current) return;
+    lastFocusNonceRef.current = focusRequest.nonce;
+    void refreshAll({ forceLegionId: focusRequest.legionId });
+  }, [focusRequest, refreshAll]);
+
+  // Manual topbar refresh / legion_id-less bootstrap refresh preserves user's selected legion.
   const lastRefreshTickRef = useRef(refreshTick);
   useEffect(() => {
     if (refreshTick !== lastRefreshTickRef.current) {
@@ -132,11 +191,6 @@ export const LegionView: React.FC<LegionViewProps> = ({
       void refreshAll();
     }
   }, [refreshTick, refreshAll]);
-
-  useEffect(() => {
-    void refreshAll({ forceLegionId: initialLegionId ?? undefined });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [client, initialLegionId]);
 
   useEffect(() => {
     if (!selectedId) return;

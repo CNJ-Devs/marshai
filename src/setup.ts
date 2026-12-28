@@ -12,6 +12,10 @@ import {
   resolveExecutorProfile,
 } from "./config.js";
 import {
+  isAntigravityLsAvailable,
+  refreshAntigravityMcpServers,
+} from "./hosts/antigravity.js";
+import {
   assertValidStrategyName,
   DEFAULT_STRATEGY_NAME,
   syncStrategyFiles,
@@ -114,6 +118,7 @@ export interface RunSetupOptions {
   spawnFn?: SpawnFn;
   commandLookup?: CommandLookupFn;
   doctorFn?: DoctorProbeFn;
+  fetchFn?: typeof fetch;
 }
 
 const PROBE_TIMEOUT_MS = 10_000;
@@ -1821,23 +1826,38 @@ export async function runSetup(
           fs.existsSync(
             path.join(homeDir, ".gemini", "config", "mcp_config.json")
           );
-        hosts.push(
-          configureJsonMcpHost({
-            host: "antigravity",
-            detected,
-            explicitlyRequested,
-            configFilePath: path.join(
-              homeDir,
-              ".gemini",
-              "config",
-              "mcp_config.json"
-            ),
-            nodePath,
-            entrypoint,
-            explicitMarshaiHome,
-            dryRun,
-          })
-        );
+        const agyResult = configureJsonMcpHost({
+          host: "antigravity",
+          detected,
+          explicitlyRequested,
+          configFilePath: path.join(
+            homeDir,
+            ".gemini",
+            "config",
+            "mcp_config.json"
+          ),
+          nodePath,
+          entrypoint,
+          explicitMarshaiHome,
+          dryRun,
+        });
+        const allowLiveLsRefresh =
+          !dryRun &&
+          (agyResult.status === "created" || agyResult.status === "updated") &&
+          isAntigravityLsAvailable(env) &&
+          (options.fetchFn !== undefined || path.resolve(homeDir) === path.resolve(os.homedir()));
+        if (allowLiveLsRefresh) {
+          const refresh = await refreshAntigravityMcpServers({
+            env,
+            fetchFn: options.fetchFn,
+          });
+          if (refresh.refreshed) {
+            agyResult.restartRequired = false;
+            agyResult.message =
+              "Refreshed Antigravity MCP servers live via RefreshMcpServers.";
+          }
+        }
+        hosts.push(agyResult);
       } else if (host === "cursor") {
         const detected =
           commandLookup("cursor", env) !== null ||

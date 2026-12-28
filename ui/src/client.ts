@@ -79,6 +79,7 @@ export interface DashboardClient {
   runLegionAction(req: LegionActionRequest): Promise<Record<string, unknown>>;
   openFileInPane(absPath: string): Promise<boolean>;
   attachContextToChat(label: string, text: string): Promise<boolean>;
+  startBackgroundConversation(prompt: string): Promise<boolean>;
   openExternalLink(url: string): Promise<boolean>;
   dispose(): void;
 }
@@ -231,6 +232,10 @@ class HttpDashboardClient implements DashboardClient {
   }
 
   async attachContextToChat(): Promise<boolean> {
+    return false;
+  }
+
+  async startBackgroundConversation(): Promise<boolean> {
     return false;
   }
 
@@ -463,6 +468,20 @@ class McpAppDashboardClient implements DashboardClient {
         ],
       });
       return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async startBackgroundConversation(prompt: string): Promise<boolean> {
+    if (!this.capabilities.canSendMessage) return false;
+    try {
+      const res = await this.app.sendMessage({
+        role: "user",
+        content: [{ type: "text", text: prompt }],
+        _meta: { "com.google.antigravity/message": { target: "new" } },
+      } as Parameters<App["sendMessage"]>[0]);
+      return !res.isError;
     } catch {
       return false;
     }

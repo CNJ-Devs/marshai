@@ -136,14 +136,6 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
 
   const getRuntimeInfo = options.runtimeInfoFn ?? (() => inspectServerRuntime());
 
-  const formatOutcomePayload = (record: TaskRecord) => {
-    const runtime = getRuntimeInfo();
-    const summary = formatTaskSummary(record);
-    return runtime.stale && runtime.warning
-      ? { ...summary, server_warning: runtime.warning }
-      : summary;
-  };
-
   const serverEnv = options.env ?? process.env;
   const hostRegistry = options.hostRegistry ?? createDefaultHostRegistry();
 
@@ -206,6 +198,31 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
         ? (clientCaps as unknown as Record<string, unknown>)
         : undefined,
       features: readConfigFeatures(),
+    };
+  };
+
+  const formatOutcomePayload = (record: TaskRecord) => {
+    const runtime = getRuntimeInfo();
+    const summary = formatTaskSummary(record);
+    const runningExtras =
+      record.status === "running"
+        ? (() => {
+            const signals = getHostSignals();
+            const hostAdapter = hostRegistry.resolve(signals);
+            const openBoard = hostAdapter.getOpenBoardHint(
+              { taskId: record.taskId, cwd: record.cwd },
+              signals
+            );
+            return {
+              hint: hostAdapter.getWaitHint("task", signals),
+              ...(openBoard ? { open_board: openBoard } : {}),
+            };
+          })()
+        : {};
+    return {
+      ...summary,
+      ...runningExtras,
+      ...(runtime.stale && runtime.warning ? { server_warning: runtime.warning } : {}),
     };
   };
 
@@ -733,6 +750,10 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
   registerLegionTools(server, legionEngine, {
     confirmHighRiskAction: (req) => confirmHighRiskAction(server, getHostSignals(), req),
     resolveEffectiveSandbox,
+    getOpenBoardHint: (ctx) => {
+      const signals = getHostSignals();
+      return hostRegistry.resolve(signals).getOpenBoardHint(ctx, signals);
+    },
     onLifecycleLog: (level, data) => emitServerLog(server, level, "marshai.legion", data),
   });
   registerUniversalPromptsAndResources(server, {
