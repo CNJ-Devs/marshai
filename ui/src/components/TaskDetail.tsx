@@ -10,6 +10,7 @@ import type {
 } from "../types";
 import {
   buildResumePrompt,
+  buildTriagePrompt,
   copyText,
   formatBytes,
   formatDurationMs,
@@ -17,6 +18,7 @@ import {
   formatTokens,
   getTaskElapsedMs,
   livenessLabel,
+  resolveTaskFilePath,
   shortTaskId,
   statusLabel,
 } from "../utils";
@@ -202,13 +204,16 @@ export const TaskDetail: React.FC<TaskDetailProps> = ({
   const [diffLoading, setDiffLoading] = useState(false);
   const [diffError, setDiffError] = useState<string | null>(null);
 
-  // Inline confirm cancel
+  // Inline confirm cancel & triage state
   const [confirmCancel, setConfirmCancel] = useState(false);
   const [cancelling, setCancelling] = useState(false);
+  const [triaging, setTriaging] = useState(false);
 
   const cursorRef = useRef<number | null>(null);
   const logRequestInFlightRef = useRef(false);
   const logScrollRef = useRef<HTMLDivElement | null>(null);
+  const activeTaskIdRef = useRef(taskSummary.task_id);
+  activeTaskIdRef.current = taskSummary.task_id;
   const taskId = taskSummary.task_id;
   const currentTask = detail?.task ?? taskSummary;
   const isRunning = currentTask.status === "running";
@@ -236,9 +241,11 @@ export const TaskDetail: React.FC<TaskDetailProps> = ({
     cursorRef.current = null;
     logRequestInFlightRef.current = false;
     setDiffReport(null);
+    setDiffLoading(false);
     setDiffError(null);
     setConfirmCancel(false);
     setCancelling(false);
+    setTriaging(false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [taskId]);
 
@@ -354,17 +361,24 @@ export const TaskDetail: React.FC<TaskDetailProps> = ({
     }
   }, [events.length, rawLines.length, autoFollow, isRunning, activeTab]);
 
-  // On-demand Git diff loader
+  // On-demand Git diff loader (guarded against stale task switches)
   const loadDiff = async () => {
+    const reqTaskId = taskId;
     setDiffLoading(true);
     setDiffError(null);
     try {
-      const report = await client.getTaskDiff(taskId);
-      setDiffReport(report);
+      const report = await client.getTaskDiff(reqTaskId);
+      if (activeTaskIdRef.current === reqTaskId) {
+        setDiffReport(report);
+      }
     } catch (err) {
-      setDiffError(err instanceof Error ? err.message : String(err));
+      if (activeTaskIdRef.current === reqTaskId) {
+        setDiffError(err instanceof Error ? err.message : String(err));
+      }
     } finally {
-      setDiffLoading(false);
+      if (activeTaskIdRef.current === reqTaskId) {
+        setDiffLoading(false);
+      }
     }
   };
 
@@ -420,13 +434,51 @@ export const TaskDetail: React.FC<TaskDetailProps> = ({
       .filter(Boolean)
       .join("\n");
     const ok = await client.attachContextToChat(
-      `Task ${shortTaskId(currentTask.task_id)}`,
+      `MarshAI · ${currentTask.executor} ${shortTaskId(currentTask.task_id)}`,
       summaryLines
     );
     onToast(
       ok ? "Attached task context to next chat message" : "Host does not support context attachment",
       ok ? "success" : "error"
     );
+  };
+
+  const handleAttachDiff = async () => {
+    if (!diffReport?.diff_text || diffReport.task_id !== currentTask.task_id) return;
+    const truncated = diffReport.diff_text.length > 12000;
+    const excerpt = diffReport.diff_text.slice(0, 12000);
+    const truncNote = truncated
+      ? `\n\n_(Excerpt truncated to 12,000 chars of ${diffReport.diff_text.length.toLocaleString()} total chars.)_`
+      : "";
+    const ok = await client.attachContextToChat(
+      `MarshAI · ${shortTaskId(currentTask.task_id)} Diff`,
+      `MarshAI Git Diff for ${currentTask.task_id} (${resolvedBaseDir}):\n\n\`\`\`diff\n${excerpt}\n\`\`\`${truncNote}`
+    );
+    onToast(
+      ok ? "Attached Git diff to next chat message" : "Host does not support context attachment",
+      ok ? "success" : "error"
+    );
+  };
+
+  const handleStartTriageChat = async () => {
+    if (triaging) return;
+    setTriaging(true);
+    try {
+      const prompt = buildTriagePrompt(
+        currentTask,
+        detail?.result?.summary,
+        detail?.result?.blockers
+      );
+      const ok = await client.startBackgroundConversation(prompt);
+      onToast(
+        ok
+          ? "Sent triage prompt to host chat"
+          : "Host declined launching triage conversation",
+        ok ? "success" : "error"
+      );
+    } finally {
+      setTriaging(false);
+    }
   };
 
   const handleCancel = async () => {
@@ -445,7 +497,17 @@ export const TaskDetail: React.FC<TaskDetailProps> = ({
 
   const elapsedMs = getTaskElapsedMs(currentTask, nowMs);
   const canOpenFiles = client.capabilities.canOpenFileInPane;
-  const resolvedBaseDir = currentTask.worktree_path ?? currentTask.cwd;
+  const resolvedBaseDir =
+    currentTask.worktree_path && currentTask.worktree_path_verified !== false
+      ? currentTask.worktree_path
+      : currentTask.cwd;
+  const needsTriage =
+    currentTask.status === "failed" ||
+    currentTask.status === "timed_out" ||
+    currentTask.result_status === "blocked" ||
+    currentTask.result_status === "failed" ||
+    detail?.result?.status === "blocked" ||
+    detail?.result?.status === "failed";
 
   return (
     <section className="detail-pane">
@@ -581,6 +643,17 @@ export const TaskDetail: React.FC<TaskDetailProps> = ({
           {client.capabilities.canUpdateModelContext && (
             <button type="button" className="btn xs ghost" onClick={() => void handleAttachContext()}>
               <PinIcon size={12} /> Attach to Chat
+            </button>
+          )}
+          {needsTriage && client.capabilities.canSendMessage && (
+            <button
+              type="button"
+              className="btn xs ghost"
+              disabled={triaging}
+              onClick={() => void handleStartTriageChat()}
+              title="Send a focused triage prompt to the host chat (opens a new conversation in Antigravity)"
+            >
+              <MessageIcon size={12} /> {triaging ? "Opening…" : "Triage in Chat"}
             </button>
           )}
           <span className="action-spacer" />
@@ -787,16 +860,24 @@ export const TaskDetail: React.FC<TaskDetailProps> = ({
                           </div>
                           <div className="file-chip-list">
                             {detail.result.changed_files.map((file, idx) => {
-                              const fullPath = file.startsWith("/")
-                                ? file
-                                : `${resolvedBaseDir.replace(/\/$/, "")}/${file}`;
+                              const safePath = resolveTaskFilePath(resolvedBaseDir, file);
                               return (
                                 <button
                                   key={idx}
                                   type="button"
                                   className="file-chip mono"
-                                  onClick={() => void handleOpenFile(fullPath)}
-                                  title={canOpenFiles ? `Open ${fullPath}` : `Copy ${fullPath}`}
+                                  onClick={() =>
+                                    safePath
+                                      ? void handleOpenFile(safePath)
+                                      : void handleCopy("path", file)
+                                  }
+                                  title={
+                                    safePath
+                                      ? canOpenFiles
+                                        ? `Open ${safePath}`
+                                        : `Copy ${safePath}`
+                                      : `Copy ${file} (outside workspace)`
+                                  }
                                 >
                                   <FileIcon size={11} />
                                   <span>{file}</span>
@@ -1214,13 +1295,24 @@ export const TaskDetail: React.FC<TaskDetailProps> = ({
                   <div className="card">
                     <div className="card-header">
                       <span className="card-title">Unified Diff</span>
-                      <button
-                        type="button"
-                        className="btn xs ghost"
-                        onClick={() => void handleCopy("diff", diffReport.diff_text)}
-                      >
-                        <CopyIcon size={11} /> Copy Diff
-                      </button>
+                      <div className="card-header-right">
+                        {client.capabilities.canUpdateModelContext && (
+                          <button
+                            type="button"
+                            className="btn xs ghost"
+                            onClick={() => void handleAttachDiff()}
+                          >
+                            <PinIcon size={11} /> Attach Diff
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="btn xs ghost"
+                          onClick={() => void handleCopy("diff", diffReport.diff_text)}
+                        >
+                          <CopyIcon size={11} /> Copy Diff
+                        </button>
+                      </div>
                     </div>
                     <div className="diff-view">
                       {diffReport.diff_text.split("\n").map((line, i) => {

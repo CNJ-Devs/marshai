@@ -9,6 +9,7 @@ import {
   type HighRiskConfirmationResult,
   WORKSPACE_MUTATING_ANNOTATIONS,
 } from "../hosts/primitives.js";
+import type { HostDashboardContext } from "../hosts/types.js";
 import { MARSHAI_LEGION_ID_ENV, MARSHAI_MEMBER_NAME_ENV } from "../runner.js";
 import type { BoardWaitProgressEvent, LegionEngine } from "./engine.js";
 
@@ -68,6 +69,7 @@ export interface RegisterLegionToolsOptions {
     executor: string | undefined,
     sandboxOverride: "read-only" | "workspace-write" | "danger-full-access" | undefined
   ) => "read-only" | "workspace-write" | "danger-full-access" | undefined;
+  getOpenBoardHint?: (ctx: HostDashboardContext) => string | undefined;
   onLifecycleLog?: (level: LoggingLevel, data: Record<string, unknown>) => void;
 }
 
@@ -181,7 +183,14 @@ export function registerLegionTools(
               legion_id: created.legion.legionId,
               title: created.legion.title,
             });
-            return jsonResult(created);
+            const openBoard = options?.getOpenBoardHint?.({
+              legionId: created.legion.legionId,
+              cwd: created.legion.cwd,
+            });
+            return jsonResult({
+              ...created,
+              ...(openBoard ? { open_board: openBoard } : {}),
+            });
           }
           case "status": {
             if (!args.legion_id) throw new Error('action="status" requires "legion_id".');
@@ -235,7 +244,14 @@ export function registerLegionTools(
               legion_id: args.legion_id,
               members: added.added.map((m) => m.name),
             });
-            return jsonResult(added);
+            const openBoard = options?.getOpenBoardHint?.({
+              legionId: args.legion_id,
+              cwd: added.legion.cwd,
+            });
+            return jsonResult({
+              ...added,
+              ...(openBoard ? { open_board: openBoard } : {}),
+            });
           }
           case "switch_model": {
             engine.assertCommanderAllowed();

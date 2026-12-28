@@ -141,3 +141,101 @@ export function pathToFileUri(absPath: string): string {
     .join("/");
   return normalized.startsWith("/") ? `file://${encoded}` : `file:///${encoded}`;
 }
+
+function normalizeSegments(
+  rawPath: string
+): { prefix: string; isWinDrive: boolean; segments: string[] } | null {
+  if (!rawPath || rawPath.includes("\0")) return null;
+  const slash = rawPath.replace(/\\/g, "/");
+  // Reject UNC paths (//server/share or \\server\share).
+  if (slash.startsWith("//")) return null;
+
+  let prefix = "";
+  let rest = slash;
+  let isWinDrive = false;
+  if (/^[a-zA-Z]:\//.test(slash)) {
+    prefix = `${slash[0]!.toUpperCase()}:/`;
+    rest = slash.slice(3);
+    isWinDrive = true;
+  } else if (slash.startsWith("/")) {
+    prefix = "/";
+    rest = slash.slice(1);
+  } else {
+    return null;
+  }
+
+  const out: string[] = [];
+  for (const part of rest.split("/")) {
+    if (!part || part === ".") continue;
+    if (part === "..") {
+      if (out.length === 0) return null;
+      out.pop();
+    } else {
+      out.push(part);
+    }
+  }
+  return { prefix, isWinDrive, segments: out };
+}
+
+/**
+ * Resolves a task-reported file path strictly inside `baseDir` (verified worktree or cwd).
+ * Rejects NUL bytes, UNC paths, Windows drive-relative paths, directory-self paths, and any
+ * relative or absolute path escaping `baseDir`.
+ */
+export function resolveTaskFilePath(baseDir: string, filePath: string): string | null {
+  const trimmedFile = filePath.trim();
+  if (!trimmedFile || trimmedFile.includes("\0")) return null;
+  const base = normalizeSegments(baseDir.trim());
+  if (!base) return null;
+
+  const slashFile = trimmedFile.replace(/\\/g, "/");
+  // Reject UNC paths and Windows drive-relative paths (e.g. "D:secret.txt" or "C:..\\foo").
+  if (slashFile.startsWith("//")) return null;
+  const hasDrivePrefix = /^[a-zA-Z]:/.test(slashFile);
+  if (hasDrivePrefix && !/^[a-zA-Z]:\//.test(slashFile)) return null;
+
+  const isAbs = slashFile.startsWith("/") || hasDrivePrefix;
+
+  if (isAbs) {
+    const target = normalizeSegments(slashFile);
+    if (!target || target.prefix !== base.prefix) return null;
+    // Must be strictly inside baseDir (not baseDir itself).
+    if (target.segments.length <= base.segments.length) return null;
+    for (let i = 0; i < base.segments.length; i += 1) {
+      const a = base.isWinDrive ? target.segments[i]!.toLowerCase() : target.segments[i]!;
+      const b = base.isWinDrive ? base.segments[i]!.toLowerCase() : base.segments[i]!;
+      if (a !== b) return null;
+    }
+    return `${target.prefix}${target.segments.join("/")}`;
+  }
+
+  const combined = [...base.segments];
+  const minDepth = base.segments.length;
+  for (const part of slashFile.split("/")) {
+    if (!part || part === ".") continue;
+    if (part === "..") {
+      if (combined.length <= minDepth) return null;
+      combined.pop();
+    } else {
+      combined.push(part);
+    }
+  }
+  if (combined.length <= minDepth) return null;
+  return `${base.prefix}${combined.join("/")}`;
+}
+
+export function buildTriagePrompt(
+  task: DashboardTaskItem,
+  summary?: string,
+  blockers?: string[]
+): string {
+  const lines = [
+    `Triage and fix MarshAI task ${task.task_id} (${task.status}, executor: ${task.executor}${task.model ? ` / ${task.model}` : ""}).`,
+    `Workspace: ${task.worktree_path_verified !== false && task.worktree_path ? task.worktree_path : task.cwd}`,
+    task.error ? `Error: ${task.error}` : null,
+    summary ? `Summary: ${summary}` : null,
+    blockers && blockers.length > 0 ? `Blockers:\n- ${blockers.join("\n- ")}` : null,
+    `Inspect via marshai_status(task_id: "${task.task_id}", include_raw: true) or resume with marshai_resume(task_id: "${task.task_id}", prompt: "...").`,
+  ];
+  return lines.filter(Boolean).join("\n");
+}
