@@ -1,6 +1,11 @@
 import fs from "node:fs";
 import { getMarshaiHome } from "./config.js";
 import {
+  DEFAULT_DEAD_TASK_GRACE_MS,
+  reconcileStaleRunningTask,
+  type ProcessProbeFn,
+} from "./liveness.js";
+import {
   CorruptTaskMetadataError,
   getTaskPaths,
   loadTask,
@@ -44,6 +49,8 @@ export interface WaitTasksOptions {
   marshaiHome?: string;
   tailLines?: number;
   includeRaw?: boolean;
+  staleGraceMs?: number;
+  probeFn?: ProcessProbeFn;
 }
 
 export interface WaitTasksResult {
@@ -200,7 +207,30 @@ export async function waitForTasks(
   const mode: WaitMode = options.mode ?? "all";
   const timeoutMs = options.timeoutMs ?? 0;
   const pollIntervalMs = Math.max(25, options.pollIntervalMs ?? 500);
+  const staleGraceMs = options.staleGraceMs ?? DEFAULT_DEAD_TASK_GRACE_MS;
   const home = options.marshaiHome ?? getMarshaiHome();
+
+  const observedDeadAt = new Map<string, number>();
+  const maybeReconcile = (rec: TaskRecord): TaskRecord => {
+    if (isTerminalStatus(rec.status)) {
+      observedDeadAt.delete(rec.taskId);
+      return rec;
+    }
+    const res = reconcileStaleRunningTask(rec, {
+      marshaiHome: home,
+      graceMs: staleGraceMs,
+      observedDeadSinceMs: observedDeadAt.get(rec.taskId),
+      probeFn: options.probeFn,
+    });
+    if (res.liveness.status === "dead" && res.record.status === "running") {
+      if (!observedDeadAt.has(rec.taskId)) {
+        observedDeadAt.set(rec.taskId, Date.now());
+      }
+    } else if (res.record.status !== "running") {
+      observedDeadAt.delete(rec.taskId);
+    }
+    return res.record;
+  };
 
   const records = new Map<string, TaskRecord>();
   for (const id of uniqueIds) {
@@ -208,7 +238,7 @@ export async function waitForTasks(
     if (!loaded) {
       throw new Error(`Task not found: ${id}`);
     }
-    records.set(id, loaded);
+    records.set(id, maybeReconcile(loaded));
   }
 
   const isDone = (): boolean => {
@@ -276,7 +306,7 @@ export async function waitForTasks(
         }
         const reloaded = tryReloadTask(id, home);
         if (reloaded) {
-          records.set(id, reloaded);
+          records.set(id, maybeReconcile(reloaded));
         }
       }
       if (isDone()) {

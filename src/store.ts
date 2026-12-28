@@ -64,6 +64,9 @@ export const TaskRecordSchema = z.object({
   useOutputSchema: z.boolean().optional(),
   promptPreview: z.string().optional(),
   pid: z.number().int().positive().optional(),
+  pidStartedAt: z.string().min(1).optional(),
+  ownerPid: z.number().int().positive().optional(),
+  ownerPidStartedAt: z.string().min(1).optional(),
 });
 
 export interface CorruptTaskEntry {

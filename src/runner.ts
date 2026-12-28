@@ -5,6 +5,20 @@ import path from "node:path";
 import { getAdapter } from "./adapters/index.js";
 import { isStructuredTaskResult } from "./adapters/parse.js";
 import { getMarshaiHome, loadConfig, resolveExecutorProfile } from "./config.js";
+import {
+  captureCurrentProcessIdentity,
+  captureProcessStartTime,
+  clearDeadObservedMarker,
+  DEFAULT_DEAD_TASK_GRACE_MS,
+  inspectRecordedProcess,
+  inspectTaskProcessState,
+  isValidPid,
+  reconcileStaleRunningTask,
+  withTaskStateLock,
+  type DeadProcessReason,
+  type ProcessProbeFn,
+  type RecordedProcessStatus,
+} from "./liveness.js";
 import { ensureRuntimeSchemaFile } from "./schema.js";
 import { createTaskDir, createTaskId, derivePromptPreview, listTasksDetailed, loadTask, readLogTail, saveTask, saveTaskPrompt, type CorruptTaskEntry } from "./store.js";
 import { isTerminalStatus, waitForTasks } from "./wait.js";
@@ -34,6 +48,10 @@ export interface RunnerOptions {
   getAdapterFn?: typeof getAdapter;
   env?: NodeJS.ProcessEnv;
   progressIntervalMs?: number;
+  staleGraceMs?: number;
+  crossProcessKillGraceMs?: number;
+  probeFn?: ProcessProbeFn;
+  signalFn?: (pid: number, signal: NodeJS.Signals) => void;
   onTaskTerminal?: (record: TaskRecord) => void;
 }
 
@@ -327,6 +345,10 @@ export class TaskRunner {
   private readonly getAdapterFn: typeof getAdapter;
   private readonly envOverride?: NodeJS.ProcessEnv;
   private readonly progressIntervalMs: number;
+  private readonly staleGraceMs: number;
+  private readonly crossProcessKillGraceMs: number;
+  private readonly probeFn?: ProcessProbeFn;
+  private readonly signalFn: (pid: number, signal: NodeJS.Signals) => void;
   private readonly active = new Map<string, ActiveExecution>();
   private readonly terminalListeners = new Set<(record: TaskRecord) => void>();
 
@@ -341,6 +363,38 @@ export class TaskRunner {
     return cached ? structuredClone(cached) : loadTask(taskId, home);
   }
 
+  /** Inspects whether a task's recorded OS process is still alive and verified. */
+  inspectTaskLiveness(record: TaskRecord): RecordedProcessStatus {
+    if (this.active.has(record.taskId)) {
+      return { status: "alive_verified", canSignal: true };
+    }
+    if (record.status !== "running") {
+      return { status: "unknown" };
+    }
+    return inspectTaskProcessState(record, this.probeFn);
+  }
+
+  /** Reconciles a stale on-disk `"running"` task whose OS process is definitively dead. */
+  reconcileTaskRecord(record: TaskRecord): TaskRecord {
+    if (
+      record.status !== "running" ||
+      this.active.has(record.taskId) ||
+      this.unsavedTerminal.has(record.taskId)
+    ) {
+      return record;
+    }
+    const result = reconcileStaleRunningTask(record, {
+      marshaiHome: this.home(),
+      isInProcessActive: false,
+      graceMs: this.staleGraceMs,
+      probeFn: this.probeFn,
+    });
+    if (result.reconciled) {
+      this.emitTaskTerminal(result.record);
+    }
+    return result.record;
+  }
+
   constructor(options: RunnerOptions = {}) {
     this.marshaiHome = options.marshaiHome;
     this.configPath = options.configPath;
@@ -348,6 +402,10 @@ export class TaskRunner {
     this.getAdapterFn = options.getAdapterFn ?? getAdapter;
     this.envOverride = options.env;
     this.progressIntervalMs = options.progressIntervalMs ?? 5000;
+    this.staleGraceMs = options.staleGraceMs ?? DEFAULT_DEAD_TASK_GRACE_MS;
+    this.crossProcessKillGraceMs = Math.max(50, options.crossProcessKillGraceMs ?? 2000);
+    this.probeFn = options.probeFn;
+    this.signalFn = options.signalFn ?? ((pid, signal) => process.kill(pid, signal));
     if (options.onTaskTerminal) {
       this.terminalListeners.add(options.onTaskTerminal);
     }
@@ -367,7 +425,8 @@ export class TaskRunner {
     if (activeEntry) {
       return await activeEntry.completion;
     }
-    return this.resolveTask(taskId, this.home());
+    const record = this.resolveTask(taskId, this.home());
+    return record ? this.reconcileTaskRecord(record) : null;
   }
 
   private emitTaskTerminal(record: TaskRecord): void {
@@ -691,8 +750,9 @@ export class TaskRunner {
       }
     }
 
-    const existing = this.resolveTask(taskId, home);
-    if (!existing) throw new Error(`Task not found: ${taskId}`);
+    const rawExisting = this.resolveTask(taskId, home);
+    if (!rawExisting) throw new Error(`Task not found: ${taskId}`);
+    const existing = this.reconcileTaskRecord(rawExisting);
     if (isTerminalStatus(existing.status) || waitMs <= 0) return { task: existing, isActive: false };
 
     const startedAtMs = Date.parse(existing.createdAt) || Date.now();
@@ -710,11 +770,14 @@ export class TaskRunner {
         timeoutMs: waitMs,
         marshaiHome: home,
         tailLines: 0,
+        staleGraceMs: this.staleGraceMs,
+        probeFn: this.probeFn,
       });
     } finally {
       stopHeartbeat();
     }
-    return { task: this.resolveTask(taskId, home) ?? existing, isActive: false };
+    const latest = this.resolveTask(taskId, home) ?? existing;
+    return { task: this.reconcileTaskRecord(latest), isActive: false };
   }
 
   isActive(taskId: string): boolean {
@@ -731,10 +794,16 @@ export class TaskRunner {
     const home = this.home();
     if (!taskId) {
       const listed = listTasksDetailed(limit, home);
-      return { ...listed, tasks: listed.tasks.map(t => structuredClone(this.unsavedTerminal.get(t.taskId) ?? t)) };
+      return {
+        ...listed,
+        tasks: listed.tasks.map((t) =>
+          this.reconcileTaskRecord(structuredClone(this.unsavedTerminal.get(t.taskId) ?? t))
+        ),
+      };
     }
-    const task = this.resolveTask(taskId, home);
-    if (!task) throw new Error(`Task not found: ${taskId}`);
+    const rawTask = this.resolveTask(taskId, home);
+    if (!rawTask) throw new Error(`Task not found: ${taskId}`);
+    const task = this.reconcileTaskRecord(rawTask);
     return {
       task,
       logTail: readLogTail(task.logPath, tailLines),
@@ -752,10 +821,175 @@ export class TaskRunner {
     if (!entry) {
       const existing = this.resolveTask(taskId, home);
       if (!existing) throw new Error(`Task not found: ${taskId}`);
+      if (existing.status !== "running") {
+        return {
+          task: existing,
+          signalSent: false,
+          message: `Task "${taskId}" is not running (status: ${existing.status}).`,
+        };
+      }
+
+      const reconcileDead = (
+        target: TaskRecord,
+        reason: DeadProcessReason,
+        signalSent: boolean,
+        customMessage?: string
+      ) => {
+        const res = reconcileStaleRunningTask(target, {
+          marshaiHome: home,
+          isInProcessActive: false,
+          targetStatus: "cancelled",
+          forceImmediate: true,
+          probeFn: this.probeFn,
+          ...(signalSent ? { reasonOverride: "Task cancelled by caller (cross-process)." } : {}),
+        });
+        if (res.reconciled) {
+          this.emitTaskTerminal(res.record);
+        }
+        const pidLabel = target.pid !== undefined ? ` (pid ${target.pid})` : "";
+        if (res.record.status === "running") {
+          return {
+            task: res.record,
+            signalSent,
+            message: `Task "${taskId}" process${pidLabel} was no longer running (${reason}), but another process is currently updating its status; retry marshai_status or marshai_cancel shortly.`,
+          };
+        }
+        return {
+          task: res.record,
+          signalSent,
+          message:
+            customMessage ??
+            `Task "${taskId}" process${pidLabel} was no longer running (${reason}); reconciled stale running status to ${res.record.status}.`,
+        };
+      };
+
+      const liveness = inspectTaskProcessState(existing, this.probeFn);
+
+      if (liveness.status === "dead") {
+        return reconcileDead(existing, liveness.reason, false);
+      }
+
+      if (
+        liveness.status === "alive_verified" &&
+        liveness.canSignal &&
+        isValidPid(existing.pid) &&
+        existing.pid !== process.pid
+      ) {
+        const targetPid = existing.pid;
+        try {
+          this.signalFn(targetPid, "SIGTERM");
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException).code;
+          if (code === "ESRCH") {
+            return reconcileDead(existing, "exited", false);
+          }
+          return {
+            task: existing,
+            signalSent: false,
+            message: `Failed to send SIGTERM to cross-process task "${taskId}" (pid ${targetPid}): ${
+              err instanceof Error ? err.message : String(err)
+            }`,
+          };
+        }
+
+        const waitForCrossProcessExit = async (maxMs: number): Promise<TaskRecord | null> => {
+          const deadline = Date.now() + maxMs;
+          while (Date.now() < deadline) {
+            await new Promise((r) => setTimeout(r, 50));
+            const disk = this.resolveTask(taskId, home);
+            if (disk && disk.status !== "running") {
+              return disk;
+            }
+            const probe = inspectRecordedProcess({
+              pid: targetPid,
+              pidStartedAt: existing.pidStartedAt,
+              createdAt: existing.createdAt,
+              probeFn: this.probeFn,
+            });
+            if (probe.status === "dead") {
+              return null;
+            }
+          }
+          return null;
+        };
+
+        const settledAfterTerm = await waitForCrossProcessExit(this.crossProcessKillGraceMs);
+        if (settledAfterTerm) {
+          return {
+            task: settledAfterTerm,
+            signalSent: true,
+            message: `Cancellation signal sent to cross-process task "${taskId}" (pid ${targetPid}).`,
+          };
+        }
+
+        const afterTerm = inspectRecordedProcess({
+          pid: targetPid,
+          pidStartedAt: existing.pidStartedAt,
+          createdAt: existing.createdAt,
+          probeFn: this.probeFn,
+        });
+        if (afterTerm.status === "alive_verified" && afterTerm.canSignal) {
+          try {
+            this.signalFn(targetPid, "SIGKILL");
+          } catch (err) {
+            const code = (err as NodeJS.ErrnoException).code;
+            if (code !== "ESRCH") {
+              return {
+                task: this.resolveTask(taskId, home) ?? existing,
+                signalSent: true,
+                message: `SIGTERM sent to cross-process task "${taskId}" (pid ${targetPid}), but SIGKILL failed: ${
+                  err instanceof Error ? err.message : String(err)
+                }`,
+              };
+            }
+          }
+          const settledAfterKill = await waitForCrossProcessExit(500);
+          if (settledAfterKill) {
+            return {
+              task: settledAfterKill,
+              signalSent: true,
+              message: `Cancellation signal sent to cross-process task "${taskId}" (pid ${targetPid}).`,
+            };
+          }
+        }
+
+        const latest = this.resolveTask(taskId, home) ?? existing;
+        if (latest.status !== "running") {
+          return {
+            task: latest,
+            signalSent: true,
+            message: `Cancellation signal sent to cross-process task "${taskId}" (pid ${targetPid}).`,
+          };
+        }
+
+        const finalProbe = inspectRecordedProcess({
+          pid: targetPid,
+          pidStartedAt: existing.pidStartedAt,
+          createdAt: existing.createdAt,
+          probeFn: this.probeFn,
+        });
+        if (finalProbe.status === "dead") {
+          return reconcileDead(
+            latest,
+            finalProbe.reason,
+            true,
+            `Cancellation signal sent and cross-process task "${taskId}" (pid ${targetPid}) terminated.`
+          );
+        }
+
+        return {
+          task: latest,
+          signalSent: true,
+          message: `Cancellation signal sent to cross-process task "${taskId}" (pid ${targetPid}), but the process has not exited yet.`,
+        };
+      }
+
       return {
         task: existing,
         signalSent: false,
-        message: `Task "${taskId}" is not running (status: ${existing.status}).`,
+        message: existing.pid
+          ? `Task "${taskId}" is marked running on disk, but process pid ${existing.pid} could not be verified as a signalable MarshAI executor; signal not sent.`
+          : `Task "${taskId}" is marked running on disk with no recorded pid and is not owned by this server process.`,
       };
     }
 
@@ -818,6 +1052,7 @@ export class TaskRunner {
     const home = this.home();
     const startedAtMs = Date.now();
     const nowIso = new Date(startedAtMs).toISOString();
+    const owner = captureCurrentProcessIdentity();
 
     let record: TaskRecord = {
       taskId: input.taskId,
@@ -839,6 +1074,8 @@ export class TaskRunner {
       outputPath: input.outputPath,
       sandbox: input.sandbox,
       useOutputSchema: input.useOutputSchema,
+      ownerPid: owner.pid,
+      ...(owner.startedAt ? { ownerPidStartedAt: owner.startedAt } : {}),
       ...(input.prompt ? { promptPreview: derivePromptPreview(input.prompt) || undefined } : {}),
     };
 
@@ -1030,7 +1267,10 @@ export class TaskRunner {
       };
       applyExecutionSnapshot();
       try {
-        saveTask(record, home);
+        withTaskStateLock(input.taskId, home, () => {
+          saveTask(record, home);
+          clearDeadObservedMarker(input.taskId, home);
+        });
         this.unsavedTerminal.delete(input.taskId);
       } catch (err) {
         const prevStatus = record.status;
@@ -1092,6 +1332,12 @@ export class TaskRunner {
       }
       if (typeof child.pid === "number" && Number.isInteger(child.pid) && child.pid > 0) {
         record.pid = child.pid;
+        if (child instanceof ChildProcess) {
+          const childStartedAt = captureProcessStartTime(child.pid);
+          if (childStartedAt) {
+            record.pidStartedAt = childStartedAt;
+          }
+        }
         record.updatedAt = new Date().toISOString();
         try {
           saveTask(record, home);

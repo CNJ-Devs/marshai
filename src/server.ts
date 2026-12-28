@@ -97,9 +97,34 @@ function jsonTextResult(payload: unknown, isError = false) {
   };
 }
 
+function resolveRunningHint(options?: {
+  isActive?: boolean;
+  processAlive?: boolean | null;
+  waitHint?: string;
+}): string {
+  if (options?.processAlive === false) {
+    return "Task process appears to have exited without updating status yet; re-check marshai_status shortly or call marshai_cancel to reconcile.";
+  }
+  if (options?.isActive === false && options?.processAlive === null) {
+    return "Task is marked running on disk without a recorded process PID and is not active in this server process; inspect its log or pass an explicit timeout_ms if waiting.";
+  }
+  const baseHint =
+    options?.waitHint ??
+    "Task is still running in the background. For zero-polling wakeup in hosts with background shell tasks, run 'marshai wait <task_id>' in the background; otherwise call marshai_status with task_id and wait_ms (e.g. 120000).";
+  if (options?.isActive === false && options?.processAlive === true) {
+    return `Task is running in another local process. ${baseHint}`;
+  }
+  return baseHint;
+}
+
 function formatTaskSummary(
   record: TaskRecord,
-  options?: { includeRaw?: boolean }
+  options?: {
+    includeRaw?: boolean;
+    isActive?: boolean;
+    processAlive?: boolean | null;
+    waitHint?: string;
+  }
 ) {
   const visibleRaw = resolveVisibleRawLastMessage(record, options?.includeRaw);
   return {
@@ -125,7 +150,7 @@ function formatTaskSummary(
     log_path: record.logPath,
     ...(record.status === "running"
       ? {
-          hint: "Task is still running in the background. For zero-polling wakeup in hosts with background shell tasks, run 'marshai wait <task_id>' in the background; otherwise call marshai_status with task_id and wait_ms (e.g. 120000).",
+          hint: resolveRunningHint(options),
         }
       : {}),
   };
@@ -918,6 +943,15 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
     }
   );
 
+  const resolveProcessAlive = (record: TaskRecord, active: boolean): boolean | null => {
+    if (active) return true;
+    if (record.status !== "running") return false;
+    const liveness = runner.inspectTaskLiveness(record);
+    if (liveness.status === "dead") return false;
+    if (liveness.status === "unknown") return null;
+    return true;
+  };
+
   server.registerTool(
     "marshai_status",
     {
@@ -965,6 +999,10 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
     },
     async ({ task_id, wait_ms, tail_lines, include_raw, limit }, extra) => {
       try {
+        const signals = getHostSignals();
+        const hostAdapter = hostRegistry.resolve(signals);
+        const waitHint = hostAdapter.getWaitHint("task", signals);
+
         if (task_id) {
           let task: TaskRecord;
           let isActive: boolean;
@@ -986,6 +1024,7 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
             isActive = status.isActive;
           }
 
+          const processAlive = resolveProcessAlive(task, isActive);
           const effectiveTailLines =
             tail_lines !== undefined
               ? tail_lines
@@ -998,8 +1037,14 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
               : "";
 
           return jsonTextResult({
-            ...formatTaskSummary(task, { includeRaw: include_raw }),
+            ...formatTaskSummary(task, {
+              includeRaw: include_raw,
+              isActive,
+              processAlive,
+              waitHint,
+            }),
             is_active: isActive,
+            ...(task.status === "running" ? { process_alive: processAlive } : {}),
             ...(effectiveTailLines > 0 ? { log_tail: logTail } : {}),
           });
         }
@@ -1009,9 +1054,16 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
           throw new Error("Expected task list payload.");
         }
         return jsonTextResult({
-          tasks: status.tasks.map((task) =>
-            formatTaskSummary(task, { includeRaw: include_raw })
-          ),
+          tasks: status.tasks.map((task) => {
+            const active = runner.isActive(task.taskId);
+            const processAlive = resolveProcessAlive(task, active);
+            return formatTaskSummary(task, {
+              includeRaw: include_raw,
+              isActive: active,
+              processAlive,
+              waitHint,
+            });
+          }),
           ...(status.corrupt.length > 0
             ? { skipped_corrupt_tasks: status.corrupt }
             : {}),
@@ -1044,10 +1096,15 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
           signal_sent: outcome.signalSent,
           status: outcome.task.status,
         });
+        const activeAfterCancel = runner.isActive(task_id);
+        const processAliveAfterCancel = resolveProcessAlive(outcome.task, activeAfterCancel);
         return jsonTextResult({
           signal_sent: outcome.signalSent,
           message: outcome.message,
-          task: formatTaskSummary(outcome.task),
+          task: formatTaskSummary(outcome.task, {
+            isActive: activeAfterCancel,
+            processAlive: processAliveAfterCancel,
+          }),
         });
       } catch (err) {
         return jsonTextResult(
