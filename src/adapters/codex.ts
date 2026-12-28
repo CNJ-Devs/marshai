@@ -24,6 +24,63 @@ import {
 } from "./healthcheck.js";
 import { buildGitReviewPrompt } from "./parse.js";
 
+const MODEL_REASONING_EFFORT_ASSIGN_RE =
+  /^(?:"model_reasoning_effort"|'model_reasoning_effort'|model_reasoning_effort)\s*=/;
+
+function isModelReasoningEffortConfigArg(value: string): boolean {
+  return MODEL_REASONING_EFFORT_ASSIGN_RE.test(value.trim());
+}
+
+/**
+ * Splits `profile.extraArgs` around the first option-terminating `--` (if present),
+ * optionally removing static `model_reasoning_effort` config overrides before `--`
+ * while preserving all trailing arguments after `--` verbatim.
+ */
+function splitAndFilterExtraArgs(
+  extraArgs: readonly string[],
+  stripEffort: boolean
+): { beforeDoubleDash: string[]; afterDoubleDash: string[] } {
+  const beforeDoubleDash: string[] = [];
+  let afterDoubleDash: string[] = [];
+  for (let i = 0; i < extraArgs.length; i += 1) {
+    const arg = extraArgs[i]!;
+    if (arg === "--") {
+      afterDoubleDash = extraArgs.slice(i);
+      break;
+    }
+    if (stripEffort) {
+      if ((arg === "-c" || arg === "--config") && i + 1 < extraArgs.length) {
+        if (isModelReasoningEffortConfigArg(extraArgs[i + 1]!)) {
+          i += 1;
+          continue;
+        }
+        beforeDoubleDash.push(arg, extraArgs[i + 1]!);
+        i += 1;
+        continue;
+      }
+      if (
+        arg.startsWith("--config=") &&
+        isModelReasoningEffortConfigArg(arg.slice("--config=".length))
+      ) {
+        continue;
+      }
+      if (arg.startsWith("-c=") && isModelReasoningEffortConfigArg(arg.slice(3))) {
+        continue;
+      }
+      if (
+        arg.startsWith("-c") &&
+        arg.length > 2 &&
+        !arg.startsWith("-c=") &&
+        isModelReasoningEffortConfigArg(arg.slice(2))
+      ) {
+        continue;
+      }
+    }
+    beforeDoubleDash.push(arg);
+  }
+  return { beforeDoubleDash, afterDoubleDash };
+}
+
 function buildCommonFlags(
   options: {
     model?: string;
@@ -51,9 +108,6 @@ function buildCommonFlags(
       'The "codex" adapter does not support effort="max". Supported values: low, medium, high, xhigh, ultra, persistent.'
     );
   }
-  if (effort) {
-    args.push("-c", `model_reasoning_effort="${effort}"`);
-  }
   if (options.ephemeral) {
     args.push("--ephemeral");
   }
@@ -61,8 +115,17 @@ function buildCommonFlags(
   if (skipGitCheck) {
     args.push("--skip-git-repo-check");
   }
-  if (profile.extraArgs?.length) {
-    args.push(...profile.extraArgs);
+  const { beforeDoubleDash, afterDoubleDash } = profile.extraArgs?.length
+    ? splitAndFilterExtraArgs(profile.extraArgs, Boolean(effort))
+    : { beforeDoubleDash: [], afterDoubleDash: [] };
+  if (beforeDoubleDash.length) {
+    args.push(...beforeDoubleDash);
+  }
+  if (effort) {
+    args.push("-c", `model_reasoning_effort="${effort}"`);
+  }
+  if (afterDoubleDash.length) {
+    args.push(...afterDoubleDash);
   }
   return args;
 }

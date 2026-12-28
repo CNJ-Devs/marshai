@@ -84,6 +84,80 @@ describe("CodexAdapter", () => {
       paths
     );
     expect(effortSpec.args).toContain('model_reasoning_effort="medium"');
+    expect(effortSpec.args).not.toContain('model_reasoning_effort="high"');
+    expect(
+      effortSpec.args.filter((a) => a.includes("model_reasoning_effort"))
+    ).toEqual(['model_reasoning_effort="medium"']);
+
+    // Explicit effort overrides every variant of model_reasoning_effort in profile.extraArgs,
+    // preserves unrelated extraArgs, places effort last, and never strips past `--`.
+    const richExtraProfile: ExecutorProfileConfig = {
+      ...profile,
+      extraArgs: [
+        "-c",
+        'sandbox_mode="workspace-write"',
+        "-c",
+        'model_reasoning_effort="high"',
+        "--config",
+        "model_reasoning_effort = 'xhigh'",
+        '--config="model_reasoning_effort"="low"',
+        '-cmodel_reasoning_effort="high"',
+        "-c='model_reasoning_effort'=\"low\"",
+        "--profile",
+        "dev",
+        "--",
+        "-c",
+        'model_reasoning_effort="keep-after-double-dash"',
+      ],
+    };
+    const overrideRun = adapter.buildRunSpec(
+      { cwd: "/repo", prompt: "Override", effort: "persistent" },
+      richExtraProfile,
+      paths
+    );
+    expect(overrideRun.args).toContain('sandbox_mode="workspace-write"');
+    expect(overrideRun.args).toContain("--profile");
+    expect(overrideRun.args).toContain("dev");
+    expect(overrideRun.args).toContain('model_reasoning_effort="keep-after-double-dash"');
+    expect(
+      overrideRun.args.filter((a) => a.includes("model_reasoning_effort"))
+    ).toEqual([
+      'model_reasoning_effort="persistent"',
+      'model_reasoning_effort="keep-after-double-dash"',
+    ]);
+    expect(overrideRun.args.indexOf("--profile")).toBeLessThan(
+      overrideRun.args.indexOf('model_reasoning_effort="persistent"')
+    );
+    expect(overrideRun.args.indexOf('model_reasoning_effort="persistent"')).toBeLessThan(
+      overrideRun.args.indexOf("--")
+    );
+
+    const overrideResume = adapter.buildResumeSpec(
+      { cwd: "/repo", sessionId: "ses_1", prompt: "Resume", effort: "ultra" },
+      profile,
+      paths
+    );
+    expect(
+      overrideResume.args.filter((a) => a.includes("model_reasoning_effort"))
+    ).toEqual(['model_reasoning_effort="ultra"']);
+
+    const overrideReview = adapter.buildReviewSpec(
+      { cwd: "/repo", effort: "low" },
+      profile,
+      paths
+    );
+    expect(
+      overrideReview.args.filter((a) => a.includes("model_reasoning_effort"))
+    ).toEqual(['model_reasoning_effort="low"']);
+
+    const profileEffortSpec = adapter.buildRunSpec(
+      { cwd: "/repo", prompt: "Profile effort wins over extraArgs" },
+      { ...profile, effort: "xhigh" },
+      paths
+    );
+    expect(
+      profileEffortSpec.args.filter((a) => a.includes("model_reasoning_effort"))
+    ).toEqual(['model_reasoning_effort="xhigh"']);
 
     const persistentSpec = adapter.buildRunSpec(
       { cwd: "/repo", prompt: "Deep", effort: "persistent" },

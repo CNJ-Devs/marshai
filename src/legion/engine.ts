@@ -1373,14 +1373,28 @@ export class LegionEngine {
     });
 
     let cancelled = false;
-    if (activeTaskId && this.runner.isActive(activeTaskId)) {
-      const res = await this.runner.cancel(activeTaskId);
-      cancelled = res.signalSent;
+    let taskStillRunning = false;
+    if (activeTaskId) {
+      try {
+        const res = await this.runner.cancel(activeTaskId);
+        cancelled = res.signalSent || res.task.status === "cancelled";
+        taskStillRunning = res.task.status === "running";
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        // Fail closed on non-missing errors so a live process's worktree is never deleted under it.
+        if (!/Task not found:/i.test(msg)) {
+          taskStillRunning = true;
+        }
+      }
     }
 
     let worktreeCleaned = false;
     // Only remove the managed worktree once the active process has actually exited.
-    if (worktreePath && (!activeTaskId || !this.runner.isActive(activeTaskId))) {
+    if (
+      worktreePath &&
+      !taskStillRunning &&
+      (!activeTaskId || !this.runner.isActive(activeTaskId))
+    ) {
       try {
         worktreeCleaned = removeManagedWorktreeSafe(worktreePath, memberCwd, home);
       } catch (err) {

@@ -6,6 +6,7 @@ import {
   loadConfig,
   resolveActiveStrategy,
 } from "../config.js";
+import { inspectTaskProcessState, type RecordedProcessStatus } from "../liveness.js";
 import type { TaskRunner } from "../runner.js";
 import type { EditorScheme } from "../hosts/types.js";
 import type { ServerRuntimeInfo } from "../runtime.js";
@@ -55,7 +56,6 @@ import {
 } from "./log-reader.js";
 import {
   assertSafeTaskId,
-  isProcessAlive,
   readBoundedTextFile,
   readFileByteRange,
   resolveSafeTaskFile,
@@ -331,14 +331,13 @@ function looksLikeMarkdown(text: string): boolean {
 function computeLiveness(input: {
   status: TaskStatus;
   isActive: boolean;
+  processStatus: RecordedProcessStatus;
   logMtimeMs: number | null;
   updatedAtMs: number;
-  pid?: number;
   nowMs: number;
 }): LivenessState {
   if (input.status !== "running") return "terminal";
-  const alive = input.isActive ? true : isProcessAlive(input.pid);
-  if (alive === false) return "orphaned";
+  if (!input.isActive && input.processStatus.status === "dead") return "orphaned";
   const latestMs = Math.max(input.logMtimeMs ?? 0, input.updatedAtMs);
   const ageMs = Math.max(0, input.nowMs - latestMs);
   if (ageMs < ACTIVE_MS) return "active";
@@ -408,6 +407,13 @@ export class MarshaiDashboardService {
     }
   }
 
+  private maybeReconcileTask(record: TaskRecord): TaskRecord {
+    if (this.mode !== "mcp" || !this.runner || record.status !== "running") {
+      return record;
+    }
+    return this.runner.reconcileTaskRecord(record);
+  }
+
   private toTaskItem(
     record: TaskRecord,
     home: string,
@@ -416,15 +422,21 @@ export class MarshaiDashboardService {
     options?: { probeLiveTail?: boolean }
   ): DashboardTaskItem {
     const isActive = this.runner ? this.runner.isActive(record.taskId) : false;
+    const processStatus: RecordedProcessStatus =
+      record.status !== "running"
+        ? { status: "unknown" }
+        : this.runner
+          ? this.runner.inspectTaskLiveness(record)
+          : inspectTaskProcessState(record);
     const logFile = this.safeLogFile(record.taskId, home);
     const logStat = logFile ? statSafeRegularFile(logFile) : null;
     const updatedMs = Date.parse(record.updatedAt) || Date.parse(record.createdAt) || nowMs;
     const liveness = computeLiveness({
       status: record.status,
       isActive,
+      processStatus,
       logMtimeMs: logStat?.mtimeMs ?? null,
       updatedAtMs: updatedMs,
-      pid: record.pid,
       nowMs,
     });
 
@@ -499,14 +511,23 @@ export class MarshaiDashboardService {
       ...(liveHeadline ? { live_headline: liveHeadline } : {}),
       ...(livePhase ? { live_phase: livePhase } : {}),
       is_active: isActive,
-      cancellable: this.mode === "mcp" && isActive && record.status === "running",
+      cancellable:
+        this.mode === "mcp" &&
+        Boolean(this.runner) &&
+        record.status === "running" &&
+        (isActive ||
+          processStatus.status === "dead" ||
+          (processStatus.status === "alive_verified" && processStatus.canSignal)),
       pid: record.pid,
     };
   }
 
   private loadAllTasks(home: string): { tasks: TaskRecord[]; corruptCount: number } {
     const { tasks, corrupt } = listTasksDetailed(500, home);
-    return { tasks, corruptCount: corrupt.length };
+    return {
+      tasks: tasks.map((t) => this.maybeReconcileTask(t)),
+      corruptCount: corrupt.length,
+    };
   }
 
   private buildChildrenCounts(tasks: TaskRecord[]): Map<string, number> {
@@ -615,10 +636,11 @@ export class MarshaiDashboardService {
   getTaskDetail(taskId: string): DashboardTaskDetail {
     const safeId = assertSafeTaskId(taskId);
     const home = this.resolveHome();
-    const record = loadTask(safeId, home);
-    if (!record) {
+    const rawRecord = loadTask(safeId, home);
+    if (!rawRecord) {
       throw new Error(`Task not found: ${safeId}`);
     }
+    const record = this.maybeReconcileTask(rawRecord);
 
     const { tasks: allTasks } = this.loadAllTasks(home);
     const childrenCounts = this.buildChildrenCounts(allTasks);
@@ -706,10 +728,11 @@ export class MarshaiDashboardService {
   }): TaskLogWindow & { task_id: string; status: TaskStatus; is_active: boolean } {
     const safeId = assertSafeTaskId(params.taskId);
     const home = this.resolveHome();
-    const record = loadTask(safeId, home);
-    if (!record) {
+    const rawRecord = loadTask(safeId, home);
+    if (!rawRecord) {
       throw new Error(`Task not found: ${safeId}`);
     }
+    const record = this.maybeReconcileTask(rawRecord);
     const logPath = this.safeLogFile(safeId, home);
     const window = readTaskLogWindow({
       logPath,

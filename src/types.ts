@@ -137,6 +137,9 @@ export interface TaskRecord {
   useOutputSchema?: boolean;
   promptPreview?: string;
   pid?: number;
+  pidStartedAt?: string;
+  ownerPid?: number;
+  ownerPidStartedAt?: string;
 }
 
 export interface TaskPaths {
