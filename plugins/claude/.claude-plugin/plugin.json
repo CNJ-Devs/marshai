@@ -17,5 +17,6 @@
     "orchestrator"
   ],
   "mcpServers": "./.mcp.json",
-  "skills": "./skills"
+  "skills": "./skills",
+  "commands": "./commands"
 }

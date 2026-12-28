@@ -34,6 +34,7 @@ export interface RunnerOptions {
   getAdapterFn?: typeof getAdapter;
   env?: NodeJS.ProcessEnv;
   progressIntervalMs?: number;
+  onTaskTerminal?: (record: TaskRecord) => void;
 }
 
 export const MARSHAI_ROLE_ENV = "MARSHAI_ROLE";
@@ -327,6 +328,7 @@ export class TaskRunner {
   private readonly envOverride?: NodeJS.ProcessEnv;
   private readonly progressIntervalMs: number;
   private readonly active = new Map<string, ActiveExecution>();
+  private readonly terminalListeners = new Set<(record: TaskRecord) => void>();
 
   private readonly unsavedTerminal = new Map<string, TaskRecord>();
 
@@ -346,6 +348,38 @@ export class TaskRunner {
     this.getAdapterFn = options.getAdapterFn ?? getAdapter;
     this.envOverride = options.env;
     this.progressIntervalMs = options.progressIntervalMs ?? 5000;
+    if (options.onTaskTerminal) {
+      this.terminalListeners.add(options.onTaskTerminal);
+    }
+  }
+
+  /** Subscribes to best-effort terminal TaskRecord notifications (completed/failed/cancelled/timed_out). */
+  addTerminalListener(listener: (record: TaskRecord) => void): () => void {
+    this.terminalListeners.add(listener);
+    return () => {
+      this.terminalListeners.delete(listener);
+    };
+  }
+
+  /** Awaits full completion of an active task without a wait_ms cap, or returns the persisted record if terminal. */
+  async awaitCompletion(taskId: string): Promise<TaskRecord | null> {
+    const activeEntry = this.active.get(taskId);
+    if (activeEntry) {
+      return await activeEntry.completion;
+    }
+    return this.resolveTask(taskId, this.home());
+  }
+
+  private emitTaskTerminal(record: TaskRecord): void {
+    if (this.terminalListeners.size === 0) return;
+    const snapshot = structuredClone(record);
+    for (const listener of this.terminalListeners) {
+      try {
+        listener(snapshot);
+      } catch {
+        // Terminal listeners are best-effort and must never disrupt task completion.
+      }
+    }
   }
 
   private currentEnv(): NodeJS.ProcessEnv {
@@ -1007,6 +1041,7 @@ export class TaskRunner {
         if (prevStatus !== "failed") applyExecutionSnapshot();
         this.recordUnsavedTerminal(record);
       }
+      this.emitTaskTerminal(record);
       resolveCompletion(record);
     };
     const finalize = (exitCode: number | null, spawnError?: Error) => {

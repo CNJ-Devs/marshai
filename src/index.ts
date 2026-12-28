@@ -17,6 +17,7 @@ import {
 } from "./config.js";
 import {
   evaluateAntigravityPreInvocationHook,
+  evaluateClaudeHook,
   evaluateCodexHook,
 } from "./hosts/hooks.js";
 import { TaskRunner } from "./runner.js";
@@ -76,7 +77,7 @@ Usage:
   marshai doctor                            Check runtime, config, and executor CLIs
   marshai wait <task_id...> [--any]         Wait without polling until task(s) finish
   marshai legion wait <legion_id> [opts]    Wait without polling until new legion board posts arrive
-  marshai hook <antigravity|codex>          Evaluate a host lifecycle hook payload from stdin
+  marshai hook <antigravity|codex|claude>   Evaluate a host lifecycle hook payload from stdin
   marshai config show                       Print active configuration
   marshai config set-default <profile>      Set defaultExecutor profile
   marshai config set-timeout <ms>           Set defaultTimeoutMs (0 = unlimited, or >= 1000)
@@ -1408,10 +1409,10 @@ async function readStdinText(): Promise<string | null> {
 async function cmdHook(args: string[]): Promise<void> {
   const target = args[0]?.trim().toLowerCase();
   if (!target || target === "--help" || target === "-h") {
-    console.log("Usage: marshai hook <antigravity|codex>");
+    console.log("Usage: marshai hook <antigravity|codex|claude>");
     return;
   }
-  if (target === "antigravity" || target === "codex") {
+  if (target === "antigravity" || target === "codex" || target === "claude") {
     try {
       const raw = await readStdinText();
       if (raw === null || !raw.trim()) {
@@ -1423,16 +1424,20 @@ async function cmdHook(args: string[]): Promise<void> {
           ? evaluateAntigravityPreInvocationHook(raw, {
               marshaiHome: getMarshaiHome(),
             })
-          : evaluateCodexHook(raw, {
-              marshaiHome: getMarshaiHome(),
-            });
+          : target === "codex"
+            ? evaluateCodexHook(raw, {
+                marshaiHome: getMarshaiHome(),
+              })
+            : evaluateClaudeHook(raw, {
+                marshaiHome: getMarshaiHome(),
+              });
       console.log(JSON.stringify(out));
     } catch {
       console.log("{}");
     }
     return;
   }
-  console.error(`Unknown hook host "${target}". Supported: antigravity, codex`);
+  console.error(`Unknown hook host "${target}". Supported: antigravity, codex, claude`);
   process.exitCode = 1;
 }
 

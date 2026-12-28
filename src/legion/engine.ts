@@ -54,11 +54,18 @@ import type {
   LegionWorkspaceMode,
 } from "./types.js";
 
+export interface LegionBoardEvent {
+  legion: LegionRecord;
+  message: LegionBoardMessage;
+  recipients: string[];
+}
+
 export interface LegionEngineOptions {
   marshaiHome?: string;
   configPath?: string;
   runner: TaskRunner;
   defaultMaxAutoWakeHops?: number;
+  onBoardEvent?: (event: LegionBoardEvent) => void;
 }
 
 export interface AddWorkerParams {
@@ -408,12 +415,36 @@ export class LegionEngine {
   private readonly legionLocks = new Map<string, Promise<void>>();
   private readonly stallMonitors = new Map<string, NodeJS.Timeout>();
   private readonly emittedStallKeys = new Map<string, Set<string>>();
+  private readonly boardEventListeners = new Set<(event: LegionBoardEvent) => void>();
 
   constructor(options: LegionEngineOptions) {
     this.marshaiHomeOverride = options.marshaiHome;
     this.configPathOverride = options.configPath;
     this.runner = options.runner;
     this.defaultMaxAutoWakeHops = options.defaultMaxAutoWakeHops ?? 4;
+    if (options.onBoardEvent) {
+      this.boardEventListeners.add(options.onBoardEvent);
+    }
+  }
+
+  /** Subscribes to best-effort board message events for host notifications/channels. */
+  addBoardEventListener(listener: (event: LegionBoardEvent) => void): () => void {
+    this.boardEventListeners.add(listener);
+    return () => {
+      this.boardEventListeners.delete(listener);
+    };
+  }
+
+  private emitBoardEvent(event: LegionBoardEvent): void {
+    if (this.boardEventListeners.size === 0) return;
+    const snapshot = structuredClone(event);
+    for (const listener of this.boardEventListeners) {
+      try {
+        listener(snapshot);
+      } catch {
+        // Board event listeners are best-effort and must never disrupt message posting.
+      }
+    }
   }
 
   /** Serializes read-modify-write state mutations per legion (both in-process and cross-process via lockfile). */
@@ -1123,8 +1154,11 @@ export class LegionEngine {
         if (task.status === "running") {
           this.attachCompletionWatcher(params.legionId, member.name, task.taskId);
         } else if (shouldPostImmediateDone) {
+          let immediateMsg: LegionBoardMessage | null = null;
+          let immediateLegion: LegionRecord | null = null;
           await this.withLegionLock(params.legionId, () => {
-            appendBoardMessage(
+            immediateLegion = this.requireLegion(params.legionId);
+            immediateMsg = appendBoardMessage(
               params.legionId,
               {
                 author: member.name,
@@ -1149,6 +1183,13 @@ export class LegionEngine {
               home
             );
           });
+          if (immediateLegion && immediateMsg) {
+            this.emitBoardEvent({
+              legion: immediateLegion,
+              message: immediateMsg,
+              recipients: [],
+            });
+          }
         }
 
         return { member, briefMsg, task };
@@ -1567,6 +1608,8 @@ export class LegionEngine {
       );
       this.touchLegion(legion);
     });
+
+    this.emitBoardEvent({ legion, message, recipients });
 
     const wakePromise =
       params.wake === false || recipients.length === 0

@@ -198,11 +198,18 @@ export const claudeHostAdapter: HostAdapter = {
   getWaitHint(kind) {
     return kind === "legion" ? DEFAULT_LEGION_WAIT_HINT : DEFAULT_TASK_WAIT_HINT;
   },
-  getServerInstructions() {
+  getServerInstructions(signals) {
+    const channelHint =
+      signals.features?.claudeChannels !== false
+        ? "Async completion and Legion board events may arrive via <channel source=\"marshai\"> notifications; inspect details with marshai_status or marshai_board."
+        : "";
     return [
       "MarshAI commands swappable local CLI executors and multi-agent Legions with Context Firewall protection.",
       "Use `marshai wait <task_id>` or `marshai legion wait <legion_id> --since <seq>` for zero-token background waits.",
-    ].join(" ");
+      channelHint,
+    ]
+      .filter(Boolean)
+      .join(" ");
   },
 };
 

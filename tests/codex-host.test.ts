@@ -251,19 +251,28 @@ describe("OpenAI / Codex Universal Dual-Mode Widget, Hooks & App Server Wakeup (
       )
     ).toEqual({});
 
-    expect(
-      JSON.parse(
-        execFileSync(process.execPath, [hookScript], {
-          input: JSON.stringify({
-            hook_event_name: "UserPromptSubmit",
-            session_id: "sub_big",
-            prompt: "x".repeat(300 * 1024),
-          }),
-          env: { ...process.env, MARSHAI_HOME: home },
-          encoding: "utf8",
+    const bigRes = await new Promise<{ code: number | null; stdout: string }>((resolve) => {
+      const child = spawn(process.execPath, [hookScript], {
+        env: { ...process.env, MARSHAI_HOME: home },
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+      let stdout = "";
+      child.stdout.on("data", (d: Buffer) => {
+        stdout += d.toString("utf8");
+      });
+      // Hook closes stdin immediately after >256KB cap, which can emit EPIPE on Linux writers.
+      child.stdin.on("error", () => undefined);
+      child.on("close", (code) => resolve({ code, stdout }));
+      child.stdin.end(
+        JSON.stringify({
+          hook_event_name: "UserPromptSubmit",
+          session_id: "sub_big",
+          prompt: "x".repeat(300 * 1024),
         })
-      )
-    ).toEqual({});
+      );
+    });
+    expect(bigRes.code).toBe(0);
+    expect(JSON.parse(bigRes.stdout)).toEqual({});
 
     const startedAt = Date.now();
     const openPipe = await new Promise<{ code: number | null; stdout: string }>((resolve) => {

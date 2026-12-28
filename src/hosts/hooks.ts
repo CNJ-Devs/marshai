@@ -519,3 +519,81 @@ export function evaluateCodexHook(
     return {};
   }
 }
+
+export interface ClaudeHookInput {
+  hook_event_name?: string;
+  session_id?: string;
+  cwd?: string;
+  stop_hook_active?: boolean;
+}
+
+export interface ClaudeHookOutput {
+  systemMessage?: string;
+  hookSpecificOutput?: {
+    hookEventName: "UserPromptSubmit";
+    additionalContext: string;
+  };
+}
+
+/**
+ * Evaluates a Claude Code lifecycle hook payload (`UserPromptSubmit` or `Stop`) and returns
+ * fail-open JSON (`{}` on no updates, unsupported event, `stop_hook_active === true`, or bad input).
+ */
+export function evaluateClaudeHook(
+  rawStdin: string,
+  options?: { marshaiHome?: string; seedBaselineIfMissing?: boolean }
+): ClaudeHookOutput {
+  try {
+    let payload: ClaudeHookInput = {};
+    if (rawStdin.trim()) {
+      const parsed: unknown = JSON.parse(rawStdin);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        payload = parsed as ClaudeHookInput;
+      } else {
+        return {};
+      }
+    }
+
+    const eventName =
+      typeof payload.hook_event_name === "string" && payload.hook_event_name.trim()
+        ? payload.hook_event_name.trim()
+        : "UserPromptSubmit";
+
+    if (eventName !== "UserPromptSubmit" && eventName !== "Stop") {
+      return {};
+    }
+
+    if (eventName === "Stop" && payload.stop_hook_active === true) {
+      return {};
+    }
+
+    const sessionKey =
+      (typeof payload.session_id === "string" && payload.session_id.trim()) || "default";
+
+    const digest = buildPendingDigest({
+      marshaiHome: options?.marshaiHome,
+      cursorKey: `claude-${sessionKey}`,
+      seedBaselineIfMissing: options?.seedBaselineIfMissing ?? true,
+      includeSidecarLink: false,
+    });
+
+    if (!digest.hasUpdates) {
+      return {};
+    }
+
+    if (eventName === "Stop") {
+      return {
+        systemMessage: digest.summary,
+      };
+    }
+
+    return {
+      hookSpecificOutput: {
+        hookEventName: "UserPromptSubmit",
+        additionalContext: digest.summary,
+      },
+    };
+  } catch {
+    return {};
+  }
+}

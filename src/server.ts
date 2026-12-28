@@ -1,7 +1,13 @@
 import path from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { RequestHandlerExtra } from "@modelcontextprotocol/sdk/shared/protocol.js";
-import type { ServerNotification, ServerRequest } from "@modelcontextprotocol/sdk/types.js";
+import {
+  ErrorCode,
+  McpError,
+  type CallToolResult,
+  type ServerNotification,
+  type ServerRequest,
+} from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import { getAdapter } from "./adapters/index.js";
 import {
@@ -26,9 +32,11 @@ import {
   createDefaultHostRegistry,
   emitServerLog,
   genericFallbackHostAdapter,
+  HostEventDispatcher,
   type HostAdapterRegistry,
   type HostSignals,
   MARSHAI_HOST_ENV,
+  MarshaiMcpTaskStore,
   normalizeHostId,
   READ_ONLY_ANNOTATIONS,
   registerUniversalPromptsAndResources,
@@ -171,6 +179,12 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
     features: readConfigFeatures(),
   };
   const startupAdapter = hostRegistry.resolve(startupSignals);
+  const mcpTasksEnabled = !options.dashboardOnly && startupSignals.features?.mcpTasks !== false;
+  const mcpTaskStore = mcpTasksEnabled ? new MarshaiMcpTaskStore() : undefined;
+  const serverAdvertisedClaudeChannel =
+    !options.dashboardOnly &&
+    startupSignals.features?.claudeChannels !== false &&
+    startupAdapter.id === "claude";
 
   const server = new McpServer(
     {
@@ -180,7 +194,28 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
     {
       capabilities: {
         logging: {},
+        ...(mcpTasksEnabled
+          ? {
+              tasks: {
+                list: {},
+                cancel: {},
+                requests: {
+                  tools: {
+                    call: {},
+                  },
+                },
+              },
+            }
+          : {}),
+        ...(serverAdvertisedClaudeChannel
+          ? {
+              experimental: {
+                "claude/channel": {},
+              },
+            }
+          : {}),
       },
+      ...(mcpTaskStore ? { taskStore: mcpTaskStore } : {}),
       instructions: startupAdapter.getServerInstructions(startupSignals),
     }
   );
@@ -231,6 +266,29 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
     configPath: resolvedConfigPath,
     runner,
   });
+
+  if (!options.dashboardOnly) {
+    const eventDispatcher = new HostEventDispatcher({
+      server,
+      hostRegistry,
+      getHostSignals,
+      serverAdvertisedClaudeChannel,
+      env: serverEnv,
+    });
+    const unsubTaskEvents = runner.addTerminalListener((record) => {
+      void eventDispatcher.dispatchTaskTerminal(record).catch(() => undefined);
+    });
+    const unsubBoardEvents = legionEngine.addBoardEventListener(({ legion, message }) => {
+      void eventDispatcher.dispatchBoardEvent(legion, message).catch(() => undefined);
+    });
+    const prevOnClose = server.server.onclose;
+    server.server.onclose = () => {
+      unsubTaskEvents();
+      unsubBoardEvents();
+      mcpTaskStore?.cleanup();
+      prevOnClose?.();
+    };
+  }
 
   const dashboardService = new MarshaiDashboardService({
     marshaiHome: options.marshaiHome,
@@ -323,121 +381,369 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
     }
   );
 
-  server.registerTool(
-    "marshai_run",
-    {
-      title: "Dispatch Task to Executor",
-      description:
-        "Dispatch a deterministic coding or analysis task specification to the active or chosen executor CLI (e.g. codex). Waits up to wait_ms, then returns status='running' with task_id for background polling.",
-      inputSchema: {
-        cwd: z.string().min(1).describe("Absolute path to the target repository or directory."),
-        prompt: z.string().min(1).describe("Deterministic task specification for the executor."),
-        executor: z
-          .string()
-          .optional()
-          .describe("Profile name from config (defaults to config.defaultExecutor)."),
-        model: z.string().optional().describe("Override model for this run."),
-        effort: EffortLevelSchema.optional().describe(
-          "Override reasoning/effort level (low, medium, high, xhigh, max)."
-        ),
-        sandbox: z
-          .enum(["read-only", "workspace-write", "danger-full-access"])
-          .optional()
-          .describe("Override sandbox mode for this run."),
-        worktree: z
-          .boolean()
-          .optional()
-          .describe("Run in a detached Git worktree created by MarshAI from the caller's HEAD."),
-        ephemeral: z
-          .boolean()
-          .optional()
-          .describe("Run without persisting executor session history."),
-        skip_git_repo_check: z
-          .boolean()
-          .optional()
-          .describe("Allow execution outside a Git repository."),
-        use_output_schema: z
-          .boolean()
-          .optional()
-          .describe("Enforce MarshAI structured JSON task-result output schema."),
-        wait_ms: z
-          .number()
-          .int()
-          .min(0)
-          .optional()
-          .describe("Max milliseconds to wait synchronously before returning running status."),
-        timeout_ms: z
-          .number()
-          .int()
-          .refine((v) => v === 0 || v >= 1000, {
-            message: "timeout_ms must be 0 (no timeout) or >= 1000",
-          })
-          .optional()
-          .describe("Hard execution timeout in milliseconds (0 disables timeout; defaults to config.defaultTimeoutMs)."),
-      },
-      annotations: WORKSPACE_MUTATING_ANNOTATIONS,
-    },
-    async (args, extra) => {
-      try {
-        const sessionCtx = runner.getSessionContext();
-        if (sessionCtx.depth >= sessionCtx.maxDepth) {
-          assertDelegationAllowed({
-            MARSHAI_ROLE: sessionCtx.role,
-            MARSHAI_DEPTH: String(sessionCtx.depth),
-            MARSHAI_MAX_DEPTH: String(sessionCtx.maxDepth),
-            ...(sessionCtx.taskId ? { MARSHAI_TASK_ID: sessionCtx.taskId } : {}),
-          });
-        }
-        if (resolveEffectiveSandbox(args.executor, args.sandbox) === "danger-full-access") {
-          const check = await confirmHighRiskAction(server, getHostSignals(), {
-            action: "marshai_run(sandbox=danger-full-access)",
-            message: `Allow running "${args.executor || "default"}" in ${args.cwd} with sandbox="danger-full-access"?`,
-            detail: "danger-full-access disables workspace sandbox containment for the executor CLI.",
-            signal: extra?.signal,
-          });
-          if (!check.allowed) {
-            return jsonTextResult({ error: check.reason ?? "Action declined." }, true);
-          }
-        }
-        const record = await runner.run({
-          cwd: args.cwd,
-          prompt: args.prompt,
-          executor: args.executor,
-          model: args.model,
-          effort: args.effort,
-          sandbox: args.sandbox,
-          worktree: args.worktree,
-          ephemeral: args.ephemeral,
-          skipGitRepoCheck: args.skip_git_repo_check,
-          useOutputSchema: args.use_output_schema,
-          waitMs: args.wait_ms,
-          timeoutMs: args.timeout_ms,
-          onProgress: createProgressReporter(extra),
-        });
-        emitServerLog(
-          server,
-          record.status === "failed" || record.status === "timed_out" ? "warning" : "info",
-          "marshai.runner",
-          {
-            event: "marshai_run",
-            task_id: record.taskId,
-            executor: record.executor,
-            status: record.status,
-            duration_ms: record.durationMs,
-          }
-        );
-        return jsonTextResult(
-          formatOutcomePayload(record),
-          record.status === "failed" || record.status === "timed_out"
-        );
-      } catch (err) {
-        return jsonTextResult(
-          { error: err instanceof Error ? err.message : String(err) },
-          true
-        );
+  const marshaiRunInputSchema = {
+    cwd: z.string().min(1).describe("Absolute path to the target repository or directory."),
+    prompt: z.string().min(1).describe("Deterministic task specification for the executor."),
+    executor: z
+      .string()
+      .optional()
+      .describe("Profile name from config (defaults to config.defaultExecutor)."),
+    model: z.string().optional().describe("Override model for this run."),
+    effort: EffortLevelSchema.optional().describe(
+      "Override reasoning/effort level (low, medium, high, xhigh, max, ultra, persistent)."
+    ),
+    sandbox: z
+      .enum(["read-only", "workspace-write", "danger-full-access"])
+      .optional()
+      .describe("Override sandbox mode for this run."),
+    worktree: z
+      .boolean()
+      .optional()
+      .describe("Run in a detached Git worktree created by MarshAI from the caller's HEAD."),
+    ephemeral: z
+      .boolean()
+      .optional()
+      .describe("Run without persisting executor session history."),
+    skip_git_repo_check: z
+      .boolean()
+      .optional()
+      .describe("Allow execution outside a Git repository."),
+    use_output_schema: z
+      .boolean()
+      .optional()
+      .describe("Enforce MarshAI structured JSON task-result output schema."),
+    wait_ms: z
+      .number()
+      .int()
+      .min(0)
+      .optional()
+      .describe("Max milliseconds to wait synchronously before returning running status."),
+    timeout_ms: z
+      .number()
+      .int()
+      .refine((v) => v === 0 || v >= 1000, {
+        message: "timeout_ms must be 0 (no timeout) or >= 1000",
+      })
+      .optional()
+      .describe("Hard execution timeout in milliseconds (0 disables timeout; defaults to config.defaultTimeoutMs)."),
+  };
+
+  type MarshaiRunArgs = {
+    cwd: string;
+    prompt: string;
+    executor?: string;
+    model?: string;
+    effort?: z.infer<typeof EffortLevelSchema>;
+    sandbox?: "read-only" | "workspace-write" | "danger-full-access";
+    worktree?: boolean;
+    ephemeral?: boolean;
+    skip_git_repo_check?: boolean;
+    use_output_schema?: boolean;
+    wait_ms?: number;
+    timeout_ms?: number;
+  };
+
+  const guardMarshaiRunPreconditions = async (
+    args: MarshaiRunArgs,
+    signal?: AbortSignal
+  ): Promise<CallToolResult | null> => {
+    const sessionCtx = runner.getSessionContext();
+    if (sessionCtx.depth >= sessionCtx.maxDepth) {
+      assertDelegationAllowed({
+        MARSHAI_ROLE: sessionCtx.role,
+        MARSHAI_DEPTH: String(sessionCtx.depth),
+        MARSHAI_MAX_DEPTH: String(sessionCtx.maxDepth),
+        ...(sessionCtx.taskId ? { MARSHAI_TASK_ID: sessionCtx.taskId } : {}),
+      });
+    }
+    if (resolveEffectiveSandbox(args.executor, args.sandbox) === "danger-full-access") {
+      const check = await confirmHighRiskAction(server, getHostSignals(), {
+        action: "marshai_run(sandbox=danger-full-access)",
+        message: `Allow running "${args.executor || "default"}" in ${args.cwd} with sandbox="danger-full-access"?`,
+        detail: "danger-full-access disables workspace sandbox containment for the executor CLI.",
+        signal,
+      });
+      if (!check.allowed) {
+        return jsonTextResult({ error: check.reason ?? "Action declined." }, true);
       }
     }
-  );
+    return null;
+  };
+
+  const executeMarshaiRunSync = async (
+    args: MarshaiRunArgs,
+    extra?: ToolExtra
+  ): Promise<CallToolResult> => {
+    try {
+      const blocked = await guardMarshaiRunPreconditions(args, extra?.signal);
+      if (blocked) return blocked;
+      const record = await runner.run({
+        cwd: args.cwd,
+        prompt: args.prompt,
+        executor: args.executor,
+        model: args.model,
+        effort: args.effort,
+        sandbox: args.sandbox,
+        worktree: args.worktree,
+        ephemeral: args.ephemeral,
+        skipGitRepoCheck: args.skip_git_repo_check,
+        useOutputSchema: args.use_output_schema,
+        waitMs: args.wait_ms,
+        timeoutMs: args.timeout_ms,
+        onProgress: createProgressReporter(extra),
+      });
+      emitServerLog(
+        server,
+        record.status === "failed" || record.status === "timed_out" ? "warning" : "info",
+        "marshai.runner",
+        {
+          event: "marshai_run",
+          task_id: record.taskId,
+          executor: record.executor,
+          status: record.status,
+          duration_ms: record.durationMs,
+        }
+      );
+      return jsonTextResult(
+        formatOutcomePayload(record),
+        record.status === "failed" || record.status === "timed_out"
+      );
+    } catch (err) {
+      if (err instanceof McpError && err.code === ErrorCode.UrlElicitationRequired) {
+        throw err;
+      }
+      return jsonTextResult(
+        { error: err instanceof Error ? err.message : String(err) },
+        true
+      );
+    }
+  };
+
+  if (mcpTaskStore) {
+    const emitTaskStatusNotification = async (taskId: string, sessionId?: string) => {
+      if (!server.isConnected()) return;
+      const latest = await mcpTaskStore.getTask(taskId, sessionId);
+      if (!latest) return;
+      void server.server
+        .notification({
+          method: "notifications/tasks/status",
+          params: latest,
+        })
+        .catch(() => undefined);
+    };
+
+    const settleBackingRecord = async (
+      mcpTaskId: string,
+      finalRecord: TaskRecord,
+      sessionId?: string
+    ): Promise<boolean> => {
+      const isErr = finalRecord.status === "failed" || finalRecord.status === "timed_out";
+      const payload = jsonTextResult(formatOutcomePayload(finalRecord), isErr);
+      if (finalRecord.status === "cancelled") {
+        return mcpTaskStore.cancelIfNonTerminal(
+          mcpTaskId,
+          `MarshAI task ${finalRecord.taskId} cancelled.`,
+          payload,
+          sessionId
+        );
+      }
+      return mcpTaskStore.completeIfNonTerminal(
+        mcpTaskId,
+        isErr ? "failed" : "completed",
+        payload,
+        sessionId
+      );
+    };
+
+    server.experimental.tasks.registerToolTask(
+      "marshai_run",
+      {
+        title: "Dispatch Task to Executor",
+        description:
+          "Dispatch a deterministic coding or analysis task specification to the active or chosen executor CLI (e.g. codex). Waits up to wait_ms, then returns status='running' with task_id for background polling; also supports standard MCP Tasks execution.",
+        inputSchema: marshaiRunInputSchema,
+        annotations: WORKSPACE_MUTATING_ANNOTATIONS,
+        execution: { taskSupport: "optional" },
+      },
+      {
+        createTask: async (args, extra) => {
+          const mcpTask = await extra.taskStore.createTask({
+            ttl: extra.taskRequestedTtl ?? 3_600_000,
+            pollInterval: 250,
+          });
+          // Non-augmented callers preserve 100% identical synchronous/background behavior with 0ms polling overhead.
+          if (!mcpTaskStore.isTaskAugmented(mcpTask.taskId)) {
+            let result: CallToolResult;
+            try {
+              result = await executeMarshaiRunSync(args, extra);
+            } catch (err) {
+              mcpTaskStore.deleteTask(mcpTask.taskId);
+              throw err;
+            }
+            const finalStatus = result.isError ? "failed" : "completed";
+            await mcpTaskStore.completeIfNonTerminal(
+              mcpTask.taskId,
+              finalStatus,
+              result,
+              extra.sessionId
+            );
+            const updated = await mcpTaskStore.getTask(mcpTask.taskId, extra.sessionId);
+            return { task: updated ?? { ...mcpTask, status: finalStatus } };
+          }
+
+          // Standard MCP Tasks-augmented call: start immediately, link tasks/cancel -> runner.cancel, and settle asynchronously.
+          let spawnedRecord: TaskRecord | null = null;
+          try {
+            const blocked = await guardMarshaiRunPreconditions(args, extra.signal);
+            if (blocked) {
+              await mcpTaskStore.completeIfNonTerminal(
+                mcpTask.taskId,
+                "failed",
+                blocked,
+                extra.sessionId
+              );
+              const updated = await mcpTaskStore.getTask(mcpTask.taskId, extra.sessionId);
+              return { task: updated ?? { ...mcpTask, status: "failed" } };
+            }
+
+            // Re-check task state after async preconditions (e.g. form elicitation) before spawning!
+            const beforeSpawn = await mcpTaskStore.getTask(mcpTask.taskId, extra.sessionId);
+            if (!beforeSpawn || beforeSpawn.status === "cancelled") {
+              return { task: beforeSpawn ?? { ...mcpTask, status: "cancelled" } };
+            }
+
+            const record = await runner.run({
+              cwd: args.cwd,
+              prompt: args.prompt,
+              executor: args.executor,
+              model: args.model,
+              effort: args.effort,
+              sandbox: args.sandbox,
+              worktree: args.worktree,
+              ephemeral: args.ephemeral,
+              skipGitRepoCheck: args.skip_git_repo_check,
+              useOutputSchema: args.use_output_schema,
+              waitMs: 0,
+              timeoutMs: args.timeout_ms,
+              onProgress: createProgressReporter(extra),
+            });
+            spawnedRecord = record;
+
+            emitServerLog(
+              server,
+              record.status === "failed" || record.status === "timed_out" ? "warning" : "info",
+              "marshai.runner",
+              {
+                event: "marshai_run",
+                task_id: record.taskId,
+                executor: record.executor,
+                status: record.status,
+                duration_ms: record.durationMs,
+              }
+            );
+
+            // Guard against cancellation or TTL eviction while runner.run() was initializing so child is never orphaned.
+            const afterSpawn = await mcpTaskStore.getTask(mcpTask.taskId, extra.sessionId);
+            if (!afterSpawn || afterSpawn.status === "cancelled") {
+              if (record.status === "running") {
+                await runner.cancel(record.taskId).catch(() => undefined);
+              }
+              return { task: afterSpawn ?? { ...mcpTask, status: "cancelled" } };
+            }
+
+            if (record.status !== "running") {
+              await settleBackingRecord(mcpTask.taskId, record, extra.sessionId);
+              const updated = await mcpTaskStore.getTask(mcpTask.taskId, extra.sessionId);
+              const fallbackStatus =
+                record.status === "cancelled"
+                  ? "cancelled"
+                  : record.status === "failed" || record.status === "timed_out"
+                    ? "failed"
+                    : "completed";
+              return { task: updated ?? { ...mcpTask, status: fallbackStatus } };
+            }
+
+            mcpTaskStore.registerCancelHandler(mcpTask.taskId, async () => {
+              await runner.cancel(record.taskId);
+            });
+            await mcpTaskStore.updateTaskStatus(
+              mcpTask.taskId,
+              "working",
+              `Running MarshAI task ${record.taskId} (${record.executor})`,
+              extra.sessionId
+            );
+
+            void (async () => {
+              try {
+                const finalRecord = (await runner.awaitCompletion(record.taskId)) ?? record;
+                const settled = await settleBackingRecord(
+                  mcpTask.taskId,
+                  finalRecord,
+                  extra.sessionId
+                );
+                if (settled) {
+                  await emitTaskStatusNotification(mcpTask.taskId, extra.sessionId);
+                }
+              } catch (err) {
+                const errPayload = jsonTextResult(
+                  { error: err instanceof Error ? err.message : String(err) },
+                  true
+                );
+                const settled = await mcpTaskStore
+                  .completeIfNonTerminal(mcpTask.taskId, "failed", errPayload, extra.sessionId)
+                  .catch(() => false);
+                if (settled) {
+                  await emitTaskStatusNotification(mcpTask.taskId, extra.sessionId);
+                }
+              }
+            })();
+
+            const current = await mcpTaskStore.getTask(mcpTask.taskId, extra.sessionId);
+            return { task: current ?? mcpTask };
+          } catch (err) {
+            if (spawnedRecord && spawnedRecord.status === "running") {
+              await runner.cancel(spawnedRecord.taskId).catch(() => undefined);
+            }
+            if (err instanceof McpError && err.code === ErrorCode.UrlElicitationRequired) {
+              mcpTaskStore.deleteTask(mcpTask.taskId);
+              throw err;
+            }
+            const errPayload = jsonTextResult(
+              { error: err instanceof Error ? err.message : String(err) },
+              true
+            );
+            await mcpTaskStore
+              .completeIfNonTerminal(mcpTask.taskId, "failed", errPayload, extra.sessionId)
+              .catch(() => undefined);
+            const updated = await mcpTaskStore.getTask(mcpTask.taskId, extra.sessionId);
+            return { task: updated ?? { ...mcpTask, status: "failed" } };
+          }
+        },
+        getTask: async (_args, extra) => {
+          const task = await mcpTaskStore.getTask(extra.taskId, extra.sessionId);
+          if (!task) {
+            throw new Error(`Task not found: ${extra.taskId}`);
+          }
+          return task;
+        },
+        getTaskResult: async (_args, extra) => {
+          return (await extra.taskStore.getTaskResult(extra.taskId)) as CallToolResult;
+        },
+      }
+    );
+  } else {
+    server.registerTool(
+      "marshai_run",
+      {
+        title: "Dispatch Task to Executor",
+        description:
+          "Dispatch a deterministic coding or analysis task specification to the active or chosen executor CLI (e.g. codex). Waits up to wait_ms, then returns status='running' with task_id for background polling.",
+        inputSchema: marshaiRunInputSchema,
+        annotations: WORKSPACE_MUTATING_ANNOTATIONS,
+      },
+      async (args, extra) => executeMarshaiRunSync(args, extra)
+    );
+  }
 
   server.registerTool(
     "marshai_resume",
