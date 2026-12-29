@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from "react";
 import type { DashboardClient } from "../client";
 import type { DashboardExecutorsResponse, TaskStatsReport } from "../types";
 import { formatDurationMs, formatRate, formatTokens } from "../utils";
+import { DropdownSelect } from "./DropdownSelect";
 import { AlertIcon, CheckIcon, RefreshIcon, ShieldIcon } from "./Icons";
 
 interface StatsHealthViewProps {
@@ -90,19 +91,16 @@ export const StatsHealthView: React.FC<StatsHealthViewProps> = ({
             ))}
           </div>
 
-          <select
-            className="select sm"
+          <DropdownSelect
+            className="sm"
             value={cwdFilter}
-            onChange={(e) => setCwdFilter(e.target.value)}
-            aria-label="Filter stats by repository"
-          >
-            <option value="">All repositories</option>
-            {cwds.map((c) => (
-              <option key={c.path} value={c.path}>
-                {c.name} ({c.count})
-              </option>
-            ))}
-          </select>
+            onChange={setCwdFilter}
+            ariaLabel="Filter stats by repository"
+            options={[
+              { value: "", label: "All repositories" },
+              ...cwds.map((c) => ({ value: c.path, label: `${c.name} (${c.count})` })),
+            ]}
+          />
 
           <span className="action-spacer" />
 

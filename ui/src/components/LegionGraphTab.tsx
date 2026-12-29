@@ -21,6 +21,7 @@ import type {
   LegionOverview,
   LegionViewGroup,
 } from "../types";
+import { DropdownSelect } from "./DropdownSelect";
 import {
   ChevronLeftIcon,
   ChevronRightIcon,
@@ -910,17 +911,13 @@ export const LegionGraphTab: React.FC<LegionGraphTabProps> = ({
               </button>
             </div>
 
-            <select
-              className="select xs compact-select"
-              value={speed}
-              onChange={(e) => setSpeed(Number(e.target.value))}
-              aria-label="Replay speed"
-            >
-              <option value={0.5}>0.5×</option>
-              <option value={1}>1×</option>
-              <option value={2}>2×</option>
-              <option value={4}>4×</option>
-            </select>
+            <DropdownSelect
+              className="xs compact-select"
+              value={String(speed)}
+              onChange={(next) => setSpeed(Number(next))}
+              ariaLabel="Replay speed"
+              options={["0.5", "1", "2", "4"].map((rate) => ({ value: rate, label: `${rate}×` }))}
+            />
 
             <button
               type="button"

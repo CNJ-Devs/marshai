@@ -43,6 +43,12 @@ const click = (el: HTMLElement | string) => act(async () => {
   (typeof el === "string" ? button(el) : el).click();
 });
 
+async function choose(trigger: HTMLElement, value: string) {
+  await click(trigger);
+  const list = document.getElementById(trigger.getAttribute("aria-controls")!)!;
+  await click(list.querySelector<HTMLElement>(`[role="option"][data-value="${value}"]`)!);
+}
+
 const worker = (name: string, status: LegionMember["status"], extra: Partial<LegionMember> = {}) => ({
   name, status, role: "worker", taskIds: [], executor: "codex", adapter: "codex", ...extra,
 });
@@ -146,12 +152,9 @@ it("disables working members and distinguishes a preserved session from a handof
   expect(client.runLegionAction).toHaveBeenCalledWith(expect.objectContaining({ executor: "codex", wake: false }));
   expect(onToast).toHaveBeenCalledWith(expect.stringContaining("session preserved"), "success");
   await click(button("Model", ".mrow.status-stopped button"));
-  const select = find<HTMLSelectElement>(".inline-popover select");
+  const select = find('.inline-popover [role="combobox"][aria-label="Switch executor"]');
   for (const name of ["readonly", "claude"]) {
-    await act(async () => {
-      select.value = name;
-      select.dispatchEvent(new Event("change", { bubbles: true }));
-    });
+    await choose(select, name);
     expect(button("Apply (handoff context)").disabled).toBe(false);
   }
   await click(find(".inline-popover input[type=checkbox]"));
@@ -166,9 +169,12 @@ it.each(["retired", "unknown"])("shows unavailable executor %s without silently 
   await mountLegion([worker("dev", "waiting", { executor })]);
   await click("Members");
   await click("Model");
-  const select = find<HTMLSelectElement>(".inline-popover select");
-  expect(select.value).toBe(executor);
-  expect(select.selectedOptions[0]?.disabled).toBe(true);
+  const select = find('.inline-popover [role="combobox"][aria-label="Switch executor"]');
+  expect(select.dataset.value).toBe(executor);
+  await click(select);
+  const selected = document.querySelector<HTMLElement>('[role="option"][aria-selected="true"]')!;
+  expect(selected.dataset.value).toBe(executor);
+  expect(selected.getAttribute("aria-disabled")).toBe("true");
   expect(button("Apply").disabled).toBe(true);
 });
 
@@ -183,14 +189,11 @@ it("fills in same-profile defaults after a slow executor lookup without replacin
   await click("Members");
   await click("Model");
   expect(button("Apply").disabled).toBe(true);
-  const effort = find<HTMLSelectElement>(".inline-popover select:last-child");
-  await act(async () => {
-    effort.value = "low";
-    effort.dispatchEvent(new Event("change", { bubbles: true }));
-  });
+  const effort = find('.inline-popover [role="combobox"][aria-label="Switch effort"]');
+  await choose(effort, "low");
   await act(async () => lookup.resolve());
   expect(find<HTMLInputElement>(".inline-popover input[type=text]").value).toBe("current");
-  expect(effort.value).toBe("low");
+  expect(effort.dataset.value).toBe("low");
   await click("Apply (keeps session)");
   expect(client.runLegionAction).toHaveBeenCalledWith(expect.objectContaining({ model: "current", effort: "low" }));
 });

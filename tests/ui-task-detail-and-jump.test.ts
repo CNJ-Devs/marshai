@@ -156,11 +156,12 @@ describe("Legion task navigation", () => {
       return snapshot([task("stale")]);
     });
     const input = container.querySelector<HTMLInputElement>(".search-input")!;
+    for (const trigger of container.querySelectorAll<HTMLElement>('.filter-panel [role="combobox"]')) {
+      await act(async () => trigger.click());
+      const list = document.getElementById(trigger.getAttribute("aria-controls")!)!;
+      await act(async () => list.querySelectorAll<HTMLElement>('[role="option"]')[2]!.click());
+    }
     await act(async () => {
-      for (const select of container.querySelectorAll<HTMLSelectElement>(".filter-panel select")) {
-        select.selectedIndex = 2;
-        select.dispatchEvent(new Event("change", { bubbles: true }));
-      }
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "missing");
       input.dispatchEvent(new Event("input", { bubbles: true }));
     });

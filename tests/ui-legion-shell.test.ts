@@ -174,7 +174,7 @@ it("opens the shared list left of the title for one Legion and closes it for cre
   const title = find("h2.legion-title.truncate");
   expect(title.textContent).toBe("alpha");
   expect(title.previousElementSibling?.querySelector(".legion-menu-trigger")).toBeTruthy();
-  expect(find(".legion-compact-row select")).toBeNull();
+  expect(find('.legion-compact-row :is(select, [role="combobox"])')).toBeNull();
   const trigger = await openDrawer();
   expect(trigger.getAttribute("aria-controls")).toBe(find(".legion-sidebar").id);
   expect(find(".legion-sidebar-head .mono").textContent).toBe("1");
@@ -276,7 +276,7 @@ it("opens the requested channel, consumes Ping once and isolates tabs across a f
   expect(find(".sw-utab-count").textContent).toBe("432");
   await act(async () => find(".attention-bar-head").click());
   await click("Open board");
-  const target = () => find<HTMLSelectElement>('[aria-label="Target channel"]').value;
+  const target = () => find('[role="combobox"][aria-label="Target channel"]').dataset.value;
   expect(target()).toBe("ops");
   await click("Members");
   await click("Ping");
@@ -356,7 +356,7 @@ it("pins on entry, layout settlement and channel changes, then follows visible n
   height.mockReturnValue(1800);
   await render(3, "ops");
   expect(feed.scrollTop).toBe(1800);
-  expect(find<HTMLSelectElement>('[aria-label="Target channel"]').value).toBe("ops");
+  expect(find('[role="combobox"][aria-label="Target channel"]').dataset.value).toBe("ops");
   await render(4, "ops");
   expect(scroll).toHaveBeenCalledTimes(1);
 });

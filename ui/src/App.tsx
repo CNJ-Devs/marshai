@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createDashboardClient, type DashboardClient } from "./client";
+import { DropdownSelect } from "./components/DropdownSelect";
 import {
   AlertIcon,
   BarChartIcon,
@@ -384,12 +385,12 @@ export const App: React.FC = () => {
   // Keyboard navigation (`j`/`k`/`r`/`Esc`)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      const target = e.target as HTMLElement | null;
+      const target = e.target;
       if (
-        target &&
+        target instanceof HTMLElement &&
         (target.tagName === "INPUT" ||
           target.tagName === "TEXTAREA" ||
-          target.tagName === "SELECT" ||
+          target.getAttribute("role") === "combobox" ||
           target.isContentEditable)
       ) {
         return;
@@ -716,7 +717,7 @@ export const App: React.FC = () => {
               {hasRunning && <div className="macro-progress-bar" />}
 
               {/* Compact Fleet Summary + Filters */}
-              <div className="filter-panel" onChange={releaseTaskJump}>
+              <div className="filter-panel">
                 <div className="status-pills">
                   {(
                     [
@@ -757,22 +758,25 @@ export const App: React.FC = () => {
                       className="search-input"
                       placeholder="Filter tasks, models, repo…"
                       value={searchQuery}
-                      onChange={(e) => setSearchQuery(e.target.value)}
+                      onChange={(e) => {
+                        releaseTaskJump();
+                        setSearchQuery(e.target.value);
+                      }}
                     />
                   </div>
-                  <select
-                    className="select xs"
+                  <DropdownSelect
+                    className="xs"
                     value={executorFilter}
-                    onChange={(e) => setExecutorFilter(e.target.value)}
-                    aria-label="Filter by executor"
-                  >
-                    <option value="">All exec</option>
-                    {(snapshot?.facets.executors ?? []).map((ex) => (
-                      <option key={ex} value={ex}>
-                        {ex}
-                      </option>
-                    ))}
-                  </select>
+                    onChange={(next) => {
+                      releaseTaskJump();
+                      setExecutorFilter(next);
+                    }}
+                    ariaLabel="Filter by executor"
+                    options={[
+                      { value: "", label: "All exec" },
+                      ...(snapshot?.facets.executors ?? []).map((ex) => ({ value: ex, label: ex })),
+                    ]}
+                  />
                   <button
                     type="button"
                     className={`icon-btn ghost xs ${groupMode === "cwd" ? "active" : ""}`}
@@ -785,19 +789,19 @@ export const App: React.FC = () => {
 
                 {snapshot && snapshot.facets.cwds.length > 1 && (
                   <div className="cwd-filter-row">
-                    <select
-                      className="select xs full"
+                    <DropdownSelect
+                      className="xs full"
                       value={cwdFilter}
-                      onChange={(e) => setCwdFilter(e.target.value)}
-                      aria-label="Filter by repository path"
-                    >
-                      <option value="">All repositories ({snapshot.facets.cwds.length})</option>
-                      {snapshot.facets.cwds.map((c) => (
-                        <option key={c.path} value={c.path}>
-                          {c.name} ({c.count})
-                        </option>
-                      ))}
-                    </select>
+                      onChange={(next) => {
+                        releaseTaskJump();
+                        setCwdFilter(next);
+                      }}
+                      ariaLabel="Filter by repository path"
+                      options={[
+                        { value: "", label: `All repositories (${snapshot.facets.cwds.length})` },
+                        ...snapshot.facets.cwds.map((c) => ({ value: c.path, label: `${c.name} (${c.count})` })),
+                      ]}
+                    />
                   </div>
                 )}
               </div>
