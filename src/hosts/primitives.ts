@@ -219,6 +219,7 @@ export function emitServerLog(
 }
 
 export interface HighRiskConfirmationRequest {
+  mode?: "fail-closed" | "best-effort";
   action: string;
   message: string;
   detail: string;
@@ -235,19 +236,22 @@ export interface HighRiskConfirmationResult {
  * Gates high-risk actions (`sandbox="danger-full-access"`, dirty-worktree `kill(force: true)`)
  * behind MCP form Elicitations (`elicitation/create`) when the client advertises form
  * elicitation support and `hostFeatures.elicitations !== false`.
- * Fails closed on decline/cancel/error (except MethodNotFound).
+ * Some hosts advertise a method they do not implement. Treat that as unavailable.
  */
 export async function confirmHighRiskAction(
   server: McpServer,
   signals: HostSignals,
   req: HighRiskConfirmationRequest
 ): Promise<HighRiskConfirmationResult> {
+  const skipped: HighRiskConfirmationResult = req.mode === "fail-closed"
+    ? { allowed: false, source: "skipped", reason: `Cannot approve "${req.action}" without MCP elicitation.` }
+    : { allowed: true, source: "skipped" };
   if (
     !server.isConnected() ||
     !isFormElicitationSupported(signals) ||
     signals.features?.elicitations === false
   ) {
-    return { allowed: true, source: "skipped" };
+    return skipped;
   }
 
   try {
@@ -281,7 +285,7 @@ export async function confirmHighRiskAction(
     };
   } catch (err) {
     if (err instanceof McpError && err.code === ErrorCode.MethodNotFound) {
-      return { allowed: true, source: "skipped" };
+      return skipped;
     }
     const msg = err instanceof Error ? err.message : String(err);
     return {

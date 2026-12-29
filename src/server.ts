@@ -459,7 +459,8 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
     worktree: z
       .boolean()
       .optional()
-      .describe("Run in a detached Git worktree created by MarshAI from the caller's HEAD."),
+      .describe("Run in a detached Git worktree created by MarshAI."),
+    base_ref: z.string().min(1).optional().describe("Starting Git ref for worktree runs (defaults to HEAD)."),
     ephemeral: z
       .boolean()
       .optional()
@@ -496,6 +497,7 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
     effort?: z.infer<typeof EffortLevelSchema>;
     sandbox?: "read-only" | "workspace-write" | "danger-full-access";
     worktree?: boolean;
+    base_ref?: string;
     ephemeral?: boolean;
     skip_git_repo_check?: boolean;
     use_output_schema?: boolean;
@@ -545,6 +547,7 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
         effort: args.effort,
         sandbox: args.sandbox,
         worktree: args.worktree,
+        baseRef: args.base_ref,
         ephemeral: args.ephemeral,
         skipGitRepoCheck: args.skip_git_repo_check,
         useOutputSchema: args.use_output_schema,
@@ -680,6 +683,7 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
               effort: args.effort,
               sandbox: args.sandbox,
               worktree: args.worktree,
+              baseRef: args.base_ref,
               ephemeral: args.ephemeral,
               skipGitRepoCheck: args.skip_git_repo_check,
               useOutputSchema: args.use_output_schema,

@@ -132,11 +132,17 @@ All shells stay single-source-of-truth synced from `skills/marshai/`, `assets/ic
 ```
 
 1. **Spec**: Commander inspects the repository and uses the five headings in the [task spec template](./skills/marshai/references/task-spec.md) — **Goal**, **Target Files & References**, **Constraints & Non-goals**, **Verification**, and **Escalation Rule**.
-2. **Dispatch**: Calls `marshai_run`. With `worktree: true`, MarshAI creates a detached Git checkout of the caller’s HEAD under `<MARSHAI_HOME>/worktrees/<task_id>` for Codex, Claude Code, or Antigravity. Resume reuses the recorded checkout.
+2. **Dispatch**: Calls `marshai_run`. With `worktree: true`, MarshAI creates a detached Git checkout of `base_ref` (defaulting to the caller’s HEAD) under `<MARSHAI_HOME>/worktrees/<task_id>` for Codex, Claude Code, or Antigravity. Resume reuses the recorded checkout.
 3. **Audit**: Commander inspects `git status`, `git diff`, and objective `git_snapshot` facts in the verified `worktree_path` for isolated tasks and in `cwd` for ordinary tasks (applying the active strategy's checks such as `edd` + `CNJ-Devs/trust-gates` when enabled). A `worktree_path_verified: false` signal requires locating the execution checkout manually before accepting edits.
 4. **Iterate / Review**: Calls `marshai_resume` with `task_id` for targeted fixes, and `marshai_review` for a second-pass diff check.
 
 A managed checkout stays leased while its task runs in the background. If an agent holds the lease, wait for its task to finish or cancel it before retrying. Use separate worktrees for parallel edits. Even `marshai worktree clean --force` preserves active leases and Git index locks.
+
+For files that Git leaves out, list literal repository-relative paths in `.worktreeinclude`, one per line. Blank lines and lines starting with `#` are ignored. Files and directory trees are copied into new worktrees before the executor starts. Symlinks, traversal, absolute paths, and Git metadata are rejected.
+
+To run commands during warm-up, add `.marshai/setup.json` and inspect it with `marshai trust --status`. For example, `{"setup":["node scripts/setup.mjs"],"copy":["local.env"],"basePort":4100}` copies an additional file and runs a script after approval. Use `marshai trust` in the source repository to approve the displayed SHA-256 digest. Changes to the JSON or directly referenced local files require fresh approval. Keep scripts in Git or include them in `copy` so the checkout has the approved bytes. Unapproved setup is skipped with a `worktree_setup` warning.
+
+Setup runs with host permissions before the executor sandbox starts. Review dependencies and external programs separately. String commands use literal arguments with optional quotes. For per-command overrides use `{"command":"node","args":["init.mjs"],"cwd":"scripts","env":{"MODE":"dev"}}`. Each command has a 60-second limit. Top-level `env` supplies non-secret defaults. Setup and executor receive `MARSHAI_WORKTREE_ID` (task ID), `MARSHAI_SLOT` (lowest available slot) and `PORT` (base port plus 10 per slot, starting at 3100 unless configured). An explicit caller port takes precedence.
 
 On POSIX hosts that allow detached processes, each stdio task has its own supervisor. After a host restart or rebuild, use the original task ID with `marshai_status`, `marshai wait`, or `marshai_cancel`. If a crash interrupted a saved session, inspect the partial work before calling `marshai_resume` on a `recoverable: true` result. When detaching is unavailable, tasks run in the server and can end on shutdown.
 
@@ -243,6 +249,7 @@ marshai policy remove-rule <id>          # Remove a routing rule
 marshai strategy [show]                  # Print active strategy & workspace paths
 marshai strategy list                    # List installed and bundled strategies
 marshai strategy use <name|none>         # Switch active strategy (or disable with none)
+marshai trust [repoPath] [--status | --revoke]  # Approve, inspect, or revoke worktree setup
 marshai worktree [list] [--json]         # List managed worktrees and cleanup safety status
 marshai worktree clean [options]         # Safely remove completed/stale managed worktrees
 marshai stats [options]                  # Summarize local task success rate, duration, tokens, and review blockers

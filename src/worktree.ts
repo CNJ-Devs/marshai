@@ -6,21 +6,13 @@ import { getMarshaiHome } from "./config.js";
 import { listTasksDetailed, type CorruptTaskEntry } from "./store.js";
 import type { GitSnapshot, TaskRecord, TaskStatus } from "./types.js";
 import { readFileByteRange } from "./ui/safe-fs.js";
+import { warmUpWorktree } from "./worktree-setup.js";
 import { acquireWorktreeLease, activeWorktreeLease, type WorktreeLease } from "./worktree-lease.js";
-import { assertSafeWorktreeTaskId, assertSafeWorktreesRoot, canonicalWorktreePath, getWorktreesRoot } from "./worktree-paths.js";
+import { assertSafeWorktreeTaskId, assertSafeWorktreesRoot, canonicalWorktreePath, getWorktreesRoot, stripGitLocationEnv } from "./worktree-paths.js";
 
 export { assertSafeWorktreeTaskId, assertSafeWorktreesRoot, getWorktreesRoot };
 
-export const GIT_LOCATION_ENV_KEYS = [
-  "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
-  "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-] as const;
-
-export function stripGitLocationEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-  const clean = { ...env };
-  for (const key of GIT_LOCATION_ENV_KEYS) delete clean[key];
-  return clean;
-}
+export { GIT_LOCATION_ENV_KEYS, stripGitLocationEnv } from "./worktree-paths.js";
 
 function git(cwd: string, args: string[]): string {
   return execFileSync("git", args, {
@@ -231,6 +223,14 @@ export function assertSafeBranchName(branchName: string): string {
   return branchName;
 }
 
+export function resolveRepoRoot(repoDir: string): string {
+  try {
+    return fs.realpathSync.native(git(repoDir, ["rev-parse", "--show-toplevel"]));
+  } catch (cause) {
+    throw new Error(`Cannot create a worktree: "${repoDir}" is not inside a Git working tree.`, { cause });
+  }
+}
+
 export function createManagedWorktree(...args: Parameters<typeof createLeasedWorktree>) {
   const { checkout, lease } = createLeasedWorktree(...args);
   lease.release();
@@ -241,21 +241,20 @@ export function createLeasedWorktree(
   repoDir: string,
   taskId: string,
   marshaiHome = getMarshaiHome(),
-  options?: { branchName?: string }
+  options?: { branchName?: string; baseRef?: string }
 ) {
   assertSafeWorktreeTaskId(taskId);
   const branchName = options?.branchName ? assertSafeBranchName(options.branchName) : undefined;
-  let repoRoot: string;
-  try {
-    repoRoot = fs.realpathSync.native(git(repoDir, ["rev-parse", "--show-toplevel"]));
-  } catch (cause) {
-    throw new Error(`Cannot create a worktree: "${repoDir}" is not inside a Git working tree.`, { cause });
-  }
-
+  const repoRoot = resolveRepoRoot(repoDir);
   let headCommit: string;
   try {
-    headCommit = git(repoRoot, ["rev-parse", "--verify", "HEAD"]);
+    const ref = options?.baseRef ?? "HEAD";
+    if (!ref.trim()) throw new Error("Empty base ref.");
+    headCommit = git(repoRoot, ["rev-parse", "--verify", "--end-of-options", `${ref}^{commit}`]);
   } catch (cause) {
+    if (options?.baseRef !== undefined) {
+      throw new Error(`Failed to resolve Git base ref "${options.baseRef}" in "${repoRoot}".`, { cause });
+    }
     throw new Error(`Cannot create a worktree: Git repository "${repoRoot}" has no HEAD commit.`, { cause });
   }
 
@@ -283,7 +282,8 @@ export function createLeasedWorktree(
       headCommit,
       ...(branchName ? { branchName } : {}),
     };
-    return { checkout, lease, rollback };
+    const warmUp = (env: NodeJS.ProcessEnv) => warmUpWorktree(repoRoot, lease, marshaiHome, taskId, env);
+    return { checkout, lease, rollback, warmUp };
   } catch (err) {
     try { rollback(); } catch { /* Keep the allocation error. */ }
     lease.release();

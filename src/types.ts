@@ -126,6 +126,7 @@ export interface TaskRecord {
   worktree?: boolean;
   worktreePath?: string | null;
   worktreePathVerified?: boolean;
+  worktreeSetup?: { status: "untrusted" | "completed"; warning?: string };
   gitSnapshot?: GitSnapshot;
   logPath: string;
   outputPath: string;

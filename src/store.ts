@@ -54,6 +54,10 @@ export const TaskRecordSchema = z.object({
   worktree: z.boolean().optional(),
   worktreePath: z.string().nullable().optional(),
   worktreePathVerified: z.boolean().optional(),
+  worktreeSetup: z.object({
+    status: z.enum(["untrusted", "completed"]),
+    warning: z.string().optional(),
+  }).optional(),
   gitSnapshot: GitSnapshotSchema.optional(),
   logPath: z.string().min(1),
   outputPath: z.string().min(1),
