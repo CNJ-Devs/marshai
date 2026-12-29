@@ -31,6 +31,7 @@ import {
   GIT_LOCATION_ENV_KEYS, stripGitLocationEnv, validateManagedWorktree,
 } from "./worktree.js";
 import { acquireWorktreeLease, type WorktreeLease } from "./worktree-lease.js";
+import { slotEnvironment } from "./worktree-setup.js";
 import { managedWorktreeForCwd } from "./worktree-paths.js";
 import type {
   EffortLevel, ExecutorAdapter, ExecutorProfileConfig, MarshaiConfig, ParsedFinalOutput, SandboxMode,
@@ -180,6 +181,7 @@ export interface RunTaskParams {
   sandbox?: SandboxMode;
   worktree?: boolean;
   worktreeBranch?: string;
+  baseRef?: string;
   ephemeral?: boolean;
   skipGitRepoCheck?: boolean;
   useOutputSchema?: boolean;
@@ -252,6 +254,7 @@ interface ExecutionSpec {
   onProgress?: ProgressCallback;
   onSpawned?: () => void;
   lease?: WorktreeLease;
+  worktreeSetup?: TaskRecord["worktreeSetup"];
 }
 
 interface ActiveExecution {
@@ -543,6 +546,7 @@ export class TaskRunner {
     const cfg = this.loadCfg();
     const cwd = assertValidCwd(params.cwd);
     const { name: executorName, profile } = resolveExecutorProfile(cfg, params.executor);
+    if (params.baseRef !== undefined && !params.worktree) throw new Error("base_ref requires worktree: true.");
     if (params.worktree) assertWorktreeProfile(profile);
     const adapter = this.getAdapterFn(profile.adapter);
     const sandbox = params.sandbox ?? profile.sandbox;
@@ -552,6 +556,7 @@ export class TaskRunner {
     const allocation = params.worktree
       ? createLeasedWorktree(cwd, taskId, this.home(), {
           branchName: params.worktreeBranch,
+          baseRef: params.baseRef,
         })
       : undefined;
     const managed = allocation?.checkout;
@@ -577,9 +582,17 @@ export class TaskRunner {
         useOutputSchema: params.useOutputSchema,
       }, profile, paths);
 
+      const warm = allocation && await allocation.warmUp({
+        ...this.currentEnv(),
+        ...params.extraEnv,
+        PORT: params.extraEnv?.PORT ?? profile.env?.PORT ?? this.currentEnv().PORT ?? spec.env.PORT,
+      });
+      if (warm) spec.env = { ...warm.defaults, ...spec.env, PORT: warm.dynamic.PORT };
+
       return await this.executeSpec({
         taskId,
         kind: "run",
+        worktreeSetup: warm?.setup,
         executor: executorName,
         adapter,
         model: params.model ?? profile.model,
@@ -1191,6 +1204,7 @@ export class TaskRunner {
       parentTaskId: input.parentTaskId,
       worktree: input.worktree,
       worktreePath: input.worktreePath ?? null,
+      ...(input.worktreeSetup ? { worktreeSetup: input.worktreeSetup } : {}),
       logPath: input.logPath,
       outputPath: input.outputPath,
       sandbox: input.sandbox,
@@ -1216,6 +1230,7 @@ export class TaskRunner {
     };
     const childEnv: NodeJS.ProcessEnv = {
       ...(input.worktreePath ? stripGitLocationEnv(mergedBaseEnv) : mergedBaseEnv),
+      ...(input.lease ? slotEnvironment(input.lease, input.taskId, mergedBaseEnv.PORT) : {}),
       [MARSHAI_ROLE_ENV]: "executor",
       [MARSHAI_TASK_ID_ENV]: input.taskId,
       [MARSHAI_DEPTH_ENV]: String(input.depth),

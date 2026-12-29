@@ -45,7 +45,9 @@ import {
   getWorktreesRoot,
   listManagedWorktrees,
   parseDurationMs,
+  resolveRepoRoot,
 } from "./worktree.js";
+import { inspectSetup, isSetupTrusted, updateSetupTrust } from "./worktree-setup.js";
 
 import type { TaskKind } from "./types.js";
 
@@ -93,12 +95,54 @@ Usage:
   marshai strategy [show]                   Print active strategy and workspace paths
   marshai strategy list                     List installed and bundled strategies
   marshai strategy use <name|none>          Switch active strategy (or disable with none)
+  marshai trust [repoPath] [--status | --revoke]  Approve, inspect, or revoke worktree setup
   marshai worktree [list] [--json]          List managed worktrees and cleanup safety status
   marshai worktree clean [options]          Safely remove completed/stale managed worktrees
   marshai stats [options]                   Summarize task success rate, duration, tokens, and reviews
   marshai --help | -h                       Show this help
   marshai --version | -v                    Show version
 `);
+}
+
+function cmdTrust(args: string[]): void {
+  const usage = "Usage: marshai trust [repoPath] [--status | --revoke]";
+  if (args.includes("--help") || args.includes("-h")) {
+    console.log(`${usage}
+Approve the current .marshai/setup.json and its referenced files for future managed worktrees.
+Use --status to inspect without approving or --revoke to remove approval.`);
+    return;
+  }
+  const paths = args.filter(a => !a.startsWith("-"));
+  const flags = args.filter(a => a.startsWith("-"));
+  if (paths.length > 1 || flags.length > 1 || flags.some(f => !["--status", "--revoke"].includes(f))) {
+    throw new Error(usage);
+  }
+  const repo = resolveRepoRoot(paths[0] ?? process.cwd());
+  const home = getMarshaiHome();
+  console.log(`Repository: ${JSON.stringify(repo)}`);
+  if (flags.includes("--revoke")) {
+    updateSetupTrust(home, repo);
+    console.log("Approval revoked.");
+    return;
+  }
+  let plan: ReturnType<typeof inspectSetup>;
+  try {
+    plan = inspectSetup(repo);
+  } catch (err) {
+    if (!flags.includes("--status")) throw err;
+    console.log("Untrusted (invalid or unsafe setup).");
+    return;
+  }
+  if (!plan) {
+    if (!flags.includes("--status")) throw new Error("No .marshai/setup.json found.");
+    console.log("Untrusted (no .marshai/setup.json).");
+    return;
+  }
+  console.log(`Setup: ${JSON.stringify(plan.config, null, 2)}`);
+  console.log(`Referenced files: ${JSON.stringify(plan.referencedFiles)}`);
+  console.log(`SHA-256: ${plan.sha256}`);
+  if (!flags.includes("--status")) updateSetupTrust(home, repo, plan);
+  console.log(isSetupTrusted(home, repo, plan.sha256) ? "Trusted" : "Untrusted");
 }
 
 function cmdInit(args: string[]): void {
@@ -1524,6 +1568,11 @@ async function main(): Promise<void> {
 
   if (command === "strategy") {
     cmdStrategy(rest);
+    return;
+  }
+
+  if (command === "trust") {
+    cmdTrust(rest);
     return;
   }
 

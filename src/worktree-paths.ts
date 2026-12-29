@@ -82,3 +82,14 @@ export function managedWorktreeForCwd(cwd: string, home: string): string | undef
   }
   return physical ? path.join(root, physical) : undefined;
 }
+
+export const GIT_LOCATION_ENV_KEYS = [
+  "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
+  "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+] as const;
+
+export function stripGitLocationEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const clean = { ...env };
+  for (const key of GIT_LOCATION_ENV_KEYS) delete clean[key];
+  return clean;
+}

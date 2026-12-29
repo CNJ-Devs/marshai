@@ -1,0 +1,300 @@
+import { spawn } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { z } from "zod";
+import type { TaskRecord } from "./types.js";
+import { acquireTrustStoreLock, type WorktreeLease } from "./worktree-lease.js";
+import { canonicalWorktreePath, stripGitLocationEnv } from "./worktree-paths.js";
+
+const SETUP_FILE = ".marshai/setup.json";
+const TRUST_FILE = "trusted-setups.json";
+const Env = z.record(z.string().regex(/^[^=\0]+$/), z.string());
+const Command = z.object({
+  command: z.string().min(1),
+  args: z.array(z.string()).optional(),
+  cwd: z.string().min(1).optional(),
+  env: Env.optional(),
+}).strict();
+const Setup = z.object({
+  copy: z.array(z.string().min(1)).default([]),
+  setup: z.array(z.union([z.string().min(1), Command])).default([]),
+  env: Env.optional(),
+  basePort: z.number().finite().int().min(1024).max(60000).default(3100),
+}).strict();
+const TrustStore = z.record(z.string(), z.object({
+  sha256: z.string().regex(/^[a-f0-9]{64}$/),
+  approvedAt: z.string().datetime(),
+  referencedFiles: z.array(z.string()),
+}).strict());
+
+function relativeName(name: string): string {
+  const parts = name.split("/");
+  if (!name || name.includes("\0") || name.includes("\\") || path.win32.isAbsolute(name) ||
+      /^[a-z]:/i.test(name) || parts.some(p => p === ".." || p.toLowerCase() === ".git")) {
+    throw new Error(`Unsafe repository path: ${JSON.stringify(name)}`);
+  }
+  return parts.filter(p => p && p !== ".").join("/");
+}
+
+// Checking only the final realpath would allow an intermediate symlink back into the tree.
+function checkedPath(root: string, name: string) {
+  let file = root;
+  let stat = fs.lstatSync(root);
+  if (!stat.isDirectory() || fs.realpathSync.native(root) !== root) throw new Error("Unsafe root directory.");
+  const rel = relativeName(name);
+  for (const part of rel ? rel.split("/") : []) {
+    file = path.join(file, part);
+    const entry = fs.lstatSync(file, { throwIfNoEntry: false });
+    if (!entry) return undefined;
+    if ((!entry.isFile() && !entry.isDirectory()) || fs.realpathSync.native(file) !== file) {
+      throw new Error(`Refusing symlink or unsafe file: ${rel}`);
+    }
+    stat = entry;
+  }
+  return { file, stat };
+}
+
+function withFile<T>(root: string, name: string, read: (fd: number) => T): T | undefined {
+  const entry = checkedPath(root, name);
+  if (!entry) return undefined;
+  if (!entry.stat.isFile()) throw new Error(`Expected regular file: ${name}`);
+  const fd = fs.openSync(entry.file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile() || stat.dev !== entry.stat.dev || stat.ino !== entry.stat.ino) {
+      throw new Error(`File changed during read: ${name}`);
+    }
+    return read(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function readFile(root: string, name: string) {
+  return withFile(root, name, fd => fs.readFileSync(fd));
+}
+
+function copyEntry(source: string, target: string, name: string): void {
+  const rel = relativeName(name);
+  if (!rel) throw new Error("Refusing to copy the repository root.");
+  const entry = checkedPath(source, rel);
+  if (!entry) return;
+  if (entry.file === target || target.startsWith(entry.file + path.sep)) {
+    throw new Error("Refusing to recursively copy the destination worktree.");
+  }
+  const dest = path.join(target, rel);
+  checkedPath(target, rel);
+  if (entry.stat.isDirectory()) {
+    fs.mkdirSync(dest, { recursive: true });
+    for (const child of fs.readdirSync(entry.file)) copyEntry(source, target, `${rel}/${child}`);
+    return;
+  }
+  fs.mkdirSync(path.dirname(dest), { recursive: true });
+  checkedPath(target, rel);
+  // Replace the directory entry so a pre-existing hard link cannot redirect the write.
+  const temporaryName = path.posix.join(path.posix.dirname(rel), `.${randomUUID()}.tmp`);
+  const temp = path.join(target, temporaryName);
+  try {
+    const copied = withFile(source, rel, fd => {
+      const output = fs.openSync(temp, "wx", entry.stat.mode & 0o777);
+      try {
+        const buffer = Buffer.allocUnsafe(64 * 1024);
+        let count: number;
+        while ((count = fs.readSync(fd, buffer)) > 0) {
+          fs.writeFileSync(output, buffer.subarray(0, count));
+        }
+        return true;
+      } finally {
+        fs.closeSync(output);
+      }
+    });
+    if (!copied) throw new Error(`Missing copy source: ${rel}`);
+    checkedPath(target, rel);
+    fs.renameSync(temp, dest);
+  } finally {
+    if (checkedPath(target, temporaryName)) fs.unlinkSync(temp);
+  }
+}
+
+// Parse once for both hashing and spawn. No shell expansion can change the approved argv.
+function parseCommand(line: string): z.infer<typeof Command> {
+  const words: string[] = [];
+  const token = /\s+|(?:[^\s"'\\;&|<>`$*?()]+|"[^"]*"|'[^']*')+/gy;
+  for (let i = 0; i < line.length;) {
+    const match = token.exec(line);
+    if (!match) throw new Error("Use structured setup arguments for shell metacharacters.");
+    i = token.lastIndex;
+    if (match[0].trim()) words.push(match[0].replace(/"([^"]*)"|'([^']*)'/g, (_, a, b) => a ?? b));
+  }
+  return Command.parse({ command: words[0], args: words.slice(1) });
+}
+
+function digest(root: string, raw: Buffer, commands: z.infer<typeof Command>[]) {
+  const files = new Set<string>();
+  for (const { command, cwd = ".", args = [] } of commands) {
+    const dir = relativeName(cwd);
+    checkedPath(root, cwd);
+    // Shell program text can resolve paths after approval. Require a literal script argument instead.
+    if (/^(?:ba|da|k|z)?sh$/.test(path.basename(command)) && args.some(arg => /^-[a-z]*c/.test(arg))) {
+      throw new Error("Use a repository script instead of an inline shell program.");
+    }
+    for (const [index, arg] of [command, ...args].entries()) {
+      if (!arg || (index === 0 && arg === process.execPath)) continue;
+      const value = arg.replace(/^--?[^=]+=/, "");
+      const literals = [...value.matchAll(/(["'])([^"'\n]+)\1/g)].map(match => match[2]);
+      for (const candidate of [value, ...literals]) {
+        if (!candidate) continue;
+        const name = relativeName(candidate);
+        if (!name) continue;
+        const rel = dir ? `${dir}/${name}` : name;
+        if (checkedPath(root, rel)?.stat.isFile()) files.add(rel);
+      }
+    }
+  }
+  const referencedFiles = [...files].sort();
+  const hash = createHash("sha256");
+  // Length framing separates arbitrary raw bytes from the next path or file.
+  const append = (bytes: Buffer) => hash.update(String(bytes.length)).update(":").update(bytes);
+  append(raw);
+  for (const rel of referencedFiles) {
+    append(Buffer.from(rel));
+    const bytes = readFile(root, rel);
+    if (!bytes) throw new Error(`Missing setup input: ${rel}`);
+    append(bytes);
+  }
+  return { referencedFiles, sha256: hash.digest("hex") };
+}
+
+export function inspectSetup(repoRoot: string) {
+  const raw = readFile(repoRoot, SETUP_FILE);
+  if (!raw) return undefined;
+  const config = Setup.parse(JSON.parse(raw.toString("utf8")));
+  for (const name of config.copy) checkedPath(repoRoot, name);
+  const commands = config.setup.map(item => typeof item === "string" ? parseCommand(item) : item);
+  return { raw, config, commands, ...digest(repoRoot, raw, commands) };
+}
+
+function trustHome(home: string): string | undefined {
+  const stat = fs.lstatSync(path.resolve(home), { throwIfNoEntry: false });
+  if (!stat) return undefined;
+  if (!stat.isDirectory()) throw new Error("Refusing symlink or non-directory MARSHAI_HOME.");
+  return fs.realpathSync.native(home);
+}
+
+function readTrust(home: string): z.infer<typeof TrustStore> {
+  const root = trustHome(home);
+  if (!root) return {};
+  const entry = checkedPath(root, TRUST_FILE);
+  if (!entry) return {};
+  if (entry.stat.nlink !== 1) throw new Error("Unsafe setup trust store.");
+  return TrustStore.parse(JSON.parse(readFile(root, TRUST_FILE)!.toString("utf8")));
+}
+
+export function isSetupTrusted(home: string, repoRoot: string, sha256: string): boolean {
+  return readTrust(home)[repoRoot]?.sha256 === sha256;
+}
+
+export function updateSetupTrust(home: string, repoRoot: string, approval?: { sha256: string; referencedFiles: string[] }) {
+  if (!trustHome(home)) fs.mkdirSync(home, { recursive: true, mode: 0o700 });
+  const root = trustHome(home)!;
+  const lock = acquireTrustStoreLock(root);
+  const temp = path.join(root, `.${randomUUID()}.tmp`);
+  try {
+    const records = readTrust(root);
+    if (approval) {
+      const { sha256, referencedFiles } = approval;
+      records[repoRoot] = { sha256, referencedFiles, approvedAt: new Date().toISOString() };
+    } else {
+      delete records[repoRoot];
+    }
+    fs.writeFileSync(temp, JSON.stringify(records, null, 2) + "\n", { flag: "wx", mode: 0o600 });
+    fs.renameSync(temp, path.join(root, TRUST_FILE));
+  } finally {
+    try { fs.rmSync(temp, { force: true }); } finally { lock.release(); }
+  }
+}
+
+export function slotEnvironment(lease: WorktreeLease, taskId: string, port?: string, basePort = 3100) {
+  if (lease.slot === undefined) throw new Error("Missing managed worktree slot.");
+  return {
+    MARSHAI_SLOT: String(lease.slot),
+    MARSHAI_WORKTREE_ID: taskId,
+    PORT: port ?? String(basePort + lease.slot * 10),
+  };
+}
+
+async function runCommand(step: z.infer<typeof Command>, root: string, env: NodeJS.ProcessEnv, lease: WorktreeLease) {
+  const cwd = checkedPath(root, step.cwd ?? ".");
+  if (!cwd?.stat.isDirectory()) throw new Error("Invalid worktree setup cwd.");
+  await new Promise<void>((resolve, reject) => {
+    const detached = process.platform !== "win32";
+    const child = spawn(step.command, step.args ?? [], {
+      cwd: cwd.file, stdio: "ignore", env: stripGitLocationEnv(env), detached,
+    });
+    const kill = () => {
+      if (!child.pid) return;
+      try { process.kill(detached ? -child.pid : child.pid, "SIGKILL"); } catch { /* Already exited. */ }
+    };
+    const timer = setTimeout(kill, 60_000);
+    child.once("error", () => { clearTimeout(timer); reject(new Error("Could not start setup command.")); });
+    child.once("close", (code, signal) => {
+      clearTimeout(timer);
+      if (code === 0) resolve();
+      else reject(new Error(`Worktree setup failed (${signal ?? code}).`));
+    });
+    try {
+      if (child.pid) lease.trackChild(child.pid);
+    } catch (err) {
+      kill();
+      reject(err);
+    }
+  });
+}
+
+export async function warmUpWorktree(
+  repo: string, lease: WorktreeLease, home: string, taskId: string, caller: NodeJS.ProcessEnv
+): Promise<{
+  defaults?: Record<string, string>;
+  dynamic: ReturnType<typeof slotEnvironment>;
+  setup?: TaskRecord["worktreeSetup"];
+}> {
+  lease.assertHeld();
+  const target = canonicalWorktreePath(lease.worktreePath, home);
+  const includes = readFile(repo, ".worktreeinclude")?.toString("utf8").split(/\r?\n/) ?? [];
+  for (const line of includes) {
+    const name = line.trim();
+    if (name && !name.startsWith("#")) copyEntry(repo, target, name);
+  }
+  const fallback = slotEnvironment(lease, taskId, caller.PORT);
+  const untrusted = {
+    dynamic: fallback,
+    setup: {
+      status: "untrusted" as const,
+      warning: `Skipped untrusted worktree setup. Review the files and run marshai trust '${repo.replaceAll("'", "'\\''")}'.`,
+    },
+  };
+  let plan: ReturnType<typeof inspectSetup>;
+  try {
+    plan = inspectSetup(repo);
+    if (!plan) return checkedPath(target, SETUP_FILE) ? untrusted : { dynamic: fallback };
+    if (!isSetupTrusted(home, repo, plan.sha256)) return untrusted;
+  } catch {
+    return untrusted;
+  }
+
+  for (const name of plan.config.copy) copyEntry(repo, target, name);
+  const dynamic = slotEnvironment(lease, taskId, caller.PORT, plan.config.basePort);
+  const env = { ...plan.config.env, ...caller, ...dynamic };
+  // A different base ref or an earlier setup command can change the bytes about to execute.
+  for (const step of plan.commands) {
+    lease.assertHeld();
+    const raw = readFile(target, SETUP_FILE) ?? plan.raw;
+    if (digest(target, raw, plan.commands).sha256 !== plan.sha256 ||
+        inspectSetup(repo)?.sha256 !== plan.sha256 || !isSetupTrusted(home, repo, plan.sha256)) {
+      return untrusted;
+    }
+    await runCommand(step, target, { ...env, ...step.env, ...dynamic }, lease);
+  }
+  return { defaults: plan.config.env, dynamic, setup: { status: "completed" } };
+}

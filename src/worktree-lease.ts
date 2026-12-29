@@ -25,6 +25,7 @@ type Holder = z.infer<typeof HolderSchema>;
 export interface WorktreeLease {
   readonly worktreePath: string;
   readonly role: WorktreeLeaseRole;
+  readonly slot?: number;
   assertHeld(): void;
   trackChild(pid: number, pidStartedAt?: string): void;
   release(): void;
@@ -173,21 +174,54 @@ export function acquireWorktreeLease(options: {
 }): WorktreeLease {
   const home = options.marshaiHome ?? getMarshaiHome();
   const worktreePath = canonicalWorktreePath(options.worktreePath, home, options.allocating);
-  const paths = leasePaths(worktreePath);
-  const { pid, startedAt } = captureCurrentProcessIdentity();
-  const holder: Holder = { worktreePath, role: RoleSchema.parse(options.role), owner: { pid, pidStartedAt: startedAt } };
-  const name = `${randomUUID()}.json`;
-  const file = path.join(paths.dir, name);
-  publish(paths, name, holder);
+  const lease = acquireClaim(leasePaths(worktreePath), options.role);
   try {
     // A cleaner or allocator may have won and released between path resolution and publication.
     if (canonicalWorktreePath(worktreePath, home, options.allocating) !== worktreePath) {
       throw new Error("Managed worktree changed while acquiring its lease.");
     }
+    if (options.role !== "agent") return lease;
+
+    // A second atomic claim avoids a scan-then-assign race between detached supervisors.
+    const root = path.join(path.dirname(path.dirname(worktreePath)), "worktree-slots");
+    for (let slot = 0; ; slot++) {
+      const dir = path.join(root, String(slot));
+      try {
+        const claim = acquireClaim({ root, dir, worktreePath: dir }, options.role);
+        return {
+          ...lease, slot,
+          assertHeld() { lease.assertHeld(); claim.assertHeld(); },
+          trackChild(pid, startedAt) {
+            lease.trackChild(pid, startedAt);
+            claim.trackChild(pid, startedAt);
+          },
+          release() {
+            try { claim.release(); } finally { lease.release(); }
+          },
+        };
+      } catch (err) {
+        if (!(err instanceof WorktreeLeaseConflictError)) throw err;
+      }
+    }
   } catch (err) {
-    removeClaim(paths, file);
+    lease.release();
     throw err;
   }
+}
+
+export function acquireTrustStoreLock(home: string): WorktreeLease {
+  const root = path.join(home, "setup-locks");
+  const dir = path.join(root, "trust");
+  return acquireClaim({ root, dir, worktreePath: dir }, "human");
+}
+
+function acquireClaim(paths: LeasePaths, role: WorktreeLeaseRole): WorktreeLease {
+  const { worktreePath } = paths;
+  const { pid, startedAt } = captureCurrentProcessIdentity();
+  const holder: Holder = { worktreePath, role: RoleSchema.parse(role), owner: { pid, pidStartedAt: startedAt } };
+  const name = `${randomUUID()}.json`;
+  const file = path.join(paths.dir, name);
+  publish(paths, name, holder);
   let released = false;
   const assertHeld = () => {
     if (released || readHolder(paths)?.file !== file) throw new Error("Worktree lease is no longer held.");

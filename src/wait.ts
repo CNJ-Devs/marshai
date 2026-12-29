@@ -35,6 +35,7 @@ export interface CompactTaskOutcome {
   worktree_path: string | null;
   worktree_path_verified?: boolean;
   reported_worktree_path?: string;
+  worktree_setup?: TaskRecord["worktreeSetup"];
   git_snapshot?: GitSnapshot;
   duration_ms?: number;
   exit_code?: number | null;
@@ -68,11 +69,12 @@ export interface WorktreeVisibilitySummary {
   worktree_path: string | null;
   worktree_path_verified?: boolean;
   reported_worktree_path?: string;
+  worktree_setup?: TaskRecord["worktreeSetup"];
 }
 
 /** Formats worktree visibility across CLI and MCP surfaces, exposing worktree_path only when verified. */
 export function formatWorktreeVisibility(
-  record: Pick<TaskRecord, "worktree" | "worktreePath" | "worktreePathVerified">
+  record: Pick<TaskRecord, "worktree" | "worktreePath" | "worktreePathVerified" | "worktreeSetup">
 ): WorktreeVisibilitySummary {
   if (!record.worktree) {
     return {
@@ -84,6 +86,7 @@ export function formatWorktreeVisibility(
   return {
     worktree_path: verified ? record.worktreePath! : null,
     worktree_path_verified: verified,
+    ...(record.worktreeSetup ? { worktree_setup: record.worktreeSetup } : {}),
     ...(!verified && record.worktreePath
       ? { reported_worktree_path: record.worktreePath }
       : {}),
