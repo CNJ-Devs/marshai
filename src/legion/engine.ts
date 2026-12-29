@@ -125,6 +125,11 @@ interface CandidateTarget {
   expected?: WargameCandidateRecord;
 }
 
+// The runner persists the first prompt line with the task before it starts the executor.
+function revisionMarker(claimId: string): string {
+  return `[MarshAI Wargame: revision=${claimId},`;
+}
+
 interface DagDispatch {
   legion: LegionRecord;
   member: LegionMember;
@@ -1021,16 +1026,18 @@ export class LegionEngine {
     if (observation?.claimId && item.dispatchOwner?.claimId !== observation.claimId) observation = undefined;
     const outcome = observation?.outcome;
     if (item.revision) {
-      const { parentTaskId, requestedAt } = item.revision;
-      if (outcome && !(outcome instanceof Error) && outcome.parentTaskId === parentTaskId) {
+      const { parentTaskId } = item.revision;
+      const claim = item.dispatchOwner?.claimId;
+      const matches = (task: TaskRecord) => claim && task.kind === "resume" && task.parentTaskId === parentTaskId &&
+        task.promptPreview?.startsWith(revisionMarker(claim)) && task.worktreePath &&
+        path.basename(task.worktreePath) === item.worktreeTaskId;
+      if (outcome && !(outcome instanceof Error) && outcome.parentTaskId === parentTaskId &&
+          (observation?.claimId || matches(outcome))) {
         return this.readDispatchTask({ taskId: outcome.taskId, dispatchOwner: item.dispatchOwner }, observation);
       }
       if (!(outcome instanceof Error) && hasLiveLauncher(item)) return undefined;
-      // resume() assigns its own ID. A host can exit after startup but before publishing that ID.
-      const resumed = listTasks(Number.MAX_SAFE_INTEGER, this.getHome()).find(task =>
-        task.parentTaskId === parentTaskId && task.createdAt >= requestedAt &&
-        task.worktreePath && path.basename(task.worktreePath) === item.worktreeTaskId
-      );
+      // A lost reply may hide a started task. Other resumes can share both the parent and checkout.
+      const resumed = listTasks(Number.MAX_SAFE_INTEGER, this.getHome()).find(matches);
       return resumed ? this.runner.reconcileTaskRecord(resumed) : new Error("Interrupted Wargame revision.");
     }
     if (outcome && !(outcome instanceof Error) && outcome.taskId !== item.taskId) observation = undefined;
@@ -1052,14 +1059,21 @@ export class LegionEngine {
     };
     for (const item of wargame.candidates) {
       if (!isActiveCandidate(item)) continue;
-      const observed = this.observeCandidate(item, observations.get(item.name));
+      let observed = this.observeCandidate(item, observations.get(item.name));
       if (!observed) {
-        if (item.status === "dispatching" && !hasLiveLauncher(item)) {
+        if (hasLiveLauncher(item)) continue;
+        if (item.status === "dispatching") {
           item.status = "queued";
           delete item.dispatchOwner;
           changed = true;
+          continue;
         }
-        continue;
+        // Another host can observe provisional metadata before a failed spawn rolls it back.
+        // Never replay a run that was already visible or free its slot while a writer survives.
+        if (this.runner.isActive(item.taskId!)) continue;
+        const dir = path.join(assertSafeWorktreesRoot(home).root, item.worktreeTaskId!);
+        if (fs.lstatSync(dir, { throwIfNoEntry: false }) && activeWorktreeLease(dir, home)) continue;
+        observed = new Error("Candidate task disappeared after startup.");
       }
       if (!(observed instanceof Error) && observed.status === "running" && item.status === "running") continue;
       const member = memberFor(item.name);
@@ -1144,7 +1158,7 @@ export class LegionEngine {
       ...context, executor, model, effort, waitMs: 0, timeoutMs: game.config.timeoutMs,
       extraEnv: { [MARSHAI_LEGION_ID_ENV]: legionId, [MARSHAI_MEMBER_NAME_ENV]: name },
       prompt: [
-        `[MarshAI Wargame: legion_id=${legionId}, member=@${name}, branch=${worktreeBranch}]`,
+        `${revision ? revisionMarker(claimId) : "[MarshAI Wargame:"} legion_id=${legionId}, member=@${name}, branch=${worktreeBranch}]`,
         "Work independently in this checkout. Only committed changes can be promoted. Use marshai_board for questions or updates to @coordinator only.",
         legion.goal,
         ...(revision ? ["Revision feedback:\n" + revision.feedback] : []),
@@ -1269,8 +1283,14 @@ export class LegionEngine {
       if (item.worktreeTaskId) {
         const target = path.join(assertSafeWorktreesRoot(home).root, item.worktreeTaskId);
         if (fs.lstatSync(target, { throwIfNoEntry: false })) {
-          candidateWorktree(item, task, legion, home);
-          const report = cleanManagedWorktrees({ marshaiHome: home, taskIds: [item.worktreeTaskId], force });
+          candidateWorktree(item, task, legion, home, {
+            path: path.join(fs.realpathSync.native(home), "worktrees", item.worktreeTaskId),
+            baseCommit: wargame.baseCommit,
+          });
+          const report = cleanManagedWorktrees({
+            marshaiHome: home, taskIds: [item.worktreeTaskId], force,
+            expectedHeadCommit: task ? undefined : wargame.baseCommit,
+          });
           if (!report.ok || report.removed_count !== 1) {
             const reason = report.results[0]?.reasons?.join(", ") || "cleanup failed";
             throw new Error(`Refusing to dismiss "${candidate}" (${reason}).`);

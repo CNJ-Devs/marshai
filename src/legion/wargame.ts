@@ -102,11 +102,16 @@ export function assertCandidateMentions(author: string, mentions: string[], chan
 }
 
 export function candidateWorktree(
-  item: WargameCandidateRecord, task: TaskRecord | null, legion: LegionRecord, home: string
+  item: WargameCandidateRecord, task: TaskRecord | null, legion: LegionRecord, home: string,
+  interruptedSetup?: { path: string; baseCommit: string }
 ): string {
-  const dir = task?.worktreePath;
+  // Setup creates the checkout before the first task record. Only dismissal can supply the reservation.
+  const reservation = !task && item.status === "failed" && item.launchFailed && item.taskId === item.worktreeTaskId
+    ? interruptedSetup : undefined;
+  const dir = reservation?.path ?? task?.worktreePath;
   if (!dir || !item.worktreeTaskId || path.basename(dir) !== item.worktreeTaskId ||
-      task.worktreePathVerified === false || validateManagedWorktree(dir, legion.cwd, home) !== dir ||
+      task?.worktreePathVerified === false || validateManagedWorktree(dir, legion.cwd, home) !== dir ||
+      (reservation && worktreeGit(dir, ["rev-parse", "--verify", "HEAD"]) !== reservation.baseCommit) ||
       worktreeGit(dir, ["symbolic-ref", "--quiet", "HEAD"]) !== `refs/heads/${item.worktreeBranch}`) {
     throw new Error(`No verified managed worktree for "${item.name}".`);
   }

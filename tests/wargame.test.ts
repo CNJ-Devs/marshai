@@ -13,7 +13,7 @@ import {
 } from "../src/legion/store.js";
 import { registerLegionTools, type RegisterLegionToolsOptions } from "../src/legion/tools.js";
 import { TaskRunner, type ResumeTaskParams, type RunTaskParams } from "../src/runner.js";
-import { createTaskId, getTaskPaths, listTasks, loadTask, saveTask } from "../src/store.js";
+import { createTaskId, derivePromptPreview, getTaskPaths, listTasks, loadTask, saveTask } from "../src/store.js";
 import type { TaskRecord } from "../src/types.js";
 import { acquireWorktreeLease, activeWorktreeLease } from "../src/worktree-lease.js";
 import { createManagedWorktree } from "../src/worktree.js";
@@ -590,6 +590,93 @@ describe("Wargame decisions", () => {
     expect(taskFor(legionId, 0).parentTaskId).toBe(parent.taskId);
     expect(resume).toHaveBeenCalledTimes(2);
   });
+
+  it("never claims a separate resume of the same parent after a revision fails to launch", async () => {
+    const { create, engine, taskFor, resume, game, home, cancel } = fixture({ immediate: true, worktrees: true });
+    const { legion: { legionId } } = await create(1);
+    const parent = taskFor(legionId, 0);
+    const id = createTaskId();
+    resume.mockImplementationOnce(async () => {
+      saveTask({
+        ...parent, kind: "resume", taskId: id, parentTaskId: parent.taskId, status: "running",
+        promptPreview: "Independent Commander follow-up", createdAt: new Date().toISOString(),
+      }, home);
+      throw new Error("Worktree lease already held by agent.");
+    });
+    await engine.reviseWargameCandidate({ legionId, candidate: "cand-1", feedback: "Private update" });
+    expect(game(legionId).candidates[0]).toMatchObject({ status: "failed", launchFailed: true, taskId: parent.taskId });
+    expect(loadMembers(legionId, home).find(m => m.name === "cand-1")?.taskIds).toEqual([parent.taskId]);
+    await expect(engine.dismissWargameCandidate({ legionId, candidate: "cand-1" })).rejects.toThrow(/task_running/);
+    expect(cancel).not.toHaveBeenCalled();
+    expect(loadTask(id, home)?.status).toBe("running");
+  });
+
+  it("recovers only the matching revision if the host loses the supervisor reply", async () => {
+    const { create, engine, taskFor, resume, home, game } = fixture({ immediate: true, worktrees: true });
+    const { legion: { legionId } } = await create(1);
+    const parent = taskFor(legionId, 0);
+    const id = createTaskId();
+    resume.mockImplementationOnce(async input => {
+      const child = { ...parent, kind: "resume" as const, parentTaskId: parent.taskId, createdAt: new Date().toISOString() };
+      saveTask({ ...child, taskId: id, promptPreview: derivePromptPreview(input.prompt) }, home);
+      saveTask({ ...child, taskId: createTaskId(), promptPreview: "Other task", createdAt: new Date(Date.now() + 1).toISOString() }, home);
+      throw new Error("Supervisor reply interrupted.");
+    });
+    await engine.reviseWargameCandidate({ legionId, candidate: "cand-1", feedback: "Private update" });
+    expect(game(legionId).candidates[0]).toMatchObject({ status: "completed", taskId: id });
+    expect(readBoardMessages(legionId, undefined, home).map(m => m.taskId)).toEqual([parent.taskId, id]);
+  });
+
+  it("recovers a slot if startup rolls back provisional task metadata after the launcher exits", async () => {
+    const { create, engine, restart, home, taskFor, game, run } = fixture({ worktrees: true });
+    const { legion: { legionId } } = await create(2, 1);
+    const first = taskFor(legionId, 0);
+    const lease = acquireWorktreeLease({ worktreePath: first.worktreePath!, role: "agent", marshaiHome: home });
+    try {
+      fs.unlinkSync(getTaskPaths(first.taskId, home).metaPath);
+      await restart().reconcileWargame(legionId);
+      expect(run).toHaveBeenCalledTimes(1);
+    } finally {
+      lease.release();
+    }
+    await restart().reconcileWargame(legionId);
+    expect(run).toHaveBeenCalledTimes(2);
+    expect(game(legionId).candidates.map(c => c.status)).toEqual(["failed", "running"]);
+    await expect(engine.dismissWargameCandidate({ legionId, candidate: "cand-1" }))
+      .resolves.toMatchObject({ worktreeCleaned: true });
+  });
+
+  it("dismisses a verified setup checkout after a crash before task metadata, preserving lease and Git guards", async () => {
+    const { create, engine, run, game, home, repo, base } = fixture();
+    run.mockImplementationOnce(async input => {
+      createManagedWorktree(repo, input.taskId!, home, { branchName: input.worktreeBranch, baseRef: input.baseRef });
+      throw new Error("Supervisor exited during worktree setup.");
+    });
+    const { legion: { legionId } } = await create(1);
+    const item = game(legionId).candidates[0];
+    const dir = path.join(home, "worktrees", item.worktreeTaskId!);
+    const dismiss = (force = false) => engine.dismissWargameCandidate({ legionId, candidate: item.name, force });
+    expect(item).toMatchObject({ status: "failed", launchFailed: true });
+    expect(loadTask(item.taskId!, home)).toBeNull();
+    const lease = acquireWorktreeLease({ worktreePath: dir, role: "human", marshaiHome: home });
+    try {
+      await expect(dismiss(true)).rejects.toThrow(/leased/);
+    } finally {
+      lease.release();
+    }
+    gitCmd(dir, "switch", "-qc", "unexpected-branch");
+    await expect(dismiss(true)).rejects.toThrow(/verified/);
+    gitCmd(dir, "switch", "-q", item.worktreeBranch);
+    commit(dir, "changed", "keep");
+    await expect(dismiss(true)).rejects.toThrow(/verified/);
+    gitCmd(dir, "reset", "--soft", base);
+    await expect(dismiss()).rejects.toThrow(/dirty/);
+    gitCmd(dir, "restore", "--staged", "changed");
+    fs.unlinkSync(path.join(dir, "changed"));
+    await expect(dismiss()).resolves.toMatchObject({ status: "dismissed", worktreeCleaned: true });
+    expect(fs.existsSync(dir)).toBe(false);
+    expect(engine.getWargameStatus(legionId).legion.status).toBe("finished");
+  }, 15_000);
 });
 
 it.runIf(process.platform !== "win32")("advances a detached Wargame after the Commander exits and omits collaborative prompt headers", async () => {
