@@ -126,7 +126,9 @@ function concise(value?: string): string | undefined {
 }
 
 export function dagTaskOutcome(task: TaskRecord): Pick<LegionDagNode, "status"> & Partial<LegionDagNode> {
-  if (task.status === "running") return { status: "running", dispatchOwner: undefined };
+  // Running metadata is visible before spawn succeeds. Only a terminal outcome
+  // ends the claim that is allowed to report a startup failure.
+  if (task.status === "running") return { status: "running" };
   const result = task.result;
   const completed = task.status === "completed" && (!result || result.status === "completed");
   const blocked = task.status === "completed" && (result?.status === "blocked" || result?.status === "partial");

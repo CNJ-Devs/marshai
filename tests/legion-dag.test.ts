@@ -1,4 +1,4 @@
-import { execFile, execFileSync, type ChildProcess } from "node:child_process";
+import { ChildProcess, execFile, execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -253,6 +253,21 @@ describe("persistent mission DAG", () => {
     await finish("root");
     expect(node("join").status).toBe("running");
     expect(run).toHaveBeenCalledTimes(4);
+  });
+
+  it("accepts a matching launch error after another reconciler saw provisional metadata roll back", async () => {
+    const { add, home, legionId, node, restart, run } = fixture();
+    run.mockImplementationOnce(async params => {
+      const taskId = params.taskId!;
+      saveTask(record(home, taskId), home);
+      await restart().reconcileDag(legionId);
+      fs.unlinkSync(getTaskPaths(taskId, home).metaPath);
+      throw new Error("Launch rolled back");
+    });
+    await add({ id: "root", brief: "Start" });
+    expect(node("root")).toMatchObject({ status: "failed", failureReason: "Launch rolled back" });
+    await restart().retryDagNode({ legionId, nodeId: "root" });
+    expect(node("root")).toMatchObject({ status: "running", attempt: 2 });
   });
 
   it("admits one cross-process launcher while the recovered task still has no metadata", async () => {
@@ -579,6 +594,68 @@ describe("DAG storage and runner integration", () => {
     await expect(restart().reconcileDag(legionId)).rejects.toThrow(/invalid task_id/i);
     expect(run).not.toHaveBeenCalled();
   });
+
+  it("keeps a reserved startup failure durable after a reader saw running metadata before spawn", async () => {
+    const { home, legionId, restart, node, board, run } = fixture();
+    const repo = makeTempDir();
+    initRepo(repo);
+    const before = gitCmd(repo, "worktree", "list", "--porcelain");
+    const starting = signal();
+    const child = new ChildProcess();
+    const runner = new TaskRunner({ marshaiHome: home, spawnFn: () => {
+      starting.release();
+      return child;
+    } });
+    const engine = new LegionEngine({ marshaiHome: home, runner });
+    const launching = engine.addDagNodes({ legionId, nodes: [
+      { id: "root", brief: "Start", cwd: repo, workspace: "share" },
+      { id: "next", brief: "After", dependsOn: ["root"] },
+    ] });
+    await starting.ready;
+    const taskId = node("root").taskId!;
+    try {
+      expect(loadTask(taskId, home)?.status).toBe("running");
+      await restart().reconcileDag(legionId);
+      expect(node("root").status).toBe("running");
+    } finally {
+      child.emit("error", new Error("spawn ENOENT"));
+      await launching;
+    }
+    expect(loadTask(taskId, home)).toMatchObject({
+      taskId, status: "failed", error: "spawn ENOENT", worktreePathVerified: false,
+    });
+    expect(gitCmd(repo, "worktree", "list", "--porcelain")).toBe(before);
+    await restart().reconcileDag(legionId);
+    expect(node("root")).toMatchObject({ status: "failed", failureReason: "spawn ENOENT" });
+    expect(node("next")).toMatchObject({ status: "paused_upstream", attempt: 0 });
+    expect(board().filter(message => message.kind === "stall")).toHaveLength(1);
+    expect(run).not.toHaveBeenCalled();
+    await restart().retryDagNode({ legionId, nodeId: "root", workspace: "inherit" });
+    expect(node("root")).toMatchObject({ status: "running", attempt: 2 });
+    expect(node("root").taskId).not.toBe(taskId);
+  });
+
+  it.skipIf(process.platform === "win32")("publishes a detached executor startup failure exactly once", async () => {
+    const { home, legionId, node, board, restart, run } = fixture();
+    const cfg = getDefaultConfig();
+    cfg.executors.codex.command = path.join(home, "missing-executor");
+    saveConfig(cfg, path.join(home, "config.json"));
+    const terminal = vi.fn();
+    const runner = new TaskRunner({ marshaiHome: home, supervision: "dispatch", onTaskTerminal: terminal });
+    const engine = new LegionEngine({ marshaiHome: home, runner });
+    await engine.addDagNodes({ legionId, nodes: [
+      { id: "build", brief: "Build" },
+      { id: "check", brief: "Check", dependsOn: ["build"] },
+    ] });
+    await vi.waitFor(() => expect(terminal).toHaveBeenCalledTimes(1), { timeout: 6000 });
+    await restart().reconcileDag(legionId);
+    const taskId = node("build").taskId!;
+    expect(loadTask(taskId, home)).toMatchObject({ status: "failed", detached: true, error: expect.stringMatching(/ENOENT/) });
+    expect(node("build")).toMatchObject({ taskId, status: "failed", attempt: 1 });
+    expect(node("check")).toMatchObject({ status: "paused_upstream", attempt: 0 });
+    expect(board().map(message => message.kind)).toEqual(["completion", "stall"]);
+    expect(run).not.toHaveBeenCalled();
+  }, 10_000);
 
   function interruptedCheckout(workspace: "share" | "branch") {
     const spawns: string[] = [];

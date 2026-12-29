@@ -449,6 +449,30 @@ export class TaskRunner {
     return cached ? structuredClone(cached) : loadTask(taskId, home);
   }
 
+  private failReservedStartup(taskId: string, error: unknown, rollbackWorktree: boolean): TaskRecord | null {
+    const home = this.home();
+    return withTaskStateLock(taskId, home, () => {
+      const current = loadTask(taskId, home);
+      if (!current || current.status !== "running" || current.ownerPid !== process.pid) return current;
+      const now = new Date().toISOString();
+      const failed: TaskRecord = {
+        ...current,
+        status: "failed",
+        error: error instanceof Error ? error.message : String(error),
+        updatedAt: now,
+        completedAt: now,
+        ...(rollbackWorktree ? { worktreePath: null, worktreePathVerified: false } : {}),
+      };
+      try {
+        saveTask(failed, home);
+        clearDeadObservedMarker(taskId, home);
+      } catch {
+        this.recordUnsavedTerminal(failed);
+      }
+      return failed;
+    });
+  }
+
   /** Inspects whether a task's recorded OS process is still alive and verified. */
   inspectTaskLiveness(record: TaskRecord): RecordedProcessStatus {
     if (this.active.has(record.taskId)) {
@@ -668,12 +692,22 @@ export class TaskRunner {
       });
     } catch (err) {
       if (!spawned) {
+        let reserved: TaskRecord | null = null;
         try {
-          if (paths) fs.rmSync(paths.taskDir, { recursive: true, force: true });
+          // Once a DAG task is visible to other reconcilers it cannot disappear
+          // on startup rollback, even when the launching Commander has exited.
+          if (paths && params.taskId && params.legionContext) {
+            reserved = this.failReservedStartup(taskId, err, !!allocation?.rollback);
+          }
+          if (paths && !reserved) fs.rmSync(paths.taskDir, { recursive: true, force: true });
         } finally {
           if (allocation) {
             try { allocation.rollback?.(); } finally { allocation.lease.release(); }
           }
+        }
+        if (reserved) {
+          if (isTerminalStatus(reserved.status)) this.emitTaskTerminal(reserved);
+          return reserved;
         }
       }
       throw err;
