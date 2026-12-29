@@ -58,7 +58,7 @@ interface ToastState {
 
 const NARROW_BREAKPOINT = 780;
 
-export const App: React.FC = () => {
+export const App: React.FC<{ client?: DashboardClient }> = ({ client: injectedClient }) => {
   const [client, setClient] = useState<DashboardClient | null>(null);
   const [view, setView] = useState<MainView>("legions");
   const [focusLegionRequest, setFocusLegionRequest] = useState<{
@@ -148,7 +148,7 @@ export const App: React.FC = () => {
     let instance: DashboardClient | null = null;
     let unsubDisplayMode: (() => void) | null = null;
     let unsubCaps: (() => void) | null = null;
-    void createDashboardClient().then((c) => {
+    void (injectedClient ? Promise.resolve(injectedClient) : createDashboardClient()).then((c) => {
       if (!active) {
         c.dispose();
         return;
@@ -238,7 +238,7 @@ export const App: React.FC = () => {
       unsubCaps?.();
       instance?.dispose();
     };
-  }, []);
+  }, [injectedClient]);
 
   const fetchTasks = useCallback(
     async (opts?: { silent?: boolean }) => {

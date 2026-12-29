@@ -4,12 +4,10 @@ import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { App } from "../ui/src/App";
-import { createDashboardClient, type DashboardClient } from "../ui/src/client";
+import type { DashboardClient } from "../ui/src/client";
 import { LegionBoardTab } from "../ui/src/components/LegionBoardTab";
 import { LegionView, type FocusLegionRequest } from "../ui/src/components/LegionView";
 import type { DashboardLegionListItem, LegionBoardMessage } from "../ui/src/types";
-
-vi.mock("../ui/src/client", () => ({ createDashboardClient: vi.fn() }));
 
 const timestamp = "2026-12-29T00:00:00Z";
 const channels = ["main", "ops"].map((name) => ({ name, createdAt: timestamp, members: [] }));
@@ -242,9 +240,9 @@ it("keeps creation accessible from the empty drawer", async () => {
 
 it.each([390, 1024])("keeps both topbar icon buttons at 26px with no padding at %ipx", async (width) => {
   vi.stubGlobal("innerWidth", width);
-  const { client } = await mount();
-  vi.mocked(createDashboardClient).mockResolvedValue({
-    ...client,
+  const { client: legionClient } = await mount();
+  const client = {
+    ...legionClient,
     capabilities: { canToggleFullscreen: true, canMutateLegions: true },
     getDisplayMode: () => "inline",
     onDisplayModeChange: vi.fn(),
@@ -252,8 +250,8 @@ it.each([390, 1024])("keeps both topbar icon buttons at 26px with no padding at 
     onBootstrap: vi.fn(),
     dispose: vi.fn(),
     listTasks: async () => ({ tasks: [], status_counts: {}, facets: { executors: [], cwds: [] } }),
-  } as unknown as DashboardClient);
-  await act(async () => root.render(createElement(App)));
+  } as unknown as DashboardClient;
+  await act(async () => root.render(createElement(App, { client })));
   loadStyles();
   expect(!!find(".theme-cycle-btn")).toBe(width === 390);
   const buttons = container.querySelectorAll(".icon-btn.topbar-refresh-btn");

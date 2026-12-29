@@ -4,10 +4,8 @@ import { act, createElement, type ComponentProps } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { App } from "../ui/src/App";
-import { createDashboardClient, type DashboardClient } from "../ui/src/client";
+import type { DashboardClient } from "../ui/src/client";
 import { DropdownSelect } from "../ui/src/components/DropdownSelect";
-
-vi.mock("../ui/src/client", () => ({ createDashboardClient: vi.fn() }));
 
 let root: Root;
 let container: HTMLDivElement;
@@ -263,8 +261,7 @@ async function mountDashboard() {
     }),
     getTaskLog: async () => ({ events: [], raw_lines: [] }),
   };
-  vi.mocked(createDashboardClient).mockResolvedValue(client as unknown as DashboardClient);
-  await act(async () => root.render(createElement(App)));
+  await act(async () => root.render(createElement(App, { client: client as unknown as DashboardClient })));
   await act(async () => { vi.advanceTimersByTime(1); });
   return client;
 }
