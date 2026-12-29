@@ -4,10 +4,16 @@ import os from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
 import { execFileSync, type ChildProcess } from "node:child_process";
-import { afterEach, describe, expect, it } from "vitest";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { getDefaultConfig, saveConfig } from "../src/config.js";
 import { TaskRunner } from "../src/runner.js";
+import { getTaskPaths, listTasks } from "../src/store.js";
 import { LegionEngine } from "../src/legion/engine.js";
+import { registerLegionTools } from "../src/legion/tools.js";
+import { MarshaiDashboardService } from "../src/ui/service.js";
 import { assertSafeLegionId, getLegionPaths } from "../src/legion/store.js";
 import { removeManagedWorktreeSafe } from "../src/worktree.js";
 import type { SpawnFn } from "../src/types.js";
@@ -51,6 +57,194 @@ afterEach(() => {
 });
 
 describe("LegionEngine & store safety", () => {
+  it("applies Commander settings without changing worker activity across monitor and dashboard reads", async () => {
+    const home = makeTempDir();
+    const configPath = path.join(home, "config.json");
+    saveConfig(getDefaultConfig(), configPath);
+    const child = new FakeChildProcess();
+    const runner = new TaskRunner({
+      marshaiHome: home, configPath,
+      spawnFn: () => child as unknown as ChildProcess,
+    });
+    const engine = new LegionEngine({ marshaiHome: home, runner });
+    const { legion: { legionId } } = engine.createLegion({ title: "Monitoring", cwd: home });
+    const dashboard = new MarshaiDashboardService({
+      marshaiHome: home, mode: "http", runtimeInfoFn: () => { throw new Error("unused"); },
+    });
+    const server = new McpServer({ name: "legion", version: "1" });
+    registerLegionTools(server, engine);
+    const client = new Client({ name: "commander", version: "1" });
+    const [ct, st] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(st), client.connect(ct)]);
+    const call = (args: Record<string, unknown>) => client.callTool({
+      name: "marshai_legion",
+      arguments: { action: "configure_member", legion_id: legionId, name: "builder", ...args },
+    });
+    const minute = 60_000;
+    const now = Date.parse("2026-01-01T00:00:00Z");
+    vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"], now });
+    try {
+      expect((await call({ action: "add", brief: "Build", silent_threshold_ms: -1 })).isError).toBe(true);
+      expect(engine.getStatus(legionId).members).toHaveLength(1);
+      const added = await call({
+        action: "add", brief: "Build", wait_ms: 0,
+        silent_threshold_ms: 30 * minute, status_note: "  Building  ",
+      });
+      expect(added.isError).not.toBe(true);
+      const member = engine.getStatus(legionId).members[1]!;
+      expect(member).toMatchObject({
+        status: "working", silentThresholdMs: 30 * minute, statusNote: "Building",
+      });
+      for (const args of [
+        {}, { silent_threshold_ms: -1 }, { silent_threshold_ms: 0 }, { silent_threshold_ms: 0.5 },
+        { silent_threshold_ms: Number.MAX_SAFE_INTEGER + 1 }, { status_note: " " },
+        { status_note: "x".repeat(241) }, { name: "coordinator", status_note: "busy" },
+        { name: "missing", status_note: "busy" }, { name: "", status_note: "busy" },
+      ]) {
+        expect((await call(args)).isError).toBe(true);
+      }
+      expect(engine.getStatus(legionId).members[1]).toEqual(member);
+      const task = getTaskPaths(member.currentTaskId!, home);
+      const logTime = new Date(now + 19 * minute);
+      fs.writeFileSync(task.logPath, "progress");
+      fs.utimesSync(task.logPath, logTime, logTime);
+      vi.setSystemTime(now + 20 * minute);
+      expect((await call({ silent_threshold_ms: 2 * minute })).isError).not.toBe(true);
+      expect(engine.getStatus(legionId).stalls).toEqual([]);
+      expect(engine.checkStall(legionId).stalls).toEqual([]);
+      expect(engine.buildOverview(legionId).stalls).toEqual([]);
+      expect(dashboard.getLegionOverview(legionId).stalls).toEqual([]);
+      engine.startStallMonitor(legionId, { intervalMs: 1000 });
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(engine.readBoard({ legionId, author: "monitor" }).messages).toEqual([]);
+      vi.setSystemTime(now + 21 * minute);
+      expect((await call({ status_note: "Testing" })).isError).not.toBe(true);
+      expect(engine.getStatus(legionId).members[1]).toEqual({
+        ...member, silentThresholdMs: 2 * minute, statusNote: "Testing",
+      });
+      expect(engine.checkStall(legionId).stalls).toMatchObject([{ kind: "silent_working", ageMs: 2 * minute }]);
+      expect(dashboard.getLegionOverview(legionId).stalls).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(engine.readBoard({ legionId, author: "monitor" }).messages).toHaveLength(1);
+      expect((await call({ silent_threshold_ms: 30 * minute })).isError).not.toBe(true);
+      expect(engine.getStatus(legionId).stalls).toEqual([]);
+      const resumed = new Date(now + 22 * minute);
+      vi.setSystemTime(resumed);
+      fs.appendFileSync(task.logPath, "more progress");
+      fs.utimesSync(task.logPath, resumed, resumed);
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(engine.readBoard({ legionId, author: "monitor" }).messages).toHaveLength(1);
+      expect((await call({ silent_threshold_ms: null, status_note: null })).isError).not.toBe(true);
+      const cleared = engine.getStatus(legionId).members[1]!;
+      expect(cleared.silentThresholdMs).toBeUndefined();
+      expect(cleared.statusNote).toBeUndefined();
+      vi.setSystemTime(now + 32 * minute);
+      expect(engine.getStatus(legionId).stalls).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(engine.readBoard({ legionId, author: "monitor" }).messages).toHaveLength(2);
+      const workerContext = vi.spyOn(runner, "getSessionContext").mockReturnValue({
+        role: "executor", depth: 1, maxDepth: 2, taskId: member.currentTaskId!,
+      });
+      expect((await call({ status_note: "Spoof" })).isError).toBe(true);
+      workerContext.mockRestore();
+      expect(engine.getStatus(legionId).members[1]).toEqual(cleared);
+    } finally {
+      engine.dispose();
+      vi.useRealTimers();
+      child.kill();
+      await engine.flushBackgroundWatchers();
+      await client.close();
+      await server.close();
+    }
+  });
+
+  it("monitors the current log while a long add wait is pending, ignoring runner timer ticks", async () => {
+    const home = makeTempDir();
+    const configPath = path.join(home, "config.json");
+    saveConfig(getDefaultConfig(), configPath);
+    const child = new FakeChildProcess();
+    const runner = new TaskRunner({
+      marshaiHome: home, configPath, spawnFn: () => child as unknown as ChildProcess,
+    });
+    const engine = new LegionEngine({ marshaiHome: home, runner });
+    const now = Date.parse("2026-01-01T00:00:00Z");
+    vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"], now });
+    const { legion: { legionId } } = engine.createLegion({
+      title: "Foreground", cwd: home, autoMonitor: true, monitorIntervalMs: 1000,
+    });
+    const started = new Promise<void>((resolve) => child.stdin.once("finish", resolve));
+    const target = { legionId, name: "builder" };
+    const adding = engine.addWorker({ ...target, brief: "Build", waitMs: 900_000 });
+    try {
+      await started;
+      await engine.configureMember({ ...target, statusNote: "Testing" });
+      const task = listTasks(1, home)[0]!;
+      const logTime = new Date(now + 11 * 60_000);
+      fs.writeFileSync(task.logPath, "progress");
+      fs.utimesSync(task.logPath, logTime, logTime);
+      vi.setSystemTime(logTime);
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(engine.readBoard({ legionId, author: "monitor" }).messages).toEqual([]);
+      expect(engine.getStatus(legionId).members[1]?.currentTaskId).toBe(task.taskId);
+
+      await engine.configureMember({ ...target, silentThresholdMs: 120_000 });
+      vi.setSystemTime(now + 13 * 60_000);
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(engine.checkStall(legionId).stalls).toMatchObject([{ kind: "silent_working", ageMs: 125_000 }]);
+      expect(engine.readBoard({ legionId, author: "monitor" }).messages).toHaveLength(1);
+      child.stdout.end('{"thread_id":"session"}\n');
+      child.stderr.end();
+      fs.writeFileSync(task.outputPath, JSON.stringify({
+        status: "completed", summary: "Done", changed_files: [], commands_run: [], blockers: [], next_steps: [],
+      }));
+      child.exitCode = 0;
+      child.emit("close", 0);
+      const { added } = await adding;
+      expect(added[0]).toMatchObject({
+        status: "waiting", taskIds: [task.taskId], statusNote: "Testing", silentThresholdMs: 120_000,
+      });
+      expect(added[0]?.currentTaskId).toBeUndefined();
+      expect(engine.readBoard({ legionId, author: "builder" }).messages).toHaveLength(1);
+    } finally {
+      engine.dispose();
+      if (child.exitCode === null) child.kill();
+      await adding;
+      vi.useRealTimers();
+    }
+  });
+
+  it("preserves partial edits during dispatch and lets a waiting worker be configured without waking it", async () => {
+    const home = makeTempDir();
+    saveConfig(getDefaultConfig(), path.join(home, "config.json"));
+    const runner = new TaskRunner({ marshaiHome: home });
+    const engine = new LegionEngine({ marshaiHome: home, runner });
+    const { legion: { legionId } } = engine.createLegion({ title: "Race", cwd: home });
+    const target = { legionId, name: "builder" };
+    const run = vi.spyOn(runner, "run").mockImplementationOnce(async () => {
+      await engine.configureMember({ ...target, silentThresholdMs: null, statusNote: "Testing" });
+      const now = new Date().toISOString();
+      return {
+        taskId: "tsk_build", kind: "run", executor: "codex", adapter: "codex", cwd: home,
+        createdAt: now, updatedAt: now, status: "completed", sessionId: "session",
+        ...getTaskPaths("tsk_build", home),
+      };
+    });
+    const { added } = await engine.addWorker({
+      ...target, brief: "Build", silentThresholdMs: 120_000, statusNote: "Building",
+    });
+    expect(added[0]).toMatchObject({ status: "waiting", statusNote: "Testing" });
+    expect(added[0]?.silentThresholdMs).toBeUndefined();
+    const before = engine.readBoard({ legionId }).latestSeq;
+    await engine.configureMember({ ...target, silentThresholdMs: 1_800_000 });
+    expect(engine.buildOverview(legionId).members[1]).toEqual({
+      ...added[0], silentThresholdMs: 1_800_000,
+    });
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(engine.readBoard({ legionId }).latestSeq).toBe(before);
+    engine.finishLegion(legionId);
+    await expect(engine.configureMember({ ...target, statusNote: "Next" })).rejects.toThrow(/active legion/);
+  });
+
   it("rejects path traversal and symlink escapes in legion store", () => {
     const home = makeTempDir("marshai-legion-sec-");
     expect(() => assertSafeLegionId("../escape")).toThrow();

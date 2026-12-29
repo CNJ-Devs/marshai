@@ -1,6 +1,6 @@
 import React, { useMemo, useState } from "react";
 import { ChessPieceIcon, ChessPieceTile } from "../chess-pieces";
-import type { LegionMember, LegionOverview, LegionPlanStep, LegionViewGroup } from "../types";
+import type { LegionMember, LegionOverview, LegionPlanStep, LegionStallFinding, LegionViewGroup } from "../types";
 import { formatRelativeAge } from "../utils";
 import {
   AlertIcon,
@@ -11,6 +11,13 @@ import {
   TerminalIcon,
 } from "./Icons";
 import type { LiveTaskSummaryMap } from "./LegionView";
+
+const STALL_TITLES: Record<LegionStallFinding["kind"], string> = {
+  silent_working: "No recent worker activity",
+  unanswered_mention: "Mention awaiting a reply",
+  no_coordinator_activity: "Coordinator follow-up needed",
+  stuck_wait: "Team waiting for assignments",
+};
 
 interface LegionOverviewTabProps {
   overview: LegionOverview;
@@ -100,8 +107,10 @@ export const LegionOverviewTab: React.FC<LegionOverviewTabProps> = ({
     if (!m) return "";
     const taskId = m.currentTaskId ?? m.lastTaskId;
     const fromTask = taskId ? liveByTaskId[taskId]?.headline : undefined;
-    if (m.status === "working" && fromTask) return fromTask;
-    return lastPostByAuthor.get(m.name) || fromTask || m.brief || "";
+    const activity = m.status === "working" && fromTask
+      ? fromTask
+      : lastPostByAuthor.get(m.name) || fromTask || m.brief;
+    return [m.statusNote, activity].filter(Boolean).join(" · ");
   };
 
   const latestCoordNote = useMemo(() => {
@@ -480,6 +489,7 @@ export const LegionOverviewTab: React.FC<LegionOverviewTabProps> = ({
               type="button"
               className="attention-bar-head"
               aria-expanded={stallsOpen}
+              title={stalls[0]!.recommendedAction}
               onClick={() => setStallsOpen((v) => !v)}
             >
               <span className="attention-dot" />
@@ -487,31 +497,51 @@ export const LegionOverviewTab: React.FC<LegionOverviewTabProps> = ({
               <span className="attention-summary truncate">
                 {stalls.length === 1
                   ? stalls[0]!.message
-                  : `${stalls.length} attention items · ${stalls[0]!.message}`}
+                  : `${stalls.length} alerts · ${stalls[0]!.message}`}
               </span>
               <ChevronRightIcon size={12} className={`attention-chev ${stallsOpen ? "open" : ""}`} />
             </button>
-            <div className={`collapse-wrap ${stallsOpen ? "open" : ""}`}>
+            <div className={`collapse-wrap ${stallsOpen ? "open" : ""}`} inert={!stallsOpen}>
               <div className="collapse-inner">
                 <div className="attention-list">
-                  {stalls.map((st, idx) => (
-                    <div key={`${st.kind}-${st.member ?? idx}-${st.seq ?? 0}`} className="attention-row">
-                      <div className="attention-row-top">
-                        {st.member && (
+                  {stalls.map((st, idx) => {
+                    const member = st.member ? memberByName.get(st.member) : undefined;
+                    const taskId = st.kind === "silent_working" ? member?.currentTaskId : undefined;
+                    const channel = latestMessages.find((m) => m.seq === st.seq)?.channel;
+                    return (
+                      <div key={`${st.kind}-${st.member ?? idx}-${st.seq ?? 0}`} className="attention-row">
+                        <div className="attention-row-top">
+                          <strong className="xs">{STALL_TITLES[st.kind]}</strong>
+                          {st.member && (
+                            <button
+                              type="button"
+                              className="link-btn xs mono truncate"
+                              title={`Inspect @${st.member}`}
+                              onClick={() => onJumpToMember(st.member!)}
+                            >
+                              @{st.member}
+                            </button>
+                          )}
+                        </div>
+                        <div className="xs">{st.message}</div>
+                        {member?.statusNote && (
+                          <div className="xs muted truncate" title={member.statusNote}>
+                            Expected phase · {member.statusNote}
+                          </div>
+                        )}
+                        <div className="xs muted">
+                          {st.recommendedAction}{" "}
                           <button
                             type="button"
-                            className="link-btn xs mono strong"
-                            onClick={() => onJumpToMember(st.member!)}
+                            className="link-btn xs strong"
+                            onClick={() => taskId ? onJumpToTask(taskId) : onJumpToBoard(channel)}
                           >
-                            @{st.member}
+                            {taskId ? "Open log" : "Open board"}
                           </button>
-                        )}
-                        <span className="xs muted mono">{st.kind.replace(/_/g, " ")}</span>
+                        </div>
                       </div>
-                      <div className="xs">{st.message}</div>
-                      <div className="xs muted">{st.recommendedAction}</div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               </div>
             </div>

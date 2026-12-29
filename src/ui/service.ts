@@ -903,6 +903,7 @@ export class MarshaiDashboardService {
       doneCount: messages.filter((m) => m.tags.includes("done")).length,
     };
     const stalls = detectLegionStall({
+      marshaiHome: home,
       members,
       messages,
       channels: legion.channels,

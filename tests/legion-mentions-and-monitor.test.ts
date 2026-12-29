@@ -1,4 +1,11 @@
-import { describe, expect, it } from "vitest";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createTaskDir } from "../src/store.js";
+import { LegionOverviewTab } from "../ui/src/components/LegionOverviewTab.js";
 import {
   assertNoMainChannelMention,
   parseBoardMessage,
@@ -169,4 +176,171 @@ describe("detectLegionStall (4 deterministic classes)", () => {
     });
     expect(findings2.map((f) => f.kind)).toEqual(["stuck_wait"]);
   });
+});
+
+describe("working silence across the board and current execution", () => {
+  const minute = 60_000;
+  const nowMs = Date.parse("2026-01-01T01:00:00Z");
+  const worker = makeMember({ name: "builder", status: "working", currentTaskId: "tsk_build" });
+  let root: string;
+  let home: string;
+
+  beforeEach(() => {
+    root = fs.mkdtempSync(path.join(os.tmpdir(), "marshai-activity-"));
+    home = path.join(root, "home");
+    fs.mkdirSync(home);
+  });
+  afterEach(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  function check(member = worker, messages: LegionBoardMessage[] = []) {
+    return detectLegionStall({ members: [member], messages, nowMs, marshaiHome: home });
+  }
+
+  function writeLog(file: string, ageMs: number) {
+    fs.writeFileSync(file, "private execution output\n", { flag: "a" });
+    const time = new Date(nowMs - ageMs);
+    fs.utimesSync(file, time, time);
+  }
+
+  it("suppresses alerts during continued writes and alerts exactly ten minutes after the last output", () => {
+    const { logPath, metaPath } = createTaskDir(worker.currentTaskId!, home);
+    const posts = [makeMsg({ seq: 1, author: worker.name, text: "Starting" })];
+    fs.writeFileSync(metaPath, "{invalid");
+    writeLog(logPath, 44_000);
+    expect(check(worker, posts)).toEqual([]);
+    writeLog(logPath, 3_000);
+    expect(check(worker, posts)).toEqual([]);
+    const later = detectLegionStall({
+      members: [worker], messages: posts, nowMs: nowMs + 10 * minute - 3_000, marshaiHome: home,
+    });
+    expect(later).toMatchObject([{ kind: "silent_working", ageMs: 10 * minute }]);
+    expect(later[0]!.message).toContain("10m");
+    expect(JSON.stringify(later)).not.toContain("private execution output");
+  });
+
+  it("uses the newest task or worker update, while a live PID alone cannot hide a hang", () => {
+    const { logPath, metaPath } = createTaskDir(worker.currentTaskId!, home);
+    writeLog(logPath, 15 * minute);
+    const meta = {
+      taskId: worker.currentTaskId, status: "running", pid: process.pid,
+      updatedAt: new Date(nowMs - 30_000).toISOString(),
+    };
+    fs.writeFileSync(metaPath, JSON.stringify(meta));
+    expect(check()).toEqual([]);
+    fs.writeFileSync(metaPath, JSON.stringify({ ...meta, updatedAt: worker.updatedAt }));
+    expect(check()).toMatchObject([{ kind: "silent_working", ageMs: 15 * minute }]);
+    expect(check()[0]!.recommendedAction).toMatch(/process|PID/i);
+    const recent = makeMsg({ seq: 2, author: worker.name, text: "Testing", timestamp: meta.updatedAt });
+    expect(check(worker, [recent])).toEqual([]);
+    expect(check(worker, [{ ...recent, author: "someone-else" }])).toHaveLength(1);
+    fs.writeFileSync(metaPath, JSON.stringify({ ...meta, taskId: "tsk_other" }));
+    expect(check()).toHaveLength(1);
+    fs.writeFileSync(metaPath, JSON.stringify({ ...meta, rawLastMessage: "x".repeat(1024 * 1024) }));
+    expect(check()).toHaveLength(1);
+  });
+
+  it("reports a stopped process after true silence even with no board posts", () => {
+    const { logPath, metaPath } = createTaskDir(worker.currentTaskId!, home);
+    writeLog(logPath, 12 * minute);
+    fs.writeFileSync(metaPath, JSON.stringify({
+      taskId: worker.currentTaskId, updatedAt: worker.updatedAt, status: "running", pid: 42,
+    }));
+    const probe = vi.spyOn(process, "kill").mockImplementationOnce(() => {
+      throw Object.assign(new Error("exited"), { code: "ESRCH" });
+    });
+    try {
+      const findings = check();
+      expect(findings).toMatchObject([{ kind: "silent_working", ageMs: 12 * minute }]);
+      expect(findings[0]!.recommendedAction).toContain("process is gone");
+      expect(probe).toHaveBeenCalledWith(42, 0);
+    } finally {
+      probe.mockRestore();
+    }
+  });
+
+  it("honors individual thresholds before global defaults and ignores the previous task", () => {
+    const { logPath } = createTaskDir(worker.currentTaskId!, home);
+    writeLog(logPath, 3 * minute);
+    expect(check({ ...worker, silentThresholdMs: 2 * minute })).toMatchObject([{ ageMs: 3 * minute }]);
+    expect(check()).toEqual([]);
+    writeLog(logPath, 20 * minute);
+    expect(check()).toHaveLength(1);
+    expect(detectLegionStall({
+      members: [{ ...worker, silentThresholdMs: 30 * minute }], messages: [], nowMs, marshaiHome: home,
+      thresholds: { workingSilentThresholdMs: minute },
+    })).toEqual([]);
+    writeLog(logPath, 0);
+    expect(check({ ...worker, currentTaskId: "tsk_next", lastTaskId: worker.currentTaskId })).toHaveLength(1);
+  });
+
+  it.each(["traversal", "home", "tasks", "directory", "log", "metadata", "stored path"])(
+    "ignores fresh activity outside the task via %s",
+    (escape) => {
+      const other = path.join(root, "outside");
+      const external = createTaskDir(worker.currentTaskId!, other);
+      writeLog(external.logPath, 0);
+      const metadata = JSON.stringify({
+        taskId: worker.currentTaskId, status: "running", updatedAt: new Date(nowMs).toISOString(),
+      });
+      fs.writeFileSync(external.metaPath, metadata);
+      if (escape === "home") {
+        fs.rmdirSync(home);
+        fs.symlinkSync(other, home);
+        home += path.sep;
+      } else if (escape === "tasks") {
+        fs.symlinkSync(path.join(other, "tasks"), path.join(home, "tasks"));
+      } else if (escape === "directory") {
+        fs.mkdirSync(path.join(home, "tasks"));
+        fs.symlinkSync(external.taskDir, path.join(home, "tasks", worker.currentTaskId!));
+      } else {
+        const paths = createTaskDir(worker.currentTaskId!, home);
+        if (escape === "log") fs.symlinkSync(external.logPath, paths.logPath);
+        if (escape === "metadata") fs.symlinkSync(external.metaPath, paths.metaPath);
+        if (escape === "stored path") {
+          fs.writeFileSync(paths.metaPath, JSON.stringify({
+            taskId: worker.currentTaskId, status: "running", updatedAt: worker.updatedAt, logPath: external.logPath,
+          }));
+        }
+      }
+      const currentTaskId = escape === "traversal" ? "../../outside/tasks/tsk_build" : worker.currentTaskId;
+      expect(check({ ...worker, currentTaskId })).toMatchObject([{ kind: "silent_working", ageMs: 60 * minute }]);
+    }
+  );
+});
+
+it("renders four plain-language stall explanations, next actions, and the expected phase in the overview", () => {
+  const nowMs = Date.parse("2026-01-01T01:00:00Z");
+  const builder = makeMember({ name: "builder", status: "working", statusNote: "Soak test" });
+  const members = [
+    makeMember({ name: "coordinator", role: "coordinator" }), builder, makeMember({ name: "reviewer" }),
+  ];
+  const messages = [
+    makeMsg({ seq: 1, author: "coordinator", text: "@reviewer please check" }),
+    makeMsg({ seq: 2, author: "builder", text: "[checkpoint] ready", tags: ["checkpoint"] }),
+  ];
+  const stalls = detectLegionStall({ members, messages, nowMs });
+  stalls.push(...detectLegionStall({ members: [members[2]!], messages: [], nowMs }));
+  builder.currentTaskId = "tsk_build";
+  const html = renderToStaticMarkup(createElement(LegionOverviewTab, {
+    nowMs, liveByTaskId: {}, onJumpToBoard: vi.fn(), onJumpToMember: vi.fn(), onJumpToTask: vi.fn(), onToast: vi.fn(),
+    overview: {
+      legion: {
+        legionId: "lgn_test", title: "Build", status: "active", cwd: builder.cwd, maxAutoWakeHops: 4,
+        createdAt: builder.createdAt, updatedAt: builder.updatedAt, channels: [],
+      },
+      plan: null, view: null, members, stalls, latestMessages: messages, recentScreenshots: [], progressPct: 0,
+      counts: { total: 2, working: 1, waiting: 1, stopped: 0, killed: 0, messages: 2, doneCount: 0 },
+    },
+  }));
+  expect(html).toContain("No recent worker activity");
+  expect(html).toContain("Mention awaiting a reply");
+  expect(html).toContain("Coordinator follow-up needed");
+  expect(html).toContain("Team waiting for assignments");
+  expect(html).toContain("Expected phase · Soak test");
+  expect(html).toContain("Open log");
+  expect(html).toContain("Open board");
+  for (const stall of stalls) {
+    expect(html).not.toContain(stall.kind);
+    expect(html).toContain(stall.recommendedAction);
+  }
 });
