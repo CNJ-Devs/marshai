@@ -56,6 +56,16 @@ function alignBufferToNewlineEnd(buffer: Buffer): Buffer {
   return buffer.subarray(0, lastNl + 1);
 }
 
+function tailLineOffset(buffer: Buffer, maxLines: number): number {
+  let end = buffer.length;
+  if (buffer[end - 1] === 0x0a) end--;
+  for (let i = 0; i < maxLines; i++) {
+    if (end <= 0) return 0;
+    end = buffer.lastIndexOf(0x0a, end - 1);
+  }
+  return end + 1;
+}
+
 function toRawLines(text: string, maxLines = 400): { lines: RawLogLine[]; truncated: boolean } {
   if (!text) return { lines: [], truncated: false };
   const split = text.replace(/\r\n/g, "\n").split("\n");
@@ -240,6 +250,14 @@ export function readTaskLogWindow(params: {
     }
   }
 
+  // A byte window can contain more rows than either view can show. Keep that prefix pageable.
+  if (mode === "both" && !isIncremental) {
+    const limit = Math.min(params.maxRawLines ?? 400, params.maxEvents ?? DEFAULT_MAX_EVENTS);
+    const skipped = limit > 0 ? tailLineOffset(working, limit) : 0;
+    effectiveStart += skipped;
+    working = working.subarray(skipped);
+  }
+
   const text = working.toString("utf8");
   const parsed =
     mode === "raw"
@@ -252,7 +270,10 @@ export function readTaskLogWindow(params: {
       : parseLogText(text, {
           adapter: params.adapter,
           maxEvents: params.maxEvents ?? DEFAULT_MAX_EVENTS,
+          // Disjoint byte windows need distinct parser-generated IDs (e.g. raw_1).
+          startLine: effectiveStart + 1,
         });
+  for (const event of parsed.events) event.line_number -= effectiveStart;
 
   const rawResult =
     mode === "timeline"
