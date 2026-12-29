@@ -77,14 +77,16 @@ function MemberControls(props: LegionActionProps & {
   const target = { legion_id: legionId, name: member.name };
   const isCurrent = (overview: LegionOverview) => {
     const latest = overview.members.find((entry) => entry.name === member.name);
-    return latest?.status === member.status &&
+    const held = overview.humanInterventions?.some((entry) => entry.member === member.name && entry.activeTakeover);
+    return !held && latest?.status === member.status &&
       (latest.currentTaskId ?? latest.lastTaskId) === (member.currentTaskId ?? member.lastTaskId);
   };
   if (member.status === "waiting_for_human" || showIntervention) {
     return (
       <button
-        type="button" className="mrow-act-btn" disabled={busy}
-        onClick={showIntervention ?? (() => void run({ action: "resume_takeover", ...target }, `Resumed @${member.name}`, isCurrent))}
+        type="button" className="mrow-act-btn" disabled={busy || !showIntervention}
+        title={!showIntervention ? "Waiting for an active takeover record" : undefined}
+        onClick={showIntervention}
       >
         Resume
       </button>

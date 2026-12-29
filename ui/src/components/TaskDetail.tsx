@@ -278,7 +278,11 @@ const TaskPane: React.FC<TaskDetailProps & { taskId: string }> = ({
     intervention?.tier, intervention?.reason, intervention?.reason_code, intervention?.editor_url,
     intervention?.remediation.message, intervention?.remediation.command,
   ]);
-  useDashboardPolling(loadDetail, !taskSummary && (isRunning || currentTask?.human_intervention) ? 2500 : null);
+  // Off-list tasks have no summary poll to surface a new takeover after completion.
+  const detailPollMs = detailError ? 5000 : taskSummary ? null
+    : isRunning || currentTask?.human_intervention ? 2500 : 15000;
+  useDashboardPolling(loadDetail, detailPollMs);
+  const bannerTask = detailError && taskSummary ? taskSummary : currentTask;
 
   const fetchLogWindow = async (opts: { incremental?: boolean; beforeByte?: number } = {}) => {
     if (logRequestRef.current) return;
@@ -794,9 +798,9 @@ const TaskPane: React.FC<TaskDetailProps & { taskId: string }> = ({
         </div>
       </header>
 
-      {currentTask.human_intervention && (
+      {bannerTask?.human_intervention && (
         <HumanInterventionBanner
-          task={currentTask}
+          task={bannerTask}
           client={client}
           canMutate={client.capabilities.canMutateLegions}
           onRefresh={async () => {

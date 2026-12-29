@@ -143,6 +143,26 @@ function harness(overview: LegionOverview, mutable = true) {
   return { client, render, onToast, onJumpToTask };
 }
 
+function taskHarness(overview: LegionOverview) {
+  const { client, onToast } = harness(overview);
+  const task = replyTask();
+  const onTaskChanged = vi.fn();
+  const getTaskDetail = vi.fn(async () => ({
+    task: structuredClone(task), lineage: { parent: null, children: [] },
+  }));
+  const taskClient = {
+    ...client, getTaskDetail,
+    getTaskDiff: async () => ({ available: false, error: "Unavailable" }),
+  } as unknown as DashboardClient;
+  const render = async (listed = true) => {
+    await act(async () => root.render(createElement(TaskDetail, {
+      client: taskClient, taskId: task.task_id, taskSummary: listed ? structuredClone(task) : null,
+      isNarrow: false, nowMs: Date.parse(now), onToast, onTaskChanged, onBack: vi.fn(), onSelectTask: vi.fn(),
+    })));
+  };
+  return { client, task, render, getTaskDetail, onTaskChanged, onToast };
+}
+
 function trigger(label: string) {
   const el = [...container.querySelectorAll<HTMLButtonElement>(".intervention-trigger")]
     .find((node) => node.textContent?.includes(label));
@@ -309,18 +329,8 @@ describe("Inline human intervention", () => {
   });
 
   it("matches a task-only intervention to its active mission and preserves the selected task tab", async () => {
-    const { client } = harness(mission());
-    const task = replyTask();
-    const onTaskChanged = vi.fn();
-    const taskClient = {
-      ...client,
-      getTaskDetail: async () => ({ task: { ...task }, lineage: { parent: null, children: [] } }),
-      getTaskDiff: async () => ({ available: false, error: "Unavailable" }),
-    } as unknown as DashboardClient;
-    await act(async () => root.render(createElement(TaskDetail, {
-      client: taskClient, taskSummary: task, isNarrow: false, nowMs: Date.parse(now),
-      onBack: vi.fn(), onSelectTask: vi.fn(), onTaskChanged, onToast: vi.fn(),
-    })));
+    const { client, task, render, onTaskChanged } = taskHarness(mission());
+    await render();
     await click("Git Diff");
     expect(client.listLegions).not.toHaveBeenCalled();
     await click(trigger("Reply needed"));
@@ -339,18 +349,10 @@ describe("Inline human intervention", () => {
   });
 
   it.each([true, false])("keeps an unmatched task copy-only (active takeover=%s)", async (active) => {
-    const task = replyTask();
+    const { client, task, render } = taskHarness(mission([auth]));
     task.human_intervention!.active_takeover = active;
-    const { client } = harness(mission([auth]));
     const copy = vi.spyOn(utils, "copyText").mockResolvedValue(true);
-    const taskClient = {
-      ...client,
-      getTaskDetail: async () => ({ task, lineage: { parent: null, children: [] } }),
-    } as unknown as DashboardClient;
-    await act(async () => root.render(createElement(TaskDetail, {
-      client: taskClient, taskSummary: task, isNarrow: true, nowMs: Date.parse(now),
-      onBack: vi.fn(), onSelectTask: vi.fn(), onTaskChanged: vi.fn(), onToast: vi.fn(),
-    })));
+    await render();
     await click(trigger("Reply needed"));
     expect(client.listLegions).toHaveBeenCalledTimes(active ? 1 : 0);
     await type(find(".intervention-drawer input"), "It's ready");
@@ -360,6 +362,91 @@ describe("Inline human intervention", () => {
       : `marshai_resume({"task_id":"reply-task","prompt":"It's ready"})`);
     expect(find(".intervention-drawer").textContent).not.toMatch(/Release|Send & Resume/);
     expect(client.runLegionAction).not.toHaveBeenCalled();
+  });
+
+  it("resolves historical holds even if the member no longer contributes to the waiting count", async () => {
+    const overview = mission([reply]);
+    overview.counts.waitingForHuman = 0;
+    overview.members[0]!.status = "waiting";
+    const { render, client } = taskHarness(overview);
+    await render();
+    await click(trigger("Reply needed"));
+    await click("Release");
+    expect(client.runLegionAction).toHaveBeenCalledExactlyOnceWith({
+      action: "resume_takeover", legion_id: "team", name: reply.member, continue_run: false,
+    });
+  });
+
+  it.each(["listLegions", "getLegionOverview"] as const)("reports %s failure and retries without suggesting a standalone resume", async (call) => {
+    const { render, client } = taskHarness(mission([reply]));
+    client[call].mockRejectedValueOnce(new Error("Disconnected"));
+    await render();
+    await click(trigger("Reply needed"));
+    expect(find(".intervention-drawer").textContent).toContain("Could not check mission membership");
+    expect(find(".intervention-drawer").textContent).not.toMatch(/Copy reply command|Release/);
+    await click("Retry");
+    expect(button("Release").disabled).toBe(false);
+    expect(client.runLegionAction).not.toHaveBeenCalled();
+  });
+
+  it.each(["mission", "task"])("binds the %s draft and preflight to one takeover of the same task", async (screen) => {
+    const overview = mission([{ ...reply, updatedAt: "2026-12-29T10:01:00Z" }]);
+    const { client, render, onToast } = screen === "task" ? taskHarness(overview) : harness(overview);
+    await render();
+    await click(trigger("Reply needed"));
+    await type(find(".intervention-drawer input"), "Earlier answer");
+    overview.humanInterventions![0]!.updatedAt = "2026-12-29T10:02:00Z";
+    await click("Send & Resume");
+    expect(onToast).toHaveBeenCalledWith(expect.stringContaining("task changed"), "info");
+    expect(client.runLegionAction).not.toHaveBeenCalled();
+    expect(find<HTMLInputElement>(".intervention-drawer input").value).toBe("");
+    await click("Release");
+    expect(client.runLegionAction).toHaveBeenCalledExactlyOnceWith({
+      action: "resume_takeover", legion_id: "team", name: reply.member, continue_run: false,
+    });
+  });
+
+  it("discards a draft when polling finds a fresh hold with the same task and tier", async () => {
+    const overview = mission([reply]);
+    const { render } = harness(overview);
+    await render();
+    await click(trigger("Reply needed"));
+    await type(find(".intervention-drawer input"), "Earlier answer");
+    overview.humanInterventions = [{ ...reply, updatedAt: "2026-12-29T11:02:00Z" }];
+    await poll();
+    expect(find<HTMLInputElement>(".intervention-drawer input").value).toBe("");
+    expect(button("Send & Resume").disabled).toBe(true);
+  });
+
+  it("only checks for new takeovers on an off-list terminal task while visible", async () => {
+    const { task, render, getTaskDetail } = taskHarness(mission());
+    delete task.human_intervention;
+    await render(false);
+    await click("Git Diff");
+    const visible = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+    task.human_intervention = replyTask().human_intervention;
+    await act(async () => { vi.advanceTimersByTime(15000); });
+    expect(getTaskDetail).toHaveBeenCalledTimes(1);
+    visible.mockReturnValue("visible");
+    await act(async () => { vi.advanceTimersByTime(15000); });
+    expect(getTaskDetail).toHaveBeenCalledTimes(2);
+    expect(trigger("Reply needed").getAttribute("aria-expanded")).toBe("false");
+    expect(find(".detail-tabs .active").textContent).toContain("Git Diff");
+  });
+
+  it("uses a fresh listed intervention while a failed detail refresh retries", async () => {
+    const { task, render, getTaskDetail } = taskHarness(mission());
+    delete task.human_intervention;
+    await render();
+    getTaskDetail.mockRejectedValueOnce(new Error("Disconnected"));
+    task.human_intervention = replyTask().human_intervention;
+    await render();
+    expect(trigger("Reply needed").getAttribute("aria-expanded")).toBe("false");
+    expect(find(".detail-body").textContent).toContain("Disconnected");
+    await act(async () => { vi.advanceTimersByTime(5000); });
+    expect(getTaskDetail).toHaveBeenCalledTimes(3);
+    expect(find(".detail-body").textContent).not.toContain("Disconnected");
+    expect(find(".intervention-banner")).toBeTruthy();
   });
 });
 
@@ -519,6 +606,52 @@ describe("Wargame matrix and verdict", () => {
 });
 
 describe("Mission roster and raw inspection", () => {
+  it("scrolls only the intervention strip to reveal a selected member’s drawer", async () => {
+    const { render } = harness(mission());
+    await render();
+    await click("Members");
+    const roster = find(".legion-members-pane");
+    const banner = find(".intervention-banner");
+    const row = trigger("Human takeover").parentElement!;
+    roster.scrollTop = 81;
+    vi.spyOn(banner, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 30, 320, 90));
+    vi.spyOn(row, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 165, 320, 85));
+    const ops = [...container.querySelectorAll<HTMLElement>(".mrow")].find((r) => r.textContent?.includes("@ops"))!;
+    await click([...ops.querySelectorAll("button")].find((b) => b.textContent === "Resume")!);
+    expect(banner.scrollTop).toBe(135);
+    expect(roster.scrollTop).toBe(81);
+    expect(find(".sw-utab.active").textContent).toContain("Members");
+    await poll();
+    expect(banner.scrollTop).toBe(135);
+  });
+
+  it("does not take over a new hold that arrived before the member status changed", async () => {
+    const overview = mission([]);
+    overview.members = [worker(reply.member, "waiting", reply.taskId)];
+    const { render, client } = harness(overview);
+    await render();
+    await click("Members");
+    overview.humanInterventions = [reply];
+    await click("Take Over");
+    expect(client.runLegionAction).not.toHaveBeenCalled();
+    await click("Resume");
+    expect(trigger("Reply needed").getAttribute("aria-expanded")).toBe("true");
+  });
+
+  it("does not resume an unseen hold from the member status alone", async () => {
+    const overview = mission([reply]);
+    overview.humanInterventions = [];
+    const { render, client } = harness(overview);
+    await render();
+    await click("Members");
+    expect(button("Resume").disabled).toBe(true);
+    overview.humanInterventions = [reply];
+    await poll();
+    await click("Resume");
+    expect(trigger("Reply needed").getAttribute("aria-expanded")).toBe("true");
+    expect(client.runLegionAction).not.toHaveBeenCalled();
+  });
+
   it.each(["Take Over", "Steer"])("rejects %s when a new task starts between polls", async (action) => {
     const overview = mission([]);
     overview.members = [worker("build", "working", "first")];
