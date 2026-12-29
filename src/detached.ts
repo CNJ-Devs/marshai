@@ -58,12 +58,27 @@ export async function startSupervisor(
         reject(response.conflict ? new WorktreeLeaseConflictError(response.conflict) : new Error(response.error));
         return;
       }
+      if (request.kind === "run" && request.params.taskId !== undefined &&
+          request.params.taskId !== response.task.taskId) {
+        reject(new Error("Supervisor returned a different reserved task ID."));
+        return;
+      }
       taskId = response.task.taskId;
       worker.unref();
       resolve(response.task);
     });
-    // Do not retry once the worker may have received the request.
-    worker.send(request, (err) => { if (err) reject(err); });
+    // Transfer the launch claim before IPC. A Commander can exit while the supervisor
+    // is warming a worktree, before the task has any metadata to reconcile.
+    const handoff = request.kind === "run" && request.params.legionContext?.onSupervisorReady;
+    const send = () => worker.send(request, (err) => { if (err) reject(err); });
+    if (handoff) {
+      void handoff(worker.pid!).then(send).catch(err => {
+        if (worker.connected) worker.disconnect();
+        reject(err);
+      });
+    } else {
+      send();
+    }
   });
 }
 
