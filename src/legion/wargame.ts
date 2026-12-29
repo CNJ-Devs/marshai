@@ -8,6 +8,7 @@ import { assertSafeTaskId } from "../ui/safe-fs.js";
 import { computeCombinedWorktreeDiff, validateManagedWorktree, worktreeGit } from "../worktree.js";
 import type {
   LegionBoardMessage, LegionRecord, WargameCandidateRecord, WargameMatrix, WargameMatrixRow, WargameRecord,
+  WargameVerdict, WargameVerdictSummary,
 } from "./types.js";
 
 const profile = z.object({
@@ -126,7 +127,15 @@ export function quotaHit(task: TaskRecord): boolean {
   return messages.some(text => text && /\b429\b|quota|rate[ _-]?limit|resource[ _-]?exhausted|too many requests|usage limit/i.test(text));
 }
 
-export function buildMatrix(legion: LegionRecord, record: WargameRecord, home: string): WargameMatrix {
+export function verdictSummary(verdict: WargameVerdict | null): WargameVerdictSummary | undefined {
+  if (!verdict) return undefined;
+  const { judges, rankings, ...summary } = verdict;
+  return summary;
+}
+
+export function buildMatrix(
+  legion: LegionRecord, record: WargameRecord, home: string, verdict?: WargameVerdictSummary
+): WargameMatrix {
   const rows = record.candidates.map((item): WargameMatrixRow => {
     const checkout = item.taskId ? loadTask(item.taskId, home) : null;
     // A queued or failed resume still needs its parent to locate the checkout, not to score the new attempt.
@@ -161,5 +170,5 @@ export function buildMatrix(legion: LegionRecord, record: WargameRecord, home: s
     }
     return row;
   });
-  return { legion_id: record.legionId, base_commit: record.baseCommit, rows };
+  return { legion_id: record.legionId, base_commit: record.baseCommit, rows, ...(verdict && { verdict }) };
 }

@@ -125,6 +125,47 @@ export interface WargameMatrix {
   legion_id: string;
   base_commit: string;
   rows: WargameMatrixRow[];
+  verdict?: WargameVerdictSummary;
+}
+
+export interface WargameBlindOrder {
+  label: string;
+  candidate: string;
+  snapshotHead: string;
+  snapshotTree: string;
+}
+
+export interface WargameJudgeRunRecord {
+  judge_executor: string;
+  adapter: AdapterKind;
+  model: string | null;
+  same_family_judge: boolean;
+  verification_executed: boolean;
+  verification_note: string;
+  blind_order: WargameBlindOrder[];
+  winner: string | null;
+  ranking: { candidate: string; score: number; strengths: string[]; risks: string[] }[];
+  rationale: string;
+  task_id: string;
+}
+
+export interface WargameVerdictSummary {
+  verdict_id: string;
+  legion_id: string;
+  created_at: string;
+  base_commit: string;
+  snapshot_digest: string;
+  panel_size: number;
+  same_family_judge: boolean;
+  verification_executed: boolean;
+  winner: string | null;
+  consensus: "unanimous" | "majority" | "split" | "single";
+  stale_snapshot?: boolean;
+}
+
+export interface WargameVerdict extends WargameVerdictSummary {
+  rankings: { candidate: string; score: number; votes: number }[];
+  judges: WargameJudgeRunRecord[];
 }
 
 export type LegionTag = "done" | "checkpoint" | "stall" | "quota";

@@ -6,6 +6,7 @@ import { getMarshaiHome } from "../config.js";
 import { TaskRecordSchema } from "../store.js";
 import { readBoundedTextFile, resolveSafeTaskFile, statSafeRegularFile } from "../ui/safe-fs.js";
 import { DagRecordSchema, validateDag } from "./dag.js";
+import { WargameVerdictSchema } from "./judge.js";
 import { WargameRecordSchema } from "./wargame.js";
 import type {
   LegionBoardMessage,
@@ -15,6 +16,7 @@ import type {
   LegionRecord,
   LegionView,
   WargameRecord,
+  WargameVerdict,
 } from "./types.js";
 
 const LEGION_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/;
@@ -68,6 +70,7 @@ export interface LegionPaths {
   planPath: string;
   dagPath: string;
   wargamePath: string;
+  verdictPath: string;
   viewPath: string;
   boardPath: string;
   lockPath: string;
@@ -131,6 +134,7 @@ export function getLegionPaths(
     planPath: path.join(legionDir, "plan.json"),
     dagPath: path.join(legionDir, "dag.json"),
     wargamePath: path.join(legionDir, "wargame.json"),
+    verdictPath: path.join(legionDir, "verdict.json"),
     viewPath: path.join(legionDir, "view.json"),
     boardPath: path.join(legionDir, "board.jsonl"),
     lockPath: path.join(legionDir, ".lock"),
@@ -466,6 +470,22 @@ export function loadWargame(legionId: string, marshaiHome = getMarshaiHome()): W
   const record = readJsonSafe(paths.wargamePath, "legion Wargame", value => WargameRecordSchema.parse(value));
   if (record && record.legionId !== legionId) throw new Error("Mismatched Wargame legion ID.");
   return record;
+}
+
+export function saveWargameVerdict(
+  legionId: string, verdict: WargameVerdict, marshaiHome = getMarshaiHome()
+): void {
+  if (verdict.legion_id !== legionId) throw new Error("Mismatched verdict legion ID.");
+  const record = WargameVerdictSchema.parse(verdict);
+  const paths = ensureLegionDir(legionId, marshaiHome);
+  writeJsonAtomic(paths.verdictPath, record, "Wargame verdict");
+}
+
+export function loadWargameVerdict(legionId: string, marshaiHome = getMarshaiHome()): WargameVerdict | null {
+  const paths = assertSafeLegionDir(legionId, marshaiHome);
+  const verdict = readJsonSafe(paths.verdictPath, "Wargame verdict", value => WargameVerdictSchema.parse(value));
+  if (verdict && verdict.legion_id !== legionId) throw new Error("Mismatched verdict legion ID.");
+  return verdict;
 }
 
 export function saveView(

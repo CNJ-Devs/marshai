@@ -1,5 +1,6 @@
 import { isUtf8 } from "node:buffer";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { getMarshaiHome } from "./config.js";
@@ -91,6 +92,8 @@ export interface CombinedWorktreeDiffOptions {
   maxDiffBytes?: number;
   /** Skip patch output and retain all tracked stats within the Git read budget for aggregation. */
   statsOnly?: boolean;
+  /** Bind dirty content before preview truncation. A null digest means the read budget was incomplete. */
+  fingerprint?: boolean;
   env?: NodeJS.ProcessEnv;
 }
 
@@ -156,11 +159,17 @@ export function computeCombinedWorktreeDiff(worktreeDir: string, options: Combin
   };
 
   const { head, base, mergeBase } = resolveDiffBase(read, worktreeDir, options.baseRef ?? options.baseCommit);
-  const limitFiles = options.statsOnly ? Infinity : undefined;
-  const status = parseStatusPorcelain(read("status", "--porcelain=v1", "-uall"), limitFiles);
+  const limitFiles = options.statsOnly || options.fingerprint ? Infinity : undefined;
+  const porcelain = read("status", "--porcelain=v1", "-uall");
+  const status = parseStatusPorcelain(porcelain, limitFiles);
   const diffArgs = ["diff", "--no-color", "--no-ext-diff", "--no-textconv"];
   const stats = parseNumstat(read(...diffArgs, "--numstat", mergeBase, "--"), limitFiles);
   let patch = options.statsOnly ? "" : read(...diffArgs, mergeBase, "--");
+  const fingerprint = options.fingerprint ? createHash("sha256").update(porcelain).update("\0") : undefined;
+  if (fingerprint && status.length) {
+    // The visible patch omits binary contents and can be clipped before the last dirty file.
+    fingerprint.update(read(...diffArgs, "--binary", "HEAD", "--"));
+  }
 
   const raw = read("ls-files", "--others", "--exclude-standard", "-z");
   const names = raw.slice(0, raw.lastIndexOf("\0") + 1).split("\0", MAX_UNTRACKED_FILES + 1).filter(Boolean);
@@ -183,7 +192,9 @@ export function computeCombinedWorktreeDiff(worktreeDir: string, options: Combin
         continue;
       }
       remaining -= data.fileSize;
-      const entry = untrackedPatch(prefix + name, data.buffer, Boolean(stat.mode & 0o111));
+      const executable = Boolean(stat.mode & 0o111);
+      fingerprint?.update(`\0${name}\0${executable}\0${data.fileSize}\0`).update(data.buffer);
+      const entry = untrackedPatch(prefix + name, data.buffer, executable);
       untracked.push(entry.stat.path);
       stats.push(entry.stat);
       if (!options.statsOnly) patch += entry.patch;
@@ -210,6 +221,7 @@ export function computeCombinedWorktreeDiff(worktreeDir: string, options: Combin
     diff_text: bounded.text,
     total_diff_bytes: Buffer.byteLength(patch),
     truncated: incomplete || bounded.truncated,
+    ...(fingerprint && { worktree_digest: incomplete ? null : fingerprint.digest("hex") }),
   };
 }
 
