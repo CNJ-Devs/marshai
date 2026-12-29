@@ -5143,11 +5143,10 @@ body,
   font: inherit;
   text-align: left;
   cursor: pointer;
-  transition: transform 0.15s ease, box-shadow 0.15s ease, background-color 0.15s ease;
+  transition: box-shadow 0.15s ease, background-color 0.15s ease;
 }
 
 .ws-hub-card:hover {
-  transform: translateY(-1px);
   background: color-mix(in srgb, var(--marsh-king) 13%, var(--marsh-surface));
 }
 
@@ -5185,12 +5184,11 @@ body,
   flex-direction: column;
   gap: 8px;
   cursor: pointer;
-  transition: background-color 0.15s ease, box-shadow 0.15s ease, transform 0.14s ease;
+  transition: background-color 0.15s ease, box-shadow 0.15s ease;
 }
 
 .ws-cluster:hover {
   background: var(--marsh-surface-2);
-  transform: translateY(-1px);
 }
 
 .ws-cluster.selected {
@@ -5258,12 +5256,11 @@ body,
   align-items: center;
   gap: 4px;
   cursor: pointer;
-  transition: opacity 0.25s ease, transform 0.2s ease, color 0.14s ease;
+  transition: opacity 0.25s ease, color 0.14s ease;
 }
 
 .ws-piece-btn:hover {
   color: var(--marsh-text-primary);
-  transform: translateY(-1px);
 }
 
 .ws-piece-btn.is-hot .piece-tile {
@@ -5800,6 +5797,9 @@ body,
 }
 
 .flow-legend-hint {
+  flex: 1;
+  min-width: 0;
+  text-align: right;
   color: var(--marsh-text-muted);
   font-size: 10.5px;
 }
@@ -5904,6 +5904,8 @@ body,
 .ws-handoff-strip {
   position: relative;
   z-index: 2;
+  height: 172px;
+  flex-shrink: 0;
   padding: 9px 11px;
   border-radius: 10px;
   background: var(--marsh-surface);
@@ -5916,16 +5918,31 @@ body,
   display: flex;
   align-items: center;
   gap: 8px;
+  min-height: 20px;
+  white-space: nowrap;
+}
+
+.ws-handoff-head .strong {
+  flex: 1;
+  min-width: 0;
 }
 
 .ws-handoff-list {
   display: flex;
   flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
   gap: 3px;
+}
+
+.ws-handoff-empty {
+  margin: auto;
 }
 
 .ws-handoff-row {
   width: 100%;
+  flex-shrink: 0;
   display: flex;
   align-items: center;
   gap: 7px;
@@ -5961,7 +5978,7 @@ body,
 .ws-handoff-route {
   font-weight: 600;
   color: var(--marsh-accent);
-  white-space: nowrap;
+  max-width: 65%;
   flex-shrink: 0;
 }
 
