@@ -6,7 +6,8 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { createDashboardClient, type DashboardClient } from "../ui/src/client";
 import { LegionView } from "../ui/src/components/LegionView";
-import type { LegionMember } from "../ui/src/types";
+import { describeRef } from "../ui/src/context-refs";
+import type { LegionMember, LegionStallFinding } from "../ui/src/types";
 import * as utils from "../ui/src/utils";
 
 let root: Root;
@@ -43,6 +44,12 @@ async function rightClick(selector: string, shiftKey = false) {
   return event.defaultPrevented;
 }
 
+async function shiftClick(selector: string) {
+  const event = new MouseEvent("click", { bubbles: true, cancelable: true, shiftKey: true });
+  await act(async () => { find(selector).dispatchEvent(event); });
+  return event.defaultPrevented;
+}
+
 async function mount(canUpdateModelContext = true) {
   const worker = (name: string, status: LegionMember["status"]) => ({
     name, status, role: name === "coordinator" ? "coordinator" : "worker",
@@ -57,7 +64,7 @@ async function mount(canUpdateModelContext = true) {
     seq: 42, author: "dev", channel: "ops", text: `Review\n  results ${"x".repeat(240)} hidden tail`,
     tags: [], mentions: ["qa-1"], channelMentions: [], screenshots: [], citations: [],
   }];
-  const stalls = [{
+  const stalls: LegionStallFinding[] = [{
     kind: "silent_working", member: "dev", ageMs: 120000,
     message: "No activity", recommendedAction: "Inspect the worker log",
   }];
@@ -79,15 +86,16 @@ async function mount(canUpdateModelContext = true) {
     syncAttachedContext: vi.fn<DashboardClient["syncAttachedContext"]>().mockResolvedValue(true),
     startBackgroundConversation: vi.fn(),
   };
+  const dashboard = client as unknown as DashboardClient;
   const onToast = vi.fn();
   const render = (refreshTick = 0) => act(async () => {
     root.render(createElement(LegionView, {
-      client: client as unknown as DashboardClient, isNarrow: false, refreshTick, nowMs: Date.now(),
+      client: dashboard, isNarrow: false, refreshTick, nowMs: Date.now(),
       liveByTaskId: {}, onJumpToTask: vi.fn(), onToast,
     }));
   });
   await render();
-  return { client, render, members, stalls, onToast };
+  return { client, render, members, stalls, onToast, overview: () => dashboard.getLegionOverview("alpha") };
 }
 
 const legion = 'Legion "Team alpha" (alpha)';
@@ -156,6 +164,7 @@ it("attaches one block per gesture without changing filters, tabs, draft focus o
   await click(".attention-bar-head");
   await click(".attention-row .ref-pin");
   expect(find('[role="tab"][aria-selected="true"]').textContent).toContain("Overview");
+  expect(find(".ref-pin[aria-pressed]")).toBeNull();
   expect(tray()).toBeNull();
 
   await tab("Members");
@@ -174,6 +183,7 @@ it("attaches one block per gesture without changing filters, tabs, draft focus o
     expect(document.activeElement).toBe(draft);
   }
   expect(find('[role="tab"][aria-selected="true"]').textContent).toContain("Board");
+  expect(find(".ref-pin[aria-pressed]")).toBeNull();
   expect(client.syncAttachedContext.mock.calls).toEqual([
     [[workerBlock]], [[commanderBlock]], [[stallBlock]], [[workerBlock]], [[workerBlock]],
     [[postBlock]], [[postBlock]],
@@ -202,12 +212,14 @@ it("keeps Flow references separate from pinned handoffs in the fixed inspector a
   expect(strip.textContent).toContain("Handoffs · @dev");
   expect(getComputedStyle(strip).height).toBe("172px");
   expect(find(".ws-detail-card")).toBeNull();
+  expect(find(".ref-pin[aria-pressed]")).toBeNull();
   await click(".player-row .segmented button:last-child");
   const trace = '.mentions-svg [aria-label="Trace handoffs for @dev"]';
   const pinned = find(trace).getAttribute("aria-pressed");
   await click(`.mentions-svg ${dev}`);
   expect(await rightClick(trace)).toBe(true);
   expect(find(trace).getAttribute("aria-pressed")).toBe(pinned);
+  expect(find(".ref-pin[aria-pressed]")).toBeNull();
   expect(client.syncAttachedContext.mock.calls.slice(1)).toEqual(Array(6).fill([[workerBlock]]));
   expect(client.startBackgroundConversation).not.toHaveBeenCalled();
   expect(client.runLegionAction).not.toHaveBeenCalled();
@@ -233,17 +245,84 @@ it("leaves text selections and nested interactive controls to the browser", asyn
 it("copies on Shift+click and Shift+right-click without sending context", async () => {
   const { client, onToast } = await mount();
   const copy = vi.spyOn(utils, "copyText").mockResolvedValue(true);
-  const event = new MouseEvent("click", { bubbles: true, cancelable: true, shiftKey: true });
-  await act(async () => { find(dev).dispatchEvent(event); });
-  expect(event.defaultPrevented).toBe(true);
+  expect(await shiftClick(dev)).toBe(true);
   expect(find(".filter-banner")).toBeNull();
   expect(copy).toHaveBeenCalledExactlyOnceWith(workerBlock);
   expect(onToast).toHaveBeenCalledWith("Copied @dev ref", "success");
   expect(await rightClick(".deck-lead", true)).toBe(true);
   expect(copy).toHaveBeenLastCalledWith(commanderBlock);
+  expect(onToast).toHaveBeenLastCalledWith("Copied @coordinator ref", "success");
   expect(client.syncAttachedContext).not.toHaveBeenCalled();
   expect(client.startBackgroundConversation).not.toHaveBeenCalled();
   expect(client.runLegionAction).not.toHaveBeenCalled();
+});
+
+it.each(["click", "right-click"])("copies alerts, posts and graph references on Shift+%s", async (gesture) => {
+  const { client, onToast } = await mount();
+  const copy = vi.spyOn(utils, "copyText").mockResolvedValue(true);
+  const invoke = (button: string, item: string) =>
+    gesture === "click" ? shiftClick(button) : rightClick(item, true);
+
+  await click(".attention-bar-head");
+  expect(await invoke(".attention-row .ref-pin", ".attention-row")).toBe(true);
+  expect(copy).toHaveBeenCalledExactlyOnceWith(stallBlock);
+  expect(onToast).toHaveBeenLastCalledWith("Copied Stall @dev ref", "success");
+
+  await tab("Board");
+  const draft = find<HTMLTextAreaElement>(".board-composer textarea");
+  draft.focus();
+  expect(await invoke(".board-msg-head .ref-pin", ".board-author")).toBe(true);
+  expect(copy).toHaveBeenNthCalledWith(2, postBlock);
+  expect(onToast).toHaveBeenLastCalledWith("Copied #42 ref", "success");
+  expect(document.activeElement).toBe(draft);
+
+  await tab("Flow");
+  expect(await invoke(`.ws-cluster-pieces ${dev}`, ".ws-piece-btn.status-working")).toBe(true);
+  expect(copy).toHaveBeenNthCalledWith(3, workerBlock);
+  expect(find(".ws-handoff-head").textContent).toContain("Recent Handoffs");
+  await click(".player-row .segmented button:last-child");
+  const trace = '.mentions-svg [aria-label="Trace handoffs for @dev"]';
+  expect(await invoke(`.mentions-svg ${dev}`, trace)).toBe(true);
+  expect(copy).toHaveBeenNthCalledWith(4, workerBlock);
+  expect(find(trace).getAttribute("aria-pressed")).toBe("false");
+  expect(onToast.mock.calls.slice(2)).toEqual([
+    ["Copied @dev ref", "success"], ["Copied @dev ref", "success"],
+  ]);
+  expect(client.syncAttachedContext).not.toHaveBeenCalled();
+});
+
+it("attaches the latest stopped or killed status and describes a removed worker as ended", async () => {
+  const { client, members, render, overview } = await mount();
+  const original = (await overview()).members[1];
+  await tab("Members");
+  members[1].status = "stopped";
+  await render(1);
+  await click(`.mrow.status-stopped ${dev}`);
+  expect(client.syncAttachedContext).toHaveBeenCalledExactlyOnceWith([workerBlock.replace("working", "stopped")]);
+  members[1].status = "killed";
+  await render(2);
+  await click(".mgroup-retired .mgroup-toggle");
+  await click(`.mgroup-retired ${dev}`);
+  expect(client.syncAttachedContext).toHaveBeenLastCalledWith([workerBlock.replace("working", "killed")]);
+  members.splice(1, 1);
+  await render(3);
+  expect(find(dev)).toBeNull();
+  expect(describeRef(original, await overview())).toEqual({
+    label: "@dev", badge: "ended", text: workerBlock.replace("working", "ended"),
+  });
+  expect(client.syncAttachedContext).toHaveBeenCalledTimes(2);
+});
+
+it("attaches an unnamed stall without a member prefix", async () => {
+  const { client, stalls, render, onToast } = await mount();
+  stalls[0].member = undefined;
+  await render(1);
+  await click(".attention-bar-head");
+  await click('.attention-row [aria-label="Attach Stall to chat"]');
+  expect(client.syncAttachedContext).toHaveBeenCalledExactlyOnceWith([
+    `Stall (2m · silent_working) — "Inspect the worker log"\n${legion}`,
+  ]);
+  expect(onToast).toHaveBeenCalledExactlyOnceWith("Attached Stall to chat", "success");
 });
 
 it.each([false, true])("falls back to copying when attachment is unavailable (supported=%s)", async (supported) => {
@@ -259,6 +338,32 @@ it.each([false, true])("falls back to copying when attachment is unavailable (su
   expect(onToast).toHaveBeenLastCalledWith(supported ? "Attach failed" : "Copy failed", "error");
   expect(client.syncAttachedContext).toHaveBeenCalledTimes(supported ? 2 : 0);
   expect(tray()).toBeNull();
+});
+
+it("copies the selected post through execCommand when the secure clipboard rejects the write", async () => {
+  const { client, onToast } = await mount();
+  await tab("Board");
+  const draft = find<HTMLTextAreaElement>(".board-composer textarea");
+  draft.focus();
+  vi.stubGlobal("isSecureContext", true);
+  const write = vi.spyOn(navigator.clipboard, "writeText").mockRejectedValue(new Error("denied"));
+  const command = vi.fn(() => {
+    const active = document.activeElement as HTMLTextAreaElement;
+    return active !== draft && active.value.slice(active.selectionStart, active.selectionEnd) === postBlock;
+  });
+  Object.defineProperty(document, "execCommand", { configurable: true, value: command });
+  try {
+    await shiftClick(".board-msg-head .ref-pin");
+    expect(write).toHaveBeenCalledExactlyOnceWith(postBlock);
+    expect(command).toHaveBeenCalledExactlyOnceWith("copy");
+    expect(write).toHaveBeenCalledBefore(command);
+    expect(onToast).toHaveBeenCalledExactlyOnceWith("Copied #42 ref", "success");
+    expect(document.activeElement).toBe(draft);
+    expect(document.querySelector("body > textarea")).toBeNull();
+    expect(client.syncAttachedContext).not.toHaveBeenCalled();
+  } finally {
+    Reflect.deleteProperty(document, "execCommand");
+  }
 });
 
 it("restores Board draft focus even if the legacy clipboard command throws", async () => {
