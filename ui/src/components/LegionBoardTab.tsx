@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ChessPieceTile } from "../chess-pieces";
 import type { DashboardClient } from "../client";
 import type {
@@ -19,6 +19,7 @@ interface LegionBoardTabProps {
   messages: LegionBoardMessage[];
   initialChannel?: string;
   composerPrefill?: string;
+  onComposerPrefillConsumed?: () => void;
   canMutate: boolean;
   nowMs: number;
   onRefresh: () => Promise<void> | void;
@@ -34,6 +35,7 @@ export const LegionBoardTab: React.FC<LegionBoardTabProps> = ({
   messages,
   initialChannel,
   composerPrefill,
+  onComposerPrefillConsumed,
   canMutate,
   nowMs,
   onRefresh,
@@ -47,21 +49,26 @@ export const LegionBoardTab: React.FC<LegionBoardTabProps> = ({
   const [follow, setFollow] = useState(true);
   const [showFilters, setShowFilters] = useState(false);
 
-  const [draftChannel, setDraftChannel] = useState("main");
+  const jumpChannel = channels.find((ch) => ch.name === initialChannel && !ch.archived)?.name;
+  const [draftChannel, setDraftChannel] = useState(jumpChannel ?? "main");
   const [draftText, setDraftText] = useState("");
   const [wakeOnPost, setWakeOnPost] = useState(true);
   const [sending, setSending] = useState(false);
-  const feedEndRef = useRef<HTMLDivElement | null>(null);
+  const feedRef = useRef<HTMLDivElement | null>(null);
+  const position = useRef({ top: 0, atBottom: true });
+  const previousFeed = useRef<{ channel: string; seq: number; follow: boolean } | null>(null);
 
   useEffect(() => {
     if (initialChannel !== undefined) setActiveChannel(initialChannel);
-  }, [initialChannel]);
+    if (jumpChannel) setDraftChannel(jumpChannel);
+  }, [initialChannel, jumpChannel]);
 
   useEffect(() => {
     if (composerPrefill) {
       setDraftText((prev) => (prev ? prev : composerPrefill));
+      onComposerPrefillConsumed?.();
     }
-  }, [composerPrefill]);
+  }, [composerPrefill, onComposerPrefillConsumed]);
 
   const channelCounts = useMemo(() => {
     const map = new Map<string, number>();
@@ -85,11 +92,30 @@ export const LegionBoardTab: React.FC<LegionBoardTabProps> = ({
     });
   }, [activeChannel, authorFilter, messages, search, tagFilter]);
 
-  useEffect(() => {
-    if (follow && feedEndRef.current) {
-      feedEndRef.current.scrollIntoView({ behavior: "smooth", block: "end" });
+  const latestSeq = messages.at(-1)?.seq ?? 0;
+  const visibleSeq = filtered.at(-1)?.seq ?? 0;
+  useLayoutEffect(() => {
+    const feed = feedRef.current;
+    if (!feed) return;
+    const prev = previousFeed.current;
+    previousFeed.current = { channel: activeChannel, seq: latestSeq, follow };
+    if (!prev || prev.channel !== activeChannel || (follow && !prev.follow)) {
+      const pin = () => {
+        feed.scrollTop = feed.scrollHeight;
+        position.current = { top: feed.scrollTop, atBottom: true };
+      };
+      pin();
+      const frame = requestAnimationFrame(() => {
+        if (position.current.atBottom) pin();
+      });
+      return () => cancelAnimationFrame(frame);
     }
-  }, [filtered.length, follow]);
+    // Compare against the whole feed so clearing a filter can't look like an append.
+    if (follow && position.current.atBottom && visibleSeq > prev.seq) {
+      position.current.top = feed.scrollTop;
+      feed.scrollTo({ top: feed.scrollHeight, behavior: "smooth" });
+    }
+  }, [activeChannel, follow, latestSeq, visibleSeq]);
 
   const handleSend = async () => {
     const trimmed = draftText.trim();
@@ -163,7 +189,7 @@ export const LegionBoardTab: React.FC<LegionBoardTabProps> = ({
                 className={`filter-chip xs ${activeChannel === ch.name ? "active" : ""}`}
                 onClick={() => {
                   setActiveChannel(ch.name);
-                  setDraftChannel(ch.name);
+                  if (!ch.archived) setDraftChannel(ch.name);
                 }}
               >
                 #{ch.name} <span className="chip-count">{channelCounts.get(ch.name) ?? 0}</span>
@@ -219,7 +245,15 @@ export const LegionBoardTab: React.FC<LegionBoardTabProps> = ({
       </div>
 
       {/* Dense Tactical Messages Feed */}
-      <div className="board-feed">
+      <div
+        className="board-feed"
+        ref={feedRef}
+        onScroll={({ currentTarget: feed }) => {
+          const atBottom = feed.scrollHeight - feed.clientHeight - feed.scrollTop <= 2;
+          if (!atBottom && feed.scrollTop < position.current.top) setFollow(false);
+          position.current = { top: feed.scrollTop, atBottom };
+        }}
+      >
         <div className="legion-col board-feed-list">
           {filtered.length === 0 ? (
             <div className="empty-state">
@@ -304,7 +338,6 @@ export const LegionBoardTab: React.FC<LegionBoardTabProps> = ({
               );
             })
           )}
-          <div ref={feedEndRef} />
         </div>
       </div>
 

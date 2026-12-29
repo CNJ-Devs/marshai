@@ -57,6 +57,13 @@ export const RefreshIcon: React.FC<IconProps> = ({ size, className }) => (
   </svg>
 );
 
+export const PanelLeftOpenIcon: React.FC<IconProps> = ({ size, className }) => (
+  <svg {...base(size, className)}>
+    <rect x="2" y="3" width="20" height="18" rx="3" />
+    <path d="M9 3v18m5-12 3 3-3 3" />
+  </svg>
+);
+
 export const SearchIcon: React.FC<IconProps> = ({ size, className }) => (
   <svg {...base(size, className)}>
     <circle cx="11" cy="11" r="8" />

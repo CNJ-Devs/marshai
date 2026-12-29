@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useId, useRef, useState } from "react";
 import type { DashboardClient } from "../client";
 import type {
   DashboardLegionBoardResponse,
@@ -12,6 +12,7 @@ import {
   CheckIcon,
   CloseIcon,
   CrownIcon,
+  PanelLeftOpenIcon,
   PlusIcon,
 } from "./Icons";
 import { LegionBoardTab } from "./LegionBoardTab";
@@ -69,6 +70,31 @@ export const LegionView: React.FC<LegionViewProps> = ({
   const [boardChannel, setBoardChannel] = useState<string | undefined>(undefined);
   const [composerPrefill, setComposerPrefill] = useState<string | undefined>(undefined);
   const [highlightedMember, setHighlightedMember] = useState<string | null>(null);
+  const [confirmFinish, setConfirmFinish] = useState(false);
+  const [finishingId, setFinishingId] = useState<string | null>(null);
+  const finishing = finishingId !== null && finishingId === selectedId;
+
+  const sidebarId = useId();
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const closeRef = useRef<HTMLButtonElement>(null);
+
+  useEffect(() => {
+    if (!drawerOpen) return;
+    if (!isNarrow) {
+      setDrawerOpen(false);
+      return;
+    }
+    closeRef.current?.focus();
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setDrawerOpen(false);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      triggerRef.current?.focus();
+    };
+  }, [drawerOpen, isNarrow]);
 
   // Create legion modal
   const [showCreate, setShowCreate] = useState(false);
@@ -83,15 +109,29 @@ export const LegionView: React.FC<LegionViewProps> = ({
   const callbacksRef = useRef({ onLegionsMeta, onRefreshingChange });
   callbacksRef.current = { onLegionsMeta, onRefreshingChange };
   const selectedIdRef = useRef<string | null>(selectedId);
-  selectedIdRef.current = selectedId;
   const pendingForceRef = useRef<{ silent?: boolean; forceLegionId?: string } | null>(null);
   const refreshAllRef = useRef<
     (opts?: { silent?: boolean; forceLegionId?: string }) => Promise<void>
   >(async () => undefined);
 
+  const selectLegion = useCallback((id: string | null) => {
+    if (selectedIdRef.current === id) return;
+    selectedIdRef.current = id;
+    setSelectedId(id);
+    setOverview(null);
+    setBoard(null);
+    setBoardChannel(undefined);
+    setComposerPrefill(undefined);
+    setHighlightedMember(null);
+    setConfirmFinish(false);
+    setError(null);
+    setLoading(true);
+  }, []);
+
   const refreshAll = useCallback(
     async (opts?: { silent?: boolean; forceLegionId?: string }) => {
       if (!mountedRef.current) return;
+      if (opts?.forceLegionId) selectLegion(opts.forceLegionId);
       if (inFlightRef.current) {
         if (opts?.forceLegionId || !opts?.silent) {
           pendingForceRef.current = {
@@ -105,7 +145,7 @@ export const LegionView: React.FC<LegionViewProps> = ({
       if (!opts?.silent) callbacksRef.current.onRefreshingChange?.(true);
       try {
         const listRes = await client.listLegions(50);
-        if (!mountedRef.current) return;
+        if (!mountedRef.current || pendingForceRef.current?.forceLegionId) return;
         setLegions(listRes.legions);
         setCanMutate(listRes.can_mutate_legions);
         const activeCount = listRes.legions.filter((s) => s.status === "active").length;
@@ -119,11 +159,7 @@ export const LegionView: React.FC<LegionViewProps> = ({
             ? currentSelected
             : listRes.legions[0]?.legion_id ?? null);
 
-        if (targetId !== currentSelected) {
-          selectedIdRef.current = targetId;
-          setSelectedId(targetId);
-        }
-
+        selectLegion(targetId);
         if (targetId) {
           const [ovRes, bdRes] = await Promise.all([
             client.getLegionOverview(targetId),
@@ -132,18 +168,15 @@ export const LegionView: React.FC<LegionViewProps> = ({
           if (!mountedRef.current || selectedIdRef.current !== targetId) return;
           setOverview(ovRes);
           setBoard(bdRes);
-        } else {
-          setOverview(null);
-          setBoard(null);
         }
         setError(null);
       } catch (err) {
-        if (!mountedRef.current) return;
+        if (!mountedRef.current || pendingForceRef.current?.forceLegionId) return;
         setError(err instanceof Error ? err.message : String(err));
       } finally {
         inFlightRef.current = false;
         if (mountedRef.current) {
-          setLoading(false);
+          if (!pendingForceRef.current?.forceLegionId) setLoading(false);
           callbacksRef.current.onRefreshingChange?.(false);
           const queued = pendingForceRef.current;
           if (queued) {
@@ -155,7 +188,7 @@ export const LegionView: React.FC<LegionViewProps> = ({
         }
       }
     },
-    [client]
+    [client, selectLegion]
   );
   refreshAllRef.current = refreshAll;
 
@@ -196,27 +229,6 @@ export const LegionView: React.FC<LegionViewProps> = ({
     }
   }, [refreshTick, refreshAll]);
 
-  useEffect(() => {
-    if (!selectedId) return;
-    let cancelled = false;
-    void Promise.all([
-      client.getLegionOverview(selectedId),
-      client.getLegionBoard({ legionId: selectedId, limit: 300 }),
-    ])
-      .then(([ovRes, bdRes]) => {
-        if (cancelled) return;
-        setOverview(ovRes);
-        setBoard(bdRes);
-      })
-      .catch((err) => {
-        if (cancelled) return;
-        setError(err instanceof Error ? err.message : String(err));
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [client, selectedId]);
-
   const hasWorking = legions.some((s) => s.counts.working > 0);
   useDashboardPolling(refreshAll, hasWorking ? 2500 : 4000);
 
@@ -245,7 +257,9 @@ export const LegionView: React.FC<LegionViewProps> = ({
   };
 
   const handleFinish = async () => {
-    if (!selectedId) return;
+    if (!selectedId || finishing || !confirmFinish) return;
+    setFinishingId(selectedId);
+    setConfirmFinish(false);
     try {
       await client.runLegionAction({
         action: "finish",
@@ -256,6 +270,8 @@ export const LegionView: React.FC<LegionViewProps> = ({
       await refreshAll({ silent: true });
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), "error");
+    } finally {
+      setFinishingId((id) => id === selectedId ? null : id);
     }
   };
 
@@ -266,165 +282,171 @@ export const LegionView: React.FC<LegionViewProps> = ({
 
   return (
     <main className={`workspace legion-workspace ${isNarrow ? "narrow" : "split"}`}>
-      {!isNarrow && (
-        <aside className="list-pane legion-sidebar">
-          <div className="legion-sidebar-head">
-            <span className="strong sm">Legions</span>
-            <span className="mono muted xs">{legions.length}</span>
-            <span className="meta-spacer" />
-            {canMutate && legions.length > 0 && (
-              <button
-                type="button"
-                className="btn xs ghost"
-                onClick={() => setShowCreate(true)}
-              >
-                <PlusIcon size={11} /> New
-              </button>
-            )}
-          </div>
-
-          <div className="task-list-scroll">
-            {loading && legions.length === 0 ? (
-              <div className="panel-loading">
-                <span className="spinner-xs" /> Loading legions…
-              </div>
-            ) : legions.length === 0 ? (
-              <div className="sidebar-empty-note">
-                <div className="sidebar-empty-title">No legions yet</div>
-                <div className="muted xs">
-                  Active and completed multi-agent legions appear here.
-                </div>
-              </div>
-            ) : (
-              <div className="task-card-list">
-                {legions.map((s) => (
-                  <button
-                    key={s.legion_id}
-                    type="button"
-                    className={`task-card legion-card ${selectedId === s.legion_id ? "selected" : ""}`}
-                    onClick={() => setSelectedId(s.legion_id)}
-                  >
-                    <div className="task-card-top">
-                      <div className="task-card-title-wrap">
-                        <span
-                          className={`status-dot ${s.counts.working > 0 ? "pulse" : ""}`}
-                          style={{
-                            color:
-                              s.counts.working > 0
-                                ? "var(--marsh-info)"
-                                : s.status === "finished"
-                                  ? "var(--marsh-ok)"
-                                  : "var(--marsh-text-muted)",
-                          }}
-                        />
-                        <span className="task-card-title">{s.title}</span>
-                      </div>
-                      <span className="mono xs muted">{s.progress_pct}%</span>
-                    </div>
-                    {s.goal && <div className="task-card-snippet">{s.goal}</div>}
-                    <div className="task-card-foot">
-                      <span className="xs muted">
-                        {s.counts.working > 0 ? `${s.counts.working} active` : s.status}
-                        {" · "}
-                        {s.counts.total} members
-                      </span>
-                      {s.stalls_count > 0 && (
-                        <span className="xs warn inline-flex-gap">
-                          <AlertIcon size={10} /> {s.stalls_count}
-                        </span>
-                      )}
-                      <span className="meta-spacer" />
-                      <span className="mono muted xs">{formatRelativeAge(s.updated_at, nowMs)}</span>
-                    </div>
-                  </button>
-                ))}
-              </div>
-            )}
-          </div>
-        </aside>
+      {isNarrow && (
+        <div
+          className={`legion-drawer-backdrop ${drawerOpen ? "open" : ""}`}
+          aria-hidden="true"
+          onClick={() => setDrawerOpen(false)}
+        />
       )}
+      <aside
+        id={sidebarId}
+        aria-label="Legions"
+        className="list-pane legion-sidebar"
+        inert={isNarrow && !drawerOpen}
+      >
+        <div className="legion-sidebar-head">
+          <span className="strong sm">Legions</span>
+          <span className="mono muted xs">{legions.length}</span>
+          <span className="meta-spacer" />
+          {canMutate && (
+            <button
+              type="button"
+              className="btn xs ghost"
+              onClick={() => {
+                setDrawerOpen(false);
+                setShowCreate(true);
+              }}
+            >
+              <PlusIcon size={11} /> New
+            </button>
+          )}
+          {isNarrow && (
+            <button
+              ref={closeRef}
+              type="button"
+              className="icon-btn ghost xs"
+              aria-label="Close Legion list"
+              onClick={() => setDrawerOpen(false)}
+            >
+              <CloseIcon size={14} />
+            </button>
+          )}
+        </div>
 
-      <section className="detail-pane legion-detail-pane">
-        {error && <div className="callout err margin-sm">{error}</div>}
+        <div className="task-list-scroll">
+          {loading && legions.length === 0 ? (
+            <div className="panel-loading">
+              <span className="spinner-xs" /> Loading legions…
+            </div>
+          ) : legions.length === 0 ? (
+            <div className="sidebar-empty-note">
+              <div className="sidebar-empty-title">No legions yet</div>
+              <div className="muted xs">
+                Active and completed multi-agent legions appear here.
+              </div>
+            </div>
+          ) : (
+            <div className="task-card-list">
+              {legions.map((s) => (
+                <button
+                  key={s.legion_id}
+                  type="button"
+                  className={`task-card legion-card ${selectedId === s.legion_id ? "selected" : ""}`}
+                  aria-current={selectedId === s.legion_id}
+                  onClick={() => {
+                    setDrawerOpen(false);
+                    void refreshAll({ forceLegionId: s.legion_id });
+                  }}
+                >
+                  <div className="task-card-top">
+                    <div className="task-card-title-wrap">
+                      <span
+                        className={`status-dot ${s.counts.working > 0 ? "pulse" : ""}`}
+                        style={{
+                          color:
+                            s.counts.working > 0
+                              ? "var(--marsh-info)"
+                              : s.status === "finished"
+                                ? "var(--marsh-ok)"
+                                : "var(--marsh-text-muted)",
+                        }}
+                      />
+                      <span className="task-card-title">{s.title}</span>
+                    </div>
+                    <span className="mono xs muted">{s.progress_pct}%</span>
+                  </div>
+                  {s.goal && <div className="task-card-snippet">{s.goal}</div>}
+                  <div className="task-card-foot">
+                    <span className="xs muted">
+                      {s.counts.working > 0 ? `${s.counts.working} active` : s.status}
+                      {" · "}
+                      {s.counts.total} members
+                    </span>
+                    {s.stalls_count > 0 && (
+                      <span className="xs warn inline-flex-gap">
+                        <AlertIcon size={10} /> {s.stalls_count}
+                      </span>
+                    )}
+                    <span className="meta-spacer" />
+                    <span className="mono muted xs">{formatRelativeAge(s.updated_at, nowMs)}</span>
+                  </div>
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+      </aside>
 
-        {!overview ? (
-          <div className="detail-empty">
-            <div className="empty-emblem is-king">
-              <CrownIcon size={26} />
-            </div>
-            <div className="detail-empty-title">
-              {loading ? "Loading legion…" : "No active legion"}
-            </div>
-            <div className="muted sm detail-empty-sub">
-              {canMutate ? (
-                <>
-                  Launch a coordinated multi-agent legion with <code>marshai_legion</code>, or create one directly here.
-                </>
-              ) : (
-                <>
-                  Launch a coordinated multi-agent legion with <code>marshai_legion</code> in your host agent to watch live board handoffs and progress here.
-                </>
-              )}
-            </div>
-            {canMutate && (
-              <button
-                type="button"
-                className="btn sm primary"
-                onClick={() => setShowCreate(true)}
-              >
-                <PlusIcon size={13} /> New Legion
-              </button>
-            )}
-          </div>
-        ) : (
-          <>
-            {/* Compact Tactical header (~66px total including underline tabs) */}
-            <header className="legion-compact-header">
-              <div className="legion-compact-row">
-                {isNarrow && legions.length > 1 ? (
-                  <select
-                    className="select xs legion-title-select"
-                    value={selectedId ?? ""}
-                    onChange={(e) => setSelectedId(e.target.value)}
-                    aria-label="Select legion"
+      <section className="detail-pane legion-detail-pane" inert={isNarrow && drawerOpen}>
+        {(overview || isNarrow) && (
+          <header className="legion-compact-header">
+            <div className="legion-compact-row">
+              <span className="legion-menu-slot" inert={!isNarrow}>
+                <button
+                  ref={triggerRef}
+                  type="button"
+                  className="icon-btn ghost legion-menu-trigger"
+                  aria-label="Toggle Legion list"
+                  title="Legions"
+                  aria-controls={sidebarId}
+                  aria-expanded={isNarrow && drawerOpen}
+                  disabled={!isNarrow}
+                  onClick={() => setDrawerOpen((open) => !open)}
+                >
+                  <PanelLeftOpenIcon size={14} />
+                </button>
+              </span>
+              <h2 className="legion-title truncate">{overview?.legion.title ?? "Legions"}</h2>
+              <span className="meta-spacer" />
+
+              <div className="legion-head-actions">
+                {canMutate && overview?.legion.status === "active" && !confirmFinish && (
+                  <button
+                    type="button"
+                    className="btn xs ghost"
+                    disabled={finishing}
+                    onClick={() => setConfirmFinish(true)}
+                    title="Mark legion finished"
                   >
-                    {legions.map((s) => (
-                      <option key={s.legion_id} value={s.legion_id}>
-                        {s.title}
-                      </option>
-                    ))}
-                  </select>
-                ) : (
-                  <h2 className="legion-title">{overview.legion.title}</h2>
+                    <CheckIcon size={11} /> {finishing ? "Finishing…" : "Finish"}
+                  </button>
                 )}
+              </div>
+            </div>
 
-                <span className="meta-spacer" />
-
-                <div className="legion-head-actions">
-                  {canMutate && overview.legion.status === "active" && (
-                    <button
-                      type="button"
-                      className="btn xs ghost"
-                      onClick={() => void handleFinish()}
-                      title="Mark legion finished"
-                    >
-                      <CheckIcon size={11} /> Finish
-                    </button>
-                  )}
-                  {isNarrow && canMutate && (
-                    <button
-                      type="button"
-                      className="icon-btn ghost xs"
-                      onClick={() => setShowCreate(true)}
-                      title="New Legion"
-                      aria-label="New Legion"
-                    >
-                      <PlusIcon size={13} />
-                    </button>
+            {canMutate && overview?.legion.status === "active" && confirmFinish && (
+              <div className="inline-popover danger">
+                <div className="xs" role="alert">
+                  Finish <strong>{overview.legion.title}</strong>? This can't be undone.
+                  {overview.counts.working > 0 && (
+                    <strong>
+                      {" "}{overview.counts.working} {overview.counts.working === 1 ? "member is" : "members are"} still working.
+                    </strong>
                   )}
                 </div>
+                <div className="form-actions">
+                  <button type="button" className="btn xs ghost" onClick={() => setConfirmFinish(false)}>
+                    Cancel
+                  </button>
+                  <button type="button" className="btn xs danger" onClick={() => void handleFinish()}>
+                    Confirm Finish
+                  </button>
+                </div>
               </div>
+            )}
 
+            {overview && (
               <nav className="legion-underline-tabs" role="tablist" aria-label="Legion views">
                 {(
                   [
@@ -432,7 +454,7 @@ export const LegionView: React.FC<LegionViewProps> = ({
                     {
                       id: "board",
                       label: "Board",
-                      count: board?.messages.length ?? overview.counts.messages,
+                      count: overview.counts.messages,
                     },
                     {
                       id: "members",
@@ -456,80 +478,114 @@ export const LegionView: React.FC<LegionViewProps> = ({
                   </button>
                 ))}
               </nav>
-            </header>
+            )}
+          </header>
+        )}
+        {error && <div className="callout err margin-sm">{error}</div>}
 
-            <div className="legion-tab-content">
-              <div key={tab} className="tab-transition-panel">
-                {tab === "overview" && (
-                  <LegionOverviewTab
-                    overview={overview}
-                    nowMs={nowMs}
-                    liveByTaskId={liveByTaskId}
-                    onJumpToBoard={(ch) => {
-                      setBoardChannel(ch);
-                      setTab("board");
-                    }}
-                    onJumpToMember={jumpToMember}
-                    onJumpToTask={onJumpToTask}
-                    onToast={onToast}
-                  />
-                )}
-                {tab === "board" && (
-                  <LegionBoardTab
-                    client={client}
-                    legionId={overview.legion.legionId}
-                    channels={board?.channels ?? overview.legion.channels}
-                    members={overview.members}
-                    messages={board?.messages ?? overview.latestMessages}
-                    initialChannel={boardChannel}
-                    composerPrefill={composerPrefill}
-                    canMutate={canMutate}
-                    nowMs={nowMs}
-                    onRefresh={() => refreshAll({ silent: true })}
-                    onJumpToTask={onJumpToTask}
-                    onToast={onToast}
-                  />
-                )}
-                {tab === "members" && (
-                  <LegionMembersTab
-                    client={client}
-                    legionId={overview.legion.legionId}
-                    members={overview.members}
-                    messages={board?.messages ?? overview.latestMessages}
-                    liveByTaskId={liveByTaskId}
-                    highlightedMember={highlightedMember}
-                    canMutate={canMutate}
-                    nowMs={nowMs}
-                    onRefresh={() => refreshAll({ silent: true })}
-                    onPingMember={(name) => {
-                      setComposerPrefill(`@${name} `);
-                      setTab("board");
-                    }}
-                    onJumpToTask={onJumpToTask}
-                    onToast={onToast}
-                  />
-                )}
-                {tab === "graph" && (
-                  <LegionGraphTab
-                    overview={overview}
-                    members={overview.members}
-                    messages={board?.messages ?? overview.latestMessages}
-                    liveByTaskId={liveByTaskId}
-                    onJumpToMember={jumpToMember}
-                    onJumpToTask={onJumpToTask}
-                    onToast={onToast}
-                  />
-                )}
-                {tab === "raw" && (
-                  <LegionRawTab
-                    client={client}
-                    legionId={overview.legion.legionId}
-                    onToast={onToast}
-                  />
-                )}
-              </div>
+        {!overview && !error && (
+          <div className="detail-empty">
+            <div className="empty-emblem is-king">
+              <CrownIcon size={26} />
             </div>
-          </>
+            <div className="detail-empty-title">
+              {loading ? "Loading legion…" : "No active legion"}
+            </div>
+            <div className="muted sm detail-empty-sub">
+              {canMutate ? (
+                <>
+                  Launch a coordinated multi-agent legion with <code>marshai_legion</code>, or create one directly here.
+                </>
+              ) : (
+                <>
+                  Launch a coordinated multi-agent legion with <code>marshai_legion</code> in your host agent to watch live board handoffs and progress here.
+                </>
+              )}
+            </div>
+            {canMutate && !isNarrow && (
+              <button
+                type="button"
+                className="btn sm primary"
+                onClick={() => setShowCreate(true)}
+              >
+                <PlusIcon size={13} /> New Legion
+              </button>
+            )}
+          </div>
+        )}
+        {overview && (
+          <div className="legion-tab-content">
+            <div key={`${selectedId ?? "none"}-${tab}`} className="tab-transition-panel">
+              {tab === "overview" && (
+                <LegionOverviewTab
+                  overview={overview}
+                  nowMs={nowMs}
+                  liveByTaskId={liveByTaskId}
+                  onJumpToBoard={(ch) => {
+                    setBoardChannel(ch);
+                    setTab("board");
+                  }}
+                  onJumpToMember={jumpToMember}
+                  onJumpToTask={onJumpToTask}
+                  onToast={onToast}
+                />
+              )}
+              {tab === "board" && (
+                <LegionBoardTab
+                  client={client}
+                  legionId={overview.legion.legionId}
+                  channels={board?.channels ?? overview.legion.channels}
+                  members={overview.members}
+                  messages={board?.messages ?? overview.latestMessages}
+                  initialChannel={boardChannel}
+                  composerPrefill={composerPrefill}
+                  onComposerPrefillConsumed={() => setComposerPrefill(undefined)}
+                  canMutate={canMutate}
+                  nowMs={nowMs}
+                  onRefresh={() => refreshAll({ silent: true })}
+                  onJumpToTask={onJumpToTask}
+                  onToast={onToast}
+                />
+              )}
+              {tab === "members" && (
+                <LegionMembersTab
+                  client={client}
+                  legionId={overview.legion.legionId}
+                  members={overview.members}
+                  messages={board?.messages ?? overview.latestMessages}
+                  liveByTaskId={liveByTaskId}
+                  highlightedMember={highlightedMember}
+                  canMutate={canMutate}
+                  nowMs={nowMs}
+                  onRefresh={() => refreshAll({ silent: true })}
+                  onPingMember={(name) => {
+                    setComposerPrefill(`@${name} `);
+                    setTab("board");
+                  }}
+                  onJumpToTask={onJumpToTask}
+                  onToast={onToast}
+                />
+              )}
+              {tab === "graph" && (
+                <LegionGraphTab
+                  overview={overview}
+                  members={overview.members}
+                  messages={board?.messages ?? overview.latestMessages}
+                  liveByTaskId={liveByTaskId}
+                  onJumpToMember={jumpToMember}
+                  onJumpToTask={onJumpToTask}
+                  onToast={onToast}
+                />
+              )}
+              {tab === "raw" && (
+                <LegionRawTab
+                  client={client}
+                  legionId={overview.legion.legionId}
+                  onToast={onToast}
+                />
+              )}
+            </div>
+          </div>
         )}
       </section>
 

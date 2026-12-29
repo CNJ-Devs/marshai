@@ -247,13 +247,6 @@ body,
   flex-shrink: 0;
 }
 
-.topbar-refresh-btn {
-  width: 26px;
-  height: 26px;
-  padding: 0;
-  flex-shrink: 0;
-}
-
 /* Segmented Controls & Buttons */
 .segmented {
   display: inline-flex;
@@ -316,6 +309,14 @@ body,
 .icon-btn.xs {
   font-size: 11px;
   padding: 3px 7px;
+}
+
+.icon-btn.topbar-refresh-btn,
+.icon-btn.legion-menu-trigger {
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  flex-shrink: 0;
 }
 
 .btn.sm,
@@ -2112,6 +2113,38 @@ body,
   white-space: nowrap;
 }
 
+.legion-workspace {
+  position: relative;
+}
+
+.legion-drawer-backdrop {
+  position: absolute;
+  inset: 0;
+  z-index: 10;
+  background: rgba(0, 0, 0, 0.28);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.18s ease;
+}
+
+.legion-drawer-backdrop.open {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.legion-workspace.narrow .legion-sidebar {
+  position: absolute;
+  inset: 0 auto 0 0;
+  z-index: 11;
+  width: min(356px, 86%);
+  border-right: 1px solid var(--marsh-border);
+  transition: transform 0.2s ease;
+}
+
+.legion-workspace.narrow .legion-sidebar[inert] {
+  transform: translateX(-100%);
+}
+
 .legion-sidebar-head {
   display: flex;
   align-items: center;
@@ -2166,6 +2199,16 @@ body,
   display: flex;
   flex-direction: column;
   overflow: hidden;
+}
+
+.legion-sidebar .task-list-scroll,
+.legion-ov-scroll,
+.legion-members-pane,
+.legion-raw-pre,
+.board-feed,
+.graph-stage-scroll,
+.ws-handoff-list {
+  scrollbar-gutter: stable;
 }
 
 /* Shimmer strip */
@@ -3796,10 +3839,6 @@ body,
   .topbar-actions {
     gap: 4px;
   }
-  .topbar-refresh-btn {
-    width: 24px;
-    height: 24px;
-  }
   .legion-header {
     padding: 8px 10px 0;
   }
@@ -4071,19 +4110,33 @@ body,
 .legion-compact-row {
   display: flex;
   align-items: center;
-  gap: 8px;
   min-height: 26px;
 }
 
-.legion-title-select {
-  max-width: 215px;
-  height: 24px;
-  font-weight: 600;
+.legion-menu-slot {
+  display: flex;
+  flex-shrink: 0;
+  overflow: hidden;
+  max-width: 26px;
+  margin-right: 8px;
+  opacity: 1;
+  transition: max-width 0.18s ease, margin-right 0.18s ease, opacity 0.15s ease;
+}
+
+.legion-menu-slot[inert] {
+  max-width: 0;
+  margin-right: 0;
+  opacity: 0;
+}
+
+.legion-menu-trigger:focus-visible {
+  outline-offset: -2px;
 }
 
 .legion-head-actions {
   display: inline-flex;
   align-items: center;
+  margin-left: 8px;
   gap: 4px;
   flex-shrink: 0;
 }
@@ -4776,8 +4829,7 @@ body,
 }
 
 .ov-thread-now {
-  padding: 0 12px 9px 26px;
-  margin-top: -3px;
+  padding: 5px 12px 9px 26px;
 }
 
 .ov-thread-body {
@@ -6034,6 +6086,9 @@ body,
   .ws-beam-orb {
     display: none;
   }
+  .legion-workspace.narrow .legion-sidebar,
+  .legion-drawer-backdrop,
+  .legion-menu-slot,
   .collapse-wrap {
     transition: none;
   }
