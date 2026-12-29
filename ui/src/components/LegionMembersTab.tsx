@@ -1,15 +1,17 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { ChessPieceTile } from "../chess-pieces";
-import type { DashboardClient } from "../client";
 import { useRefControls } from "../context-refs";
 import type {
   DashboardExecutorEntry,
   EffortLevel,
   LegionBoardMessage,
+  LegionHumanIntervention,
   LegionMember,
   LegionMemberRole,
+  LegionOverview,
   LegionWorkspaceMode,
 } from "../types";
+import { useLegionAction, type LegionActionProps } from "../useLegionAction";
 import { formatRelativeAge } from "../utils";
 import { DropdownSelect } from "./DropdownSelect";
 import {
@@ -23,19 +25,17 @@ import {
 } from "./Icons";
 import type { LiveTaskSummaryMap } from "./LegionView";
 
-interface LegionMembersTabProps {
-  client: DashboardClient;
+interface LegionMembersTabProps extends LegionActionProps {
+  interventions?: LegionHumanIntervention[];
+  onShowIntervention?: (taskId: string) => void;
   legionId: string;
   members: LegionMember[];
   messages: LegionBoardMessage[];
   liveByTaskId: LiveTaskSummaryMap;
   highlightedMember?: string | null;
-  canMutate: boolean;
   nowMs: number;
-  onRefresh: () => Promise<void> | void;
   onPingMember: (name: string) => void;
   onJumpToTask: (taskId: string) => void;
-  onToast: (msg: string, tone?: "info" | "success" | "error") => void;
 }
 
 const EFFORTS: Array<"" | EffortLevel> = [
@@ -63,6 +63,78 @@ function sessionEffect(member: LegionMember, target?: DashboardExecutorEntry) {
   return changed ? "handoff" : "preserve";
 }
 
+type WorkerRole = Exclude<LegionMemberRole, "candidate" | "coordinator">;
+
+function MemberControls(props: LegionActionProps & {
+  legionId: string;
+  member: LegionMember;
+  showIntervention?: () => void;
+}) {
+  const { member, legionId, showIntervention } = props;
+  const { run, busy } = useLegionAction(props);
+  const [steering, setSteering] = useState(false);
+  const [instruction, setInstruction] = useState("");
+  const target = { legion_id: legionId, name: member.name };
+  const isCurrent = (overview: LegionOverview) => {
+    const latest = overview.members.find((entry) => entry.name === member.name);
+    return latest?.status === member.status &&
+      (latest.currentTaskId ?? latest.lastTaskId) === (member.currentTaskId ?? member.lastTaskId);
+  };
+  if (member.status === "waiting_for_human" || showIntervention) {
+    return (
+      <button
+        type="button" className="mrow-act-btn" disabled={busy}
+        onClick={showIntervention ?? (() => void run({ action: "resume_takeover", ...target }, `Resumed @${member.name}`, isCurrent))}
+      >
+        Resume
+      </button>
+    );
+  }
+  const working = member.status === "working";
+  if (!(member.currentTaskId || (!working && member.lastTaskId))) return null;
+
+  async function steer(event: React.FormEvent) {
+    event.preventDefault();
+    if (!working || !instruction.trim()) return;
+    const ok = await run({ action: "steer", ...target, instruction: instruction.trim() }, `Steered @${member.name}`, isCurrent);
+    if (ok) {
+      setSteering(false);
+      setInstruction("");
+    }
+  }
+
+  return (
+    <>
+      <button
+        type="button" className="mrow-act-btn" disabled={busy}
+        title="Pause this worker for human edits"
+        onClick={() => void run({ action: "take_over", ...target }, `Took over @${member.name}`, isCurrent)}
+      >
+        Take Over
+      </button>
+      {working && (
+        <button
+          type="button" className="mrow-act-btn" aria-expanded={steering} disabled={busy}
+          onClick={() => setSteering((open) => !open)}
+        >
+          Steer
+        </button>
+      )}
+      {working && steering && (
+        <form className="inline-action-row steer-drawer" onSubmit={steer}>
+          <input
+            className="input xs" type="text" value={instruction} disabled={busy}
+            aria-label={`Instruction for @${member.name}`} placeholder="New instruction"
+            onChange={(event) => setInstruction(event.target.value)}
+          />
+          <button type="submit" className="btn xs primary" disabled={busy || !instruction.trim()}>Send instruction</button>
+          <button type="button" className="btn xs ghost" onClick={() => setSteering(false)}>Cancel</button>
+        </form>
+      )}
+    </>
+  );
+}
+
 export const LegionMembersTab: React.FC<LegionMembersTabProps> = ({
   client,
   legionId,
@@ -70,6 +142,8 @@ export const LegionMembersTab: React.FC<LegionMembersTabProps> = ({
   messages,
   liveByTaskId,
   highlightedMember,
+  interventions,
+  onShowIntervention,
   canMutate,
   nowMs,
   onRefresh,
@@ -84,7 +158,7 @@ export const LegionMembersTab: React.FC<LegionMembersTabProps> = ({
   const [showRetired, setShowRetired] = useState(false);
 
   const [name, setName] = useState("");
-  const [role, setRole] = useState<LegionMemberRole>("worker");
+  const [role, setRole] = useState<WorkerRole>("worker");
   const [executor, setExecutor] = useState("");
   const [model, setModel] = useState("");
   const [effort, setEffort] = useState<"" | EffortLevel>("");
@@ -160,7 +234,7 @@ export const LegionMembersTab: React.FC<LegionMembersTabProps> = ({
       members.filter(
         (m) =>
           m !== coordinator &&
-          (m.status === "working" || m.status === "stopped") &&
+          (m.status === "working" || m.status === "waiting_for_human" || m.status === "stopped") &&
           matchesQuery(m)
       ),
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -235,7 +309,7 @@ export const LegionMembersTab: React.FC<LegionMembersTabProps> = ({
   };
 
   const submitSwitchModel = async (m: LegionMember) => {
-    if (!swTarget || m.status === "working" || m.status === "killed") return;
+    if (!swTarget || m.status === "working" || m.status === "waiting_for_human" || m.status === "killed") return;
     try {
       await client.runLegionAction({
         action: "switch_model",
@@ -277,7 +351,10 @@ export const LegionMembersTab: React.FC<LegionMembersTabProps> = ({
   const renderRow = (m: LegionMember, isCoord: boolean) => {
     const pin = refControls(m);
     const isHighlighted = highlightedMember === m.name;
-    const switching = switchingName === m.name && canMutate && !isCoord && m.status !== "killed";
+    const controllable = canMutate && !isCoord && m.role !== "candidate" && m.status !== "killed";
+    const intervention = interventions?.find((entry) => entry.member === m.name && entry.activeTakeover);
+    const held = m.status === "waiting_for_human" || !!intervention;
+    const switching = switchingName === m.name && controllable && !held;
     const activeTask = m.currentTaskId ?? m.lastTaskId;
     const liveTask = activeTask ? liveByTaskId[activeTask] : undefined;
     const lastPost = lastPostByAuthor.get(m.name);
@@ -319,7 +396,7 @@ export const LegionMembersTab: React.FC<LegionMembersTabProps> = ({
             {isCoord ? (
               <span className="lead-role-tag">Commander</span>
             ) : (
-              <span className={`member-status-label status-${m.status}`}>{m.status}</span>
+              <span className={`member-status-label status-${m.status}`}>{m.status.replaceAll("_", " ")}</span>
             )}
             <span className="meta-spacer" />
             <span className="mono muted xs truncate mrow-meta">{metaParts.join(" · ")}</span>
@@ -365,7 +442,19 @@ export const LegionMembersTab: React.FC<LegionMembersTabProps> = ({
             >
               <MessageIcon size={10} /> Ping
             </button>
-            {canMutate && m.status !== "killed" && !isCoord && (
+            {controllable && (
+              <MemberControls
+                key={activeTask}
+                client={client}
+                legionId={legionId}
+                member={m}
+                canMutate={canMutate}
+                onRefresh={onRefresh}
+                onToast={onToast}
+                showIntervention={intervention && onShowIntervention ? () => onShowIntervention(intervention.taskId) : undefined}
+              />
+            )}
+            {controllable && !held && (
               <>
                 <button
                   type="button"
@@ -448,7 +537,7 @@ export const LegionMembersTab: React.FC<LegionMembersTabProps> = ({
 
           <div className={`collapse-wrap ${confirmKillName === m.name ? "open" : ""}`}>
             <div className="collapse-inner">
-              {confirmKillName === m.name && (
+              {controllable && !held && confirmKillName === m.name && (
                 <div className="inline-popover danger">
                   <div className="xs">
                     Kill <strong>@{m.name}</strong>? Active task (if any) will be cancelled.
@@ -536,7 +625,7 @@ export const LegionMembersTab: React.FC<LegionMembersTabProps> = ({
                       className="sm full"
                       ariaLabel="Role"
                       value={role}
-                      onChange={(next) => setRole(next as LegionMemberRole)}
+                      onChange={(next) => setRole(next as WorkerRole)}
                       options={["worker", "monitor", "narrator"].map((value) => ({ value, label: value }))}
                     />
                   </label>

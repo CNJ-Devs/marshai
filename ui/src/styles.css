@@ -3592,6 +3592,7 @@ body,
   background: var(--marsh-info);
 }
 
+.tile-status-dot.status-waiting_for_human,
 .tile-status-dot.status-stopped {
   background: var(--marsh-warn);
 }
@@ -3866,6 +3867,7 @@ body,
   color: var(--marsh-ok);
 }
 
+.member-status-label.status-waiting_for_human,
 .member-status-label.status-stopped {
   color: var(--marsh-warn);
 }
@@ -4077,6 +4079,17 @@ body,
   background: var(--marsh-surface);
   flex-wrap: wrap;
   flex-shrink: 0;
+}
+
+.raw-files {
+  min-width: 0;
+  max-width: 100%;
+  overflow-x: auto;
+  scrollbar-width: thin;
+}
+
+.raw-files button {
+  flex: none;
 }
 
 .raw-meta-bar {
@@ -5216,7 +5229,7 @@ body,
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  height: 22px;
+  height: var(--marsh-ctl-xs);
   padding: 0 7px;
   border: 0;
   border-radius: 6px;
@@ -5228,7 +5241,12 @@ body,
   transition: background-color 0.13s ease, color 0.13s ease, transform 0.1s ease;
 }
 
-.mrow-act-btn:hover {
+.mrow-act-btn:disabled {
+  cursor: not-allowed;
+  opacity: 0.45;
+}
+
+.mrow-act-btn:hover:not(:disabled) {
   background: var(--marsh-surface-3);
   color: var(--marsh-text-primary);
 }
@@ -5870,6 +5888,11 @@ body,
   border-color: var(--marsh-border-strong);
 }
 
+.legion-card .task-card-foot,
+.deck-horizon-top {
+  flex-wrap: wrap;
+}
+
 .deck-horizon-top {
   display: flex;
   align-items: center;
@@ -6265,5 +6288,221 @@ body,
   .legion-menu-slot,
   .collapse-wrap {
     transition: none;
+  }
+}
+
+/* Inline handoffs stay outside the independently scrolling tab panes. */
+.intervention-banner {
+  flex: none;
+  max-height: min(36%, 280px);
+  overflow: auto;
+  padding: 4px 10px;
+  background: color-mix(in srgb, var(--marsh-warn) 5%, var(--marsh-surface));
+  border-bottom: 1px solid var(--marsh-border);
+}
+
+.intervention-item {
+  max-width: 760px;
+  margin-inline: auto;
+}
+
+.intervention-item + .intervention-item {
+  border-top: 1px solid var(--marsh-border);
+}
+
+.intervention-trigger {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  height: var(--marsh-ctl-sm);
+  padding: 0 4px;
+  border: none;
+  border-radius: var(--marsh-radius-sm);
+  background: transparent;
+  color: var(--marsh-text-primary);
+  font: inherit;
+  font-size: 11px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.intervention-trigger:hover,
+.judge-details summary:hover {
+  background: var(--marsh-surface-hover);
+}
+
+.intervention-trigger .mono {
+  max-width: 32%;
+}
+
+.intervention-trigger .muted {
+  flex: 1;
+}
+
+.intervention-drawer {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 3px 4px 8px;
+  overflow-wrap: anywhere;
+  color: var(--marsh-text-secondary);
+}
+
+.inline-action-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.inline-action-row .input {
+  min-width: min(130px, 100%);
+  flex: 1 1 156px;
+}
+
+.intervention-code {
+  min-width: 0;
+  padding: 4px 7px;
+  background: var(--marsh-surface-2);
+  border-radius: var(--marsh-radius-sm);
+  color: var(--marsh-text-primary);
+  white-space: pre-wrap;
+}
+
+.steer-drawer {
+  flex-basis: 100%;
+  order: 1;
+}
+
+.steer-drawer,
+.revision-drawer {
+  padding-top: 4px;
+}
+
+/* Wargame comparison */
+.wargame-matrix {
+  container-type: inline-size;
+  flex: none;
+  border: 1px solid var(--marsh-border);
+  background: var(--marsh-surface);
+  border-radius: var(--marsh-radius);
+  box-shadow: var(--marsh-card-shadow);
+  overflow-wrap: anywhere;
+}
+
+.matrix-heading,
+.candidate-row,
+.wargame-verdict {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
+  padding: 10px 12px;
+}
+
+.wargame-matrix > * + * {
+  border-top: 1px solid var(--marsh-border);
+}
+
+.matrix-heading h3,
+.wargame-verdict h4 {
+  margin: 0 3px 0 0;
+  font-size: 13px;
+}
+
+.matrix-heading .btn,
+.candidate-task {
+  margin-left: auto;
+}
+
+.wargame-verdict {
+  background: color-mix(in srgb, var(--marsh-accent) 4%, var(--marsh-surface));
+}
+
+.verdict-winner {
+  color: var(--marsh-ok);
+}
+
+.verdict-stale {
+  color: var(--marsh-warn);
+}
+
+.verdict-ranking {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px 25px;
+  padding: 0 0 0 20px;
+  margin: 2px 0;
+  color: var(--marsh-text-secondary);
+}
+
+.judge-details {
+  color: var(--marsh-text-secondary);
+}
+
+.judge-details summary {
+  color: var(--marsh-text-primary);
+  min-height: var(--marsh-ctl-xs);
+  padding: 5px;
+  border-radius: var(--marsh-radius-sm);
+  cursor: pointer;
+}
+
+.judge-details p,
+.judge-details .inline-action-row,
+.judge-ranking {
+  margin: 5px;
+}
+
+.judge-ranking {
+  border-left: 2px solid var(--marsh-border-strong);
+  padding-left: 8px;
+}
+
+.candidate-task {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: var(--marsh-ctl-xs);
+  font: 11px var(--marsh-mono);
+}
+
+.candidate-metrics {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(0, 1.2fr) repeat(2, minmax(0, 1fr));
+  gap: 6px;
+  margin: 0;
+  background: var(--marsh-bg);
+  border-radius: var(--marsh-radius-sm);
+  padding: 7px 9px;
+  color: var(--marsh-text-muted);
+}
+
+.candidate-metrics dd {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 5px;
+  margin: 2px 0 0;
+  color: var(--marsh-text-primary);
+  font-family: var(--marsh-mono);
+}
+
+.candidate-metrics .commands-failed {
+  color: var(--marsh-err);
+}
+
+.candidate-summary {
+  margin: 0 0 2px;
+  white-space: pre-wrap;
+  color: var(--marsh-text-secondary);
+}
+
+.matrix-note {
+  padding: 8px 12px;
+}
+
+@container (max-width: 480px) {
+  .candidate-metrics {
+    grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr);
   }
 }

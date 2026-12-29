@@ -1,3 +1,5 @@
+import type { DashboardLegionListItem, DashboardTaskItem } from "../../src/ui/service";
+
 export type AdapterKind =
   | "codex"
   | "claude"
@@ -48,49 +50,7 @@ export interface StructuredTaskResult {
   next_steps: string[];
 }
 
-export interface DashboardTaskItem {
-  task_id: string;
-  kind: TaskKind;
-  status: TaskStatus;
-  executor: string;
-  adapter: AdapterKind;
-  model?: string;
-  effort?: EffortLevel;
-  sandbox?: SandboxMode;
-  use_output_schema?: boolean;
-  cwd: string;
-  cwd_name: string;
-  title: string;
-  prompt_preview?: string;
-  created_at: string;
-  updated_at: string;
-  completed_at?: string;
-  duration_ms?: number;
-  exit_code?: number | null;
-  session_id?: string;
-  parent_task_id?: string;
-  resume_children_count: number;
-  worktree: boolean;
-  worktree_path: string | null;
-  worktree_path_verified?: boolean;
-  git_snapshot?: GitSnapshot;
-  tokens_used?: number;
-  result_status?: "completed" | "partial" | "blocked" | "failed";
-  result_summary?: string;
-  blockers_count: number;
-  changed_files_count: number;
-  has_raw_output: boolean;
-  error?: string;
-  log_path: string;
-  log_bytes: number;
-  last_activity_at: string | null;
-  liveness: LivenessState;
-  live_headline?: string;
-  live_phase?: string;
-  is_active: boolean;
-  cancellable: boolean;
-  pid?: number;
-}
+export type { DashboardTaskItem };
 
 export interface DashboardTasksResponse {
   generated_at: string;
@@ -311,158 +271,38 @@ export interface DashboardExecutorsResponse {
 
 export type DashboardMainView = "legions" | "tasks" | "stats";
 
-export type LegionMemberRole = "coordinator" | "worker" | "monitor" | "narrator";
-export type LegionMemberStatus = "working" | "waiting" | "stopped" | "killed";
-export type LegionWorkspaceMode = "inherit" | "share" | "branch";
-export type LegionTag = "done" | "checkpoint" | "stall" | "quota";
-export type LegionRawFileKind = "meta" | "members" | "board" | "plan" | "view";
-
-export interface LegionScreenshotRef {
-  path: string;
-  caption?: string;
-}
-
-export interface LegionChannelRecord {
-  name: string;
-  description?: string;
-  createdAt: string;
-  archived?: boolean;
-  members: string[];
-}
-
-export interface LegionMember {
-  name: string;
-  role: LegionMemberRole;
-  status: LegionMemberStatus;
-  executor?: string;
-  adapter?: AdapterKind;
-  model?: string;
-  effort?: EffortLevel;
-  sandbox?: SandboxMode;
-  cwd: string;
-  workspaceMode: LegionWorkspaceMode;
-  worktreePath?: string | null;
-  forkedFrom?: string;
-  currentTaskId?: string;
-  silentThresholdMs?: number;
-  statusNote?: string;
-  lastTaskId?: string;
-  sessionId?: string;
-  taskIds: string[];
-  lastPostedSeq?: number;
-  lastSeenAt?: string;
-  createdAt: string;
-  updatedAt: string;
-  autoWakeHops?: number;
-  brief?: string;
-  slice?: string;
-}
-
-export interface LegionBoardMessage {
-  seq: number;
-  legionId: string;
-  author: string;
-  channel: string;
-  text: string;
-  mentions: string[];
-  channelMentions: string[];
-  citations: number[];
-  tags: LegionTag[];
-  screenshots: LegionScreenshotRef[];
-  taskId?: string;
-  timestamp: string;
-  kind?: "brief" | "message" | "system" | "completion" | "stall" | "plan" | "model_switch";
-}
-
-export interface LegionPlanStep {
-  title: string;
-  status: "pending" | "in_progress" | "done" | "blocked" | "skipped";
-  owner?: string;
-}
-
-export interface LegionPlan {
-  goal: string;
-  updatedAt: string;
-  steps: LegionPlanStep[];
-}
-
-export interface LegionViewGroup {
-  id: string;
-  label: string;
-  members: string[];
-  status: "pending" | "active" | "done" | "blocked";
-}
-
-export interface LegionView {
-  title?: string;
-  goal?: string;
-  summary?: string;
-  groups: LegionViewGroup[];
-  updatedAt: string;
-}
-
-export interface LegionRecord {
-  legionId: string;
-  kind?: "mission" | "wargame";
-  title: string;
-  goal?: string;
-  cwd: string;
-  status: "active" | "finished";
-  maxAutoWakeHops: number;
-  createdAt: string;
-  updatedAt: string;
-  finishedAt?: string;
-  channels: LegionChannelRecord[];
-}
-
-export interface LegionStallFinding {
-  kind: "silent_working" | "unanswered_mention" | "no_coordinator_activity" | "stuck_wait";
-  member?: string;
-  seq?: number;
-  ageMs: number;
-  message: string;
-  recommendedAction: string;
-}
-
-export interface LegionOverviewCounts {
-  total: number;
-  working: number;
-  waiting: number;
-  stopped: number;
-  killed: number;
-  messages: number;
-  doneCount: number;
-}
-
-export interface LegionOverview {
-  legion: LegionRecord;
-  plan: LegionPlan | null;
-  view: LegionView | null;
-  members: LegionMember[];
-  counts: LegionOverviewCounts;
-  progressPct: number;
-  recentScreenshots: LegionScreenshotRef[];
-  stalls: LegionStallFinding[];
-  latestMessages: LegionBoardMessage[];
-}
-
-export interface DashboardLegionListItem {
-  legion_id: string;
-  kind?: LegionRecord["kind"];
-  title: string;
-  goal?: string;
-  cwd: string;
-  cwd_name: string;
-  status: "active" | "finished";
-  created_at: string;
-  updated_at: string;
-  finished_at?: string;
-  channels_count: number;
-  counts: LegionOverviewCounts;
-  progress_pct: number;
-  stalls_count: number;
-  active_members: string[];
-}
+export type { HumanInterventionTier } from "../../src/takeover-store";
+export type {
+  LegionBoardMessage,
+  LegionChannelRecord,
+  LegionHumanIntervention,
+  LegionMember,
+  LegionMemberRole,
+  LegionMemberStatus,
+  LegionOverview,
+  LegionOverviewCounts,
+  LegionPlan,
+  LegionPlanStep,
+  LegionRecord,
+  LegionScreenshotRef,
+  LegionStallFinding,
+  LegionTag,
+  LegionView,
+  LegionViewGroup,
+  LegionWorkspaceMode,
+  WargameJudgeRunRecord,
+  WargameMatrix,
+  WargameMatrixRow,
+  WargameVerdict,
+  WargameVerdictSummary,
+} from "../../src/legion/types";
+export type { DashboardLegionListItem };
+export type {
+  DashboardLegionBoardResponse,
+  DashboardLegionRawResponse,
+  LegionActionRequest,
+  LegionRawFileKind,
+} from "../../src/ui/service";
 
 export interface DashboardLegionsResponse {
   generated_at: string;
@@ -471,72 +311,6 @@ export interface DashboardLegionsResponse {
   can_mutate_legions: boolean;
   legions: DashboardLegionListItem[];
 }
-
-export interface DashboardLegionBoardResponse {
-  legion_id: string;
-  latest_seq: number;
-  channels: LegionChannelRecord[];
-  messages: LegionBoardMessage[];
-}
-
-export interface DashboardLegionRawResponse {
-  legion_id: string;
-  file: LegionRawFileKind;
-  exists: boolean;
-  bytes: number;
-  truncated: boolean;
-  content: string;
-}
-
-export type LegionActionRequest =
-  | { action: "create"; title: string; goal?: string; cwd: string }
-  | {
-      action: "add_worker";
-      legion_id: string;
-      name: string;
-      role?: LegionMemberRole;
-      brief: string;
-      executor?: string;
-      model?: string;
-      effort?: EffortLevel;
-      sandbox?: SandboxMode;
-      workspace?: LegionWorkspaceMode;
-      fork?: string;
-      n?: number;
-      tasks?: string[];
-      channels?: string[];
-    }
-  | {
-      action: "post";
-      legion_id: string;
-      author?: string;
-      text: string;
-      channel?: string;
-      wake?: boolean;
-    }
-  | {
-      action: "switch_model";
-      legion_id: string;
-      name: string;
-      executor?: string;
-      model?: string;
-      effort?: EffortLevel;
-      wake?: boolean;
-    }
-  | {
-      action: "kill_member";
-      legion_id: string;
-      name: string;
-      confirm: boolean;
-      force?: boolean;
-    }
-  | { action: "finish"; legion_id: string; summary?: string }
-  | {
-      action: "update_plan";
-      legion_id: string;
-      goal?: string;
-      steps?: LegionPlanStep[];
-    };
 
 export type EditorScheme =
   | "antigravity-pane"

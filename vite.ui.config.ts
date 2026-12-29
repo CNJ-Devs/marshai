@@ -8,14 +8,14 @@ import { viteSingleFile } from "vite-plugin-singlefile";
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const OUT_DIR = path.join(ROOT, "dist", "ui");
 
-function renameOutputToDashboardHtml(): Plugin {
+function copyDashboardHtml(): Plugin {
   return {
-    name: "marshai-rename-dashboard-html",
+    name: "marshai-copy-dashboard-html",
     closeBundle() {
       const from = path.join(OUT_DIR, "index.html");
       const to = path.join(OUT_DIR, "dashboard.html");
       if (fs.existsSync(from)) {
-        fs.renameSync(from, to);
+        fs.copyFileSync(from, to);
       }
     },
   };
@@ -23,7 +23,7 @@ function renameOutputToDashboardHtml(): Plugin {
 
 export default defineConfig({
   root: path.join(ROOT, "ui"),
-  plugins: [react(), viteSingleFile(), renameOutputToDashboardHtml()],
+  plugins: [react(), viteSingleFile(), copyDashboardHtml()],
   build: {
     outDir: OUT_DIR,
     emptyOutDir: false,

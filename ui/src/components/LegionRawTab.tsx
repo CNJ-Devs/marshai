@@ -1,26 +1,24 @@
 import React, { useEffect, useRef, useState } from "react";
 import type { DashboardClient } from "../client";
-import type { DashboardLegionRawResponse, LegionRawFileKind } from "../types";
+import type { DashboardLegionRawResponse, LegionRawFileKind, LegionRecord } from "../types";
 import { copyText, formatBytes } from "../utils";
 import { CopyIcon, RefreshIcon } from "./Icons";
 
 interface LegionRawTabProps {
   client: DashboardClient;
   legionId: string;
+  kind?: LegionRecord["kind"];
   refreshTick?: number;
   onToast: (msg: string, tone?: "info" | "success" | "error") => void;
 }
 
-const RAW_FILES: Array<{ key: LegionRawFileKind; label: string }> = [
-  { key: "members", label: "members.json" },
-  { key: "board", label: "board.jsonl" },
-  { key: "meta", label: "meta.json" },
-  { key: "plan", label: "plan.json" },
-  { key: "view", label: "view.json" },
-];
+const COMMON_FILES: LegionRawFileKind[] = ["members", "board", "meta", "plan", "view"];
+const MISSION_FILES: LegionRawFileKind[] = [...COMMON_FILES, "dag"];
+const WARGAME_FILES: LegionRawFileKind[] = ["wargame", "verdict", ...COMMON_FILES];
 
-export const LegionRawTab: React.FC<LegionRawTabProps> = ({ client, legionId, refreshTick, onToast }) => {
-  const [file, setFile] = useState<LegionRawFileKind>("members");
+export const LegionRawTab: React.FC<LegionRawTabProps> = ({ client, legionId, kind, refreshTick, onToast }) => {
+  const files = kind === "wargame" ? WARGAME_FILES : MISSION_FILES;
+  const [file, setFile] = useState<LegionRawFileKind>(files[0]!);
   const [data, setData] = useState<DashboardLegionRawResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -58,15 +56,16 @@ export const LegionRawTab: React.FC<LegionRawTabProps> = ({ client, legionId, re
   return (
     <div className="legion-raw-pane">
       <div className="raw-toolbar">
-        <div className="segmented xs">
-          {RAW_FILES.map((item) => (
+        <div className="segmented xs raw-files" role="group" aria-label="Legion files">
+          {files.map((item) => (
             <button
-              key={item.key}
+              key={item}
               type="button"
-              className={file === item.key ? "active" : ""}
-              onClick={() => setFile(item.key)}
+              className={file === item ? "active" : ""}
+              aria-pressed={file === item}
+              onClick={() => setFile(item)}
             >
-              {item.label}
+              {item === "board" ? "board.jsonl" : `${item}.json`}
             </button>
           ))}
         </div>
