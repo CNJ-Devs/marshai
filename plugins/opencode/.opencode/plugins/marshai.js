@@ -1,6 +1,6 @@
 /**
  * Lightweight zero-dependency OpenCode V2 plugin for MarshAI.
- * Observes `tool.execute.after` for MarshAI dispatches (`marshai_run`, `marshai_legion`, `marshai_board`)
+ * Observes `tool.execute.after` for MarshAI dispatches (`marshai_run`, `marshai_mission`, `marshai_board`)
  * and emits non-intrusive Context-Firewall-safe logs without touching stdout.
  */
 
@@ -8,7 +8,7 @@ const WATCHED_TOOLS = new Set([
   "marshai_run",
   "marshai_resume",
   "marshai_review",
-  "marshai_legion",
+  "marshai_mission",
   "marshai_board",
 ]);
 

@@ -153,7 +153,7 @@ On POSIX hosts that allow detached processes, each stdio task has its own superv
 | `marshai_review` | Run an independent executor code review (`--uncommitted`, `--base`, or `--commit`, optional `model` / `effort`) |
 | `marshai_cancel` | Terminate a running background task (`SIGTERM` → `SIGKILL`) |
 | `marshai_dashboard` | Open or focus the live MarshAI visual dashboard MCP App (side-pane & global entrypoints; task timeline, structured/Markdown output, worktree diff, and executor health) |
-| `marshai_legion` | Create and orchestrate persistent multi-agent legions (concurrent shard groups, fork, cross-adapter model switch with handoff, live model health, channels, plans, active stall detection, overview) |
+| `marshai_mission` | Coordinate persistent multi-agent missions with a Legion (concurrent shard groups, fork, cross-adapter model switch with handoff, live model health, channels, plans, active stall detection, overview) |
 | `marshai_board` | Post, read, or event-driven wait (with MCP progress heartbeats, plus `marshai legion wait` CLI for zero-token wakeup) on a legion's append-only message board (`@member`, `@all`, `@#channel`, `#seq`, `[done]`/`[checkpoint]`/`[stall]`/`[quota]`, `Screenshot:` refs); exempt from executor depth limits for worker collaboration |
 
 ---

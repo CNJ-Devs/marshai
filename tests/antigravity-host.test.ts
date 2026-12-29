@@ -288,7 +288,7 @@ describe("Antigravity host helpers, open_board hints & UI path containment (PR #
     expect(failedRefreshReport.hosts[0]?.restartRequired).toBe(true);
   });
 
-  it("emits host-adaptive open_board hints on running marshai_run and marshai_legion create/add", async () => {
+  it("emits host-adaptive open_board hints on running marshai_run and marshai_mission create/add", async () => {
     const home = makeTempDir("marshai-hints-home-");
     const repo = makeTempDir("marshai-hints-repo-");
     const configPath = path.join(home, "config.json");
@@ -327,9 +327,9 @@ describe("Antigravity host helpers, open_board hints & UI path containment (PR #
     expect(runJson.open_board).toContain("marshai_dashboard");
     expect(runJson.open_board).toContain(runJson.task_id);
 
-    // 2. marshai_legion(action="create") and action="add" return legion-scoped open_board hint
+    // 2. marshai_mission(action="create") and action="add" return legion-scoped open_board hint
     const createRes = await client.callTool({
-      name: "marshai_legion",
+      name: "marshai_mission",
       arguments: { action: "create", title: "Live UI Test", cwd: repo },
     });
     const createJson = JSON.parse((createRes.content[0] as { text: string }).text) as {
@@ -340,7 +340,7 @@ describe("Antigravity host helpers, open_board hints & UI path containment (PR #
     expect(createJson.open_board).toContain(createJson.legion.legionId);
 
     const addRes = await client.callTool({
-      name: "marshai_legion",
+      name: "marshai_mission",
       arguments: {
         action: "add",
         legion_id: createJson.legion.legionId,
@@ -411,7 +411,7 @@ describe("Antigravity host helpers, open_board hints & UI path containment (PR #
     expect(termJson.open_board).toBeUndefined();
 
     const codexLegion = await codexClient.callTool({
-      name: "marshai_legion",
+      name: "marshai_mission",
       arguments: { action: "create", title: "Codex Legion", cwd: repo },
     });
     const codexLegionJson = JSON.parse((codexLegion.content[0] as { text: string }).text) as {

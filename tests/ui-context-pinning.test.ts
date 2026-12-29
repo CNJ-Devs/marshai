@@ -164,7 +164,7 @@ it("keeps Flow references separate from pinned handoffs in the fixed inspector a
   expect(getComputedStyle(strip).height).toBe("172px");
   await click(".ws-cluster-pieces [aria-label='Unpin @dev']");
   expect(find(".ws-detail-card")).toBeNull();
-  await click(".segmented button:last-child");
+  await click(".player-row .segmented button:last-child");
   await click('.mentions-svg [aria-label="Pin @dev"]');
   expect(summary()).toContain("Worker @dev");
   expect(await rightClick('.mentions-svg [aria-label="Trace handoffs for @dev"]')).toBe(true);

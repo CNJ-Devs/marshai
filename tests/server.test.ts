@@ -79,6 +79,7 @@ describe("MarshAI MCP Server", () => {
     ]);
 
     const tools = await client.listTools();
+    expect(tools.tools.map((t) => t.name)).not.toContain("marshai_legion");
     const modelVisibleNames = tools.tools
       .filter((t) => {
         const ui = (t._meta as { ui?: { visibility?: string[] } } | undefined)?.ui;
@@ -90,8 +91,8 @@ describe("MarshAI MCP Server", () => {
       "marshai_board",
       "marshai_cancel",
       "marshai_dashboard",
-      "marshai_legion",
       "marshai_list",
+      "marshai_mission",
       "marshai_resume",
       "marshai_review",
       "marshai_run",

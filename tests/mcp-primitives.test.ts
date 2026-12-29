@@ -518,14 +518,14 @@ describe("Universal MCP Spec Primitives (PR #24)", () => {
 
     // 4. Legion force kill decline → blocked before mutating!
     const createdRes = await client.callTool({
-      name: "marshai_legion",
+      name: "marshai_mission",
       arguments: { action: "create", title: "Guard Test", cwd: repo },
     });
     const legionId = JSON.parse((createdRes.content[0] as { text: string }).text).legion.legionId as string;
 
     nextElicitResponse = { action: "cancel" };
     const killBlocked = await client.callTool({
-      name: "marshai_legion",
+      name: "marshai_mission",
       arguments: { action: "kill", legion_id: legionId, name: "worker-1", force: true },
     });
     expect(killBlocked.isError).toBe(true);
@@ -619,12 +619,12 @@ describe("Universal MCP Spec Primitives (PR #24)", () => {
 
     // Legion add with danger-full-access must also gate via elicitation
     const createdRes = await formClient.callTool({
-      name: "marshai_legion",
+      name: "marshai_mission",
       arguments: { action: "create", title: "Add Gate", cwd: repo },
     });
     const legionId = JSON.parse((createdRes.content[0] as { text: string }).text).legion.legionId as string;
     const addBlocked = await formClient.callTool({
-      name: "marshai_legion",
+      name: "marshai_mission",
       arguments: {
         action: "add",
         legion_id: legionId,

@@ -403,6 +403,7 @@ export interface LegionView {
 
 export interface LegionRecord {
   legionId: string;
+  kind?: "mission" | "wargame";
   title: string;
   goal?: string;
   cwd: string;
@@ -447,6 +448,7 @@ export interface LegionOverview {
 
 export interface DashboardLegionListItem {
   legion_id: string;
+  kind?: LegionRecord["kind"];
   title: string;
   goal?: string;
   cwd: string;

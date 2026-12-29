@@ -25,6 +25,12 @@ import { LegionRawTab } from "./LegionRawTab";
 
 type LegionTab = "overview" | "board" | "members" | "graph" | "raw";
 
+const LEGION_FILTERS = ["All", "Mission", "Wargame"] as const;
+
+function kindLabel(legion: DashboardLegionListItem) {
+  return legion.kind === "wargame" ? "Wargame" : "Mission";
+}
+
 export type LiveTaskSummaryMap = Record<
   string,
   { headline?: string; liveness?: string; startedAt?: string }
@@ -61,6 +67,7 @@ export const LegionView: React.FC<LegionViewProps> = ({
   onToast,
 }) => {
   const [legions, setLegions] = useState<DashboardLegionListItem[]>([]);
+  const [kindFilter, setKindFilter] = useState<(typeof LEGION_FILTERS)[number]>("All");
   const [canMutate, setCanMutate] = useState(client.capabilities.canMutateLegions);
   const [selectedId, setSelectedId] = useState<string | null>(focusRequest?.legionId ?? null);
   const [tab, setTab] = useState<LegionTab>("overview");
@@ -307,6 +314,10 @@ export const LegionView: React.FC<LegionViewProps> = ({
     onToast(ok ? "Copied Legion refs" : "Copy failed", ok ? "success" : "error");
   };
 
+  const visibleLegions = kindFilter === "All"
+    ? legions
+    : legions.filter((legion) => kindLabel(legion) === kindFilter);
+
   return (
     <main className={`workspace legion-workspace ${isNarrow ? "narrow" : "split"}`}>
       {isNarrow && (
@@ -324,7 +335,9 @@ export const LegionView: React.FC<LegionViewProps> = ({
       >
         <div className="legion-sidebar-head">
           <span className="strong sm">Legions</span>
-          <span className="mono muted xs">{legions.length}</span>
+          <span className="mono muted xs">
+            {kindFilter === "All" ? legions.length : `${visibleLegions.length} / ${legions.length}`}
+          </span>
           <span className="meta-spacer" />
           {canMutate && (
             <button
@@ -351,6 +364,20 @@ export const LegionView: React.FC<LegionViewProps> = ({
           )}
         </div>
 
+        <div className="segmented legion-kind-filter" role="group" aria-label="Filter legions by type">
+          {LEGION_FILTERS.map((filter) => (
+            <button
+              key={filter}
+              type="button"
+              aria-pressed={kindFilter === filter}
+              className={kindFilter === filter ? "active" : ""}
+              onClick={() => setKindFilter(filter)}
+            >
+              {filter}
+            </button>
+          ))}
+        </div>
+
         <div className="task-list-scroll">
           {loading && legions.length === 0 ? (
             <div className="panel-loading">
@@ -363,9 +390,16 @@ export const LegionView: React.FC<LegionViewProps> = ({
                 Active and completed multi-agent legions appear here.
               </div>
             </div>
+          ) : visibleLegions.length === 0 ? (
+            <div className="sidebar-empty-note" role="status">
+              <div className="sidebar-empty-title">
+                {kindFilter === "Wargame" ? "No wargames" : "No missions"}
+              </div>
+              <div className="muted xs">Select All to see every legion.</div>
+            </div>
           ) : (
             <div className="task-card-list">
-              {legions.map((s) => (
+              {visibleLegions.map((s) => (
                 <button
                   key={s.legion_id}
                   type="button"
@@ -391,6 +425,7 @@ export const LegionView: React.FC<LegionViewProps> = ({
                       />
                       <span className="task-card-title">{s.title}</span>
                     </div>
+                    <span className="chip subtle">{kindLabel(s)}</span>
                     <span className="mono xs muted">{s.progress_pct}%</span>
                   </div>
                   {s.goal && <div className="task-card-snippet">{s.goal}</div>}
@@ -560,11 +595,11 @@ export const LegionView: React.FC<LegionViewProps> = ({
             <div className="muted sm detail-empty-sub">
               {canMutate ? (
                 <>
-                  Launch a coordinated multi-agent legion with <code>marshai_legion</code>, or create one directly here.
+                  Launch a coordinated multi-agent legion with <code>marshai_mission</code>, or create one directly here.
                 </>
               ) : (
                 <>
-                  Launch a coordinated multi-agent legion with <code>marshai_legion</code> in your host agent to watch live board handoffs and progress here.
+                  Launch a coordinated multi-agent legion with <code>marshai_mission</code> in your host agent to watch live board handoffs and progress here.
                 </>
               )}
             </div>

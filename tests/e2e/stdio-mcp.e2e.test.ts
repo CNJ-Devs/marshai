@@ -398,7 +398,7 @@ describe("MarshAI built-artifact stdio MCP & CLI E2E", () => {
 
       // Nested legion spawn must also be blocked inside executor depth=1
       const legionAddRes = await conn.client.callTool({
-        name: "marshai_legion",
+        name: "marshai_mission",
         arguments: {
           action: "create",
           title: "Nested Legion",
@@ -427,7 +427,7 @@ describe("MarshAI built-artifact stdio MCP & CLI E2E", () => {
     try {
       const created = parseToolJson<{ legion: { legionId: string } }>(
         await commander.client.callTool({
-          name: "marshai_legion",
+          name: "marshai_mission",
           arguments: {
             action: "create",
             title: "E2E Collaboration Legion",
@@ -484,7 +484,7 @@ describe("MarshAI built-artifact stdio MCP & CLI E2E", () => {
       });
       expect(spoofRes.isError).toBe(true);
       const planMutRes = await worker.client.callTool({
-        name: "marshai_legion",
+        name: "marshai_mission",
         arguments: { action: "plan", legion_id: legionId, goal: "hijack" },
       });
       expect(planMutRes.isError).toBe(true);
@@ -1037,6 +1037,9 @@ describe("MarshAI built-artifact stdio MCP & CLI E2E", () => {
       expect(htmlText.length).toBeLessThan(10 * 1024 * 1024);
 
       const tools = await client.listTools();
+      const toolNames = tools.tools.map((t) => t.name);
+      expect(toolNames).toContain("marshai_mission");
+      expect(toolNames).not.toContain("marshai_legion");
       const dashTool = tools.tools.find((t) => t.name === "marshai_dashboard");
       expect(dashTool?._meta).toMatchObject({
         ui: { resourceUri: "ui://marshai/dashboard.html" },
@@ -1114,11 +1117,11 @@ describe("detached supervision", () => {
     let legionId = "";
     try {
       const created = parseToolJson<{ legion: { legionId: string } }>(await first.client.callTool({
-        name: "marshai_legion", arguments: { action: "create", cwd, title: "Restart" },
+        name: "marshai_mission", arguments: { action: "create", cwd, title: "Restart" },
       }));
       legionId = created.legion.legionId;
       const added = parseToolJson<{ tasks: { taskId: string }[] }>(await first.client.callTool({
-        name: "marshai_legion",
+        name: "marshai_mission",
         arguments: { action: "add", legion_id: legionId, name: "worker", brief: "WAIT_FOR_RELEASE", workspace: "branch", wait_ms: 0 },
       }));
       id = added.tasks[0].taskId;

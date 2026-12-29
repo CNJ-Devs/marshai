@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { z } from "zod";
 import { getMarshaiHome } from "../config.js";
 import { TaskRecordSchema } from "../store.js";
 import { readBoundedTextFile, resolveSafeTaskFile, statSafeRegularFile } from "../ui/safe-fs.js";
@@ -13,6 +14,10 @@ import type {
 } from "./types.js";
 
 const LEGION_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/;
+// Validate only the discriminator so legacy metadata and extension fields round-trip unchanged.
+const LegionRecordSchema = z.object({
+  kind: z.enum(["mission", "wargame"]).optional(),
+});
 const MAX_ACTIVITY_META_BYTES = 64 * 1024;
 const ActivityMetaSchema = TaskRecordSchema.pick({
   taskId: true,
@@ -336,7 +341,10 @@ export function loadLegion(
   marshaiHome = getMarshaiHome()
 ): LegionRecord | null {
   const paths = assertSafeLegionDir(legionId, marshaiHome);
-  return readJsonSafe<LegionRecord>(paths.metaPath, "legion meta");
+  const record = readJsonSafe<LegionRecord>(paths.metaPath, "legion meta");
+  if (!record) return null;
+  const { kind = "mission" } = LegionRecordSchema.parse(record);
+  return { ...record, kind };
 }
 
 export function listLegions(

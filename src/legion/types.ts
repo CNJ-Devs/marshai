@@ -113,6 +113,7 @@ export interface LegionView {
 
 export interface LegionRecord {
   legionId: string;
+  kind?: "mission" | "wargame";
   title: string;
   goal?: string;
   cwd: string;
