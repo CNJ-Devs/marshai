@@ -186,6 +186,19 @@ export interface ResumeRequest {
   useOutputSchema?: boolean;
 }
 
+export interface SteerRequest {
+  taskId: string;
+  instruction: string;
+  cwd: string;
+  sessionId?: string;
+  pid?: number;
+}
+
+export interface SteerNativeResult {
+  steered: boolean;
+  message?: string;
+}
+
 export interface ReviewRequest {
   cwd: string;
   base?: string;
@@ -237,6 +250,7 @@ export interface ExecutorAdapter {
     profile: ExecutorProfileConfig,
     paths: TaskPaths
   ): SpawnSpec;
+  steerNative?(req: SteerRequest, profile: ExecutorProfileConfig): Promise<SteerNativeResult>;
   buildReviewSpec(
     req: ReviewRequest,
     profile: ExecutorProfileConfig,

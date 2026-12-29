@@ -23,6 +23,9 @@ import {
   type RecordedProcessStatus,
 } from "./liveness.js";
 import { ensureRuntimeSchemaFile } from "./schema.js";
+import {
+  buildSteerPrompt, detectGitIndexLock, hasEphemeralFlag, loadSteerOptions, saveSteerOptions, summarizeSteerDiff,
+} from "./steer.js";
 import { assertSafeTaskId, resolveSafeTaskFile } from "./ui/safe-fs.js";
 import { createTaskDir, createTaskId, derivePromptPreview, getTaskPaths, listTasksDetailed, loadTask, readLogTail, saveTask, saveTaskPrompt, type CorruptTaskEntry } from "./store.js";
 import { isTerminalStatus, waitForTasks } from "./wait.js";
@@ -30,7 +33,9 @@ import {
   assertSafeWorktreesRoot, captureExecutionBaseline, createLeasedWorktree, finalizeExecutionSnapshot,
   GIT_LOCATION_ENV_KEYS, resolveRepoRoot, stripGitLocationEnv, validateManagedWorktree, worktreeGit,
 } from "./worktree.js";
-import { acquireWorktreeLease, type WorktreeLease } from "./worktree-lease.js";
+import {
+  acquireSteerLock, acquireWorktreeLease, activeWorktreeLease, WorktreeLeaseConflictError, type WorktreeLease,
+} from "./worktree-lease.js";
 import { slotEnvironment, warmUpWorktree } from "./worktree-setup.js";
 import { managedWorktreeForCwd } from "./worktree-paths.js";
 import type {
@@ -177,6 +182,8 @@ function startProgressHeartbeat(
 export interface RunTaskParams {
   /** Internal reservation for a persisted mission dispatch. */
   taskId?: string;
+  /** A supervisor must revalidate the cancelled parent instead of allocating a checkout. */
+  steerFromTaskId?: string;
   cwd: string;
   prompt: string;
   executor?: string;
@@ -195,6 +202,24 @@ export interface RunTaskParams {
   legionContext?: ExecutorLegionContext;
   onProgress?: ProgressCallback;
 }
+
+export interface SteerTaskParams {
+  taskId: string;
+  instruction: string;
+  waitMs?: number;
+  timeoutMs?: number;
+  onProgress?: ProgressCallback;
+}
+
+export type SteerTaskResult = {
+  task: TaskRecord;
+  git_index_lock_detected: boolean;
+  warning?: string;
+} & (
+  | { mode: "native"; resumed_with_session: false; message?: string }
+  | { mode: "interrupt_resume"; resumed_with_session: true; previous_task: TaskRecord }
+  | { mode: "interrupt_fallback_run"; resumed_with_session: false; previous_task: TaskRecord; fallback_reason: string }
+);
 
 export interface ResumeTaskParams {
   prompt: string;
@@ -239,6 +264,8 @@ interface ExecutionSpec {
   model?: string;
   effort?: EffortLevel;
   sandbox?: SandboxMode;
+  ephemeral?: boolean;
+  skipGitRepoCheck?: boolean;
   useOutputSchema?: boolean;
   prompt?: string;
   sessionOwner: SessionOwner;
@@ -313,6 +340,21 @@ function allocateRunWorktree(params: RunTaskParams, cwd: string, taskId: string,
 function assertWorktreeProfile(profile: ExecutorProfileConfig): void {
   const conflicts = GIT_LOCATION_ENV_KEYS.filter(key => profile.env?.[key] !== undefined);
   if (conflicts.length) throw new Error(`Managed worktree conflicts with profile env: ${conflicts.join(", ")}.`);
+}
+
+function continuationWorktree(task: TaskRecord, home: string, sessionId?: string): string | undefined {
+  if (!task.worktree) return undefined;
+  if (!task.worktreePath || task.worktreePathVerified === false) {
+    throw new Error(`Task "${task.taskId}" has no verified worktree path to resume.`);
+  }
+  if (sessionId !== undefined && sessionId !== task.sessionId) {
+    throw new Error(`Session ID does not match the worktree task "${task.taskId}".`);
+  }
+  const validated = validateManagedWorktree(task.worktreePath, task.cwd, home);
+  if (validated !== task.worktreePath || validated !== fs.realpathSync.native(task.worktreePath)) {
+    throw new Error(`Cannot resume task "${task.taskId}": invalid worktree "${task.worktreePath}".`);
+  }
+  return validated;
 }
 
 function extractSessionOwner(profile: ExecutorProfileConfig): SessionOwner {
@@ -391,6 +433,21 @@ async function terminateAndReap(child: ChildProcess, group: boolean): Promise<vo
   await exit;
 }
 
+async function assertGroupStopped(taskId: string, pid: number): Promise<void> {
+  // A dead leader alone cannot prove that an orphaned group has stopped editing.
+  // Probe only. Once the original leader has exited it is unsafe to signal its PID again.
+  for (let attempt = 0; attempt < 25; attempt++) {
+    try {
+      process.kill(-pid, 0);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ESRCH") return;
+      break;
+    }
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  throw new Error(`Cannot confirm that task "${taskId}" process group ${pid} stopped. Inspect it before continuing.`);
+}
+
 function waitWithRace(
   completion: Promise<TaskRecord>,
   waitMs: number,
@@ -428,6 +485,7 @@ export class TaskRunner {
   private readonly marshaiHome?: string;
   private readonly configPath?: string;
   private readonly spawnFn: SpawnFn;
+  private readonly processGroup: boolean;
   private readonly getAdapterFn: typeof getAdapter;
   private readonly envOverride?: NodeJS.ProcessEnv;
   private readonly progressIntervalMs: number;
@@ -510,6 +568,11 @@ export class TaskRunner {
     this.marshaiHome = options.marshaiHome;
     this.configPath = options.configPath;
     this.spawnFn = options.spawnFn ?? spawn;
+    // A local POSIX executor can also leave descendants editing the checkout. Only a
+    // dedicated supervisor owns a detached task record. Preserve the dispatch fallback
+    // on hosts that prohibit starting detached processes.
+    this.processGroup = this.supervision === "worker" ||
+      (!this.supervision && this.spawnFn === spawn && process.platform !== "win32");
     this.getAdapterFn = options.getAdapterFn ?? getAdapter;
     this.envOverride = options.env;
     this.progressIntervalMs = options.progressIntervalMs ?? 5000;
@@ -615,23 +678,35 @@ export class TaskRunner {
     }
     const nextDepth = session.depth + 1;
     const cfg = this.loadCfg();
-    const cwd = assertValidCwd(params.cwd);
+    const requestedCwd = assertValidCwd(params.cwd);
     const { name: executorName, profile } = resolveExecutorProfile(cfg, params.executor);
+    let interrupted: TaskRecord | undefined;
+    if (params.steerFromTaskId !== undefined) {
+      const parent = this.resolveTask(assertSafeTaskId(params.steerFromTaskId), this.home());
+      if (!parent || parent.status !== "cancelled" || parent.executor !== executorName ||
+          (parent.worktree ? parent.worktreePath : parent.cwd) !== requestedCwd ||
+          params.taskId || params.worktree || params.worktreeBranch) {
+        throw new Error("Steer fallback requires the cancelled task's original executor and checkout.");
+      }
+      assertResumeProfileCompatible(parent, executorName, profile, cfg);
+      interrupted = parent;
+    }
+    const cwd = interrupted ? assertValidCwd(interrupted.cwd) : requestedCwd;
     if (params.baseRef !== undefined && !params.worktree) throw new Error("base_ref requires worktree: true.");
-    if (params.worktree) assertWorktreeProfile(profile);
+    if (params.worktree || interrupted?.worktree) assertWorktreeProfile(profile);
     const adapter = this.getAdapterFn(profile.adapter);
     const sandbox = params.sandbox ?? profile.sandbox;
     const useOutputSchema = params.useOutputSchema ?? profile.useOutputSchema ?? true;
     const schemaPath = useOutputSchema ? ensureRuntimeSchemaFile(this.home()) : undefined;
     const taskId = params.taskId ?? createTaskId();
     const allocation = params.worktree ? allocateRunWorktree(params, cwd, taskId, this.home()) : undefined;
-    const managed = allocation?.checkout;
+    const worktreePath = interrupted ? continuationWorktree(interrupted, this.home()) : allocation?.checkout.worktreePath;
     let paths: TaskPaths | undefined;
     let spawned = false;
     try {
       paths = { ...createTaskDir(taskId, this.home()), schemaPath };
       const spec = adapter.buildRunSpec({
-        cwd: managed?.worktreePath ?? cwd,
+        cwd: worktreePath ?? cwd,
         prompt: wrapExecutorPrompt(params.prompt, {
           taskId,
           executor: executorName,
@@ -643,7 +718,7 @@ export class TaskRunner {
         model: params.model,
         effort: params.effort,
         sandbox: params.sandbox,
-        ephemeral: params.ephemeral,
+        ephemeral: interrupted && hasEphemeralFlag(profile.adapter, profile.extraArgs) ? undefined : params.ephemeral,
         skipGitRepoCheck: params.skipGitRepoCheck,
         useOutputSchema: params.useOutputSchema,
       }, profile, paths);
@@ -664,13 +739,16 @@ export class TaskRunner {
         model: params.model ?? profile.model,
         effort: params.effort ?? profile.effort,
         sandbox,
+        ephemeral: params.ephemeral,
+        skipGitRepoCheck: params.skipGitRepoCheck,
         useOutputSchema,
         prompt: params.prompt,
         sessionOwner: extractSessionOwner(profile),
         cwd,
-        worktree: params.worktree,
-        worktreePath: managed?.worktreePath,
-        baseCommit: managed?.headCommit,
+        parentTaskId: interrupted?.taskId,
+        worktree: interrupted?.worktree ?? params.worktree,
+        worktreePath,
+        baseCommit: interrupted?.gitSnapshot?.base_commit ?? allocation?.checkout.headCommit,
         lease: allocation?.lease,
         depth: nextDepth,
         spec,
@@ -739,14 +817,8 @@ export class TaskRunner {
       );
     }
 
-    let worktreePath: string | undefined;
-    if (parentTask?.worktree) {
-      if (!parentTask.worktreePath || parentTask.worktreePathVerified === false) throw new Error(`Task "${parentTask.taskId}" has no verified worktree path to resume.`);
-      if (sessionId !== parentTask.sessionId) throw new Error(`Session ID does not match the worktree task "${parentTask.taskId}".`);
-      const validated = validateManagedWorktree(parentTask.worktreePath, parentTask.cwd, home);
-      if (validated !== parentTask.worktreePath || validated !== fs.realpathSync.native(parentTask.worktreePath)) throw new Error(`Cannot resume task "${parentTask.taskId}": invalid worktree "${parentTask.worktreePath}".`);
-      worktreePath = validated;
-    } else if (params.worktree) {
+    const worktreePath = parentTask ? continuationWorktree(parentTask, home, sessionId) : undefined;
+    if (!worktreePath && params.worktree) {
       throw new Error("Resuming in a managed worktree requires a parent task with a recorded worktree path.");
     }
     const rawCwd = worktreePath ? parentTask?.cwd : params.cwd ?? parentTask?.cwd;
@@ -803,6 +875,7 @@ export class TaskRunner {
         model: effectiveModel ?? profile.model,
         effort: effectiveEffort ?? profile.effort,
         sandbox: effectiveSandbox,
+        skipGitRepoCheck: params.skipGitRepoCheck,
         useOutputSchema,
         prompt: params.prompt,
         sessionOwner: extractSessionOwner(profile),
@@ -834,6 +907,128 @@ export class TaskRunner {
       if (!spawned && paths) fs.rmSync(paths.taskDir, { recursive: true, force: true });
       throw err;
     }
+  }
+
+  private async interruptForSteer(target: TaskRecord, home: string): Promise<TaskRecord> {
+    const { taskId } = target;
+    const active = this.active.get(taskId);
+    if (active?.cancelled || active?.timedOut || active?.finalizing) {
+      throw new Error(`Task "${taskId}" is already stopping. Check its status before continuing.`);
+    }
+    const group = active ? active.child.pid : target.pid;
+    if (!isValidPid(group)) {
+      throw new Error(`Task "${taskId}" has no recorded pid. Check its status and retry after startup.`);
+    }
+    if (active ? !this.processGroup : !target.detached) {
+      throw new Error(`Cannot control the process group for task "${taskId}". Wait for it to finish before continuing.`);
+    }
+    const claim = acquireSteerLock(taskId, home);
+    try {
+      const cancellation = await this.cancel(taskId);
+      // cancel() may return before escalation. Completion drains final output and releases the lease.
+      const settled = cancellation.signalSent && cancellation.task.status === "running"
+        ? (await this.waitForTask(taskId, 5_500)).task
+        : cancellation.task;
+      if (cancellation.signalSent && settled.status === "cancelled") {
+        await assertGroupStopped(taskId, group);
+      }
+      return withTaskStateLock(taskId, home, () => {
+        const previous = this.resolveTask(taskId, home);
+        if (!cancellation.signalSent || settled.status !== "cancelled" || previous?.status !== "cancelled") {
+          throw new Error(`Cannot steer task "${taskId}" safely. ${cancellation.message} Check its status before continuing.`);
+        }
+        const captured = settled.sessionId || cancellation.task.sessionId;
+        if (captured && !previous.sessionId) {
+          // A dispatched resume validates the session against the persisted parent.
+          previous.sessionId = captured;
+          saveTask(previous, home);
+        }
+        return previous;
+      });
+    } finally {
+      claim.release();
+    }
+  }
+
+  async steer(params: SteerTaskParams): Promise<SteerTaskResult> {
+    assertDelegationAllowed(this.currentEnv());
+    const taskId = assertSafeTaskId(params.taskId);
+    const { instruction, waitMs, timeoutMs, onProgress } = params;
+    if (!instruction.trim() || instruction.includes("\0")) throw new Error("A non-empty steering instruction is required.");
+    for (const [name, value] of Object.entries({ waitMs, timeoutMs })) {
+      if (value !== undefined && (!Number.isInteger(value) || value < 0 || value > 2_147_483_647)) {
+        throw new Error(`Invalid ${name}. Expected a non-negative integer within the timer range.`);
+      }
+    }
+
+    const home = this.home();
+    const target = this.resolveTask(taskId, home);
+    if (!target) throw new Error(`Task not found: ${taskId}`);
+    if (target.status !== "running") {
+      throw new Error(`Cannot steer task "${taskId}" (status: ${target.status}). Only running tasks can be steered. Resume its session or start a new run.`);
+    }
+    const cfg = this.loadCfg();
+    const { name, profile } = resolveExecutorProfile(cfg, target.executor);
+    assertResumeProfileCompatible(target, name, profile, cfg);
+    const adapter = this.getAdapterFn(profile.adapter);
+    const cwd = continuationWorktree(target, home) ?? assertValidCwd(target.cwd);
+    if (target.worktree) assertWorktreeProfile(profile);
+    if (adapter.steerNative) {
+      const native = await adapter.steerNative({
+        taskId, instruction, cwd, sessionId: target.sessionId, pid: target.pid,
+      }, profile);
+      if (native.steered) {
+        return {
+          mode: "native", resumed_with_session: false, git_index_lock_detected: false,
+          task: this.resolveTask(taskId, home) ?? target, message: native.message,
+        };
+      }
+    }
+
+    const options = loadSteerOptions(taskId, home);
+    const previous = await this.interruptForSteer(target, home);
+    if (previous.executor !== target.executor || previous.cwd !== target.cwd ||
+        (continuationWorktree(previous, home) ?? previous.cwd) !== cwd) {
+      throw new Error(`Task "${taskId}" changed executor or checkout during cancellation.`);
+    }
+    // A detached supervisor publishes terminal metadata just before dropping its lease.
+    const managed = previous.worktree ? cwd : managedWorktreeForCwd(cwd, home);
+    if (managed) {
+      let holder = activeWorktreeLease(managed, home);
+      const remote = previous.detached && previous.ownerPid !== process.pid;
+      for (let i = 0; remote && holder === "agent" && i < 50; i++) {
+        await new Promise(resolve => setTimeout(resolve, 20));
+        holder = activeWorktreeLease(managed, home);
+      }
+      if (holder) throw new WorktreeLeaseConflictError(holder);
+    }
+
+    const lock = detectGitIndexLock(cwd);
+    const sessionId = previous.sessionId;
+    const ephemeral = options.ephemeral || hasEphemeralFlag(adapter.kind, profile.extraArgs);
+    const fallback = ephemeral ? "Ephemeral execution has no persistent session to resume."
+      : !sessionId?.trim() ? "No session ID was captured before interruption."
+      : typeof adapter.buildResumeSpec !== "function" ? "The adapter cannot resume sessions."
+      : adapter.kind === "custom" && !profile.resumeArgs?.length ? "The custom profile has no resumeArgs."
+      : undefined;
+    const prompt = buildSteerPrompt({
+      instruction, interruptedTask: previous, indexLockWarning: lock.warning, usedFallbackRun: !!fallback,
+      diffSummary: fallback && (lock.locked || !lock.warning)
+        ? summarizeSteerDiff(cwd, previous.gitSnapshot?.base_commit) : undefined,
+    });
+    const result = {
+      previous_task: previous, git_index_lock_detected: lock.locked, warning: lock.warning,
+    };
+    const next = { prompt, waitMs, timeoutMs, onProgress, skipGitRepoCheck: options.skipGitRepoCheck };
+    if (!fallback) {
+      const task = await this.resume({ ...next, taskId, sessionId });
+      return { ...result, mode: "interrupt_resume", resumed_with_session: true, task };
+    }
+    const task = await this.run({
+      ...next, steerFromTaskId: taskId, cwd, executor: previous.executor, ephemeral,
+      model: previous.model, effort: previous.effort, sandbox: previous.sandbox, useOutputSchema: previous.useOutputSchema,
+    });
+    return { ...result, mode: "interrupt_fallback_run", resumed_with_session: false, fallback_reason: fallback, task };
   }
 
   async review(params: ReviewTaskParams): Promise<TaskRecord> {
@@ -888,6 +1083,7 @@ export class TaskRunner {
         model: params.model ?? profile.model,
         effort: params.effort ?? profile.effort,
         sandbox: "read-only",
+        skipGitRepoCheck: params.skipGitRepoCheck,
         useOutputSchema,
         prompt: reviewPrompt,
         sessionOwner: extractSessionOwner(profile),
@@ -1206,17 +1402,16 @@ export class TaskRunner {
     }
 
     const waitForExit = () => waitWithRace(entry.completion, 2000, () => this.resolveTask(taskId, home) as TaskRecord);
-    const supervised = this.supervision === "worker";
-    if (entry.finalizing || (!supervised && (entry.child.exitCode !== null || entry.child.signalCode !== null))) {
+    if (entry.finalizing || (!this.processGroup && (entry.child.exitCode !== null || entry.child.signalCode !== null))) {
       const task = await entry.completion;
       return { task, signalSent: false, message: `Task "${taskId}" is already finishing (status: ${task.status}).` };
     }
     entry.cancelled = true;
-    signalExecutor(entry.child, "SIGTERM", supervised);
+    signalExecutor(entry.child, "SIGTERM", this.processGroup);
     if (!entry.killTimer) {
       entry.killTimer = setTimeout(() => {
         if (this.active.has(taskId)) {
-          signalExecutor(entry.child, "SIGKILL", supervised);
+          signalExecutor(entry.child, "SIGKILL", this.processGroup);
         }
       }, 5000);
       entry.killTimer.unref();
@@ -1312,6 +1507,10 @@ export class TaskRunner {
       [MARSHAI_DEPTH_ENV]: String(input.depth),
     };
     saveTask(record, home);
+    saveSteerOptions(input.taskId, home, {
+      ephemeral: input.ephemeral || hasEphemeralFlag(input.adapter.kind, input.spec.args),
+      skipGitRepoCheck: input.skipGitRepoCheck,
+    });
     if (input.prompt) {
       try {
         saveTaskPrompt(input.taskId, input.prompt, home);
@@ -1527,7 +1726,7 @@ export class TaskRunner {
       clearTimeout(execution.timeoutTimer);
       if (execution.killTimer) clearTimeout(execution.killTimer);
       // A descendant can ignore TERM and close its pipes before the group leader exits.
-      if (supervised && (execution.cancelled || execution.timedOut)) {
+      if (this.processGroup && (execution.cancelled || execution.timedOut)) {
         signalExecutor(execution.child, "SIGKILL", true);
       }
       const done = () => {
@@ -1561,7 +1760,7 @@ export class TaskRunner {
       cwd: spawnCwd,
       env: childEnv,
       stdio: ["pipe", "pipe", "pipe"],
-      ...(supervised ? { detached: true } : {}),
+      ...(this.processGroup ? { detached: true } : {}),
     });
     const execution: ActiveExecution = { child, cancelled: false, timedOut: false, finalizing: false, completion };
     const failRuntimeIo = (err: Error) => {
@@ -1571,7 +1770,7 @@ export class TaskRunner {
       if (child.exitCode !== null || child.signalCode !== null) finalize(child.exitCode, err);
       else if (!ioKilled) {
         ioKilled = true;
-        signalExecutor(child, "SIGKILL", supervised);
+        signalExecutor(child, "SIGKILL", this.processGroup);
       }
     };
     let activeReady = false;
@@ -1628,10 +1827,10 @@ export class TaskRunner {
         execution.timeoutTimer = setTimeout(() => {
           if (execution.finalizing) return;
           execution.timedOut = true;
-          signalExecutor(child, "SIGTERM", supervised);
+          signalExecutor(child, "SIGTERM", this.processGroup);
           execution.killTimer = setTimeout(() => {
             if (!execution.finalizing && this.active.has(input.taskId)) {
-              signalExecutor(child, "SIGKILL", supervised);
+              signalExecutor(child, "SIGKILL", this.processGroup);
             }
           }, 5000);
           execution.killTimer.unref();
@@ -1650,7 +1849,7 @@ export class TaskRunner {
       clearTimeout(execution.timeoutTimer);
       logStream?.destroy();
       if (logFd !== undefined) fs.closeSync(logFd);
-      await terminateAndReap(child, supervised);
+      await terminateAndReap(child, this.processGroup);
       throw err;
     }
 
