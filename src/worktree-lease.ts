@@ -1,0 +1,218 @@
+import { createHash, randomUUID } from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { z } from "zod";
+import { getMarshaiHome } from "./config.js";
+import { captureCurrentProcessIdentity, inspectRecordedProcess } from "./liveness.js";
+import { readBoundedTextFile } from "./ui/safe-fs.js";
+import { canonicalWorktreePath } from "./worktree-paths.js";
+
+const RoleSchema = z.enum(["agent", "human", "promote", "clean"]);
+const IdentitySchema = z.object({
+  pid: z.number().int().positive(),
+  pidStartedAt: z.string().min(1).optional(),
+});
+const HolderSchema = z.object({
+  worktreePath: z.string(),
+  role: RoleSchema,
+  owner: IdentitySchema,
+  child: IdentitySchema.optional(),
+});
+
+export type WorktreeLeaseRole = z.infer<typeof RoleSchema>;
+type Holder = z.infer<typeof HolderSchema>;
+
+export interface WorktreeLease {
+  readonly worktreePath: string;
+  readonly role: WorktreeLeaseRole;
+  assertHeld(): void;
+  trackChild(pid: number, pidStartedAt?: string): void;
+  release(): void;
+}
+
+export class WorktreeLeaseConflictError extends Error {
+  constructor(readonly role: WorktreeLeaseRole) {
+    super(`Worktree lease already held by ${role}.`);
+    this.name = "WorktreeLeaseConflictError";
+  }
+}
+
+function leasePaths(worktreePath: string) {
+  const root = path.join(path.dirname(path.dirname(worktreePath)), "leases");
+  const key = createHash("sha256").update(worktreePath).digest("hex");
+  return { root, dir: path.join(root, key), worktreePath };
+}
+type LeasePaths = ReturnType<typeof leasePaths>;
+
+function safeDirectory(dir: string): boolean {
+  const stat = fs.lstatSync(dir, { throwIfNoEntry: false });
+  if (!stat) return false;
+  if (!stat.isDirectory() || fs.realpathSync.native(dir) !== dir) {
+    throw new Error("Refusing symlink or non-directory in worktree lease state.");
+  }
+  return true;
+}
+
+function assertClaimFile(file: string): void {
+  let stat = fs.lstatSync(file);
+  // A concurrent unlink can return a zero-link inode. Recheck the name for ENOENT or a new fingerprint.
+  if (stat.nlink === 0) stat = fs.lstatSync(file);
+  if (!stat.isFile() || stat.nlink !== 1 || fs.realpathSync.native(file) !== file) {
+    throw new Error("Refusing unsafe worktree lease file.");
+  }
+}
+
+function readHolder(paths: LeasePaths): { file: string; holder: Holder } | undefined {
+  try {
+    if (!safeDirectory(paths.root) || !safeDirectory(paths.dir)) return undefined;
+    const names = fs.readdirSync(paths.dir);
+    if (!names.length) return undefined;
+    if (names.length !== 1 || !/^[a-f0-9-]{36}\.json$/.test(names[0])) {
+      throw new Error("Invalid worktree lease directory.");
+    }
+    const file = path.join(paths.dir, names[0]);
+    // Registering the child PID, then its fingerprint, can replace the inode during a safe read.
+    let data = null;
+    for (let attempt = 0; attempt < 3 && !data; attempt++) {
+      assertClaimFile(file);
+      data = readBoundedTextFile(file, 32 * 1024);
+    }
+    if (!data || data.truncated) throw new Error("Unreadable worktree lease.");
+    let holder: Holder;
+    try {
+      holder = HolderSchema.parse(JSON.parse(data.text));
+    } catch {
+      throw new Error("Invalid worktree lease record.");
+    }
+    if (holder.worktreePath !== paths.worktreePath) throw new Error("Mismatched worktree lease path.");
+    return { file, holder };
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw err;
+  }
+}
+
+function isActive(holder: Holder): boolean {
+  // The server owns startup and finalization. An orphaned executor can outlive it.
+  return inspectRecordedProcess(holder.owner).status !== "dead" ||
+    (!!holder.child && inspectRecordedProcess(holder.child).status !== "dead");
+}
+
+export function activeWorktreeLease(
+  worktreePath: string,
+  marshaiHome = getMarshaiHome()
+): WorktreeLeaseRole | undefined {
+  const paths = leasePaths(canonicalWorktreePath(worktreePath, marshaiHome));
+  const entry = readHolder(paths);
+  return entry && isActive(entry.holder) ? entry.holder.role : undefined;
+}
+
+function removeClaim(paths: LeasePaths, file: string): void {
+  try {
+    if (!safeDirectory(paths.root) || !safeDirectory(paths.dir)) return;
+    // A stale observer can only unlink the generation it saw. rmdir cannot remove a new, non-empty lease.
+    assertClaimFile(file);
+    fs.unlinkSync(file);
+    fs.rmdirSync(paths.dir);
+  } catch (err) {
+    if (!["ENOENT", "ENOTEMPTY", "EEXIST"].includes((err as NodeJS.ErrnoException).code ?? "")) throw err;
+  }
+}
+
+function publish(paths: LeasePaths, name: string, holder: Holder): void {
+  if (!safeDirectory(paths.root)) {
+    if (!safeDirectory(path.dirname(paths.root))) throw new Error("Missing worktree lease home.");
+    try {
+      fs.mkdirSync(paths.root, { mode: 0o700 });
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+    }
+    if (!safeDirectory(paths.root)) throw new Error("Worktree lease root disappeared.");
+  }
+  const staging = path.join(paths.root, `.${name}.tmp`);
+  const stagedFile = path.join(staging, name);
+  fs.mkdirSync(staging, { mode: 0o700 });
+  let published = false;
+  try {
+    if (!safeDirectory(staging)) throw new Error("Missing worktree lease staging directory.");
+    fs.writeFileSync(stagedFile, JSON.stringify(holder), { flag: "wx", mode: 0o600 });
+    for (let attempt = 0; attempt < 8; attempt++) {
+      const current = readHolder(paths);
+      if (current) {
+        if (isActive(current.holder)) throw new WorktreeLeaseConflictError(current.holder.role);
+        // A server may register its child and exit between the first read and the PID probe.
+        const confirmed = readHolder(paths);
+        if (confirmed?.file !== current.file) continue;
+        if (isActive(confirmed.holder)) throw new WorktreeLeaseConflictError(confirmed.holder.role);
+        removeClaim(paths, current.file);
+      }
+      try {
+        assertClaimFile(stagedFile);
+        // Publish a complete record atomically. A competing rename cannot replace a non-empty directory.
+        fs.renameSync(staging, paths.dir);
+        published = true;
+        return;
+      } catch (err) {
+        if (!["EEXIST", "ENOTEMPTY", "EPERM"].includes((err as NodeJS.ErrnoException).code ?? "")) throw err;
+      }
+    }
+    throw new Error("Worktree lease changed repeatedly during acquisition.");
+  } finally {
+    if (!published && safeDirectory(paths.root) && safeDirectory(staging)) {
+      fs.rmSync(stagedFile, { force: true });
+      fs.rmdirSync(staging);
+    }
+  }
+}
+
+export function acquireWorktreeLease(options: {
+  worktreePath: string;
+  role: WorktreeLeaseRole;
+  marshaiHome?: string;
+  allocating?: boolean;
+}): WorktreeLease {
+  const home = options.marshaiHome ?? getMarshaiHome();
+  const worktreePath = canonicalWorktreePath(options.worktreePath, home, options.allocating);
+  const paths = leasePaths(worktreePath);
+  const { pid, startedAt } = captureCurrentProcessIdentity();
+  const holder: Holder = { worktreePath, role: RoleSchema.parse(options.role), owner: { pid, pidStartedAt: startedAt } };
+  const name = `${randomUUID()}.json`;
+  const file = path.join(paths.dir, name);
+  publish(paths, name, holder);
+  try {
+    // A cleaner or allocator may have won and released between path resolution and publication.
+    if (canonicalWorktreePath(worktreePath, home, options.allocating) !== worktreePath) {
+      throw new Error("Managed worktree changed while acquiring its lease.");
+    }
+  } catch (err) {
+    removeClaim(paths, file);
+    throw err;
+  }
+  let released = false;
+  const assertHeld = () => {
+    if (released || readHolder(paths)?.file !== file) throw new Error("Worktree lease is no longer held.");
+  };
+  return {
+    worktreePath,
+    role: holder.role,
+    assertHeld,
+    trackChild(pid, pidStartedAt) {
+      assertHeld();
+      const child = IdentitySchema.parse({ pid, pidStartedAt });
+      const tmp = path.join(paths.root, `.${randomUUID()}.tmp`);
+      try {
+        fs.writeFileSync(tmp, JSON.stringify({ ...holder, child }), { flag: "wx", mode: 0o600 });
+        assertClaimFile(tmp);
+        assertHeld();
+        fs.renameSync(tmp, file);
+      } finally {
+        if (safeDirectory(paths.root)) fs.rmSync(tmp, { force: true });
+      }
+    },
+    release() {
+      if (released) return;
+      removeClaim(paths, file);
+      released = true;
+    },
+  };
+}

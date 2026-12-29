@@ -4,6 +4,10 @@ import path from "node:path";
 import { getMarshaiHome } from "./config.js";
 import { listTasksDetailed, type CorruptTaskEntry } from "./store.js";
 import type { GitSnapshot, TaskRecord, TaskStatus } from "./types.js";
+import { acquireWorktreeLease, activeWorktreeLease, type WorktreeLease } from "./worktree-lease.js";
+import { assertSafeWorktreeTaskId, assertSafeWorktreesRoot, canonicalWorktreePath, getWorktreesRoot } from "./worktree-paths.js";
+
+export { assertSafeWorktreeTaskId, assertSafeWorktreesRoot, getWorktreesRoot };
 
 export const GIT_LOCATION_ENV_KEYS = [
   "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
@@ -16,29 +20,10 @@ export function stripGitLocationEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   return clean;
 }
 
-export function getWorktreesRoot(marshaiHome = getMarshaiHome()): string {
-  return path.join(marshaiHome, "worktrees");
-}
-
 function git(cwd: string, args: string[]): string {
   return execFileSync("git", args, {
     cwd, env: stripGitLocationEnv(process.env), encoding: "utf8", stdio: ["ignore", "pipe", "pipe"],
   }).replace(/\r?\n$/, "");
-}
-
-/** Validates a single-segment managed worktree task ID, rejecting traversal and path separators. */
-export function assertSafeWorktreeTaskId(taskId: string): string {
-  if (
-    !taskId ||
-    taskId === "." ||
-    taskId === ".." ||
-    taskId.includes("/") ||
-    taskId.includes("\\") ||
-    path.basename(taskId) !== taskId
-  ) {
-    throw new Error(`Invalid worktree task ID "${taskId}".`);
-  }
-  return taskId;
 }
 
 const SAFE_BRANCH_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9._/-]{0,119}$/;
@@ -56,12 +41,18 @@ export function assertSafeBranchName(branchName: string): string {
   return branchName;
 }
 
-export function createManagedWorktree(
+export function createManagedWorktree(...args: Parameters<typeof createLeasedWorktree>) {
+  const { checkout, lease } = createLeasedWorktree(...args);
+  lease.release();
+  return checkout;
+}
+
+export function createLeasedWorktree(
   repoDir: string,
   taskId: string,
   marshaiHome = getMarshaiHome(),
   options?: { branchName?: string }
-): { repoRoot: string; worktreePath: string; headCommit: string; branchName?: string } {
+) {
   assertSafeWorktreeTaskId(taskId);
   const branchName = options?.branchName ? assertSafeBranchName(options.branchName) : undefined;
   let repoRoot: string;
@@ -78,81 +69,84 @@ export function createManagedWorktree(
     throw new Error(`Cannot create a worktree: Git repository "${repoRoot}" has no HEAD commit.`, { cause });
   }
 
-  const root = getWorktreesRoot(marshaiHome);
+  const { root } = assertSafeWorktreesRoot(marshaiHome);
   fs.mkdirSync(root, { recursive: true });
-  const target = path.resolve(root, taskId);
-  if (fs.lstatSync(target, { throwIfNoEntry: false })) {
-    throw new Error(`Worktree destination already exists: ${target}`);
-  }
+  const lease = acquireWorktreeLease({
+    worktreePath: path.resolve(root, taskId), role: "agent", marshaiHome, allocating: true,
+  });
+  const target = lease.worktreePath;
+  const rollback = () => {
+    lease.assertHeld();
+    if (fs.lstatSync(target, { throwIfNoEntry: false })) {
+      removeCheckout(repoRoot, canonicalWorktreePath(target, marshaiHome));
+    }
+  };
   try {
     if (branchName) {
       git(repoRoot, ["worktree", "add", "-b", branchName, target, headCommit]);
     } else {
       git(repoRoot, ["worktree", "add", "--detach", target, headCommit]);
     }
-    return {
+    const checkout = {
       repoRoot,
-      worktreePath: fs.realpathSync.native(target),
+      worktreePath: canonicalWorktreePath(target, marshaiHome),
       headCommit,
       ...(branchName ? { branchName } : {}),
     };
+    return { checkout, lease, rollback };
   } catch (err) {
-    try { removeManagedWorktree(repoRoot, target); } catch { /* Keep the allocation error. */ }
+    try { rollback(); } catch { /* Keep the allocation error. */ }
+    lease.release();
     throw err;
   }
 }
 
-export function removeManagedWorktree(repoRoot: string, worktreePath: string): void {
-  try { git(repoRoot, ["worktree", "remove", "--force", worktreePath]); }
-  catch { /* Remove remaining files even when Git cannot unregister the checkout. */ }
+function hasIndexLock(worktreePath: string, gitDir?: string): boolean {
+  // Git can discover an enclosing repository if a local .git directory is incomplete.
+  const local = path.join(worktreePath, ".git");
+  if (fs.lstatSync(local, { throwIfNoEntry: false })?.isDirectory() &&
+      fs.lstatSync(path.join(local, "index.lock"), { throwIfNoEntry: false })) return true;
+  const dir = gitDir ?? tryGit(worktreePath, ["rev-parse", "--absolute-git-dir"]);
+  return Boolean(dir && fs.lstatSync(path.join(dir, "index.lock"), { throwIfNoEntry: false }));
+}
+
+function assertIndexUnlocked(worktreePath: string): void {
+  if (hasIndexLock(worktreePath)) throw new Error("Refusing to remove a worktree with a Git index.lock.");
+}
+
+function removeCheckout(repoRoot: string | null, worktreePath: string): void {
+  assertIndexUnlocked(worktreePath);
+  if (repoRoot) {
+    try {
+      git(repoRoot, ["worktree", "remove", "--force", worktreePath]);
+      return;
+    } catch {
+      if (!fs.existsSync(worktreePath)) return;
+      assertIndexUnlocked(worktreePath);
+    }
+  }
   fs.rmSync(worktreePath, { recursive: true, force: true });
 }
 
-/**
- * Safely removes a managed worktree directory strictly contained as a single
- * top-level entry under a non-symlink `<marshaiHome>/worktrees/` root.
- * Returns true if the worktree existed and was removed, false otherwise.
- */
+export function removeManagedWorktree(repoRoot: string, worktreePath: string, marshaiHome = getMarshaiHome()): void {
+  removeManagedWorktreeSafe(worktreePath, repoRoot, marshaiHome);
+}
+
 export function removeManagedWorktreeSafe(
   worktreePath: string,
   callerCwd: string,
   marshaiHome = getMarshaiHome()
 ): boolean {
-  const { root, exists } = assertSafeWorktreesRoot(marshaiHome);
-  if (!exists) {
-    return false;
+  if (!assertSafeWorktreesRoot(marshaiHome).exists ||
+      !fs.lstatSync(worktreePath, { throwIfNoEntry: false })) return false;
+  const lease = acquireWorktreeLease({ worktreePath, role: "clean", marshaiHome });
+  try {
+    const repoRoot = tryGit(callerCwd, ["rev-parse", "--show-toplevel"]);
+    removeCheckout(repoRoot, lease.worktreePath);
+    return true;
+  } finally {
+    lease.release();
   }
-  const normalizedTarget = path.resolve(worktreePath);
-  const stat = fs.lstatSync(normalizedTarget, { throwIfNoEntry: false });
-  if (!stat) {
-    return false;
-  }
-  if (stat.isSymbolicLink() || !stat.isDirectory()) {
-    throw new Error(`Refusing symlink or non-directory managed worktree: ${worktreePath}`);
-  }
-  const realRoot = fs.realpathSync.native(root);
-  const realTarget = fs.realpathSync.native(normalizedTarget);
-  const rel = path.relative(realRoot, realTarget);
-  if (
-    !rel ||
-    rel.startsWith("..") ||
-    path.isAbsolute(rel) ||
-    rel.includes("/") ||
-    rel.includes("\\")
-  ) {
-    throw new Error(`Refusing to remove unmanaged worktree outside MARSHAI_HOME: ${worktreePath}`);
-  }
-  assertSafeWorktreeTaskId(rel);
-  if (realTarget !== path.join(realRoot, rel)) {
-    throw new Error(`Refusing to remove worktree with non-canonical path: ${worktreePath}`);
-  }
-  const repoRoot = tryGit(callerCwd, ["rev-parse", "--show-toplevel"]);
-  if (repoRoot) {
-    removeManagedWorktree(fs.realpathSync.native(repoRoot), realTarget);
-  } else {
-    fs.rmSync(realTarget, { recursive: true, force: true });
-  }
-  return true;
 }
 
 function tryGit(cwd: string, args: string[]): string | null {
@@ -219,7 +213,7 @@ export function finalizeExecutionSnapshot(params: {
 
   const headCommit =
     tryGit(inspectDir, ["rev-parse", "--verify", "HEAD"]) ?? undefined;
-  const statusOut = tryGit(inspectDir, ["status", "--porcelain", "-uall"]);
+  const statusOut = tryGit(inspectDir, ["--no-optional-locks", "status", "--porcelain", "-uall"]);
   const hasUncommitted =
     statusOut !== null ? statusOut.length > 0 : undefined;
 
@@ -239,10 +233,12 @@ export function finalizeExecutionSnapshot(params: {
   };
 }
 
-export function validateManagedWorktree(worktreePath: string, callerCwd?: string): string | null {
+export function validateManagedWorktree(worktreePath: string, callerCwd?: string, marshaiHome?: string): string | null {
   try {
     if (!fs.lstatSync(worktreePath).isDirectory()) return null;
-    const canonical = fs.realpathSync.native(worktreePath);
+    const canonical = marshaiHome === undefined
+      ? fs.realpathSync.native(worktreePath)
+      : canonicalWorktreePath(worktreePath, marshaiHome);
     const top = (dir: string) => fs.realpathSync.native(git(dir, ["rev-parse", "--show-toplevel"]));
     if (top(canonical) !== canonical) return null;
     if (callerCwd !== undefined) {
@@ -263,6 +259,8 @@ export type ManagedWorktreeBlockReason =
   | "non_directory"
   | "locked"
   | "submodules"
+  | "leased"
+  | "index_locked"
   | "task_running"
   | "dirty"
   | "unmerged_commits"
@@ -339,22 +337,6 @@ export function parseDurationMs(raw: string): number {
     throw new Error(`Duration "${raw}" is out of safe integer range.`);
   }
   return ms;
-}
-
-/** Verifies the worktrees root is either absent or a real non-symlink directory. */
-export function assertSafeWorktreesRoot(marshaiHome = getMarshaiHome()): {
-  root: string;
-  exists: boolean;
-} {
-  const root = getWorktreesRoot(marshaiHome);
-  const stat = fs.lstatSync(root, { throwIfNoEntry: false });
-  if (!stat) {
-    return { root, exists: false };
-  }
-  if (stat.isSymbolicLink() || !stat.isDirectory()) {
-    throw new Error(`Refusing symlink or non-directory at worktrees root: ${root}`);
-  }
-  return { root, exists: true };
 }
 
 function safeCanonicalExistingPath(targetPath: string): string {
@@ -500,6 +482,7 @@ function inspectWorktreeGitState(canonicalEntry: string): {
   unmergedCommits: boolean | null;
   locked: boolean | null;
   hasSubmodules: boolean;
+  indexLocked: boolean;
 } {
   // Batch top-level, git-dir, common-dir, and HEAD into one git rev-parse invocation.
   const revParseOut = tryGit(canonicalEntry, [
@@ -542,6 +525,7 @@ function inspectWorktreeGitState(canonicalEntry: string): {
       unmergedCommits: null,
       locked: null,
       hasSubmodules: false,
+      indexLocked: hasIndexLock(canonicalEntry, gitDir ?? undefined),
     };
   }
 
@@ -624,6 +608,7 @@ function inspectWorktreeGitState(canonicalEntry: string): {
     unmergedCommits,
     locked,
     hasSubmodules,
+    indexLocked: hasIndexLock(canonicalEntry, gitDir),
   };
 }
 
@@ -734,6 +719,8 @@ export function listManagedWorktrees(
     const canonicalEntryPath = safeCanonicalExistingPath(entryPath);
     const inspected = inspectWorktreeGitState(canonicalEntryPath);
     const blockedReasons: ManagedWorktreeBlockReason[] = [];
+    if (activeWorktreeLease(canonicalEntryPath, marshaiHome)) blockedReasons.push("leased");
+    if (inspected.indexLocked) blockedReasons.push("index_locked");
     if (inspected.kind === "orphan_dir") {
       blockedReasons.push("orphan_dir");
     }
@@ -925,7 +912,8 @@ export function cleanManagedWorktrees(options: {
       continue;
     }
 
-    if (!force && !entry.safe_to_clean) {
+    if ((!force && !entry.safe_to_clean) ||
+        entry.blocked_reasons.includes("leased") || entry.blocked_reasons.includes("index_locked")) {
       skippedCount += 1;
       results.push({
         task_id: entry.task_id,
@@ -965,6 +953,7 @@ export function cleanManagedWorktrees(options: {
       continue;
     }
 
+    let lease: WorktreeLease | undefined;
     try {
       const { exists } = assertSafeWorktreesRoot(marshaiHome);
       if (!exists) {
@@ -1001,6 +990,7 @@ export function cleanManagedWorktrees(options: {
         continue;
       }
 
+      lease = acquireWorktreeLease({ worktreePath: canonicalTarget, role: "clean", marshaiHome });
       if (!force) {
         const freshIdx = buildTaskLookupIndex(marshaiHome);
         const freshAssociated = collectAssociatedTasks(
@@ -1041,6 +1031,8 @@ export function cleanManagedWorktrees(options: {
         }
       }
 
+      lease.assertHeld();
+      assertIndexUnlocked(canonicalTarget);
       if (entry.kind === "worktree" && entry.repo_root && fs.existsSync(entry.repo_root)) {
         git(
           entry.repo_root,
@@ -1065,6 +1057,8 @@ export function cleanManagedWorktrees(options: {
         status: "error",
         message: err instanceof Error ? err.message : String(err),
       });
+    } finally {
+      lease?.release();
     }
   }
 

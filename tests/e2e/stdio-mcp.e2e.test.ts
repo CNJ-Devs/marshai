@@ -583,6 +583,47 @@ describe("MarshAI built-artifact stdio MCP & CLI E2E", () => {
     }
   });
 
+  it("enforces a worktree lease across independent stdio servers and sessions until cancellation", async () => {
+    const home = makeTempDir();
+    const repo = makeTempDir();
+    await execFileAsync("git", ["init"], { cwd: repo });
+    await execFileAsync("git", [
+      "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "--allow-empty", "-m", "init",
+    ], { cwd: repo });
+    writeCodexOnlyConfig(home);
+    const env = buildIsolatedEnv(home, makeTempDir(), createFakeBinDir());
+    const first = await connectStdioClient(DIST_ENTRY, env);
+    const second = await connectStdioClient(DIST_ENTRY, env);
+    try {
+      const parent = parseToolJson<{ task_id: string; worktree_path: string }>(
+        await first.client.callTool({
+          name: "marshai_run", arguments: { cwd: repo, worktree: true, prompt: "Start" },
+        })
+      );
+      const active = parseToolJson<{ task_id: string; status: string }>(
+        await first.client.callTool({
+          name: "marshai_resume",
+          arguments: { task_id: parent.task_id, prompt: "SLEEP_MS=15000", wait_ms: 0 },
+        })
+      );
+      expect(active.status).toBe("running");
+      const other = { cwd: parent.worktree_path, session_id: "different-session", prompt: "Continue" };
+      const denied = await second.client.callTool({ name: "marshai_resume", arguments: other });
+      expect(denied.isError).toBe(true);
+      expect(parseToolJson(denied)).toEqual({ error: expect.stringMatching(/worktree lease.*agent/i) });
+      expect(fs.readdirSync(path.join(home, "tasks")).sort()).toEqual([parent.task_id, active.task_id].sort());
+
+      const cancelled = await first.client.callTool({
+        name: "marshai_cancel", arguments: { task_id: active.task_id },
+      });
+      expect(parseToolJson(cancelled)).toMatchObject({ task: { status: "cancelled" } });
+      const resumed = await second.client.callTool({ name: "marshai_resume", arguments: other });
+      expect(parseToolJson(resumed)).toMatchObject({ status: "completed", session_id: other.session_id });
+    } finally {
+      await Promise.all([first.close(), second.close()]);
+    }
+  });
+
   it("reviews refs from the profile Git environment using the configured Codex review model", async () => {
     const marshaiHome = makeTempDir("marshai-e2e-review-home-");
     const codexHome = makeTempDir("marshai-e2e-review-codex-");

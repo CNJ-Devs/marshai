@@ -604,7 +604,7 @@ Options:
   --all                 Target all managed worktrees under <MARSHAI_HOME>/worktrees
   --older-than <dur>    Filter targets by age threshold (e.g. 30m, 24h, 7d)
   --dry-run             Preview planned removals without modifying disk
-  --force               Override safety skips (dirty, unmerged, running, corrupt); symlinks remain blocked
+  --force               Override dirty, unmerged and task metadata checks. Leases, Git locks and symlinks still block removal.
   --json                Output structured JSON report`;
 
 function failWorktreeCli(message: string, wantsJson: boolean, showUsage = false): void {
