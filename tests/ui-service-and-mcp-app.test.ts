@@ -6,15 +6,20 @@ import { PassThrough } from "node:stream";
 import { execFileSync, type ChildProcess } from "node:child_process";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { afterEach, describe, expect, it } from "vitest";
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { getAdapter } from "../src/adapters/index.js";
 import { getDefaultConfig, saveConfig } from "../src/config.js";
+import type { LegionEngine } from "../src/legion/engine.js";
 import { TaskRunner } from "../src/runner.js";
+import { inspectServerRuntime } from "../src/runtime.js";
 import { createMarshaiServer } from "../src/server.js";
 import { saveTask } from "../src/store.js";
 import type { SpawnFn, TaskRecord } from "../src/types.js";
 import { buildMarshaiMcpIcons, getMarshaiMcpIcons } from "../src/ui/icons.js";
-import { DASHBOARD_RESOURCE_URI, MCP_APP_MIME_TYPE } from "../src/ui/mcp-app.js";
+import { DASHBOARD_RESOURCE_URI, MCP_APP_MIME_TYPE, registerDashboardMcpApp } from "../src/ui/mcp-app.js";
 import { assertSafeTaskId, resolveSafeTaskFile } from "../src/ui/safe-fs.js";
+import { MarshaiDashboardService } from "../src/ui/service.js";
 
 const tempDirs: string[] = [];
 
@@ -49,6 +54,58 @@ afterEach(() => {
 });
 
 describe("MCP App dashboard & UI backend service", () => {
+  it("passes model-switch wake through the app and bypasses cached probes only for forced checks", async () => {
+    const configPath = path.join(makeTempDir(), "config.json");
+    const config = getDefaultConfig();
+    config.executors = { codex: config.executors.codex! };
+    saveConfig(config, configPath);
+    const switchModel = vi.fn(async () => ({ woken: ["dev"] }));
+    const service = new MarshaiDashboardService({
+      mode: "mcp", configPath, runtimeInfoFn: inspectServerRuntime,
+      legionEngine: { switchModel } as unknown as LegionEngine,
+    });
+    const server = new McpServer({ name: "dashboard", version: "1" });
+    registerDashboardMcpApp(server, service);
+    const client = new Client({ name: "ui-test", version: "1" });
+    const [a, b] = InMemoryTransport.createLinkedPair();
+    const probe = vi.spyOn(getAdapter("codex"), "healthcheck")
+      .mockResolvedValueOnce({ status: "unavailable", available: false })
+      .mockResolvedValue({ status: "ready", available: true });
+    try {
+      await Promise.all([server.connect(a), client.connect(b)]);
+      const action = await client.callTool({
+        name: "marshai_app_legion_action",
+        arguments: { action: "switch_model", legion_id: "alpha", name: "dev", executor: "codex", wake: true },
+      });
+      expect(action.structuredContent).toMatchObject({ woken: ["dev"] });
+      expect(switchModel).toHaveBeenCalledWith(expect.objectContaining({ legionId: "alpha", name: "dev", wake: true }));
+
+      const name = "marshai_app_executors";
+      await client.callTool({ name, arguments: { force: true } });
+      expect(probe).not.toHaveBeenCalled();
+      await client.callTool({ name, arguments: { check_health: true } });
+      await client.callTool({ name, arguments: { check_health: true } });
+      expect(probe).toHaveBeenCalledTimes(1);
+      const fresh = await client.callTool({ name, arguments: { check_health: true, force: true } });
+      expect(fresh.structuredContent).toMatchObject({ executors: [{ health: { status: "ready" } }] });
+      expect((await service.getExecutors()).executors[0]?.health?.status).toBe("ready");
+      expect(probe).toHaveBeenCalledTimes(2);
+
+      let finish!: () => void;
+      probe.mockImplementationOnce(() => new Promise((resolve) => {
+        finish = () => resolve({ status: "unavailable", available: false });
+      }));
+      const slower = service.getExecutors({ checkHealth: true, force: true });
+      await service.getExecutors({ checkHealth: true, force: true });
+      finish();
+      await slower;
+      expect((await service.getExecutors()).executors[0]?.health?.status).toBe("ready");
+    } finally {
+      probe.mockRestore();
+      await Promise.all([client.close(), server.close()]);
+    }
+  });
+
   it("registers ui:// resource, marshai_dashboard entrypoint, and app-only tools", async () => {
     const home = makeTempDir("marshai-ui-home-");
     const repo = makeTempDir("marshai-ui-repo-");

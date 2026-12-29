@@ -52,6 +52,14 @@ function shortPath(p: string): string {
   return segs.length > 2 ? `…/${segs.slice(-2).join("/")}` : p;
 }
 
+function sessionEffect(member: LegionMember, target?: DashboardExecutorEntry) {
+  if (!target || (!member.executor && !member.adapter)) return null;
+  const changed =
+    (member.executor && member.executor !== target.name) ||
+    (member.adapter && member.adapter !== target.adapter);
+  return changed ? "handoff" : "preserve";
+}
+
 export const LegionMembersTab: React.FC<LegionMembersTabProps> = ({
   client,
   legionId,
@@ -86,8 +94,15 @@ export const LegionMembersTab: React.FC<LegionMembersTabProps> = ({
 
   const [switchingName, setSwitchingName] = useState<string | null>(null);
   const [swExecutor, setSwExecutor] = useState("");
-  const [swModel, setSwModel] = useState("");
-  const [swEffort, setSwEffort] = useState<"" | EffortLevel>("");
+  const [swModelInput, setSwModel] = useState<string>();
+  const [swEffortInput, setSwEffort] = useState<"" | EffortLevel>();
+  const [swWake, setSwWake] = useState(false);
+  const swMember = members.find((m) => m.name === switchingName);
+  const swTarget = executors.find((ex) => ex.name === swExecutor);
+  const effect = swMember && sessionEffect(swMember, swTarget);
+  const defaults = effect === "preserve" ? swMember : undefined;
+  const swModel = swModelInput ?? defaults?.model ?? "";
+  const swEffort = swEffortInput ?? defaults?.effort ?? "";
 
   const [confirmKillName, setConfirmKillName] = useState<string | null>(null);
   const [forceKill, setForceKill] = useState(false);
@@ -203,25 +218,34 @@ export const LegionMembersTab: React.FC<LegionMembersTabProps> = ({
     }
   };
 
-  const openSwitchModel = (m: LegionMember) => {
-    setSwitchingName(m.name);
-    setSwExecutor(m.executor ?? "");
-    setSwModel(m.model ?? "");
-    setSwEffort(m.effort ?? "");
+  const selectSwitchExecutor = (name: string) => {
+    setSwExecutor(name);
+    setSwModel(undefined);
+    setSwEffort(undefined);
   };
 
-  const submitSwitchModel = async (memberName: string) => {
+  const openSwitchModel = (m: LegionMember) => {
+    setSwitchingName(m.name);
+    selectSwitchExecutor(m.executor ?? "");
+    setSwWake(false);
+  };
+
+  const submitSwitchModel = async (m: LegionMember) => {
+    if (!swTarget || m.status === "working" || m.status === "killed") return;
     try {
       await client.runLegionAction({
         action: "switch_model",
         legion_id: legionId,
-        name: memberName,
-        ...(swExecutor ? { executor: swExecutor } : {}),
+        name: m.name,
+        executor: swTarget.name,
+        wake: swWake,
         ...(swModel.trim() ? { model: swModel.trim() } : {}),
         ...(swEffort ? { effort: swEffort } : {}),
       });
       setSwitchingName(null);
-      onToast(`Updated @${memberName} config (session preserved)`, "success");
+      const outcome = effect === "handoff" ? " (handoff context prepared)"
+        : effect === "preserve" ? " (session preserved)" : "";
+      onToast(`Updated @${m.name} config${outcome}`, "success");
       await onRefresh();
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), "error");
@@ -248,6 +272,7 @@ export const LegionMembersTab: React.FC<LegionMembersTabProps> = ({
 
   const renderRow = (m: LegionMember, isCoord: boolean) => {
     const isHighlighted = highlightedMember === m.name;
+    const switching = switchingName === m.name && canMutate && !isCoord && m.status !== "killed";
     const activeTask = m.currentTaskId ?? m.lastTaskId;
     const liveTask = activeTask ? liveByTaskId[activeTask] : undefined;
     const lastPost = lastPostByAuthor.get(m.name);
@@ -336,6 +361,8 @@ export const LegionMembersTab: React.FC<LegionMembersTabProps> = ({
                 <button
                   type="button"
                   className="mrow-act-btn"
+                  disabled={m.status === "working"}
+                  title={m.status === "working" ? "Wait for this member to finish working before switching models." : undefined}
                   onClick={() =>
                     switchingName === m.name ? setSwitchingName(null) : openSwitchModel(m)
                   }
@@ -353,16 +380,22 @@ export const LegionMembersTab: React.FC<LegionMembersTabProps> = ({
             )}
           </div>
 
-          <div className={`collapse-wrap ${switchingName === m.name ? "open" : ""}`}>
+          <div className={`collapse-wrap ${switching ? "open" : ""}`}>
             <div className="collapse-inner">
-              {switchingName === m.name && (
+              {switching && (
                 <div className="inline-popover">
                   <div className="form-grid compact">
                     <select
                       className="select xs full"
+                      aria-label="Switch executor"
                       value={swExecutor}
-                      onChange={(e) => setSwExecutor(e.target.value)}
+                      onChange={(e) => selectSwitchExecutor(e.target.value)}
                     >
+                      {!swTarget && (
+                        <option value={swExecutor} disabled>
+                          {swExecutor ? `${swExecutor} (unavailable)` : "Choose an executor"}
+                        </option>
+                      )}
                       {executors.map((ex) => (
                         <option key={ex.name} value={ex.name}>
                           {ex.name}
@@ -388,6 +421,10 @@ export const LegionMembersTab: React.FC<LegionMembersTabProps> = ({
                       ))}
                     </select>
                   </div>
+                  <label className="inline-toggle xs">
+                    <input type="checkbox" checked={swWake} onChange={(e) => setSwWake(e.target.checked)} />
+                    <span>Wake member after switching</span>
+                  </label>
                   <div className="form-actions">
                     <button type="button" className="btn xs ghost" onClick={() => setSwitchingName(null)}>
                       Cancel
@@ -395,9 +432,11 @@ export const LegionMembersTab: React.FC<LegionMembersTabProps> = ({
                     <button
                       type="button"
                       className="btn xs primary"
-                      onClick={() => void submitSwitchModel(m.name)}
+                      disabled={!swTarget || m.status === "working"}
+                      onClick={() => void submitSwitchModel(m)}
                     >
-                      Apply (keeps session)
+                      {effect === "handoff" ? "Apply (handoff context)"
+                        : effect === "preserve" ? "Apply (keeps session)" : "Apply"}
                     </button>
                   </div>
                 </div>

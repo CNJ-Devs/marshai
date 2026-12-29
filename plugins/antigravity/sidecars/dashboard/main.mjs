@@ -237,6 +237,7 @@ export function buildRouteHandlers(service) {
       handler: async (data = {}) =>
         service.getExecutors({
           checkHealth: data.check_health === true || data.check_health === "true",
+          force: data.force === true || data.force === "true",
         }),
     },
     {

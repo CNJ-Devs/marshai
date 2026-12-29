@@ -52,6 +52,13 @@ export interface GetStatsParams {
   cwd?: string;
 }
 
+type GetExecutorsParams = boolean | { checkHealth?: boolean; force?: boolean };
+
+function executorParams(options: GetExecutorsParams = false) {
+  const { checkHealth, force } = typeof options === "boolean" ? { checkHealth: options } : options;
+  return { check_health: checkHealth ?? false, ...(checkHealth && force ? { force: true } : {}) };
+}
+
 export interface GetLegionBoardParams {
   legionId: string;
   channel?: string;
@@ -70,7 +77,7 @@ export interface DashboardClient {
   getTaskLog(params: GetLogParams): Promise<TaskLogResponse>;
   getTaskDiff(taskId: string): Promise<TaskGitDiffReport>;
   getStats(params: GetStatsParams): Promise<TaskStatsReport>;
-  getExecutors(checkHealth?: boolean): Promise<DashboardExecutorsResponse>;
+  getExecutors(options?: GetExecutorsParams): Promise<DashboardExecutorsResponse>;
   cancelTask(
     taskId: string
   ): Promise<{ ok: boolean; signal_sent: boolean; message: string; task: DashboardTaskItem }>;
@@ -340,10 +347,10 @@ class HttpDashboardClient implements DashboardClient {
     return this.getJson<TaskStatsReport>(`/api/stats?${qs.toString()}`);
   }
 
-  async getExecutors(checkHealth = false): Promise<DashboardExecutorsResponse> {
-    return this.getJson<DashboardExecutorsResponse>(
-      `/api/executors${checkHealth ? "?check_health=true" : ""}`
-    );
+  async getExecutors(options?: GetExecutorsParams): Promise<DashboardExecutorsResponse> {
+    const { check_health, force } = executorParams(options);
+    const query = check_health ? `?check_health=true${force ? "&force=true" : ""}` : "";
+    return this.getJson<DashboardExecutorsResponse>(`/api/executors${query}`);
   }
 
   async cancelTask(): Promise<never> {
@@ -722,10 +729,8 @@ class OpenAiWidgetDashboardClient implements DashboardClient {
     });
   }
 
-  async getExecutors(checkHealth = false): Promise<DashboardExecutorsResponse> {
-    return this.callAppTool<DashboardExecutorsResponse>("marshai_app_executors", {
-      check_health: checkHealth,
-    });
+  async getExecutors(options?: GetExecutorsParams): Promise<DashboardExecutorsResponse> {
+    return this.callAppTool<DashboardExecutorsResponse>("marshai_app_executors", executorParams(options));
   }
 
   async cancelTask(
@@ -1042,10 +1047,8 @@ class McpAppDashboardClient implements DashboardClient {
     });
   }
 
-  async getExecutors(checkHealth = false): Promise<DashboardExecutorsResponse> {
-    return this.callAppTool<DashboardExecutorsResponse>("marshai_app_executors", {
-      check_health: checkHealth,
-    });
+  async getExecutors(options?: GetExecutorsParams): Promise<DashboardExecutorsResponse> {
+    return this.callAppTool<DashboardExecutorsResponse>("marshai_app_executors", executorParams(options));
   }
 
   async cancelTask(
