@@ -88,6 +88,7 @@ export interface DashboardClient {
   runLegionAction(req: LegionActionRequest): Promise<Record<string, unknown>>;
   openFileInPane(absPath: string, line?: number): Promise<boolean>;
   attachContextToChat(label: string, text: string): Promise<boolean>;
+  syncAttachedContext(blocks: string[]): Promise<boolean>;
   clearAttachedContext(): Promise<boolean>;
   startBackgroundConversation(prompt: string): Promise<boolean>;
   openExternalLink(url: string): Promise<boolean>;
@@ -451,6 +452,10 @@ class HttpDashboardClient implements DashboardClient {
     return false;
   }
 
+  async syncAttachedContext(): Promise<boolean> {
+    return false;
+  }
+
   async clearAttachedContext(): Promise<boolean> {
     return false;
   }
@@ -788,6 +793,10 @@ class OpenAiWidgetDashboardClient implements DashboardClient {
   }
 
   async attachContextToChat(): Promise<boolean> {
+    return false;
+  }
+
+  async syncAttachedContext(): Promise<boolean> {
     return false;
   }
 
@@ -1167,14 +1176,20 @@ class McpAppDashboardClient implements DashboardClient {
     }
   }
 
-  async clearAttachedContext(): Promise<boolean> {
+  async syncAttachedContext(blocks: string[]): Promise<boolean> {
     if (!this.capabilities.canUpdateModelContext) return false;
     try {
-      await this.app.updateModelContext({ content: [] });
+      await this.app.updateModelContext({
+        content: blocks.map((text) => ({ type: "text", text })),
+      });
       return true;
     } catch {
       return false;
     }
+  }
+
+  clearAttachedContext(): Promise<boolean> {
+    return this.syncAttachedContext([]);
   }
 
   async startBackgroundConversation(prompt: string): Promise<boolean> {

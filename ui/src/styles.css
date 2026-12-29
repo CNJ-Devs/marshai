@@ -2318,34 +2318,47 @@ body,
   color: var(--marsh-text-muted);
 }
 
-.ref-pin:is(:hover, :focus-visible, [aria-pressed="true"]) {
-  background: var(--marsh-accent-bg);
-  color: var(--marsh-accent);
-}
-
-.ref-pin[aria-pressed="true"] svg {
-  fill: currentColor;
-}
-
 .ref-tile {
   position: relative;
+  display: flex;
+  align-items: center;
+  gap: 6px;
   flex: none;
   min-width: 0;
 }
 
-.ref-tile > .ref-pin {
-  position: absolute;
-  top: 16px;
-  right: -2px;
-}
-
 .ref-tile > :is(.lead-strip, .ws-hub-card) {
-  padding-right: 32px;
+  min-width: 0;
 }
 
-.ref-tile > :is(.lead-strip, .ws-hub-card) + .ref-pin {
-  top: calc(50% - 10px);
-  right: 6px;
+.ref-tile > :is(.crew-mini-btn, .ws-piece-btn) {
+  width: 88px;
+  padding-right: 10px;
+}
+
+.ref-tile > :where(.crew-mini-btn, .ws-piece-btn) + .ref-pin {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  width: 18px;
+  height: 18px;
+  border-radius: 999px;
+  background: var(--marsh-surface);
+  border: 1px solid var(--marsh-border-strong);
+  opacity: 0;
+  pointer-events: none;
+}
+
+.ref-tile:hover > .ref-pin,
+.ref-tile:focus-within > .ref-pin,
+.ref-tile > .ref-pin[aria-pressed="true"] {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.ref-pin:is(:hover, :focus-visible, [aria-pressed="true"]) {
+  background: var(--marsh-accent-bg);
+  color: var(--marsh-accent);
 }
 
 .legion-sidebar .task-list-scroll,
@@ -5453,7 +5466,6 @@ body,
 }
 
 .ws-piece-btn {
-  width: 74px;
   padding: 4px 2px;
   border: 0;
   border-radius: 9px;

@@ -187,6 +187,13 @@ export const FolderIcon: React.FC<IconProps> = ({ size, className }) => (
   </svg>
 );
 
+export const AtSignIcon: React.FC<IconProps> = ({ size, className }) => (
+  <svg {...base(size, className)}>
+    <circle cx="12" cy="12" r="4" />
+    <path d="M16 8v5a3 3 0 0 0 6 0v-1a10 10 0 1 0-4 8" />
+  </svg>
+);
+
 export const PinIcon: React.FC<IconProps> = ({ size, className }) => (
   <svg {...base(size, className)}>
     <path d="M12 17v5" />
