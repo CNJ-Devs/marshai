@@ -12,6 +12,7 @@ import { TaskRunner } from "../src/runner.js";
 import { createMarshaiServer } from "../src/server.js";
 import { saveTask } from "../src/store.js";
 import type { SpawnFn, TaskRecord } from "../src/types.js";
+import { buildMarshaiMcpIcons, getMarshaiMcpIcons } from "../src/ui/icons.js";
 import { DASHBOARD_RESOURCE_URI, MCP_APP_MIME_TYPE } from "../src/ui/mcp-app.js";
 import { assertSafeTaskId, resolveSafeTaskFile } from "../src/ui/safe-fs.js";
 
@@ -121,10 +122,36 @@ describe("MCP App dashboard & UI backend service", () => {
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
     await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
 
-    // 1. Resource listing & reading
+    // 1. ServerInfo & Resource icons + listing & reading
+    const serverInfo = client.getServerVersion() as {
+      name: string;
+      title?: string;
+      description?: string;
+      websiteUrl?: string;
+      icons?: Array<{ src: string; mimeType?: string; sizes?: string[]; theme?: string }>;
+    };
+    expect(serverInfo?.name).toBe("marshai");
+    expect(serverInfo?.title).toBe("MarshAI");
+    expect(serverInfo?.description).toBeTruthy();
+    expect(serverInfo?.websiteUrl).toBe("https://github.com/CNJ-Devs/marshai");
+    expect(serverInfo?.icons).toHaveLength(2);
+    expect(serverInfo?.icons?.[0]).toMatchObject({
+      mimeType: "image/svg+xml",
+      sizes: ["any"],
+      theme: "dark",
+    });
+    expect(serverInfo?.icons?.[1]).toMatchObject({
+      mimeType: "image/svg+xml",
+      sizes: ["any"],
+      theme: "light",
+    });
+
     const resources = await client.listResources();
-    const uiRes = resources.resources.find((r) => r.uri === DASHBOARD_RESOURCE_URI);
+    const uiRes = resources.resources.find((r) => r.uri === DASHBOARD_RESOURCE_URI) as
+      | { mimeType?: string; icons?: Array<{ src: string; mimeType?: string; sizes?: string[]; theme?: string }> }
+      | undefined;
     expect(uiRes?.mimeType).toBe(MCP_APP_MIME_TYPE);
+    expect(uiRes?.icons).toEqual(serverInfo?.icons);
 
     const prevHtmlEnv = process.env.MARSHAI_UI_HTML_PATH;
     const fakeHtmlPath = path.join(home, "mock-dashboard.html");
@@ -281,5 +308,51 @@ describe("MCP App dashboard & UI backend service", () => {
     fs.mkdirSync(outsideDir, { recursive: true });
     fs.symlinkSync(outsideDir, path.join(home, "tasks", "tsk_dir_sym"));
     expect(() => resolveSafeTaskFile("tsk_dir_sym", "output.log", home)).toThrow(/Refusing symlink/);
+  });
+
+  it("encodes package icon-dark.svg and icon-light.svg as inline MCP data URIs and falls back cleanly when assets dir is absent", () => {
+    const repoRoot = path.resolve(import.meta.dirname, "..");
+    const expectedDark = fs.readFileSync(path.join(repoRoot, "assets", "icon-dark.svg"), "utf8");
+    const expectedLight = fs.readFileSync(path.join(repoRoot, "assets", "icon-light.svg"), "utf8");
+
+    const icons = getMarshaiMcpIcons();
+    expect(icons).toHaveLength(2);
+    const decode = (src: string) => {
+      const prefix = "data:image/svg+xml;base64,";
+      expect(src.startsWith(prefix)).toBe(true);
+      return Buffer.from(src.slice(prefix.length), "base64").toString("utf8");
+    };
+    expect(decode(icons[0]!.src)).toBe(expectedDark);
+    expect(decode(icons[1]!.src)).toBe(expectedLight);
+
+    // Defensive copy check
+    icons[0]!.sizes.push("64x64");
+    expect(getMarshaiMcpIcons()[0]!.sizes).toEqual(["any"]);
+
+    // Rejects leaf symlinks, symlinked asset directories, and non-directory entries (ENOTDIR)
+    // using a distinct external SVG fixture so fallback vs symlink-follow is unambiguously tested.
+    const outsideDir = makeTempDir("marshai-outside-assets-");
+    const externalSvg = '<svg id="external-untrusted" xmlns="http://www.w3.org/2000/svg"></svg>\n';
+    fs.writeFileSync(path.join(outsideDir, "icon-dark.svg"), externalSvg, "utf8");
+    fs.writeFileSync(path.join(outsideDir, "icon-light.svg"), externalSvg, "utf8");
+
+    const leafSymDir = makeTempDir("marshai-leaf-sym-");
+    fs.symlinkSync(path.join(outsideDir, "icon-dark.svg"), path.join(leafSymDir, "icon-dark.svg"));
+    const leafFallback = buildMarshaiMcpIcons([leafSymDir]);
+    expect(decode(leafFallback[0]!.src)).toBe(expectedDark);
+    expect(decode(leafFallback[0]!.src)).not.toContain("external-untrusted");
+
+    const parentTmp = makeTempDir("marshai-dir-sym-");
+    const symAssetsDir = path.join(parentTmp, "assets");
+    fs.symlinkSync(outsideDir, symAssetsDir);
+    const dirSymFallback = buildMarshaiMcpIcons([symAssetsDir]);
+    expect(decode(dirSymFallback[0]!.src)).toBe(expectedDark);
+    expect(decode(dirSymFallback[1]!.src)).toBe(expectedLight);
+
+    const fileAsDir = path.join(parentTmp, "not-a-dir");
+    fs.writeFileSync(fileAsDir, "plain file", "utf8");
+    const enotdirFallback = buildMarshaiMcpIcons([fileAsDir]);
+    expect(decode(enotdirFallback[0]!.src)).toBe(expectedDark);
+    expect(decode(enotdirFallback[1]!.src)).toBe(expectedLight);
   });
 });
