@@ -17,6 +17,11 @@ const HolderSchema = z.object({
   role: RoleSchema,
   owner: IdentitySchema,
   child: IdentitySchema.optional(),
+  persistent: z.boolean().optional(),
+  takeoverTaskId: z.string().min(1).optional(),
+  acquiredAt: z.string().datetime().optional(),
+}).refine(holder => (!holder.persistent || holder.role === "human") && (!holder.takeoverTaskId || holder.persistent), {
+  message: "Only a human worktree lease can be persistent.",
 });
 
 export type WorktreeLeaseRole = z.infer<typeof RoleSchema>;
@@ -25,6 +30,7 @@ type Holder = z.infer<typeof HolderSchema>;
 export interface WorktreeLease {
   readonly worktreePath: string;
   readonly role: WorktreeLeaseRole;
+  readonly token: string;
   readonly slot?: number;
   assertHeld(): void;
   trackChild(pid: number, pidStartedAt?: string): void;
@@ -94,6 +100,7 @@ function readHolder(paths: LeasePaths): { file: string; holder: Holder } | undef
 }
 
 function isActive(holder: Holder): boolean {
+  if (holder.role === "human" && holder.persistent === true) return true;
   // The server owns startup and finalization. An orphaned executor can outlive it.
   return inspectRecordedProcess(holder.owner).status !== "dead" ||
     (!!holder.child && inspectRecordedProcess(holder.child).status !== "dead");
@@ -103,21 +110,50 @@ export function activeWorktreeLease(
   worktreePath: string,
   marshaiHome = getMarshaiHome()
 ): WorktreeLeaseRole | undefined {
-  const paths = leasePaths(canonicalWorktreePath(worktreePath, marshaiHome));
-  const entry = readHolder(paths);
-  return entry && isActive(entry.holder) ? entry.holder.role : undefined;
+  const lease = inspectWorktreeLease(worktreePath, marshaiHome);
+  return lease.active ? lease.role : undefined;
 }
 
-function removeClaim(paths: LeasePaths, file: string): void {
+export function inspectWorktreeLease(worktreePath: string, marshaiHome = getMarshaiHome()): {
+  active: boolean;
+  role?: WorktreeLeaseRole;
+  persistent?: boolean;
+  token?: string;
+  takeoverTaskId?: string;
+  acquiredAt?: string;
+} {
+  const entry = readHolder(leasePaths(canonicalWorktreePath(worktreePath, marshaiHome)));
+  if (!entry) return { active: false };
+  const { holder, file } = entry;
+  return {
+    active: isActive(holder), role: holder.role, persistent: holder.persistent === true,
+    token: path.basename(file, ".json"), acquiredAt: holder.acquiredAt, takeoverTaskId: holder.takeoverTaskId,
+  };
+}
+
+export function releaseHumanWorktreeLease(
+  worktreePath: string, marshaiHome = getMarshaiHome(), expectedToken?: string
+): boolean {
+  const paths = leasePaths(canonicalWorktreePath(worktreePath, marshaiHome));
+  const entry = readHolder(paths);
+  if (entry?.holder.role !== "human" || !entry.holder.persistent ||
+      (expectedToken !== undefined && path.basename(entry.file, ".json") !== expectedToken)) return false;
+  return removeClaim(paths, entry.file);
+}
+
+function removeClaim(paths: LeasePaths, file: string): boolean {
+  let removed = false;
   try {
-    if (!safeDirectory(paths.root) || !safeDirectory(paths.dir)) return;
+    if (!safeDirectory(paths.root) || !safeDirectory(paths.dir)) return false;
     // A stale observer can only unlink the generation it saw. rmdir cannot remove a new, non-empty lease.
     assertClaimFile(file);
     fs.unlinkSync(file);
+    removed = true;
     fs.rmdirSync(paths.dir);
   } catch (err) {
     if (!["ENOENT", "ENOTEMPTY", "EEXIST"].includes((err as NodeJS.ErrnoException).code ?? "")) throw err;
   }
+  return removed;
 }
 
 function publish(paths: LeasePaths, name: string, holder: Holder): void {
@@ -171,10 +207,12 @@ export function acquireWorktreeLease(options: {
   role: WorktreeLeaseRole;
   marshaiHome?: string;
   allocating?: boolean;
+  persistent?: boolean;
+  takeoverTaskId?: string;
 }): WorktreeLease {
   const home = options.marshaiHome ?? getMarshaiHome();
   const worktreePath = canonicalWorktreePath(options.worktreePath, home, options.allocating);
-  const lease = acquireClaim(leasePaths(worktreePath), options.role);
+  const lease = acquireClaim(leasePaths(worktreePath), options.role, options.persistent, options.takeoverTaskId);
   try {
     // A cleaner or allocator may have won and released between path resolution and publication.
     if (canonicalWorktreePath(worktreePath, home, options.allocating) !== worktreePath) {
@@ -230,11 +268,17 @@ export function acquireSteerLock(taskId: string, home: string): Pick<WorktreeLea
   }
 }
 
-function acquireClaim(paths: LeasePaths, role: WorktreeLeaseRole): WorktreeLease {
+function acquireClaim(
+  paths: LeasePaths, role: WorktreeLeaseRole, persistent?: boolean, takeoverTaskId?: string
+): WorktreeLease {
   const { worktreePath } = paths;
   const { pid, startedAt } = captureCurrentProcessIdentity();
-  const holder: Holder = { worktreePath, role: RoleSchema.parse(role), owner: { pid, pidStartedAt: startedAt } };
-  const name = `${randomUUID()}.json`;
+  const holder = HolderSchema.parse({
+    worktreePath, role, persistent, takeoverTaskId,
+    owner: { pid, pidStartedAt: startedAt }, acquiredAt: new Date().toISOString(),
+  });
+  const token = randomUUID();
+  const name = `${token}.json`;
   const file = path.join(paths.dir, name);
   publish(paths, name, holder);
   let released = false;
@@ -244,6 +288,7 @@ function acquireClaim(paths: LeasePaths, role: WorktreeLeaseRole): WorktreeLease
   return {
     worktreePath,
     role: holder.role,
+    token,
     assertHeld,
     trackChild(pid, pidStartedAt) {
       assertHeld();

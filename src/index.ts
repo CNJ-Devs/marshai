@@ -33,6 +33,9 @@ import { spawn } from "node:child_process";
 import { runSetup, SUPPORTED_HOSTS, type SupportedHost } from "./setup.js";
 import { computeTaskStats, formatStatsReport } from "./stats.js";
 import {
+  getHumanTakeover, listHumanTakeovers, resumeHumanTakeover, startHumanTakeover, type HumanTakeoverRecord,
+} from "./takeover.js";
+import {
   assertValidStrategyName,
   ensureWorkspaceDir,
   listBundledStrategies,
@@ -83,6 +86,9 @@ Usage:
   marshai doctor                            Check runtime, config, and executor CLIs
   marshai wait <task_id...> [--any]         Wait without polling until task(s) finish
   marshai steer <task_id> <instruction>    Redirect a running task in its current checkout
+  marshai takeover <task_id> [--reason <text>]  Pause the executor for human edits
+  marshai takeover status [task_id]         Inspect one takeover or list active takeovers
+  marshai takeover resume <task_id> [instruction]  Hand the checkout back to the executor
   marshai legion wait <legion_id> [opts]    Wait without polling until new legion board posts arrive
   marshai hook <antigravity|codex|claude|cursor>  Evaluate a host lifecycle hook payload from stdin
   marshai config show                       Print active configuration
@@ -853,15 +859,15 @@ export async function cmdWorktree(
       taskIds.push(arg);
     }
 
-    const report = cleanManagedWorktrees({
-      taskIds,
-      all,
-      olderThanMs,
-      dryRun,
-      force,
-      marshaiHome,
-      nowMs: overrides?.nowMs,
-    });
+    let report;
+    try {
+      report = cleanManagedWorktrees({
+        taskIds, all, olderThanMs, dryRun, force, marshaiHome, nowMs: overrides?.nowMs,
+      });
+    } catch (err) {
+      failWorktreeCli(err instanceof Error ? err.message : String(err), json);
+      return;
+    }
 
     if (json) {
       console.log(JSON.stringify(report, null, 2));
@@ -1221,6 +1227,79 @@ Options:
     process.once("SIGINT", stop);
     process.once("SIGTERM", stop);
   });
+}
+
+async function cmdTakeover(args: string[]): Promise<void> {
+  const usage = `Usage:
+  marshai takeover <task_id> [--reason <text>] [--json]
+  marshai takeover status [task_id] [--json]
+  marshai takeover resume <task_id> [instruction] [--no-continue] [--wait-ms <ms>] [--json]
+
+Managed checkouts stay reserved until resume, even after this command exits.
+Use --no-continue to release the checkout without launching an executor.`;
+  try {
+    const { values, positionals } = parseArgs({
+      args, allowPositionals: true,
+      options: {
+        reason: { type: "string" }, "no-continue": { type: "boolean" }, "wait-ms": { type: "string" },
+        json: { type: "boolean" }, help: { type: "boolean", short: "h" },
+      },
+    });
+    if (values.help) {
+      process.stdout.write(usage + "\n");
+      return;
+    }
+    const [action, id, ...instruction] = positionals;
+    const json = (value: unknown) => process.stdout.write(JSON.stringify(value, null, 2) + "\n");
+    const show = (record: HumanTakeoverRecord) => {
+      process.stdout.write(`${record.taskId} — ${record.status} (${record.tier})\n${record.cwd}\n${record.reason}\n`);
+      if (record.status === "waiting_for_human") {
+        if (record.reason !== record.remediation.message) process.stdout.write(record.remediation.message + "\n");
+        if (record.remediation.command) process.stdout.write(record.remediation.command + "\n");
+      }
+    };
+    if (!action || (action !== "resume" && (values["no-continue"] || values["wait-ms"] !== undefined))) {
+      throw new Error(usage);
+    }
+    if (action === "status") {
+      if (instruction.length || values.reason !== undefined) throw new Error(usage);
+      const result = id ? getHumanTakeover(id) : listHumanTakeovers();
+      if (values.json) json(result);
+      else if (Array.isArray(result) && result.length) result.forEach(show);
+      else if (result && !Array.isArray(result)) show(result);
+      else process.stdout.write(id ? "No takeover recorded.\n" : "No active takeovers.\n");
+      return;
+    }
+    const runner = new TaskRunner({ supervision: "dispatch" });
+    if (action === "resume") {
+      if (!id || values.reason !== undefined) throw new Error(usage);
+      const rawWait = values["wait-ms"];
+      if (rawWait !== undefined && !/^\d+$/.test(rawWait)) throw new Error("Invalid --wait-ms.");
+      const result = await resumeHumanTakeover({
+        taskId: id, runner: values["no-continue"] ? undefined : runner,
+        instruction: instruction.length ? instruction.join(" ") : undefined,
+        waitMs: rawWait === undefined ? undefined : Number(rawWait),
+      });
+      if (values.json) json({ ...result, task: result.task && formatCompactTaskOutcome(result.task, 0, false) });
+      else {
+        process.stdout.write(`Resumed ${id}.\n${result.gitStatus || "Working tree clean."}\n`);
+        if (result.warning) console.error(result.warning);
+        if (result.task) process.stdout.write(`Task ${result.task.taskId} (${result.task.status})\n`);
+        if (result.task?.error) console.error(result.task.error);
+      }
+      if (result.task && !["running", "completed"].includes(result.task.status)) process.exitCode = 1;
+      return;
+    }
+    if (positionals.length !== 1) throw new Error(usage);
+    const record = await startHumanTakeover({ taskId: action, reason: values.reason, runner });
+    if (values.json) json(record);
+    else show(record);
+  } catch (err) {
+    const error = err instanceof Error ? err.message : String(err);
+    if (args.includes("--json")) process.stdout.write(JSON.stringify({ ok: false, error }) + "\n");
+    else console.error(error);
+    process.exitCode = 1;
+  }
 }
 
 async function cmdSteer(args: string[]): Promise<void> {
@@ -1673,6 +1752,11 @@ async function main(): Promise<void> {
 
   if (command === "steer") {
     await cmdSteer(rest);
+    return;
+  }
+
+  if (command === "takeover") {
+    await cmdTakeover(rest);
     return;
   }
 

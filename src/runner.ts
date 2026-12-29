@@ -23,6 +23,7 @@ import {
   type RecordedProcessStatus,
 } from "./liveness.js";
 import { ensureRuntimeSchemaFile } from "./schema.js";
+import { getHumanTakeover } from "./takeover-store.js";
 import {
   buildSteerPrompt, detectGitIndexLock, hasEphemeralFlag, loadSteerOptions, saveSteerOptions, summarizeSteerDiff,
 } from "./steer.js";
@@ -34,7 +35,8 @@ import {
   GIT_LOCATION_ENV_KEYS, resolveRepoRoot, stripGitLocationEnv, validateManagedWorktree, worktreeGit,
 } from "./worktree.js";
 import {
-  acquireSteerLock, acquireWorktreeLease, activeWorktreeLease, WorktreeLeaseConflictError, type WorktreeLease,
+  acquireSteerLock, acquireWorktreeLease, activeWorktreeLease, inspectWorktreeLease,
+  WorktreeLeaseConflictError, type WorktreeLease,
 } from "./worktree-lease.js";
 import { slotEnvironment, warmUpWorktree } from "./worktree-setup.js";
 import { managedWorktreeForCwd } from "./worktree-paths.js";
@@ -182,8 +184,9 @@ function startProgressHeartbeat(
 export interface RunTaskParams {
   /** Internal reservation for a persisted mission dispatch. */
   taskId?: string;
-  /** A supervisor must revalidate the cancelled parent instead of allocating a checkout. */
+  /** A supervisor must revalidate the interrupted parent instead of allocating a checkout. */
   steerFromTaskId?: string;
+  resumedTakeoverAt?: string;
   cwd: string;
   prompt: string;
   executor?: string;
@@ -342,7 +345,7 @@ function assertWorktreeProfile(profile: ExecutorProfileConfig): void {
   if (conflicts.length) throw new Error(`Managed worktree conflicts with profile env: ${conflicts.join(", ")}.`);
 }
 
-function continuationWorktree(task: TaskRecord, home: string, sessionId?: string): string | undefined {
+export function continuationWorktree(task: TaskRecord, home: string, sessionId?: string): string | undefined {
   if (!task.worktree) return undefined;
   if (!task.worktreePath || task.worktreePathVerified === false) {
     throw new Error(`Task "${task.taskId}" has no verified worktree path to resume.`);
@@ -355,6 +358,13 @@ function continuationWorktree(task: TaskRecord, home: string, sessionId?: string
     throw new Error(`Cannot resume task "${task.taskId}": invalid worktree "${task.worktreePath}".`);
   }
   return validated;
+}
+
+function assertNoHumanTakeover(worktreePath: string | undefined, cwd: string, home: string): void {
+  const managed = worktreePath ?? (fs.existsSync(cwd) && managedWorktreeForCwd(cwd, home));
+  if (managed && inspectWorktreeLease(managed, home).persistent) {
+    throw new WorktreeLeaseConflictError("human");
+  }
 }
 
 function extractSessionOwner(profile: ExecutorProfileConfig): SessionOwner {
@@ -683,10 +693,13 @@ export class TaskRunner {
     let interrupted: TaskRecord | undefined;
     if (params.steerFromTaskId !== undefined) {
       const parent = this.resolveTask(assertSafeTaskId(params.steerFromTaskId), this.home());
-      if (!parent || parent.status !== "cancelled" || parent.executor !== executorName ||
+      const takeover = params.resumedTakeoverAt && parent ? getHumanTakeover(parent.taskId, this.home()) : null;
+      const eligible = params.resumedTakeoverAt === undefined ? parent?.status === "cancelled"
+        : takeover?.status === "resumed" && takeover.updatedAt === params.resumedTakeoverAt && takeover.cwd === requestedCwd;
+      if (!parent || !eligible || parent.status === "running" || parent.executor !== executorName ||
           (parent.worktree ? parent.worktreePath : parent.cwd) !== requestedCwd ||
           params.taskId || params.worktree || params.worktreeBranch) {
-        throw new Error("Steer fallback requires the cancelled task's original executor and checkout.");
+        throw new Error("Continuation requires the interrupted task's original executor and checkout.");
       }
       assertResumeProfileCompatible(parent, executorName, profile, cfg);
       interrupted = parent;
@@ -809,6 +822,8 @@ export class TaskRunner {
     }
 
     const sessionId = params.sessionId ?? parentTask?.sessionId;
+    const worktreePath = parentTask ? continuationWorktree(parentTask, home, sessionId) : undefined;
+    if (parentTask) assertNoHumanTakeover(worktreePath, params.cwd ?? parentTask.cwd, home);
     if (!sessionId) {
       throw new Error(
         params.taskId
@@ -817,7 +832,6 @@ export class TaskRunner {
       );
     }
 
-    const worktreePath = parentTask ? continuationWorktree(parentTask, home, sessionId) : undefined;
     if (!worktreePath && params.worktree) {
       throw new Error("Resuming in a managed worktree requires a parent task with a recorded worktree path.");
     }
@@ -909,8 +923,10 @@ export class TaskRunner {
     }
   }
 
-  private async interruptForSteer(target: TaskRecord, home: string): Promise<TaskRecord> {
-    const { taskId } = target;
+  async interruptForHandoff(taskId: string, home: string): Promise<TaskRecord> {
+    if (path.resolve(this.home()) !== path.resolve(home)) throw new Error("Mismatched handoff home.");
+    const target = this.resolveTask(taskId, home);
+    if (!target || target.status !== "running") throw new Error(`Task "${taskId}" is no longer running.`);
     const active = this.active.get(taskId);
     if (active?.cancelled || active?.timedOut || active?.finalizing) {
       throw new Error(`Task "${taskId}" is already stopping. Check its status before continuing.`);
@@ -932,7 +948,7 @@ export class TaskRunner {
       if (cancellation.signalSent && settled.status === "cancelled") {
         await assertGroupStopped(taskId, group);
       }
-      return withTaskStateLock(taskId, home, () => {
+      const stopped = withTaskStateLock(taskId, home, () => {
         const previous = this.resolveTask(taskId, home);
         if (!cancellation.signalSent || settled.status !== "cancelled" || previous?.status !== "cancelled") {
           throw new Error(`Cannot steer task "${taskId}" safely. ${cancellation.message} Check its status before continuing.`);
@@ -945,9 +961,44 @@ export class TaskRunner {
         }
         return previous;
       });
+      if (stopped.executor !== target.executor || stopped.cwd !== target.cwd ||
+          stopped.worktree !== target.worktree || stopped.worktreePath !== target.worktreePath) {
+        throw new Error(`Task "${taskId}" changed executor or checkout during cancellation.`);
+      }
+      // A detached supervisor publishes terminal metadata just before dropping its lease.
+      const managed = continuationWorktree(stopped, home) ?? managedWorktreeForCwd(stopped.cwd, home);
+      if (managed) {
+        let holder = activeWorktreeLease(managed, home);
+        const remote = stopped.detached && stopped.ownerPid !== process.pid;
+        for (let i = 0; remote && holder === "agent" && i < 50; i++) {
+          await new Promise(resolve => setTimeout(resolve, 20));
+          holder = activeWorktreeLease(managed, home);
+        }
+        if (holder) throw new WorktreeLeaseConflictError(holder);
+      }
+      return stopped;
     } finally {
       claim.release();
     }
+  }
+
+  prepareContinuation(target: TaskRecord, home: string) {
+    if (path.resolve(this.home()) !== path.resolve(home)) throw new Error("Mismatched handoff home.");
+    assertDelegationAllowed(this.currentEnv());
+    const cfg = this.loadCfg();
+    const { name, profile } = resolveExecutorProfile(cfg, target.executor);
+    assertResumeProfileCompatible(target, name, profile, cfg);
+    const adapter = this.getAdapterFn(profile.adapter);
+    if (target.worktree) assertWorktreeProfile(profile);
+    const options = loadSteerOptions(target.taskId, home);
+    const ephemeral = options.ephemeral || hasEphemeralFlag(adapter.kind, profile.extraArgs);
+    // Some adapters only report their final session ID while draining cancellation output.
+    const fallbackReason = (sessionId?: string) => ephemeral ? "Ephemeral execution has no persistent session to resume."
+      : !sessionId?.trim() ? "No session ID was captured before interruption."
+      : typeof adapter.buildResumeSpec !== "function" ? "The adapter cannot resume sessions."
+      : adapter.kind === "custom" && !profile.resumeArgs?.length ? "The custom profile has no resumeArgs."
+      : undefined;
+    return { adapter, profile, ephemeral, skipGitRepoCheck: options.skipGitRepoCheck, fallbackReason };
   }
 
   async steer(params: SteerTaskParams): Promise<SteerTaskResult> {
@@ -964,15 +1015,13 @@ export class TaskRunner {
     const home = this.home();
     const target = this.resolveTask(taskId, home);
     if (!target) throw new Error(`Task not found: ${taskId}`);
+    const worktreePath = continuationWorktree(target, home);
+    assertNoHumanTakeover(worktreePath, target.cwd, home);
     if (target.status !== "running") {
       throw new Error(`Cannot steer task "${taskId}" (status: ${target.status}). Only running tasks can be steered. Resume its session or start a new run.`);
     }
-    const cfg = this.loadCfg();
-    const { name, profile } = resolveExecutorProfile(cfg, target.executor);
-    assertResumeProfileCompatible(target, name, profile, cfg);
-    const adapter = this.getAdapterFn(profile.adapter);
-    const cwd = continuationWorktree(target, home) ?? assertValidCwd(target.cwd);
-    if (target.worktree) assertWorktreeProfile(profile);
+    const cwd = worktreePath ?? assertValidCwd(target.cwd);
+    const { adapter, profile, ephemeral, skipGitRepoCheck, fallbackReason } = this.prepareContinuation(target, home);
     if (adapter.steerNative) {
       const native = await adapter.steerNative({
         taskId, instruction, cwd, sessionId: target.sessionId, pid: target.pid,
@@ -985,32 +1034,15 @@ export class TaskRunner {
       }
     }
 
-    const options = loadSteerOptions(taskId, home);
-    const previous = await this.interruptForSteer(target, home);
+    const previous = await this.interruptForHandoff(taskId, home);
     if (previous.executor !== target.executor || previous.cwd !== target.cwd ||
         (continuationWorktree(previous, home) ?? previous.cwd) !== cwd) {
       throw new Error(`Task "${taskId}" changed executor or checkout during cancellation.`);
     }
-    // A detached supervisor publishes terminal metadata just before dropping its lease.
-    const managed = previous.worktree ? cwd : managedWorktreeForCwd(cwd, home);
-    if (managed) {
-      let holder = activeWorktreeLease(managed, home);
-      const remote = previous.detached && previous.ownerPid !== process.pid;
-      for (let i = 0; remote && holder === "agent" && i < 50; i++) {
-        await new Promise(resolve => setTimeout(resolve, 20));
-        holder = activeWorktreeLease(managed, home);
-      }
-      if (holder) throw new WorktreeLeaseConflictError(holder);
-    }
 
     const lock = detectGitIndexLock(cwd);
     const sessionId = previous.sessionId;
-    const ephemeral = options.ephemeral || hasEphemeralFlag(adapter.kind, profile.extraArgs);
-    const fallback = ephemeral ? "Ephemeral execution has no persistent session to resume."
-      : !sessionId?.trim() ? "No session ID was captured before interruption."
-      : typeof adapter.buildResumeSpec !== "function" ? "The adapter cannot resume sessions."
-      : adapter.kind === "custom" && !profile.resumeArgs?.length ? "The custom profile has no resumeArgs."
-      : undefined;
+    const fallback = fallbackReason(sessionId);
     const prompt = buildSteerPrompt({
       instruction, interruptedTask: previous, indexLockWarning: lock.warning, usedFallbackRun: !!fallback,
       diffSummary: fallback && (lock.locked || !lock.warning)
@@ -1019,7 +1051,7 @@ export class TaskRunner {
     const result = {
       previous_task: previous, git_index_lock_detected: lock.locked, warning: lock.warning,
     };
-    const next = { prompt, waitMs, timeoutMs, onProgress, skipGitRepoCheck: options.skipGitRepoCheck };
+    const next = { prompt, waitMs, timeoutMs, onProgress, skipGitRepoCheck };
     if (!fallback) {
       const task = await this.resume({ ...next, taskId, sessionId });
       return { ...result, mode: "interrupt_resume", resumed_with_session: true, task };
