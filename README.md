@@ -251,6 +251,8 @@ marshai strategy list                    # List installed and bundled strategies
 marshai strategy use <name|none>         # Switch active strategy (or disable with none)
 marshai trust [repoPath] [--status | --revoke]  # Approve, inspect, or revoke worktree setup
 marshai worktree [list] [--json]         # List managed worktrees and cleanup safety status
+marshai worktree preview <task_id> [--json]  # Inspect dirty files, conflicts, and the preview hash
+marshai worktree promote <task_id> --mode <merge|pr> --preview-hash <sha256> --yes  # Merge locally or push a PR branch
 marshai worktree clean [options]         # Safely remove completed/stale managed worktrees
 marshai stats [options]                  # Summarize local task success rate, duration, tokens, and review blockers
 ```

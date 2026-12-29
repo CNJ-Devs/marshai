@@ -2,6 +2,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { parseArgs } from "node:util";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { getAdapter } from "./adapters/index.js";
 import {
@@ -48,6 +49,7 @@ import {
   resolveRepoRoot,
 } from "./worktree.js";
 import { inspectSetup, isSetupTrusted, updateSetupTrust } from "./worktree-setup.js";
+import { previewWorktreeMerge, promoteWorktree } from "./worktree-promote.js";
 
 import type { TaskKind } from "./types.js";
 
@@ -97,6 +99,8 @@ Usage:
   marshai strategy use <name|none>          Switch active strategy (or disable with none)
   marshai trust [repoPath] [--status | --revoke]  Approve, inspect, or revoke worktree setup
   marshai worktree [list] [--json]          List managed worktrees and cleanup safety status
+  marshai worktree preview <task_id>        Check merge safety and obtain a preview hash
+  marshai worktree promote <task_id> [opts] Merge or push the reviewed worktree commit
   marshai worktree clean [options]          Safely remove completed/stale managed worktrees
   marshai stats [options]                   Summarize task success rate, duration, tokens, and reviews
   marshai --help | -h                       Show this help
@@ -642,9 +646,20 @@ export function cmdStrategy(
 
 const WORKTREE_USAGE_TEXT = `Usage:
   marshai worktree [list] [--json]
+  marshai worktree preview <task_id> [--target <branch>] [--json]
+  marshai worktree promote <task_id> --mode <merge|pr> --preview-hash <sha256> [--target <branch>]
+      [--branch <name>] [--remote <name>] [--strategy ff|merge|squash] [--cleanup] [--yes] [--json]
   marshai worktree clean [<task_id...>] [--all] [--older-than <dur>] [--dry-run] [--force] [--json]
 
-Options:
+Promotion options:
+  --target <branch>     Local target branch (defaults to the current branch)
+  --yes                 Confirm promotion of the exact preview (required)
+  --strategy <strategy> Use ff (fast-forward only), merge (default), or squash
+  --cleanup             Remove the clean worktree after a successful merge
+  --branch <name>       Name a detached worktree branch for PR push
+  --remote <name>       Push the PR branch to this Git remote (default origin)
+
+Cleanup options:
   --all                 Target all managed worktrees under <MARSHAI_HOME>/worktrees
   --older-than <dur>    Filter targets by age threshold (e.g. 30m, 24h, 7d)
   --dry-run             Preview planned removals without modifying disk
@@ -673,10 +688,10 @@ function formatAgeCompact(ageMs: number): string {
   return `${Math.floor(hr / 24)}d`;
 }
 
-export function cmdWorktree(
+export async function cmdWorktree(
   args: string[],
   overrides?: { marshaiHome?: string; nowMs?: number }
-): void {
+): Promise<void> {
   const marshaiHome = overrides?.marshaiHome ?? getMarshaiHome();
   const wantsJson = args.includes("--json");
   const first = args[0];
@@ -688,6 +703,61 @@ export function cmdWorktree(
 
   const sub = !first || first.startsWith("-") ? "list" : first;
   const subArgs = sub === first ? args.slice(1) : args;
+
+  if (sub === "preview" || sub === "promote") {
+    try {
+      const { values, positionals } = parseArgs({
+        args: subArgs, allowPositionals: true,
+        options: {
+          target: { type: "string" }, json: { type: "boolean" },
+          mode: { type: "string" }, "preview-hash": { type: "string" },
+          branch: { type: "string" }, remote: { type: "string" },
+          strategy: { type: "string" }, cleanup: { type: "boolean" }, yes: { type: "boolean" },
+        },
+      });
+      if (positionals.length !== 1) throw new Error("Specify exactly one worktree task ID.");
+      const input = { repoDir: process.cwd(), taskId: positionals[0], marshaiHome, targetBranch: values.target };
+      if (sub === "preview") {
+        if (Object.keys(values).some(key => !["target", "json"].includes(key))) {
+          throw new Error("Preview accepts only --target and --json.");
+        }
+        const preview = previewWorktreeMerge(input);
+        if (wantsJson) console.log(JSON.stringify(preview, null, 2));
+        else {
+          console.log(`${preview.worktree_head} → ${preview.target_branch} (${preview.target_head})`);
+          console.log(`Can merge: ${preview.can_merge}  Can push: ${preview.can_pr}  Already merged: ${preview.already_merged}`);
+          console.log(`Dirty files: ${JSON.stringify(preview.dirty_files)}  Conflicts: ${JSON.stringify(preview.conflicts)}`);
+          console.log(`Preview hash: ${preview.preview_hash}`);
+        }
+        return;
+      }
+      const { mode, strategy, "preview-hash": expectedPreviewHash } = values;
+      if (mode !== "merge" && mode !== "pr") throw new Error("Specify --mode merge or --mode pr.");
+      if (!expectedPreviewHash || !/^[a-f0-9]{64}$/.test(expectedPreviewHash)) {
+        throw new Error("Specify --preview-hash with the SHA-256 from worktree preview.");
+      }
+      if (strategy !== undefined && strategy !== "ff" && strategy !== "merge" && strategy !== "squash") {
+        throw new Error("Expected --strategy ff, merge or squash.");
+      }
+      const result = await promoteWorktree({
+        ...input, mode, expectedPreviewHash, strategy, branchName: values.branch,
+        remote: values.remote, cleanup: values.cleanup, confirm: values.yes,
+      });
+      if (wantsJson) console.log(JSON.stringify(result, null, 2));
+      else {
+        console.log(result.mode === "pr"
+          ? `Pushed ${result.head_commit} to ${result.remote}/${result.branch}.`
+          : `Merged into ${result.target_branch} at ${result.head_commit}.`);
+        if (result.semantic_verification_pending) console.log("Semantic verification pending.");
+        if (result.mode === "merge" && result.cleanup) console.log(JSON.stringify(result.cleanup, null, 2));
+        if (result.mode === "merge" && result.cleanup_error) console.error(result.cleanup_error);
+      }
+      if (result.mode === "merge" && (result.cleanup_error || result.cleanup?.ok === false)) process.exitCode = 1;
+    } catch (err) {
+      failWorktreeCli(err instanceof Error ? err.message : String(err), wantsJson, true);
+    }
+    return;
+  }
 
   if (sub === "list") {
     let json = false;
@@ -1577,7 +1647,7 @@ async function main(): Promise<void> {
   }
 
   if (command === "worktree") {
-    cmdWorktree(rest);
+    await cmdWorktree(rest);
     return;
   }
 
