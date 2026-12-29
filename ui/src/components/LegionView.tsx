@@ -302,15 +302,10 @@ export const LegionView: React.FC<LegionViewProps> = ({
     () => overview ? pinnedRefs.map((ref) => ({ ref, ...describeRef(ref, overview) })) : [],
     [overview, pinnedRefs]
   );
-  const refText = overview && refs.length
-    ? [
-        `Legion ${JSON.stringify(overview.legion.title)} (${overview.legion.legionId})`,
-        ...refs.map(({ text }) => `- ${text}`),
-      ].join("\n")
-    : "";
-  const canSync = useSyncRefs(client, refText);
+  const blocks = refs.map(({ text }) => text);
+  const canSync = useSyncRefs(client, blocks);
   const copyRefs = async () => {
-    const ok = await copyText(refText);
+    const ok = await copyText(blocks.join("\n\n"));
     onToast(ok ? "Copied Legion refs" : "Copy failed", ok ? "success" : "error");
   };
 
@@ -546,7 +541,7 @@ export const LegionView: React.FC<LegionViewProps> = ({
         {error && <div className="callout err margin-sm">{error}</div>}
 
         {refs.length > 0 && (
-          <div className="legion-ref-tray" role="group" aria-label="Pinned Legion references">
+          <div className="legion-ref-tray" role="group" aria-label="Commander chat references">
             <span className="xs strong">{canSync ? "Chat refs" : "Local refs"}</span>
             <div className="legion-ref-list">
               {refs.map(({ ref, label, badge, text }) => (

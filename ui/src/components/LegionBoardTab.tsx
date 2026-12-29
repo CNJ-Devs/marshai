@@ -374,7 +374,7 @@ export const LegionBoardTab: React.FC<LegionBoardTabProps> = ({
             <div id={semanticsId} className="board-composer-semantics xs">
               <span>
                 Posts to <strong>#{draftChannel}</strong> as <strong>@coordinator</strong>.
-                {" "}Board posts aren't sent to the host Commander chat. Pin refs to use there.
+                {" "}Board posts aren't sent to the host Commander chat. Use @ or right-click to reference items there.
               </span>
               <span role="status">{preview}</span>
             </div>
