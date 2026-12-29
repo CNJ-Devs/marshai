@@ -32,6 +32,10 @@ import {
   validateDag,
 } from "./dag.js";
 import {
+  buildBlindJudgePrompt, freezeCandidateSnapshots, parseJudgeVerdict, selectBlindJudges,
+  shuffleBlindEntries, synthesizeVerdict, type JudgeOptions,
+} from "./judge.js";
+import {
   assertNoMainChannelMention,
   parseBoardMessage,
   resolveMentionRecipients,
@@ -50,6 +54,7 @@ import {
   loadLegion,
   loadView,
   loadWargame,
+  loadWargameVerdict,
   readBoardMessages,
   readLatestBoardSeq,
   saveDag,
@@ -58,12 +63,13 @@ import {
   saveLegion,
   saveView,
   saveWargame,
+  saveWargameVerdict,
   withLegionFileLock,
   withLegionFileLockSync,
 } from "./store.js";
 import {
   assertCandidateMentions, buildMatrix, candidateWorktree, isActiveCandidate, newCandidates,
-  quotaHit, readyCandidates, visibleWargameMessages, WargameConfigSchema, WargameProfileSchema,
+  quotaHit, readyCandidates, verdictSummary, visibleWargameMessages, WargameConfigSchema, WargameProfileSchema,
 } from "./wargame.js";
 import type {
   LegionBoardMessage,
@@ -89,6 +95,7 @@ import type {
   WargameMatrix,
   WargameProfile,
   WargameRecord,
+  WargameVerdict,
 } from "./types.js";
 
 export interface LegionBoardEvent {
@@ -979,7 +986,7 @@ export class LegionEngine {
   async createWargame(params: {
     title?: string; goal: string; cwd: string; candidates: (WargameProfile | string)[];
     sandbox?: SandboxMode;
-  } & Partial<WargameConfig>) {
+  } & Omit<Partial<WargameConfig>, "judges"> & Pick<JudgeOptions, "judges">) {
     this.assertCommanderAllowed();
     const goal = params.goal.trim();
     if (!goal) throw new Error("A Wargame requires a goal.");
@@ -1002,12 +1009,74 @@ export class LegionEngine {
     const home = this.getHome();
     const wargame = legion.kind === "wargame" && loadWargame(legionId, home);
     if (!wargame) throw new Error(`Wargame "${legionId}" not found.`);
-    return { legion, wargame, members: loadMembers(legionId, home) };
+    const verdict = verdictSummary(loadWargameVerdict(legionId, home));
+    return { legion, wargame, members: loadMembers(legionId, home), ...(verdict && { verdict }) };
   }
 
   buildWargameMatrix(legionId: string): WargameMatrix {
+    const { legion, wargame, verdict } = this.getWargameStatus(legionId);
+    return buildMatrix(legion, wargame, this.getHome(), verdict);
+  }
+
+  async judgeWargame(params: JudgeOptions & {
+    legionId: string; instructions?: string; waitMs?: number; timeoutMs?: number; maxDiffBytes?: number;
+    randomInt?: (max: number) => number;
+  }): Promise<WargameVerdict | { skipped: true; reason: string } |
+      { status: "running"; legion_id: string; task_ids: string[] }> {
+    this.assertCommanderAllowed();
+    const { legionId } = params;
+    const home = this.getHome();
     const { legion, wargame } = this.getWargameStatus(legionId);
-    return buildMatrix(legion, wargame, this.getHome());
+    if (!wargame.config.judge && !params.judgeExecutor && !params.judges?.length) {
+      return { skipped: true, reason: "Blind judging is disabled for this Wargame." };
+    }
+    const frozen = freezeCandidateSnapshots(legion, wargame, home, params);
+    const names = new Set(frozen.snapshots.map(item => item.candidate));
+    const candidates = wargame.candidates.filter(item => names.has(item.name)).map(item => {
+      const task = loadTask(item.taskId!, home);
+      return { executor: item.executor, adapter: task?.adapter, model: task?.model ?? item.model };
+    });
+    const judges = await selectBlindJudges(loadConfig(this.getConfigPath()), candidates, {
+      ...params, configuredJudges: wargame.config.judges,
+      health: params.health ?? (async (_, profile) => (await getAdapter(profile.adapter).healthcheck(profile)).status),
+    });
+    const passes = await Promise.all(judges.map(async judge => {
+      const { entries, orderMap } = shuffleBlindEntries(frozen.snapshots, params.randomInt);
+      const task = await this.runner.run({
+        cwd: legion.cwd, executor: judge.executor, model: judge.model, effort: judge.effort,
+        sandbox: "read-only", worktree: false, waitMs: params.waitMs, timeoutMs: params.timeoutMs ?? wargame.config.timeoutMs,
+        prompt: buildBlindJudgePrompt(frozen.goal, entries, frozen.instructions),
+      });
+      return { judge, task, orderMap };
+    }));
+    const finish = async () => {
+      const runs = await Promise.all(passes.map(async ({ judge, orderMap, task }) => {
+        while (task.status === "running") {
+          task = (await this.runner.waitForTask(task.taskId, 86_400_000)).task;
+        }
+        return parseJudgeVerdict(task, orderMap, judge);
+      }));
+      const verdict = synthesizeVerdict(wargame, frozen.digest, runs);
+      return this.withLegionLock(legionId, () => {
+        const current = this.getWargameStatus(legionId);
+        try {
+          const refreshed = freezeCandidateSnapshots(current.legion, current.wargame, home, params);
+          if (!frozen.complete || !refreshed.complete || frozen.digest !== refreshed.digest) verdict.stale_snapshot = true;
+        } catch {
+          // A dismissed, replaced or no longer verifiable checkout invalidates the comparison.
+          verdict.stale_snapshot = true;
+        }
+        saveWargameVerdict(legionId, verdict, home);
+        return verdict;
+      });
+    };
+    if (params.waitMs === undefined || passes.every(pass => pass.task.status !== "running")) return finish();
+    const watcher = finish().then(() => {}, () => {
+      console.error(`[marshai-legion] Blind judging failed for ${legionId}. No new verdict was saved.`);
+    });
+    this.watchers.add(watcher);
+    void watcher.finally(() => this.watchers.delete(watcher));
+    return { status: "running", legion_id: legionId, task_ids: passes.map(pass => pass.task.taskId) };
   }
 
   private saveWargameState(legion: LegionRecord, wargame: WargameRecord, members: LegionMember[]) {

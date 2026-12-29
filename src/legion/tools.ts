@@ -50,10 +50,11 @@ function jsonResult(payload: unknown, isError = false) {
   };
 }
 
-function wargameResult({ legion, wargame, members }: ReturnType<LegionEngine["getWargameStatus"]>) {
+function wargameResult({ legion, wargame, members, verdict }: ReturnType<LegionEngine["getWargameStatus"]>) {
   return jsonResult({
     legion_id: legion.legionId, legion, base_commit: wargame.baseCommit,
     max_concurrency: wargame.config.maxConcurrency, judge: wargame.config.judge,
+    verdict,
     candidates: wargame.candidates.map(item => ({
       name: item.name, status: item.status, task_id: item.revision || item.launchFailed ? undefined : item.taskId,
       worktree_branch: item.worktreeBranch,
@@ -476,10 +477,10 @@ export function registerLegionTools(
     {
       title: "Compare Isolated Wargame Candidates",
       description:
-        "Run one goal in independent named Git worktrees. Compare anonymous task and Git facts, request revisions, promote a candidate or dismiss it. Judging is reserved.",
+        "Run one goal in independent Git worktrees. Compare candidate facts, request a blind read-only verdict, revise, promote or dismiss by codename.",
       annotations: WORKSPACE_MUTATING_ANNOTATIONS,
       inputSchema: {
-        action: z.enum(["create", "list", "status", "matrix", "promote", "revise", "dismiss"]),
+        action: z.enum(["create", "list", "status", "matrix", "judge", "promote", "revise", "dismiss"]),
         legion_id: z.string().min(1).optional().describe("Wargame ID returned by create."),
         cwd: z.string().trim().min(1).optional().describe("Git working directory for create."),
         goal: z.string().trim().min(1).optional().describe("Shared assignment for every candidate."),
@@ -489,8 +490,12 @@ export function registerLegionTools(
         sandbox: z.enum(["read-only", "workspace-write", "danger-full-access"]).optional(),
         max_concurrency: WargameConfigSchema.shape.maxConcurrency.optional().describe("Concurrent candidates, default 3."),
         timeout_ms: WargameConfigSchema.shape.timeoutMs,
-        judge: WargameConfigSchema.shape.judge.optional().describe("Reserved configuration, default true. No verdict is produced."),
-        judges: WargameConfigSchema.shape.judges.describe("Reserved judge profiles."),
+        judge: WargameConfigSchema.shape.judge.optional().describe("Enable judging at create. When false, judge requires an explicit override."),
+        judges: WargameConfigSchema.shape.judges.describe("Read-only judge profiles for create or judge. Each receives a separate blind order."),
+        judge_executor: z.string().trim().min(1).optional().describe("Single read-only judge override."),
+        instructions: z.string().trim().min(1).optional().describe("Additional blind evaluation criteria."),
+        wait_ms: z.number().int().nonnegative().safe().optional()
+          .describe("Wait for judge tasks in milliseconds. If still running, keep this host open and check status for the verdict."),
         candidate: z.string().min(1).optional().describe("Candidate codename, e.g. cand-1."),
         feedback: z.string().trim().min(1).optional().describe("Private instructions for revise."),
         mode: z.enum(["merge", "pr"]).optional().describe("Merge locally or push the candidate branch for a PR."),
@@ -533,6 +538,12 @@ export function registerLegionTools(
         const legionId = args.legion_id;
         if (!legionId) throw new Error(`${args.action} requires legion_id.`);
         if (args.action === "status") return wargameResult(await engine.reconcileWargame(legionId));
+        if (args.action === "judge") {
+          return jsonResult(await engine.judgeWargame({
+            legionId, judges: args.judges, judgeExecutor: args.judge_executor, instructions: args.instructions,
+            waitMs: args.wait_ms, timeoutMs: args.timeout_ms,
+          }));
+        }
         if (args.action === "matrix") {
           await engine.reconcileWargame(legionId);
           return jsonResult(engine.buildWargameMatrix(legionId));
