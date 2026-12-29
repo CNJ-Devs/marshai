@@ -50,6 +50,7 @@ import { MarshaiDashboardService } from "./ui/service.js";
 import { LegionEngine } from "./legion/engine.js";
 import { registerLegionTools } from "./legion/tools.js";
 import {
+  formatRecovery,
   formatWorktreeVisibility,
   isCleanStructuredCompletion,
   resolveVisibleRawLastMessage,
@@ -138,6 +139,7 @@ function formatTaskSummary(
     effort: record.effort,
     cwd: record.cwd,
     session_id: record.sessionId,
+    ...formatRecovery(record),
     parent_task_id: record.parentTaskId,
     worktree: record.worktree,
     ...formatWorktreeVisibility(record),
@@ -1111,7 +1113,7 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
         }
         return jsonTextResult({
           tasks: status.tasks.map((task) => {
-            const active = runner.isActive(task.taskId);
+            const active = runner.isActive(task.taskId, task);
             const processAlive = resolveProcessAlive(task, active);
             return formatTaskSummary(task, {
               includeRaw: include_raw,

@@ -1017,21 +1017,22 @@ function cmdPolicy(args: string[]): void {
 
 async function cmdServe(args: string[]): Promise<void> {
   const dashboardOnly = args.includes("--dashboard-only");
-  const runner = new TaskRunner();
+  const runner = new TaskRunner({ supervision: "dispatch" });
   const server = createMarshaiServer({ runner, dashboardOnly });
   const transport = new StdioServerTransport();
 
-  const shutdown = async () => {
-    await runner.shutdownAll();
-    await server.close();
+  let closing = false;
+  const shutdown = () => {
+    if (closing) return;
+    closing = true;
+    // Only in-process fallback executions belong to this server.
+    void runner.shutdownAll().then(() => server.close()).finally(() => process.exit(0));
   };
 
-  process.on("SIGINT", () => {
-    void shutdown().finally(() => process.exit(0));
-  });
-  process.on("SIGTERM", () => {
-    void shutdown().finally(() => process.exit(0));
-  });
+  process.on("SIGINT", shutdown);
+  process.on("SIGTERM", shutdown);
+  process.stdin.once("end", shutdown);
+  process.stdin.once("close", shutdown);
 
   await server.connect(transport);
 }

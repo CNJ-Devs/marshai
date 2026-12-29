@@ -2,6 +2,8 @@ import fs from "node:fs";
 import { getMarshaiHome } from "./config.js";
 import {
   DEFAULT_DEAD_TASK_GRACE_MS,
+  inspectTaskProcessState,
+  isLiveProcess,
   reconcileStaleRunningTask,
   type ProcessProbeFn,
 } from "./liveness.js";
@@ -25,6 +27,9 @@ export interface CompactTaskOutcome {
   effort?: TaskRecord["effort"];
   cwd: string;
   session_id?: string;
+  is_active?: boolean;
+  recoverable?: boolean;
+  hint?: string;
   parent_task_id?: string;
   worktree?: boolean;
   worktree_path: string | null;
@@ -124,6 +129,7 @@ export function resolveVisibleRawLastMessage(
   }
   if (includeRaw === true && record.outputPath) {
     try {
+      if (!fs.lstatSync(record.outputPath).isFile()) return undefined;
       const raw = fs.readFileSync(record.outputPath, "utf8").trim();
       return raw.length > 0 ? raw : undefined;
     } catch {
@@ -131,6 +137,12 @@ export function resolveVisibleRawLastMessage(
     }
   }
   return undefined;
+}
+
+export function formatRecovery(record: TaskRecord) {
+  return record.status === "failed" && record.recoverable && record.sessionId
+    ? { recoverable: true, hint: `Task interrupted. Use marshai_resume with task_id "${record.taskId}" and a follow-up prompt.` }
+    : {};
 }
 
 /** Formats a token-economical task summary, omitting log_tail and raw_last_message on clean structured completions unless requested. */
@@ -160,6 +172,7 @@ export function formatCompactTaskOutcome(
     effort: record.effort,
     cwd: record.cwd,
     session_id: record.sessionId,
+    ...formatRecovery(record),
     parent_task_id: record.parentTaskId,
     worktree: record.worktree,
     ...formatWorktreeVisibility(record),
@@ -251,20 +264,21 @@ export async function waitForTasks(
   const buildResult = (timedOut: boolean): WaitTasksResult => ({
     timedOut,
     mode,
-    tasks: uniqueIds.map((id) =>
-      formatCompactTaskOutcome(
-        records.get(id) as TaskRecord,
-        options.tailLines,
-        options.includeRaw
-      )
-    ),
+    tasks: uniqueIds.map((id) => {
+      const record = records.get(id)!;
+      const task = formatCompactTaskOutcome(record, options.tailLines, options.includeRaw);
+      if (record.detached && record.status === "running") {
+        task.is_active = isLiveProcess(inspectTaskProcessState(record, options.probeFn));
+      }
+      return task;
+    }),
   });
 
   if (isDone()) {
     return buildResult(false);
   }
 
-  return new Promise<WaitTasksResult>((resolve) => {
+  return new Promise<WaitTasksResult>((resolve, reject) => {
     let settled = false;
     const watchers: fs.FSWatcher[] = [];
     let pollTimer: NodeJS.Timeout | undefined;
@@ -304,9 +318,14 @@ export async function waitForTasks(
         if (current && isTerminalStatus(current.status)) {
           continue;
         }
-        const reloaded = tryReloadTask(id, home);
-        if (reloaded) {
-          records.set(id, maybeReconcile(reloaded));
+        try {
+          const reloaded = tryReloadTask(id, home);
+          if (reloaded) records.set(id, maybeReconcile(reloaded));
+        } catch (err) {
+          settled = true;
+          cleanup();
+          reject(err);
+          return;
         }
       }
       if (isDone()) {

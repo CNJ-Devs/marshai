@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 const execFileAsync = promisify(execFile);
 
@@ -106,7 +106,7 @@ function writeCodexOnlyConfig(marshaiHome: string, profileEnv?: Record<string, s
 async function connectStdioClient(
   entrypoint: string,
   env: Record<string, string>
-): Promise<{ client: Client; close: () => Promise<void> }> {
+): Promise<{ client: Client; pid: number; close: () => Promise<void> }> {
   const transport = new StdioClientTransport({
     command: process.execPath,
     args: [entrypoint],
@@ -117,6 +117,7 @@ async function connectStdioClient(
   await client.connect(transport);
   return {
     client,
+    pid: transport.pid!,
     close: async () => {
       await client.close();
       await transport.close();
@@ -1071,6 +1072,162 @@ describe("MarshAI built-artifact stdio MCP & CLI E2E", () => {
       expect(detail.prompt).toContain("Verify dashboard.");
     } finally {
       await client.close();
+    }
+  });
+});
+
+describe("detached supervision", () => {
+  function setup() {
+    const home = makeTempDir();
+    const cwd = makeTempDir();
+    writeCodexOnlyConfig(home);
+    const env = buildIsolatedEnv(home, makeTempDir(), createFakeBinDir());
+    const dir = (id: string) => path.join(home, "tasks", id);
+    const meta = (id: string) => JSON.parse(fs.readFileSync(path.join(dir(id), "meta.json"), "utf8"));
+    const release = (id: string) => fs.writeFileSync(path.join(dir(id), "release"), "");
+    const wait = async (id: string) => JSON.parse((await execFileAsync(
+      process.execPath, [DIST_ENTRY, "wait", id], { env, timeout: 6000 }
+    )).stdout);
+    return { home, cwd, env, dir, meta, release, wait };
+  }
+
+  async function stop(conn: Awaited<ReturnType<typeof connectStdioClient>>, signal: NodeJS.Signals) {
+    process.kill(conn.pid, signal);
+    await vi.waitFor(() => expect(() => process.kill(conn.pid, 0)).toThrow(/ESRCH/), { timeout: 4000 });
+    await conn.close();
+  }
+
+  it("finishes a leased legion task after SIGTERM and replacement of dist", async () => {
+    const { home, cwd, env, dir, meta, release, wait } = setup();
+    await execFileAsync("git", ["init"], { cwd });
+    await execFileAsync("git", [
+      "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "--allow-empty", "-m", "init",
+    ], { cwd });
+    const install = makeTempDir();
+    const dist = path.join(install, "dist");
+    const entry = path.join(dist, "index.js");
+    fs.cpSync(path.dirname(DIST_ENTRY), dist, { recursive: true });
+    fs.copyFileSync(path.join(REPO_ROOT, "package.json"), path.join(install, "package.json"));
+    fs.symlinkSync(path.join(REPO_ROOT, "node_modules"), path.join(install, "node_modules"));
+    const first = await connectStdioClient(entry, env);
+    let id = "";
+    let legionId = "";
+    try {
+      const created = parseToolJson<{ legion: { legionId: string } }>(await first.client.callTool({
+        name: "marshai_legion", arguments: { action: "create", cwd, title: "Restart" },
+      }));
+      legionId = created.legion.legionId;
+      const added = parseToolJson<{ tasks: { taskId: string }[] }>(await first.client.callTool({
+        name: "marshai_legion",
+        arguments: { action: "add", legion_id: legionId, name: "worker", brief: "WAIT_FOR_RELEASE", workspace: "branch", wait_ms: 0 },
+      }));
+      id = added.tasks[0].taskId;
+      await vi.waitFor(() => expect(meta(id).sessionId).toBeTruthy(), { timeout: 4000 });
+      expect(meta(id)).toMatchObject({ detached: true, status: "running", ownerPid: expect.any(Number), pid: expect.any(Number) });
+      expect(meta(id).ownerPid).not.toBe(first.pid);
+      await stop(first, "SIGTERM");
+      fs.rmSync(dist, { recursive: true });
+      fs.cpSync(path.dirname(DIST_ENTRY), dist, { recursive: true });
+      fs.appendFileSync(path.join(dist, "detached-worker.js"),
+        '\nimport fs from "node:fs"; fs.writeFileSync(new URL("./new-build", import.meta.url), "");\n');
+      const fresh = await connectStdioClient(entry, env);
+      try {
+        const status = () => fresh.client.callTool({ name: "marshai_status", arguments: { task_id: id } });
+        expect(parseToolJson(await status())).toMatchObject({ status: "running", is_active: true, process_alive: true });
+        const conflict = await fresh.client.callTool({
+          name: "marshai_run", arguments: { cwd: meta(id).worktreePath, prompt: "competing edit" },
+        });
+        expect(parseToolJson(conflict)).toMatchObject({ error: expect.stringMatching(/lease.*agent/i) });
+        expect(fs.existsSync(path.join(dist, "new-build"))).toBe(true);
+        release(id);
+        const outcome = await wait(id);
+        expect(outcome).toMatchObject({ status: "completed", worktree_path_verified: true,
+          git_snapshot: { head_commit: expect.stringMatching(/^[a-f0-9]{40}$/) } });
+        expect(outcome.log_tail).toBeUndefined();
+        expect(outcome.raw_last_message).toBeUndefined();
+        expect(meta(id)).toMatchObject({ status: "completed", gitSnapshot: outcome.git_snapshot, exitCode: 0 });
+        expect(fs.readFileSync(path.join(dir(id), "output.log"), "utf8")).toMatch(/thread.started[\s\S]*turn.completed/);
+        expect(parseToolJson(await status())).toMatchObject({ status: "completed", is_active: false });
+        const legionDir = path.join(home, "legions", legionId);
+        await vi.waitFor(() => {
+          const board = fs.readFileSync(path.join(legionDir, "board.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line));
+          expect(board.filter(m => m.taskId === id)).toEqual([
+            expect.objectContaining({ kind: "completion", author: "worker", tags: ["done"] }),
+          ]);
+        }, { timeout: 4000 });
+        expect(JSON.parse(fs.readFileSync(path.join(legionDir, "members.json"), "utf8"))).toContainEqual(
+          expect.objectContaining({ name: "worker", status: "waiting", lastTaskId: id, taskIds: [id] })
+        );
+        expect(fs.readdirSync(path.join(home, "leases"))).toHaveLength(0);
+      } finally {
+        await fresh.close();
+      }
+    } finally {
+      if (id) release(id);
+      await first.close();
+    }
+  });
+
+  it("cancels the executor group from a new server after stdin closes without affecting a sibling", async () => {
+    const { cwd, env, dir, release, meta, wait } = setup();
+    const original = await connectStdioClient(DIST_ENTRY, env);
+    const run = async (prompt: string) => parseToolJson<{ task_id: string }>(await original.client.callTool({
+      name: "marshai_run", arguments: { cwd, prompt, wait_ms: 0 },
+    })).task_id;
+    const [id, sibling] = await Promise.all([run("WAIT_FOR_RELEASE WITH_DESCENDANT"), run("WAIT_FOR_RELEASE")]);
+    try {
+      await vi.waitFor(() => expect(fs.existsSync(path.join(dir(id), "descendant-ready"))).toBe(true), { timeout: 4000 });
+      await original.close();
+      expect(meta(id).status).toBe("running");
+      const fresh = await connectStdioClient(DIST_ENTRY, env);
+      try {
+        const cancelled = parseToolJson(await fresh.client.callTool({
+          name: "marshai_cancel", arguments: { task_id: id },
+        }));
+        expect(cancelled).toMatchObject({ signal_sent: true, task: { status: "cancelled" } });
+        expect(fs.existsSync(path.join(dir(id), "descendant-stopped"))).toBe(true);
+        expect(meta(id).status).toBe("cancelled");
+        expect(meta(id).recoverable).toBeUndefined();
+        expect(meta(sibling).status).toBe("running");
+        release(sibling);
+        expect((await wait(sibling)).status).toBe("completed");
+      } finally {
+        await fresh.close();
+      }
+    } finally {
+      release(sibling);
+      await original.close();
+    }
+  });
+
+  it("reconciles a hard-killed session promptly and resumes only on request", async () => {
+    const { cwd, env, meta, wait } = setup();
+    const original = await connectStdioClient(DIST_ENTRY, env);
+    const { task_id: id } = parseToolJson<{ task_id: string }>(await original.client.callTool({
+      name: "marshai_run", arguments: { cwd, prompt: "WAIT_FOR_RELEASE", wait_ms: 0 },
+    }));
+    try {
+      await vi.waitFor(() => expect(meta(id).sessionId).toBeTruthy(), { timeout: 4000 });
+      const { pid, ownerPid, sessionId } = meta(id);
+      await stop(original, "SIGINT");
+      process.kill(ownerPid, "SIGKILL");
+      process.kill(pid, "SIGKILL");
+      const expected = { status: "failed", recoverable: true, session_id: sessionId, hint: expect.stringContaining("marshai_resume") };
+      expect(await wait(id)).toMatchObject(expected);
+      expect(meta(id)).toMatchObject({ status: "failed", recoverable: true });
+      const fresh = await connectStdioClient(DIST_ENTRY, env);
+      try {
+        expect(parseToolJson(await fresh.client.callTool({
+          name: "marshai_status", arguments: { task_id: id },
+        }))).toMatchObject({ ...expected, is_active: false });
+        expect(parseToolJson(await fresh.client.callTool({
+          name: "marshai_resume", arguments: { task_id: id, prompt: "Continue" },
+        }))).toMatchObject({ status: "completed", session_id: sessionId, parent_task_id: id });
+      } finally {
+        await fresh.close();
+      }
+    } finally {
+      await original.close();
     }
   });
 });

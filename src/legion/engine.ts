@@ -830,6 +830,81 @@ export class LegionEngine {
     );
   }
 
+  private notifySupervisorCompletion(legionId: string, taskId: string): void {
+    if (!this.boardEventListeners.size) return;
+    const home = this.getHome();
+    const message = readBoardMessages(legionId, undefined, home).find(
+      m => m.taskId === taskId && (m.kind === "completion" || m.kind === "stall")
+    );
+    if (!message) return;
+    const legion = this.requireLegion(legionId);
+    const recipients = resolveMentionRecipients(message, loadMembers(legionId, home), legion.channels, message.author);
+    this.emitBoardEvent({ legion, message, recipients });
+  }
+
+  async completeWorkerTask(legionId: string, memberName: string, task: TaskRecord): Promise<void> {
+    if (task.status === "running") return;
+    const home = this.getHome();
+
+    let postChannel = "main";
+    let shouldPostCompletion = false;
+    await this.withLegionLock(legionId, () => {
+      const legion = loadLegion(legionId, home);
+      const members = loadMembers(legionId, home);
+      const idx = members.findIndex((m) => m.name === memberName);
+      if (idx === -1) return;
+      const current = members[idx]!;
+      if (current.status === "killed" || (current.currentTaskId && current.currentTaskId !== task.taskId)) {
+        return;
+      }
+      const now = new Date().toISOString();
+      const nextStatus: LegionMember["status"] =
+        task.status === "completed" && task.sessionId ? "waiting" : "stopped";
+      const updated: LegionMember = {
+        ...current,
+        status: nextStatus,
+        currentTaskId: undefined,
+        lastTaskId: task.taskId,
+        // A fast detached worker can finish before its launcher links the reserved member.
+        taskIds: current.taskIds.includes(task.taskId) ? current.taskIds : [...current.taskIds, task.taskId],
+        sessionId: task.sessionId ?? current.sessionId,
+        worktreePath: task.worktreePath ?? current.worktreePath,
+        updatedAt: now,
+        lastSeenAt: now,
+      };
+      members[idx] = updated;
+      saveMembers(legionId, members, home);
+      postChannel = legion
+        ? this.resolveMemberPostChannel(legion, updated)
+        : "main";
+      shouldPostCompletion = !this.hasWorkerPostedDoneDuringTask(
+        legionId,
+        memberName,
+        task,
+        home
+      );
+    });
+
+    if (!shouldPostCompletion) {
+      return;
+    }
+
+    const text = formatTaskOutcomeSnippet(task);
+    const kind: LegionBoardMessage["kind"] =
+      task.status === "timed_out" ? "stall" : "completion";
+    const msg = await this.postMessageInternal({
+      legionId,
+      author: memberName,
+      text,
+      channel: postChannel,
+      kind,
+      taskId: task.taskId,
+      wake: true,
+      hopIncrement: true,
+    });
+    await msg.wakePromise;
+  }
+
   private attachCompletionWatcher(
     legionId: string,
     memberName: string,
@@ -839,63 +914,7 @@ export class LegionEngine {
       try {
         const waited = await this.runner.waitForTask(taskId, 3_600_000 * 24);
         const task = waited.task;
-        const home = this.getHome();
-
-        let postChannel = "main";
-        let shouldPostCompletion = false;
-        await this.withLegionLock(legionId, () => {
-          const legion = loadLegion(legionId, home);
-          const members = loadMembers(legionId, home);
-          const idx = members.findIndex((m) => m.name === memberName);
-          if (idx === -1) return;
-          const current = members[idx]!;
-          if (current.status === "killed") {
-            return;
-          }
-          const now = new Date().toISOString();
-          const nextStatus: LegionMember["status"] =
-            task.status === "completed" && task.sessionId ? "waiting" : "stopped";
-          const updated: LegionMember = {
-            ...current,
-            status: nextStatus,
-            currentTaskId: undefined,
-            lastTaskId: task.taskId,
-            sessionId: task.sessionId ?? current.sessionId,
-            worktreePath: task.worktreePath ?? current.worktreePath,
-            updatedAt: now,
-            lastSeenAt: now,
-          };
-          members[idx] = updated;
-          saveMembers(legionId, members, home);
-          postChannel = legion
-            ? this.resolveMemberPostChannel(legion, updated)
-            : "main";
-          shouldPostCompletion = !this.hasWorkerPostedDoneDuringTask(
-            legionId,
-            memberName,
-            task,
-            home
-          );
-        });
-
-        if (!shouldPostCompletion) {
-          return;
-        }
-
-        const text = formatTaskOutcomeSnippet(task);
-        const kind: LegionBoardMessage["kind"] =
-          task.status === "timed_out" ? "stall" : "completion";
-        const msg = await this.postMessageInternal({
-          legionId,
-          author: memberName,
-          text,
-          channel: postChannel,
-          kind,
-          taskId: task.taskId,
-          wake: true,
-          hopIncrement: true,
-        });
-        await msg.wakePromise;
+        await this.completeWorkerTask(legionId, memberName, task);
       } catch (err) {
         console.error(
           `[marshai-legion] completion watcher error (${legionId}/${memberName}/${taskId}): ${
@@ -1122,6 +1141,7 @@ export class LegionEngine {
               legionId: legion.legionId,
               memberName: member.name,
               primaryChannel,
+              onSupervisorExit: id => this.notifySupervisorCompletion(legion.legionId, id),
             },
           });
         } catch (err) {
@@ -1148,6 +1168,7 @@ export class LegionEngine {
           }
           // A Commander may configure the reserved worker while run() is still pending.
           member = freshMembers[freshIdx] ?? member;
+          if (task.detached && member.taskIds.includes(task.taskId)) return;
           member.currentTaskId = task.status === "running" ? task.taskId : undefined;
           member.lastTaskId = task.taskId;
           member.sessionId = task.sessionId;
@@ -1162,7 +1183,7 @@ export class LegionEngine {
             freshMembers.push(member);
           }
           saveMembers(params.legionId, freshMembers, home);
-          if (task.status !== "running") {
+          if (!task.detached && task.status !== "running") {
             shouldPostImmediateDone = !this.hasWorkerPostedDoneDuringTask(
               params.legionId,
               member.name,
@@ -1179,7 +1200,7 @@ export class LegionEngine {
           return { member: { ...member, status: "killed" as const }, briefMsg, task };
         }
 
-        if (task.status === "running") {
+        if (task.status === "running" && !task.detached) {
           this.attachCompletionWatcher(params.legionId, member.name, task.taskId);
         } else if (shouldPostImmediateDone) {
           let immediateMsg: LegionBoardMessage | null = null;
@@ -1763,6 +1784,7 @@ export class LegionEngine {
         legionId: legion.legionId,
         memberName: member.name,
         primaryChannel: this.resolveMemberPostChannel(legion, member),
+        onSupervisorExit: (id: string) => this.notifySupervisorCompletion(legion.legionId, id),
       };
       let task: TaskRecord | null = null;
       let consumedHandoff = false;
@@ -1847,6 +1869,7 @@ export class LegionEngine {
             killedMidWake = true;
             return;
           }
+          if (task!.detached && freshMembers[freshIdx]!.taskIds.includes(task!.taskId)) return;
           freshMembers[freshIdx] = {
             ...freshMembers[freshIdx]!,
             status: task!.status === "running" ? "working" : "waiting",
@@ -1869,7 +1892,7 @@ export class LegionEngine {
         continue;
       }
       woken.push(targetName);
-      if (task.status === "running") {
+      if (task.status === "running" && !task.detached) {
         this.attachCompletionWatcher(legion.legionId, targetName, task.taskId);
       }
     }

@@ -39,6 +39,10 @@ export type RecordedProcessStatus =
 
 export type ProcessProbeFn = (pid: number) => ProcessIdentity;
 
+export function isLiveProcess(state: RecordedProcessStatus): boolean {
+  return state.status === "alive_verified" || state.status === "alive_unverified";
+}
+
 export interface ReconcileOptions {
   marshaiHome: string;
   isInProcessActive?: boolean;
@@ -301,14 +305,29 @@ export function inspectRecordedProcess(input: {
   return { status: "alive_unverified", canSignal: identity.canSignal };
 }
 
-/**
- * Evaluates a persisted running task's effective OS process liveness:
- * inspects the child PID first, and if no child PID was ever recorded, checks whether `ownerPid` died.
- */
-export function inspectTaskProcessState(
-  record: Pick<TaskRecord, "pid" | "pidStartedAt" | "ownerPid" | "ownerPidStartedAt" | "createdAt">,
+export function inspectTaskOwner(
+  record: Pick<TaskRecord, "ownerPid" | "ownerPidStartedAt" | "createdAt">,
   probeFn?: ProcessProbeFn
 ): RecordedProcessStatus {
+  return inspectRecordedProcess({
+    pid: record.ownerPid,
+    pidStartedAt: record.ownerPidStartedAt,
+    createdAt: record.createdAt,
+    role: "owner",
+    probeFn,
+  });
+}
+
+export function inspectTaskProcessState(
+  record: Pick<TaskRecord, "pid" | "pidStartedAt" | "ownerPid" | "ownerPidStartedAt" | "createdAt" | "detached">,
+  probeFn?: ProcessProbeFn
+): RecordedProcessStatus {
+  // A dedicated owner remains responsible through log drain, snapshot and lease release.
+  // If it crashed, a surviving executor still prevents reconciliation.
+  if (record.detached) {
+    const owner = inspectTaskOwner(record, probeFn);
+    if (isLiveProcess(owner)) return owner;
+  }
   const childStatus = inspectRecordedProcess({
     pid: record.pid,
     pidStartedAt: record.pidStartedAt,
@@ -320,13 +339,7 @@ export function inspectTaskProcessState(
     return childStatus;
   }
   if (isValidPid(record.ownerPid)) {
-    const ownerStatus = inspectRecordedProcess({
-      pid: record.ownerPid,
-      pidStartedAt: record.ownerPidStartedAt,
-      createdAt: record.createdAt,
-      role: "owner",
-      probeFn,
-    });
+    const ownerStatus = inspectTaskOwner(record, probeFn);
     if (ownerStatus.status === "dead") {
       return { status: "dead", reason: "owner_exited" };
     }
@@ -612,13 +625,7 @@ export function reconcileStaleRunningTask(
     if (liveness.reason === "owner_exited") {
       ownerState = "dead";
     } else if (isValidPid(record.ownerPid)) {
-      const ownerStatus = inspectRecordedProcess({
-        pid: record.ownerPid,
-        pidStartedAt: record.ownerPidStartedAt,
-        createdAt: record.createdAt,
-        role: "owner",
-        probeFn,
-      });
+      const ownerStatus = inspectTaskOwner(record, probeFn);
       ownerState = ownerStatus.status === "dead" ? "dead" : "alive";
     }
 
@@ -690,6 +697,7 @@ export function reconcileStaleRunningTask(
     const updated: TaskRecord = {
       ...fresh,
       status: targetStatus,
+      ...(targetStatus === "failed" && fresh.sessionId ? { recoverable: true } : {}),
       updatedAt: nowIso,
       completedAt: nowIso,
       durationMs: Number.isFinite(createdMs) ? Math.max(0, nowMs - createdMs) : fresh.durationMs,
