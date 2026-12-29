@@ -179,6 +179,8 @@ describe("non-intrusive intervention detection", () => {
   it.each([
     "Implemented workspace trust diagnostics and updated the tests.",
     "Fixed the unauthorized error in the login flow.",
+    "Added coverage for the 'User input required' fallback.",
+    "Workspace trust checks now pass.",
   ])("does not treat a successful summary as an outstanding prompt: %s", rawLastMessage => {
     const home = makeTempDir();
     const task = { ...plainTask(home), status: "completed" as const, rawLastMessage };
@@ -187,10 +189,16 @@ describe("non-intrusive intervention detection", () => {
 
   it.each([
     ["Do you trust the contents of this directory?", "workspace_trust"],
+    ["Can you trust this folder?", "workspace_trust"],
     ["Workspace Trust", "workspace_trust"],
     ["This workspace is not trusted.", "workspace_trust"],
     ["HTTP 401 Unauthorized", "needs_auth"],
+    ["Auth required.", "needs_auth"],
+    ["Confirmation needed.", "confirmation_required"],
+    ["User input required.", "confirmation_required"],
+    ["Human input needed.", "confirmation_required"],
     ["Implemented workspace trust diagnostics.\nPlease confirm the destination.", "confirmation_required"],
+    ["Fixed the unauthorized error. Shall I proceed?", "confirmation_required"],
   ])("recognizes an outstanding prompt in a successful free-form response: %s", (rawLastMessage, reasonCode) => {
     const home = makeTempDir();
     const task = { ...plainTask(home), status: "completed" as const, rawLastMessage };

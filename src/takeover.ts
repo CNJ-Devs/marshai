@@ -96,13 +96,6 @@ function deepTakeover(taskId: string, managed: boolean): Intervention {
   return { tier: "deep_takeover", reasonCode: "human_takeover", remediation: { command, message } };
 }
 
-// A successful free-form summary can discuss past errors. Keep only direct requests or diagnostics.
-function isPromptLine(line: string): boolean {
-  return /^(?:needs_auth|not (?:logged in|authenticated|signed in)|unauthorized|unauthenticated|invalid api key|no credentials|HTTP\s+401)\b/i.test(line) ||
-    /^(?:untrusted |trust (?:this|the) |workspace trust(?:$|[.:!?]| (?:is )?required)|(?:this |the )?\w+ is not trusted\b)/i.test(line) ||
-    /\b(?:please|do you trust|would you like|should I|shall I|do you want|waiting for|(?:confirmation|approval|login|authentication|sign[ -]?in) required)\b/i.test(line);
-}
-
 function detectPrompt(task: TaskRecord, home: string): Intervention | undefined {
   const { result, error, status } = task;
   const blocked = result?.status === "blocked";
@@ -115,16 +108,25 @@ function detectPrompt(task: TaskRecord, home: string): Intervention | undefined 
   ];
   if (status !== "completed" || blocked || result?.status === "failed") diagnostics.push(logTail(task.taskId, home));
   const output = stripAnsi(diagnostics.filter(Boolean).join("\n")).trim();
-  const text = clean ? output.split("\n").map(line => line.trim()).filter(isPromptLine).join("\n") : output;
-  if (/\btrust (?:this |the )?(?:authors of (?:the )?)?(?:(?:files in|contents of) (?:this |the )?)?(?:folder|workspace|directory|project|repository)\b/i.test(text) ||
-      /\b(?:untrusted (?:folder|workspace|directory|project|repository)|workspace trust|(?:folder|workspace|directory|project) is not trusted)\b/i.test(text)) {
+  // Free-form successes can describe past errors. Require a direct prompt at a sentence or line boundary.
+  const statements = clean ? output.split(/\n|(?<=[.!?])\s+/).map(part => part.trim()) : undefined;
+  const matches = (pattern: RegExp) => statements
+    ? statements.some(part => part.search(pattern) === 0) : pattern.test(output);
+  const trustHeading = statements ? statements.some(part => /^workspace trust(?:$|[.:!?]| (?:is )?required)/i.test(part))
+    : /\bworkspace trust\b/i.test(output);
+  if (trustHeading ||
+      matches(/\b(?:(?:do|can|would) you |please )?trust (?:this |the )?(?:authors of (?:the )?)?(?:(?:files in|contents of) (?:this |the )?)?(?:folder|workspace|directory|project|repository)\b/i) ||
+      matches(/\b(?:untrusted (?:folder|workspace|directory|project|repository)|(?:(?:this|the) )?(?:folder|workspace|directory|project) is not trusted)\b/i)) {
     return lightweight(task.adapter, "workspace_trust");
   }
-  if (isAuthFailureText(text) || /\b(?:needs_auth|not authenticated|not signed in|(?:auth(?:entication)?|sign[ -]?in) required|please (?:log in|sign in|authenticate)|no credentials (?:found|configured)|0 credentials)\b/i.test(text)) {
+  const authFailure = statements ? statements.some(part => isAuthFailureText(part) &&
+    /^(?:not logged in|unauthorized|unauthenticated|invalid api key|login required|please run \/login|HTTP|401|\(401\)|status|code|error)/i.test(part))
+    : isAuthFailureText(output);
+  if (authFailure || matches(/\b(?:needs_auth|not authenticated|not signed in|(?:auth(?:entication)?|sign[ -]?in) required|please (?:log in|sign in|authenticate)|no credentials (?:found|configured)|0 credentials)\b/i)) {
     return lightweight(task.adapter, "needs_auth");
   }
-  if (blocked || /\b(?:please (?:confirm|approve|clarify)|(?:confirmation|approval|user input|human input) (?:required|needed)|waiting for (?:your |user )?(?:confirmation|approval|input))\b/i.test(text) ||
-      /\b(?:(?:should|shall) I|would you like me to|do you want to) (?:continue|proceed)\b/i.test(text)) {
+  if (blocked || matches(/\b(?:please (?:confirm|approve|clarify)|(?:confirmation|approval|user input|human input) (?:required|needed)|waiting for (?:your |user )?(?:confirmation|approval|input))\b/i) ||
+      matches(/\b(?:(?:should|shall) I|would you like me to|do you want to) (?:continue|proceed)\b/i)) {
     return inlineReply(blocked);
   }
 }
