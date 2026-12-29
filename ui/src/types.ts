@@ -519,6 +519,7 @@ export type LegionActionRequest =
       executor?: string;
       model?: string;
       effort?: EffortLevel;
+      wake?: boolean;
     }
   | {
       action: "kill_member";

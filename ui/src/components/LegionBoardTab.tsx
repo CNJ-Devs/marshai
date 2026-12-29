@@ -315,7 +315,7 @@ export const LegionBoardTab: React.FC<LegionBoardTabProps> = ({
                     <div className="board-msg-body">
                       <MarkdownView
                         source={msg.text}
-                        onOpenLink={(url) => void client.openExternalLink(url)}
+                        onOpenLink={client.capabilities?.canOpenExternalLink ? (url) => void client.openExternalLink(url) : undefined}
                       />
                     </div>
 

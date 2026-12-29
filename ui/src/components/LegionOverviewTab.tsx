@@ -1,7 +1,7 @@
 import React, { useMemo, useState } from "react";
 import { ChessPieceIcon, ChessPieceTile } from "../chess-pieces";
 import type { LegionMember, LegionOverview, LegionPlanStep, LegionStallFinding, LegionViewGroup } from "../types";
-import { formatRelativeAge } from "../utils";
+import { copyText, formatRelativeAge } from "../utils";
 import {
   AlertIcon,
   CheckIcon,
@@ -46,11 +46,27 @@ function stepIndicator(status: LegionPlanStep["status"] | "running"): React.Reac
   return <span className="step-dot is-pending" aria-label={status} />;
 }
 
-function copyText(text: string, label: string, onToast: LegionOverviewTabProps["onToast"]): void {
-  void navigator.clipboard?.writeText(text).then(
-    () => onToast(`Copied ${label}`, "success"),
-    () => onToast(`Copy failed for ${label}`, "error")
-  );
+function memberProgress(members: LegionMember[]) {
+  return {
+    total: members.length,
+    done: members.filter((m) => m.status === "waiting" && m.taskIds.length > 0).length,
+    active: members.filter((m) => m.status === "working").length,
+    stopped: members.filter((m) => m.status === "stopped").length,
+  };
+}
+
+function stepComplete(step: LegionPlanStep) {
+  return step.status === "done" || step.status === "skipped";
+}
+
+function planProgress(steps: LegionPlanStep[]) {
+  if (!steps.length) return null;
+  return {
+    total: steps.length,
+    done: steps.filter(stepComplete).length,
+    active: steps.filter((s) => s.status === "in_progress").length,
+    stopped: steps.filter((s) => s.status === "blocked").length,
+  };
 }
 
 export const LegionOverviewTab: React.FC<LegionOverviewTabProps> = ({
@@ -88,7 +104,11 @@ export const LegionOverviewTab: React.FC<LegionOverviewTabProps> = ({
       .sort((a, b) => rank[a.status] - rank[b.status] || a.name.localeCompare(b.name));
   }, [coordinator, members]);
 
-  const activeFilter = filterWho && memberByName.has(filterWho) ? filterWho : null;
+  const selectedMember = crew.find((m) => m.name === filterWho);
+  const activeFilter = selectedMember?.name;
+  const progress = memberProgress(selectedMember ? [selectedMember] : crew);
+  const activeCount = members.length ? progress.active : counts.working;
+  const stoppedCount = members.length ? progress.stopped : counts.stopped;
 
   const lastPostByAuthor = useMemo(() => {
     const map = new Map<string, string>();
@@ -170,29 +190,13 @@ export const LegionOverviewTab: React.FC<LegionOverviewTabProps> = ({
     return activeFilter ? raw.filter((s) => s.owner === activeFilter) : raw;
   }, [activeFilter, plan]);
 
-  const doneSteps = useMemo(
-    () => planSteps.filter((s) => s.status === "done" || s.status === "skipped"),
-    [planSteps]
-  );
+  const doneSteps = useMemo(() => planSteps.filter(stepComplete), [planSteps]);
   const queuedSteps = useMemo(() => planSteps.filter((s) => s.status === "pending"), [planSteps]);
-  const inProgressCount = planSteps.filter((s) => s.status === "in_progress").length;
-  const blockedCount = planSteps.filter((s) => s.status === "blocked").length;
-  const totalSteps = planSteps.length || Math.max(1, crew.length);
-  const doneCount = planSteps.length > 0 ? doneSteps.length : counts.doneCount;
-  const pctDone = Math.min(100, Math.round((doneCount / Math.max(1, totalSteps)) * 100));
-  const pctRun = Math.min(
-    100 - pctDone,
-    Math.round(((inProgressCount || counts.working) / Math.max(1, totalSteps)) * 100)
-  );
-  const pctBlk = Math.min(
-    100 - pctDone - pctRun,
-    Math.round(((blockedCount || counts.stopped) / Math.max(1, totalSteps)) * 100)
-  );
-  const filteredStoppedCount = activeFilter
-    ? memberByName.get(activeFilter)?.status === "stopped"
-      ? 1
-      : 0
-    : counts.stopped;
+  const { total: totalSteps, done: doneCount, active, stopped } = planProgress(planSteps) ?? progress;
+  const percent = (count: number) => (totalSteps ? Math.round((count / totalSteps) * 100) : 0);
+  const pctDone = percent(doneCount);
+  const pctRun = Math.min(100 - pctDone, percent(active));
+  const pctBlk = Math.min(100 - pctDone - pctRun, percent(stopped));
 
   // Distinct runtime engines participating in this legion (compact 1-row summary)
   const executorSummary = useMemo(() => {
@@ -234,29 +238,27 @@ export const LegionOverviewTab: React.FC<LegionOverviewTabProps> = ({
     return base
       .filter((g) => !activeFilter || g.members.includes(activeFilter))
       .map((g) => {
-        const gMembers = g.members
+        const names = activeFilter ? [activeFilter] : g.members;
+        const gMembers = names
           .map((n) => memberByName.get(n))
           .filter((x): x is LegionMember => Boolean(x));
-        const gSteps = (plan?.steps ?? []).filter((s) => s.owner && g.members.includes(s.owner));
-        const totN = gSteps.length > 0 ? gSteps.length : Math.max(1, gMembers.length);
-        const doneN =
-          gSteps.length > 0
-            ? gSteps.filter((s) => s.status === "done" || s.status === "skipped").length
-            : gMembers.filter((m) => m.status === "waiting" && m.taskIds.length > 0).length;
-        const runN =
-          gSteps.length > 0
-            ? gSteps.filter((s) => s.status === "in_progress").length
-            : gMembers.filter((m) => m.status === "working").length;
-        const blkN =
-          gSteps.length > 0
-            ? gSteps.filter((s) => s.status === "blocked").length
-            : gMembers.filter((m) => m.status === "stopped").length;
+        const gSteps = planSteps.filter((s) => s.owner && names.includes(s.owner));
+        const group = planProgress(gSteps) ?? memberProgress(gMembers);
+        let status = g.status;
+        if (activeFilter) {
+          if (group.active) status = "active";
+          else if (group.stopped) status = "blocked";
+          else status = group.done === group.total ? "done" : "pending";
+        }
         const activeMem = gMembers.find((m) => m.status === "working") ?? gMembers[0];
         const nowLine = liveActivityOf(activeMem);
-        return { ...g, doneN, runN, blkN, totN, nowLine };
+        return {
+          ...g, members: names, status, nowLine,
+          doneN: group.done, runN: group.active, blkN: group.stopped, totN: Math.max(1, group.total),
+        };
       });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeFilter, crew, lastPostByAuthor, liveByTaskId, memberByName, plan, view]);
+  }, [activeFilter, crew, lastPostByAuthor, liveByTaskId, memberByName, planSteps, view]);
 
   const milestones = useMemo(
     () =>
@@ -318,11 +320,11 @@ export const LegionOverviewTab: React.FC<LegionOverviewTabProps> = ({
                 </span>
               </span>
               <span className="meta-spacer" />
-              {counts.working > 0 && (
-                <span className="deck-mini-tag is-live">{counts.working} active</span>
+              {activeCount > 0 && (
+                <span className="deck-mini-tag is-live">{activeCount} active</span>
               )}
-              {filteredStoppedCount > 0 && (
-                <span className="deck-mini-tag is-warn">{filteredStoppedCount} paused</span>
+              {stoppedCount > 0 && (
+                <span className="deck-mini-tag is-warn">{stoppedCount} paused</span>
               )}
               <ChevronRightIcon size={12} className={`ov-chev ${doneOpen ? "open" : ""}`} />
             </div>
@@ -392,7 +394,7 @@ export const LegionOverviewTab: React.FC<LegionOverviewTabProps> = ({
               <ChessPieceTile
                 member={{
                   ...coordinator,
-                  status: counts.working > 0 ? "working" : coordinator.status,
+                  status: activeCount > 0 ? "working" : coordinator.status,
                 }}
                 size="md"
                 showStatusDot={false}
@@ -746,7 +748,13 @@ export const LegionOverviewTab: React.FC<LegionOverviewTabProps> = ({
                     <button
                       type="button"
                       className="link-btn xs"
-                      onClick={() => copyText(shot.path, "screenshot path", onToast)}
+                      onClick={async () => {
+                        const ok = await copyText(shot.path);
+                        onToast(
+                          ok ? "Copied screenshot path" : "Copy failed for screenshot path",
+                          ok ? "success" : "error"
+                        );
+                      }}
                     >
                       Copy
                     </button>

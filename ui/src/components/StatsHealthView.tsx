@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import type { DashboardClient } from "../client";
 import type { DashboardExecutorsResponse, TaskStatsReport } from "../types";
 import { formatDurationMs, formatRate, formatTokens } from "../utils";
@@ -26,28 +26,33 @@ export const StatsHealthView: React.FC<StatsHealthViewProps> = ({
   const [loading, setLoading] = useState(true);
   const [checkingHealth, setCheckingHealth] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const requestSeq = useRef(0);
 
   const loadData = async (checkHealth = false) => {
-    if (checkHealth) setCheckingHealth(true);
-    else setLoading(true);
+    const seq = ++requestSeq.current;
+    setCheckingHealth(checkHealth);
+    setLoading(true);
     onRefreshingChange?.(true);
     setError(null);
     try {
       const [s, e] = await Promise.all([
         client.getStats({ since: since === "all" ? undefined : since, cwd: cwdFilter || undefined }),
-        client.getExecutors(checkHealth),
+        client.getExecutors(checkHealth ? { checkHealth: true, force: true } : false),
       ]);
+      if (seq !== requestSeq.current) return;
       setStats(s);
       setExecutors(e);
       if (checkHealth) {
         onToast("Executor health checks refreshed", "success");
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      if (seq === requestSeq.current) setError(err instanceof Error ? err.message : String(err));
     } finally {
-      setLoading(false);
-      setCheckingHealth(false);
-      onRefreshingChange?.(false);
+      if (seq === requestSeq.current) {
+        setLoading(false);
+        setCheckingHealth(false);
+        onRefreshingChange?.(false);
+      }
     }
   };
 
@@ -59,8 +64,9 @@ export const StatsHealthView: React.FC<StatsHealthViewProps> = ({
 
   useEffect(() => {
     void loadData(false);
+    return () => { requestSeq.current++; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [since, cwdFilter, refreshTick]);
+  }, [client, since, cwdFilter, refreshTick]);
 
   return (
     <div className="stats-scroll">

@@ -257,6 +257,7 @@ export type LegionActionRequest =
       executor?: string;
       model?: string;
       effort?: EffortLevel;
+      wake?: boolean;
     }
   | {
       action: "kill_member";
@@ -367,6 +368,7 @@ export class MarshaiDashboardService {
   private readonly runtimeInfoFn: () => ServerRuntimeInfo;
   private readonly editorSchemeFn?: () => EditorScheme;
   private healthCache: { atMs: number; byName: Map<string, AdapterHealth> } | null = null;
+  private healthCheckSeq = 0;
 
   constructor(options: MarshaiDashboardServiceOptions) {
     this.marshaiHome = options.marshaiHome;
@@ -782,7 +784,7 @@ export class MarshaiDashboardService {
     });
   }
 
-  async getExecutors(options?: { checkHealth?: boolean }): Promise<DashboardExecutorsResponse> {
+  async getExecutors(options?: { checkHealth?: boolean; force?: boolean }): Promise<DashboardExecutorsResponse> {
     const home = this.resolveHome();
     const configPath = this.resolveConfigPath();
     const cfg = loadConfig(configPath);
@@ -797,8 +799,9 @@ export class MarshaiDashboardService {
 
     if (
       options?.checkHealth &&
-      (!this.healthCache || nowMs - this.healthCache.atMs > HEALTH_CACHE_TTL_MS)
+      (options.force || !this.healthCache || nowMs - this.healthCache.atMs > HEALTH_CACHE_TTL_MS)
     ) {
+      const seq = ++this.healthCheckSeq;
       const fresh = new Map<string, AdapterHealth>();
       await Promise.all(
         Object.entries(cfg.executors).map(async ([name, profile]) => {
@@ -814,7 +817,7 @@ export class MarshaiDashboardService {
           }
         })
       );
-      this.healthCache = { atMs: nowMs, byName: fresh };
+      if (seq === this.healthCheckSeq) this.healthCache = { atMs: nowMs, byName: fresh };
       healthByName = fresh;
       healthCheckedAt = new Date(nowMs).toISOString();
     }
@@ -1124,6 +1127,7 @@ export class MarshaiDashboardService {
           executor: req.executor,
           model: req.model,
           effort: req.effort,
+          wake: req.wake,
         });
         return { ok: true, action: req.action, ...res };
       }

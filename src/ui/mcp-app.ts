@@ -307,12 +307,13 @@ export function registerDashboardMcpApp(
       annotations: READ_ONLY_ANNOTATIONS,
       inputSchema: {
         check_health: z.boolean().optional(),
+        force: z.boolean().optional(),
       },
       _meta: appOnlyMeta,
     },
-    async ({ check_health }) => {
+    async ({ check_health, force }) => {
       try {
-        const data = await service.getExecutors({ checkHealth: check_health });
+        const data = await service.getExecutors({ checkHealth: check_health, force });
         return appStructuredResult(
           `${data.executors.length} executors`,
           data as unknown as Record<string, unknown>

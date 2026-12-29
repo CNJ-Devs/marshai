@@ -581,6 +581,7 @@ export const LegionView: React.FC<LegionViewProps> = ({
                 <LegionRawTab
                   client={client}
                   legionId={overview.legion.legionId}
+                  refreshTick={refreshTick}
                   onToast={onToast}
                 />
               )}

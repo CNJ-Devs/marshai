@@ -298,7 +298,8 @@ export async function startDashboardHttpServer(
 
       if (method === "GET" && pathname === "/api/executors") {
         const checkHealth = parsedUrl.searchParams.get("check_health") === "true";
-        const data = await options.service.getExecutors({ checkHealth });
+        const force = parsedUrl.searchParams.get("force") === "true";
+        const data = await options.service.getExecutors({ checkHealth, force });
         sendJson(res, 200, data);
         return;
       }
