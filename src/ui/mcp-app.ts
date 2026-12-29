@@ -7,6 +7,7 @@ import {
   WORKSPACE_MUTATING_ANNOTATIONS,
 } from "../hosts/primitives.js";
 import { loadDashboardHtml } from "./html.js";
+import { getMarshaiMcpIcons } from "./icons.js";
 import type { MarshaiDashboardService, LegionActionRequest } from "./service.js";
 
 export const DASHBOARD_RESOURCE_URI = "ui://marshai/dashboard.html";
@@ -87,6 +88,7 @@ export function registerDashboardMcpApp(
       title: "MarshAI Dashboard",
       description: "Live visual task dashboard, activity timeline, output viewer, and executor health panel for MarshAI.",
       mimeType: MCP_APP_MIME_TYPE,
+      icons: getMarshaiMcpIcons(),
       _meta: dashboardResourceMeta,
     },
     async () => {

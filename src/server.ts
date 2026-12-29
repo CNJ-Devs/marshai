@@ -44,6 +44,7 @@ import {
   WORKSPACE_MUTATING_ANNOTATIONS,
   WorkspaceRootsTracker,
 } from "./hosts/index.js";
+import { getMarshaiMcpIcons } from "./ui/icons.js";
 import { DASHBOARD_RESOURCE_URI, registerDashboardMcpApp } from "./ui/mcp-app.js";
 import { MarshaiDashboardService } from "./ui/service.js";
 import { LegionEngine } from "./legion/engine.js";
@@ -237,7 +238,12 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
   const server = new McpServer(
     {
       name: "marshai",
+      title: "MarshAI",
       version: MARSHAI_VERSION,
+      description:
+        "Command swappable CLI coding agents (Codex, Claude Code, Antigravity, OpenCode, Cursor) with isolated worktrees, persistent Legions, and a live visual dashboard.",
+      websiteUrl: "https://github.com/CNJ-Devs/marshai",
+      icons: getMarshaiMcpIcons(),
     },
     {
       capabilities: {
