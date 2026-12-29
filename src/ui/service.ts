@@ -1,4 +1,5 @@
 import path from "node:path";
+import { z } from "zod";
 import { getAdapter } from "../adapters/index.js";
 import {
   getConfigPath,
@@ -14,24 +15,24 @@ import { computeTaskStats, type TaskStatsReport } from "../stats.js";
 import { listTasksDetailed, loadTask } from "../store.js";
 import { resolveStrategyInfo } from "../strategy.js";
 import type { LegionEngine } from "../legion/engine.js";
-import { detectLegionStall } from "../legion/monitor.js";
+import { describeTaskIntervention, formatMemberAction } from "../legion/intervention.js";
+import { readLegionOverview, readLegionSummary } from "../legion/overview.js";
+import { WargameConfigSchema } from "../legion/wargame.js";
+import { InterventionTier } from "../takeover-store.js";
 import {
   assertSafeLegionDir,
   assertSafeLegionId,
   listLegions as listStoredLegions,
-  loadMembers,
-  loadPlan,
   loadLegion,
-  loadView,
   readBoardMessages,
 } from "../legion/store.js";
 import type {
   LegionBoardMessage,
   LegionChannelRecord,
+  LegionHumanIntervention,
   LegionOverview,
   LegionPlanStep,
   LegionRecord,
-  LegionScreenshotRef,
   LegionTag,
   LegionWorkspaceMode,
 } from "../legion/types.js";
@@ -94,6 +95,14 @@ export interface DashboardTaskItem {
   tokens_used?: number;
   result_status?: "completed" | "partial" | "blocked" | "failed";
   result_summary?: string;
+  human_intervention?: {
+    tier: LegionHumanIntervention["tier"];
+    reason_code: LegionHumanIntervention["reasonCode"];
+    reason?: string;
+    remediation: LegionHumanIntervention["remediation"];
+    editor_url?: string;
+    active_takeover: boolean;
+  };
   blockers_count: number;
   changed_files_count: number;
   has_raw_output: boolean;
@@ -177,7 +186,8 @@ export interface DashboardExecutorsResponse {
 
 export type DashboardMainView = "legions" | "tasks" | "stats";
 
-export type LegionRawFileKind = "meta" | "members" | "board" | "plan" | "view";
+export const LEGION_RAW_FILES = ["meta", "members", "board", "plan", "view", "dag", "wargame", "verdict"] as const;
+export type LegionRawFileKind = typeof LEGION_RAW_FILES[number];
 
 export interface DashboardLegionListItem {
   legion_id: string;
@@ -194,6 +204,7 @@ export interface DashboardLegionListItem {
   counts: LegionOverview["counts"];
   progress_pct: number;
   stalls_count: number;
+  waiting_for_human_count?: number;
   active_members: string[];
 }
 
@@ -221,7 +232,36 @@ export interface DashboardLegionRawResponse {
   content: string;
 }
 
+const legionTarget = { legion_id: z.string().min(1) };
+const memberTarget = { ...legionTarget, name: z.string().trim().min(1) };
+const timing = {
+  wait_ms: z.number().int().min(0).max(2_147_483_647).optional(),
+  timeout_ms: z.number().int().min(0).max(2_147_483_647).optional(),
+};
+const instruction = z.string().trim().min(1);
+const takeoverFields = { tier: InterventionTier.optional(), reason: z.string().optional() };
+const resumeFields = { instruction: instruction.optional(), continue_run: z.boolean().optional() };
+const judgeFields = {
+  judges: WargameConfigSchema.shape.judges, judge_executor: z.string().trim().min(1).optional(),
+  instructions: z.string().trim().min(1).optional(),
+};
+const revisionFields = { candidate: z.string().min(1), feedback: z.string().trim().min(1) };
+
+export const dashboardControlFields = {
+  ...timing, ...takeoverFields, ...resumeFields, ...judgeFields,
+  candidate: revisionFields.candidate.optional(), feedback: revisionFields.feedback.optional(),
+};
+
+const DashboardControl = z.discriminatedUnion("action", [
+  z.object({ action: z.literal("take_over"), ...memberTarget, ...takeoverFields }),
+  z.object({ action: z.literal("resume_takeover"), ...memberTarget, ...timing, ...resumeFields }),
+  z.object({ action: z.literal("steer"), ...memberTarget, ...timing, instruction }),
+  z.object({ action: z.literal("wargame_judge"), ...legionTarget, ...timing, ...judgeFields }),
+  z.object({ action: z.literal("wargame_revise"), ...legionTarget, ...revisionFields }),
+]);
+
 export type LegionActionRequest =
+  | z.input<typeof DashboardControl>
   | {
       action: "create";
       title: string;
@@ -463,6 +503,7 @@ export class MarshaiDashboardService {
       }
     }
 
+    const intervention = describeTaskIntervention(record, home, this.getEditorScheme());
     const worktreeVis = formatWorktreeVisibility(record);
     const lastActivityMs = Math.max(logStat?.mtimeMs ?? 0, updatedMs);
     let safeOutputFile: string | null = null;
@@ -504,6 +545,13 @@ export class MarshaiDashboardService {
       tokens_used: record.tokensUsed,
       result_status: record.result?.status,
       result_summary: record.result?.summary,
+      ...(intervention && {
+        human_intervention: {
+          tier: intervention.tier, reason_code: intervention.reasonCode,
+          reason: intervention.reason, remediation: intervention.remediation,
+          editor_url: intervention.editorUrl, active_takeover: intervention.activeTakeover,
+        },
+      }),
       blockers_count: record.result?.blockers.length ?? 0,
       changed_files_count: record.result?.changed_files.length ?? 0,
       has_raw_output: hasRawOutput,
@@ -893,56 +941,7 @@ export class MarshaiDashboardService {
     if (!legion) {
       throw new Error(`Legion not found: ${safeId}`);
     }
-    const members = loadMembers(safeId, home);
-    const plan = loadPlan(safeId, home);
-    const view = loadView(safeId, home);
-    const messages = readBoardMessages(safeId, undefined, home);
-    const workers = members.filter((m) => m.role !== "coordinator");
-    const counts: LegionOverview["counts"] = {
-      total: workers.length,
-      working: workers.filter((m) => m.status === "working").length,
-      waiting: workers.filter((m) => m.status === "waiting").length,
-      stopped: workers.filter((m) => m.status === "stopped").length,
-      killed: workers.filter((m) => m.status === "killed").length,
-      messages: messages.length,
-      doneCount: messages.filter((m) => m.tags.includes("done")).length,
-    };
-    const stalls = detectLegionStall({
-      marshaiHome: home,
-      members,
-      messages,
-      channels: legion.channels,
-    });
-    let progressPct = 0;
-    if (plan && plan.steps.length > 0) {
-      const done = plan.steps.filter(
-        (s) => s.status === "done" || s.status === "skipped"
-      ).length;
-      progressPct = Math.round((done / plan.steps.length) * 100);
-    } else if (legion.status === "finished") {
-      progressPct = 100;
-    } else if (counts.total > 0) {
-      const inactive = counts.waiting + counts.stopped + counts.killed;
-      progressPct = Math.min(99, Math.round((inactive / counts.total) * 100));
-    }
-    const recentScreenshots: LegionScreenshotRef[] = [];
-    for (let i = messages.length - 1; i >= 0 && recentScreenshots.length < 12; i -= 1) {
-      for (const shot of messages[i]!.screenshots) {
-        recentScreenshots.push(shot);
-        if (recentScreenshots.length >= 12) break;
-      }
-    }
-    return {
-      legion,
-      plan,
-      view,
-      members,
-      counts,
-      progressPct,
-      recentScreenshots,
-      stalls,
-      latestMessages: messages.slice(-20),
-    };
+    return readLegionOverview(legion, home, this.getEditorScheme());
   }
 
   listLegions(limit = 50): DashboardLegionsResponse {
@@ -950,7 +949,7 @@ export class MarshaiDashboardService {
     const bounded = Math.max(1, Math.min(limit, 100));
     const records = listStoredLegions(bounded, home);
     const items: DashboardLegionListItem[] = records.map((rec) => {
-      const overview = this.getLegionOverview(rec.legionId);
+      const overview = readLegionSummary(rec, home);
       return {
         legion_id: rec.legionId,
         kind: rec.kind,
@@ -966,6 +965,7 @@ export class MarshaiDashboardService {
         counts: overview.counts,
         progress_pct: overview.progressPct,
         stalls_count: overview.stalls.length,
+        waiting_for_human_count: overview.counts.waitingForHuman,
         active_members: overview.members
           .filter((m) => m.status === "working" && m.role !== "coordinator")
           .map((m) => m.name),
@@ -990,7 +990,7 @@ export class MarshaiDashboardService {
     const safeId = assertSafeLegionId(legionId);
     if (this.legionEngine) {
       try {
-        return this.legionEngine.buildOverview(safeId);
+        return this.legionEngine.buildOverview(safeId, { editorScheme: this.getEditorScheme() });
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         if (msg.includes("not found")) {
@@ -1052,6 +1052,9 @@ export class MarshaiDashboardService {
       board: paths.boardPath,
       plan: paths.planPath,
       view: paths.viewPath,
+      dag: paths.dagPath,
+      wargame: paths.wargamePath,
+      verdict: paths.verdictPath,
     };
     if (!Object.hasOwn(targetMap, file)) {
       throw new Error(`Invalid legion raw file kind: ${String(file)}`);
@@ -1159,6 +1162,55 @@ export class MarshaiDashboardService {
           steps: req.steps,
         });
         return { ok: true, action: req.action, ...res };
+      }
+    }
+
+    const parsed = DashboardControl.safeParse(req);
+    if (!parsed.success) throw new Error(`Invalid legion action: ${parsed.error.issues[0].message}`);
+    const control = parsed.data;
+    const legionId = assertSafeLegionId(control.legion_id);
+    const response = { ok: true, action: control.action };
+    switch (control.action) {
+      case "take_over": {
+        const res = await this.legionEngine.takeOverMember({
+          legionId, name: control.name, tier: control.tier, reason: control.reason,
+        });
+        return { ...response, ...formatMemberAction(res) };
+      }
+      case "resume_takeover": {
+        const res = await this.legionEngine.resumeMemberTakeover({
+          legionId, name: control.name, instruction: control.instruction, continueRun: control.continue_run,
+          waitMs: control.wait_ms, timeoutMs: control.timeout_ms,
+        });
+        return { ...response, ...formatMemberAction(res) };
+      }
+      case "steer": {
+        const res = await this.legionEngine.steerMember({
+          legionId, name: control.name, instruction: control.instruction,
+          waitMs: control.wait_ms, timeoutMs: control.timeout_ms,
+        });
+        return { ...response, ...formatMemberAction(res) };
+      }
+      case "wargame_judge":
+      case "wargame_revise": {
+        if (this.legionEngine.getSessionContext().role !== "commander") {
+          throw new Error("Only the Commander can manage Wargames.");
+        }
+        if (control.action === "wargame_judge") {
+          const res = await this.legionEngine.judgeWargame({
+            legionId, judges: control.judges, judgeExecutor: control.judge_executor,
+            instructions: control.instructions, waitMs: control.wait_ms, timeoutMs: control.timeout_ms,
+          });
+          return "verdict_id" in res ? { ...response, verdict: res } : { ...response, ...res };
+        }
+        const { candidate, feedback } = control;
+        const expected = this.legionEngine.getWargameStatus(legionId).wargame.candidates.find(c => c.name === candidate);
+        if (!expected) throw new Error(`Invalid Wargame candidate "${candidate}".`);
+        if (expected.sandbox === "danger-full-access") {
+          throw new Error("Revision with danger-full-access requires explicit confirmation via marshai_wargame.");
+        }
+        const res = await this.legionEngine.reviseWargameCandidate({ legionId, candidate, feedback, expected });
+        return { ...response, ...res };
       }
     }
   }

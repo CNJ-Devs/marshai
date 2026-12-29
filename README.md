@@ -163,6 +163,8 @@ On POSIX hosts that allow detached processes, each stdio task has its own superv
 | `marshai_wargame` | Run one goal from a common Git commit in separate worktrees. Compare candidate facts with `matrix`, request a blind read-only verdict with `judge`, send private feedback with `revise`, then `promote` or `dismiss` by codename. Candidates see only their own, coordinator and system Board posts. |
 | `marshai_board` | Post, read, or event-driven wait (with MCP progress heartbeats, plus `marshai legion wait` CLI for zero-token wakeup) on a legion's append-only message board (`@member`, `@all`, `@#channel`, `#seq`, `[done]`/`[checkpoint]`/`[stall]`/`[quota]`, `Screenshot:` refs); exempt from executor depth limits for worker collaboration |
 
+For a Mission worker, pass `legion_id` and `name` to `marshai_mission`. Use `steer` with an `instruction` to redirect a running task, or `take_over` to pause for human edits and reserve its managed checkout. Confirmation, sign-in and workspace trust prompts put the worker in `waiting_for_human`. Check `overview` for the requested action, then use `resume_takeover` with an optional reply in `instruction`. Set `continue_run: false` to release the worker without starting another run.
+
 ---
 
 ## Pluggable Strategies & Isolated Workspaces

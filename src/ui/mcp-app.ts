@@ -8,7 +8,9 @@ import {
 } from "../hosts/primitives.js";
 import { loadDashboardHtml } from "./html.js";
 import { getMarshaiMcpIcons } from "./icons.js";
-import type { MarshaiDashboardService, LegionActionRequest } from "./service.js";
+import {
+  dashboardControlFields, LEGION_RAW_FILES, type MarshaiDashboardService, type LegionActionRequest,
+} from "./service.js";
 
 export const DASHBOARD_RESOURCE_URI = "ui://marshai/dashboard.html";
 export const MCP_APP_MIME_TYPE = "text/html;profile=mcp-app";
@@ -444,7 +446,7 @@ export function registerDashboardMcpApp(
       annotations: READ_ONLY_ANNOTATIONS,
       inputSchema: {
         legion_id: z.string().min(1),
-        file: z.enum(["meta", "members", "board", "plan", "view"]),
+        file: z.enum(LEGION_RAW_FILES),
       },
       _meta: appOnlyMeta,
     },
@@ -465,7 +467,7 @@ export function registerDashboardMcpApp(
     "marshai_app_legion_action",
     {
       title: "Dashboard: Legion Action",
-      description: "App-only endpoint executing interactive legion actions (create, add_worker, post, switch_model, kill_member, finish, update_plan).",
+      description: "App-only endpoint for interactive Legion actions, worker handoffs, steering, and Wargame judging or revision.",
       annotations: WORKSPACE_MUTATING_ANNOTATIONS,
       inputSchema: {
         action: z.enum([
@@ -473,10 +475,16 @@ export function registerDashboardMcpApp(
           "add_worker",
           "post",
           "switch_model",
+          "take_over",
+          "resume_takeover",
+          "steer",
+          "wargame_judge",
+          "wargame_revise",
           "kill_member",
           "finish",
           "update_plan",
         ]),
+        ...dashboardControlFields,
         legion_id: z.string().optional(),
         title: z.string().optional(),
         goal: z.string().optional(),

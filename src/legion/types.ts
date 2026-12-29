@@ -1,8 +1,9 @@
+import type { HumanInterventionTier, HumanTakeoverRecord } from "../takeover-store.js";
 import type { AdapterKind, EffortLevel, SandboxMode, StructuredTaskResult, TaskStatus } from "../types.js";
 
 export type LegionMemberRole = "coordinator" | "worker" | "monitor" | "narrator" | "candidate";
 
-export type LegionMemberStatus = "working" | "waiting" | "stopped" | "killed";
+export type LegionMemberStatus = "working" | "waiting" | "waiting_for_human" | "stopped" | "killed";
 
 export type LegionWorkspaceMode = "inherit" | "share" | "branch";
 
@@ -200,6 +201,7 @@ export interface LegionMember {
   pendingHandoff?: string;
   forkedFrom?: string;
   dagNodeId?: string;
+  handoffOwner?: LegionDispatchOwner;
   currentTaskId?: string;
   silentThresholdMs?: number;
   statusNote?: string;
@@ -222,6 +224,7 @@ export type LegionMessageKind =
   | "completion"
   | "stall"
   | "plan"
+  | "takeover"
   | "model_switch";
 
 export interface LegionBoardMessage {
@@ -310,10 +313,26 @@ export interface LegionOverviewCounts {
   total: number;
   working: number;
   waiting: number;
+  waitingForHuman?: number;
   stopped: number;
   killed: number;
   messages: number;
   doneCount: number;
+}
+
+export interface LegionHumanIntervention {
+  member: string;
+  taskId: string;
+  status: "waiting_for_human";
+  tier: HumanInterventionTier;
+  reasonCode: HumanTakeoverRecord["reasonCode"];
+  reason?: string;
+  remediation: { message: string; command?: string };
+  editorUrl?: string;
+  activeTakeover: boolean;
+  cwd: string;
+  worktreePath?: string;
+  updatedAt: string;
 }
 
 export interface LegionOverview {
@@ -326,4 +345,12 @@ export interface LegionOverview {
   recentScreenshots: LegionScreenshotRef[];
   stalls: LegionStallFinding[];
   latestMessages: LegionBoardMessage[];
+  humanInterventions?: LegionHumanIntervention[];
+  wargame?: {
+    base_commit: string;
+    max_concurrency: number;
+    judge: boolean;
+    matrix: WargameMatrix;
+    verdict: WargameVerdict | null;
+  };
 }

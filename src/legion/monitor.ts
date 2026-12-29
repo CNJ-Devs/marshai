@@ -129,7 +129,7 @@ export function detectLegionStall(params: {
   }
   for (const [target, msg] of latestUnansweredByRecipient.entries()) {
     const member = memberByName.get(target);
-    if (!member || member.status === "killed" || member.status === "working") continue;
+    if (!member || (member.status !== "waiting" && member.status !== "stopped")) continue;
     const ageMs = Math.max(0, nowMs - parseTimeMs(msg.timestamp));
     if (ageMs >= unansweredMentionMs) {
       findings.push({

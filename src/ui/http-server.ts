@@ -4,10 +4,11 @@ import type { LegionTag } from "../legion/types.js";
 import type { TaskKind, TaskStatus } from "../types.js";
 import { loadDashboardHtml } from "./html.js";
 import type { LogReadMode } from "./log-reader.js";
-import type {
-  MarshaiDashboardService,
-  LegionActionRequest,
-  LegionRawFileKind,
+import {
+  LEGION_RAW_FILES,
+  type MarshaiDashboardService,
+  type LegionActionRequest,
+  type LegionRawFileKind,
 } from "./service.js";
 
 const VALID_STATUSES = new Set<string>([
@@ -21,7 +22,7 @@ const VALID_STATUSES = new Set<string>([
 
 const VALID_KINDS = new Set<string>(["run", "resume", "review"]);
 const VALID_LOG_MODES = new Set<string>(["timeline", "raw", "both"]);
-const VALID_LEGION_RAW = new Set<string>(["meta", "members", "board", "plan", "view"]);
+const VALID_LEGION_RAW = new Set<string>(LEGION_RAW_FILES);
 const VALID_LEGION_TAGS = new Set<string>(["done", "checkpoint", "stall", "quota"]);
 const MAX_POST_BODY_BYTES = 256 * 1024;
 
