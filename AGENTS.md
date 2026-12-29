@@ -16,6 +16,6 @@ This repository follows [OFIDD](https://github.com/CNJ-Devs/ofidd). When writing
 ## Verification Commands
 
 - `pnpm verify` — Full MarshAI static, typecheck, build, dist, unit/compat, and built-artifact E2E verification.
-- `pnpm gates` — Run `trust-gates` monotonic ratchet and emit `.ofidd/runtime/trust-gates/receipt.json` (`--human-approved` required for authorized gate changes).
+- `pnpm gates` — Run `trust-gates` zero-copy monotonic ratchet (`.trust-gates/config.json`) and emit `.trust-gates/runtime/receipt.json` (`--human-approved` required for authorized gate changes).
 - `pnpm test` / `pnpm test:e2e` — Unit/compat suite and built-artifact stdio MCP E2E suite.
 - `pnpm check:static --prebuild` / `pnpm typecheck` — Fast L0 checks.

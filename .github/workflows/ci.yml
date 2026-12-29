@@ -37,4 +37,4 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       - name: Verify (trust-gates + all quality gates)
-        run: pnpm gates
+        run: npx --yes --package=https://github.com/CNJ-Devs/trust-gates/archive/4bc2458e9c84b513d79544e65c569f744d367ad1.tar.gz -- trust-gates-run --repo .
