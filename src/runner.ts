@@ -5,13 +5,16 @@ import path from "node:path";
 import { getAdapter } from "./adapters/index.js";
 import { parseOutputFile } from "./adapters/parse.js";
 import { getMarshaiHome, loadConfig, resolveExecutorProfile } from "./config.js";
+import { requestCancellation, startSupervisor, type WorkerRequest } from "./detached.js";
 import {
   captureCurrentProcessIdentity,
   captureProcessStartTime,
   clearDeadObservedMarker,
   DEFAULT_DEAD_TASK_GRACE_MS,
   inspectRecordedProcess,
+  inspectTaskOwner,
   inspectTaskProcessState,
+  isLiveProcess,
   isValidPid,
   reconcileStaleRunningTask,
   withTaskStateLock,
@@ -20,6 +23,7 @@ import {
   type RecordedProcessStatus,
 } from "./liveness.js";
 import { ensureRuntimeSchemaFile } from "./schema.js";
+import { resolveSafeTaskFile } from "./ui/safe-fs.js";
 import { createTaskDir, createTaskId, derivePromptPreview, listTasksDetailed, loadTask, readLogTail, saveTask, saveTaskPrompt, type CorruptTaskEntry } from "./store.js";
 import { isTerminalStatus, waitForTasks } from "./wait.js";
 import {
@@ -44,6 +48,7 @@ export interface TaskProgressEvent {
 export type ProgressCallback = (event: TaskProgressEvent) => void;
 
 export interface RunnerOptions {
+  supervision?: "dispatch" | "worker";
   marshaiHome?: string;
   configPath?: string;
   spawnFn?: SpawnFn;
@@ -111,6 +116,7 @@ export interface ExecutorLegionContext {
   legionId: string;
   memberName: string;
   primaryChannel?: string;
+  onSupervisorExit?: (taskId: string) => void;
 }
 
 const NO_SHELL_PLAN_ADAPTERS = new Set(["antigravity", "claude", "cursor", "opencode"]);
@@ -327,10 +333,22 @@ function assertValidCwd(cwd: string): string {
   return resolved;
 }
 
-async function terminateAndReap(child: ChildProcess): Promise<void> {
+function signalExecutor(child: ChildProcess, signal: NodeJS.Signals, group: boolean): void {
+  if (!group || !isValidPid(child.pid)) {
+    child.kill(signal);
+    return;
+  }
+  try {
+    process.kill(-child.pid, signal);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ESRCH") child.kill(signal);
+  }
+}
+
+async function terminateAndReap(child: ChildProcess, group: boolean): Promise<void> {
   if (child.exitCode !== null || child.signalCode !== null || (child instanceof ChildProcess && child.pid === undefined)) return;
   const exit = once(child, "close").catch(() => undefined);
-  child.kill("SIGKILL");
+  signalExecutor(child, "SIGKILL", group);
   await exit;
 }
 
@@ -367,6 +385,7 @@ function waitWithRace(
 
 /** Spawns, tracks, persists, and supervises executor CLI invocations. */
 export class TaskRunner {
+  private readonly supervision?: RunnerOptions["supervision"];
   private readonly marshaiHome?: string;
   private readonly configPath?: string;
   private readonly spawnFn: SpawnFn;
@@ -424,6 +443,7 @@ export class TaskRunner {
   }
 
   constructor(options: RunnerOptions = {}) {
+    this.supervision = options.supervision;
     this.marshaiHome = options.marshaiHome;
     this.configPath = options.configPath;
     this.spawnFn = options.spawnFn ?? spawn;
@@ -454,6 +474,13 @@ export class TaskRunner {
       return await activeEntry.completion;
     }
     const record = this.resolveTask(taskId, this.home());
+    if (record?.detached && record.status === "running") {
+      await waitForTasks({
+        taskIds: [taskId], marshaiHome: this.home(), tailLines: 0,
+        staleGraceMs: this.staleGraceMs, probeFn: this.probeFn,
+      });
+      return this.resolveTask(taskId, this.home());
+    }
     return record ? this.reconcileTaskRecord(record) : null;
   }
 
@@ -488,8 +515,29 @@ export class TaskRunner {
     return resolvedConfigPath ? loadConfig(resolvedConfigPath) : loadConfig();
   }
 
+  private async dispatch(request: WorkerRequest): Promise<TaskRecord | undefined> {
+    const waitMs = request.params.waitMs ?? this.loadCfg().defaultWaitMs;
+    const onExit = request.kind === "review" ? undefined : request.params.legionContext?.onSupervisorExit;
+    const home = request.home;
+    const started = await startSupervisor(request, (taskId) => {
+      try {
+        const final = this.resolveTask(taskId, home);
+        if (final && isTerminalStatus(final.status)) this.emitTaskTerminal(final);
+        onExit?.(taskId);
+      } catch {
+        // Host notifications are best-effort. The supervisor owns the result.
+      }
+    });
+    if (!started || waitMs <= 0 || isTerminalStatus(started.status)) return started;
+    return (await this.waitForTask(started.taskId, waitMs, request.params.onProgress)).task;
+  }
+
   async run(params: RunTaskParams): Promise<TaskRecord> {
     const session = assertDelegationAllowed(this.currentEnv());
+    if (this.supervision === "dispatch") {
+      const task = await this.dispatch({ kind: "run", params, home: this.home(), configPath: this.configPath });
+      if (task) return task;
+    }
     const nextDepth = session.depth + 1;
     const cfg = this.loadCfg();
     const cwd = assertValidCwd(params.cwd);
@@ -577,6 +625,10 @@ export class TaskRunner {
 
   async resume(params: ResumeTaskParams): Promise<TaskRecord> {
     const session = assertDelegationAllowed(this.currentEnv());
+    if (this.supervision === "dispatch") {
+      const task = await this.dispatch({ kind: "resume", params, home: this.home(), configPath: this.configPath });
+      if (task) return task;
+    }
     const nextDepth = session.depth + 1;
     const cfg = this.loadCfg();
     const home = this.home();
@@ -694,6 +746,10 @@ export class TaskRunner {
 
   async review(params: ReviewTaskParams): Promise<TaskRecord> {
     const session = assertDelegationAllowed(this.currentEnv());
+    if (this.supervision === "dispatch") {
+      const task = await this.dispatch({ kind: "review", params, home: this.home(), configPath: this.configPath });
+      if (task) return task;
+    }
     const nextDepth = session.depth + 1;
     const cfg = this.loadCfg();
     const cwd = assertValidCwd(params.cwd);
@@ -795,7 +851,7 @@ export class TaskRunner {
     const rawExisting = this.resolveTask(taskId, home);
     if (!rawExisting) throw new Error(`Task not found: ${taskId}`);
     const existing = this.reconcileTaskRecord(rawExisting);
-    if (isTerminalStatus(existing.status) || waitMs <= 0) return { task: existing, isActive: false };
+    if (isTerminalStatus(existing.status) || waitMs <= 0) return { task: existing, isActive: this.isDetachedActive(existing) };
 
     const startedAtMs = Date.parse(existing.createdAt) || Date.now();
     const stopHeartbeat = startProgressHeartbeat(
@@ -818,12 +874,17 @@ export class TaskRunner {
     } finally {
       stopHeartbeat();
     }
-    const latest = this.resolveTask(taskId, home) ?? existing;
-    return { task: this.reconcileTaskRecord(latest), isActive: false };
+    const latest = this.reconcileTaskRecord(this.resolveTask(taskId, home) ?? existing);
+    return { task: latest, isActive: this.isDetachedActive(latest) };
   }
 
-  isActive(taskId: string): boolean {
-    return this.active.has(taskId);
+  private isDetachedActive(record: TaskRecord | null): boolean {
+    if (!record?.detached || record.status !== "running") return false;
+    return isLiveProcess(this.inspectTaskLiveness(record));
+  }
+
+  isActive(taskId: string, record?: TaskRecord): boolean {
+    return this.active.has(taskId) || this.isDetachedActive(record ?? this.resolveTask(taskId, this.home()));
   }
 
   getStatus(
@@ -849,7 +910,7 @@ export class TaskRunner {
     return {
       task,
       logTail: readLogTail(task.logPath, tailLines),
-      isActive: this.active.has(taskId),
+      isActive: this.isActive(taskId, task),
     };
   }
 
@@ -880,7 +941,7 @@ export class TaskRunner {
         const res = reconcileStaleRunningTask(target, {
           marshaiHome: home,
           isInProcessActive: false,
-          targetStatus: "cancelled",
+          targetStatus: !signalSent && target.detached && target.sessionId ? "failed" : "cancelled",
           forceImmediate: true,
           probeFn: this.probeFn,
           ...(signalSent ? { reasonOverride: "Task cancelled by caller (cross-process)." } : {}),
@@ -905,7 +966,24 @@ export class TaskRunner {
         };
       };
 
-      const liveness = inspectTaskProcessState(existing, this.probeFn);
+      if (existing.detached) {
+        const owner = inspectTaskOwner(existing, this.probeFn);
+        if (isLiveProcess(owner)) {
+          requestCancellation(taskId, home);
+          const { task } = await this.waitForTask(taskId, 7_000);
+          return {
+            task,
+            signalSent: task.status === "cancelled",
+            message: task.status === "running"
+              ? `Cancellation requested for task "${taskId}". Check marshai_status shortly.`
+              : `Task "${taskId}" finished with status ${task.status}.`,
+          };
+        }
+      }
+      // A supervisor fingerprint never authorizes signaling the executor's PID.
+      const liveness = existing.detached && isValidPid(existing.pid)
+        ? inspectRecordedProcess({ ...existing, probeFn: this.probeFn })
+        : inspectTaskProcessState(existing, this.probeFn);
 
       if (liveness.status === "dead") {
         return reconcileDead(existing, liveness.reason, false);
@@ -919,7 +997,7 @@ export class TaskRunner {
       ) {
         const targetPid = existing.pid;
         try {
-          this.signalFn(targetPid, "SIGTERM");
+          this.signalFn(existing.detached ? -targetPid : targetPid, "SIGTERM");
         } catch (err) {
           const code = (err as NodeJS.ErrnoException).code;
           if (code === "ESRCH") {
@@ -972,7 +1050,7 @@ export class TaskRunner {
         });
         if (afterTerm.status === "alive_verified" && afterTerm.canSignal) {
           try {
-            this.signalFn(targetPid, "SIGKILL");
+            this.signalFn(existing.detached ? -targetPid : targetPid, "SIGKILL");
           } catch (err) {
             const code = (err as NodeJS.ErrnoException).code;
             if (code !== "ESRCH") {
@@ -1036,16 +1114,17 @@ export class TaskRunner {
     }
 
     const waitForExit = () => waitWithRace(entry.completion, 2000, () => this.resolveTask(taskId, home) as TaskRecord);
-    if (entry.finalizing || entry.child.exitCode !== null || entry.child.signalCode !== null) {
+    const supervised = this.supervision === "worker";
+    if (entry.finalizing || (!supervised && (entry.child.exitCode !== null || entry.child.signalCode !== null))) {
       const task = await entry.completion;
       return { task, signalSent: false, message: `Task "${taskId}" is already finishing (status: ${task.status}).` };
     }
     entry.cancelled = true;
-    entry.child.kill("SIGTERM");
+    signalExecutor(entry.child, "SIGTERM", supervised);
     if (!entry.killTimer) {
       entry.killTimer = setTimeout(() => {
         if (this.active.has(taskId)) {
-          entry.child.kill("SIGKILL");
+          signalExecutor(entry.child, "SIGKILL", supervised);
         }
       }, 5000);
       entry.killTimer.unref();
@@ -1061,8 +1140,11 @@ export class TaskRunner {
   }
 
   async shutdownAll(): Promise<void> {
-    const ids = [...this.active.keys()];
-    await Promise.all(ids.map((id) => this.cancel(id).catch(() => undefined)));
+    await Promise.all([...this.active].map(async ([id, entry]) => {
+      await this.cancel(id).catch(() => undefined);
+      // In-process fallback must stay alive for escalation and the final metadata write.
+      await entry.completion;
+    }));
   }
 
   private async executeSpec(input: ExecutionSpec): Promise<TaskRecord> {
@@ -1088,6 +1170,7 @@ export class TaskRunner {
     const startedAtMs = Date.now();
     const nowIso = new Date(startedAtMs).toISOString();
     const owner = captureCurrentProcessIdentity();
+    const supervised = this.supervision === "worker";
 
     let record: TaskRecord = {
       taskId: input.taskId,
@@ -1110,6 +1193,7 @@ export class TaskRunner {
       sandbox: input.sandbox,
       useOutputSchema: input.useOutputSchema,
       ownerPid: owner.pid,
+      ...(supervised ? { detached: true } : {}),
       ...(owner.startedAt ? { ownerPidStartedAt: owner.startedAt } : {}),
       ...(input.prompt ? { promptPreview: derivePromptPreview(input.prompt) || undefined } : {}),
     };
@@ -1237,15 +1321,21 @@ export class TaskRunner {
 
       const completedAtMs = Date.now();
       const completedIso = new Date(completedAtMs).toISOString();
-      const parsedFinal = input.adapter.parseFinalOutput
-        ? input.adapter.parseFinalOutput({
-            stdout: fullStdout,
-            stderr: fullStderr,
-            outputPath: input.outputPath,
-            logPath: input.logPath,
-            stdoutTruncated,
-          })
-        : parseOutputFile(input.outputPath);
+      let parsedFinal: ParsedFinalOutput;
+      try {
+        const outputPath = resolveSafeTaskFile(input.taskId, "last-message.txt", home) ?? "";
+        parsedFinal = input.adapter.parseFinalOutput
+          ? input.adapter.parseFinalOutput({
+              stdout: fullStdout,
+              stderr: fullStderr,
+              outputPath,
+              logPath: resolveSafeTaskFile(input.taskId, "output.log", home) ?? undefined,
+              stdoutTruncated,
+            })
+          : parseOutputFile(outputPath);
+      } catch (err) {
+        parsedFinal = { error: err instanceof Error ? err.message : String(err) };
+      }
 
       if (parsedFinal.sessionId && !record.sessionId) {
         record.sessionId = parsedFinal.sessionId;
@@ -1283,6 +1373,8 @@ export class TaskRunner {
       record = {
         ...record,
         status,
+        ...(status === "failed" && execution.child.signalCode && record.sessionId && !ioError
+          ? { recoverable: true } : {}),
         updatedAt: completedIso,
         completedAt: completedIso,
         durationMs: completedAtMs - startedAtMs,
@@ -1336,6 +1428,10 @@ export class TaskRunner {
 
       clearTimeout(execution.timeoutTimer);
       if (execution.killTimer) clearTimeout(execution.killTimer);
+      // A descendant can ignore TERM and close its pipes before the group leader exits.
+      if (supervised && (execution.cancelled || execution.timedOut)) {
+        signalExecutor(execution.child, "SIGKILL", true);
+      }
       const done = () => {
         try {
           finishRecord(exitCode, spawnError);
@@ -1367,6 +1463,7 @@ export class TaskRunner {
       cwd: spawnCwd,
       env: childEnv,
       stdio: ["pipe", "pipe", "pipe"],
+      ...(supervised ? { detached: true } : {}),
     });
     const execution: ActiveExecution = { child, cancelled: false, timedOut: false, finalizing: false, completion };
     const failRuntimeIo = (err: Error) => {
@@ -1376,7 +1473,7 @@ export class TaskRunner {
       if (child.exitCode !== null || child.signalCode !== null) finalize(child.exitCode, err);
       else if (!ioKilled) {
         ioKilled = true;
-        child.kill("SIGKILL");
+        signalExecutor(child, "SIGKILL", supervised);
       }
     };
     let activeReady = false;
@@ -1416,7 +1513,8 @@ export class TaskRunner {
         }
       }
       // Open synchronously so startup can roll back before reporting the task as running.
-      logFd = fs.openSync(input.logPath, "a");
+      logFd = fs.openSync(input.logPath, fs.constants.O_WRONLY | fs.constants.O_CREAT |
+        fs.constants.O_APPEND | (fs.constants.O_NOFOLLOW ?? 0), 0o600);
       logStream = fs.createWriteStream(input.logPath, { flags: "a", fd: logFd });
       logStream.on("error", failRuntimeIo);
       logFd = undefined; // The stream owns the descriptor now.
@@ -1432,10 +1530,10 @@ export class TaskRunner {
         execution.timeoutTimer = setTimeout(() => {
           if (execution.finalizing) return;
           execution.timedOut = true;
-          child.kill("SIGTERM");
+          signalExecutor(child, "SIGTERM", supervised);
           execution.killTimer = setTimeout(() => {
             if (!execution.finalizing && this.active.has(input.taskId)) {
-              child.kill("SIGKILL");
+              signalExecutor(child, "SIGKILL", supervised);
             }
           }, 5000);
           execution.killTimer.unref();
@@ -1454,7 +1552,7 @@ export class TaskRunner {
       clearTimeout(execution.timeoutTimer);
       logStream?.destroy();
       if (logFd !== undefined) fs.closeSync(logFd);
-      await terminateAndReap(child);
+      await terminateAndReap(child, supervised);
       throw err;
     }
 

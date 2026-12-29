@@ -1,5 +1,7 @@
 #!/usr/bin/env node
 import fs from "node:fs";
+import { spawn } from "node:child_process";
+import path from "node:path";
 
 const args = process.argv.slice(2);
 
@@ -77,6 +79,8 @@ const sessionId =
 const sleepMatch = promptText.match(/SLEEP_MS=(\d+)/);
 const sleepMs = sleepMatch ? Number.parseInt(sleepMatch[1], 10) : 0;
 
+process.stdout.write(`${JSON.stringify({ type: "thread.started", thread_id: sessionId })}\n`);
+
 let cancelled = false;
 process.on("SIGTERM", () => {
   cancelled = true;
@@ -88,9 +92,6 @@ const finish = () => {
     return;
   }
 
-  process.stdout.write(
-    `${JSON.stringify({ type: "thread.started", thread_id: sessionId })}\n`
-  );
   process.stdout.write(
     `${JSON.stringify({
       type: "turn.completed",
@@ -124,7 +125,24 @@ const finish = () => {
   process.exit(0);
 };
 
-if (sleepMs > 0) {
+if (promptText.includes("WAIT_FOR_RELEASE")) {
+  const dir = path.dirname(outputPath);
+  if (promptText.includes("WITH_DESCENDANT")) {
+    spawn(process.execPath, ["-e", `
+      const fs = require("node:fs");
+      process.on("SIGTERM", () => {
+        fs.writeFileSync("descendant-stopped", "");
+        process.exit(0);
+      });
+      fs.writeFileSync("descendant-ready", "");
+      setTimeout(() => process.exit(1), 20000);
+    `], { cwd: dir, stdio: "inherit" });
+  }
+  setInterval(() => {
+    if (fs.existsSync(path.join(dir, "release"))) finish();
+  }, 25);
+  setTimeout(() => process.exit(1), 20000);
+} else if (sleepMs > 0) {
   setTimeout(finish, sleepMs);
 } else {
   finish();

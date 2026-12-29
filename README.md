@@ -138,6 +138,8 @@ All shells stay single-source-of-truth synced from `skills/marshai/`, `assets/ic
 
 A managed checkout stays leased while its task runs in the background. If an agent holds the lease, wait for its task to finish or cancel it before retrying. Use separate worktrees for parallel edits. Even `marshai worktree clean --force` preserves active leases and Git index locks.
 
+On POSIX hosts that allow detached processes, each stdio task has its own supervisor. After a host restart or rebuild, use the original task ID with `marshai_status`, `marshai wait`, or `marshai_cancel`. If a crash interrupted a saved session, inspect the partial work before calling `marshai_resume` on a `recoverable: true` result. When detaching is unavailable, tasks run in the server and can end on shutdown.
+
 ---
 
 ## MCP Tools

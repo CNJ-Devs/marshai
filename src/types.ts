@@ -140,6 +140,9 @@ export interface TaskRecord {
   pidStartedAt?: string;
   ownerPid?: number;
   ownerPidStartedAt?: string;
+  /** The owner is a per-task supervisor and the executor leads its own process group. */
+  detached?: boolean;
+  recoverable?: boolean;
 }
 
 export interface TaskPaths {

@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { z } from "zod";
 import { getMarshaiHome } from "./config.js";
+import { assertSafeTaskId, resolveSafeTaskFile } from "./ui/safe-fs.js";
 import type { TaskPaths, TaskRecord } from "./types.js";
 
 const CommandRunResultSchema = z.object({
@@ -67,6 +68,8 @@ export const TaskRecordSchema = z.object({
   pidStartedAt: z.string().min(1).optional(),
   ownerPid: z.number().int().positive().optional(),
   ownerPidStartedAt: z.string().min(1).optional(),
+  detached: z.boolean().optional(),
+  recoverable: z.boolean().optional(),
 });
 
 export interface CorruptTaskEntry {
@@ -93,6 +96,8 @@ export class CorruptTaskMetadataError extends Error {
 }
 
 export function getTasksRoot(marshaiHome = getMarshaiHome()): string {
+  const home = fs.lstatSync(path.resolve(marshaiHome), { throwIfNoEntry: false });
+  if (home && !home.isDirectory()) throw new Error("Refusing unsafe MARSHAI_HOME.");
   return path.join(marshaiHome, "tasks");
 }
 
@@ -109,7 +114,7 @@ export function getTaskPaths(
   taskId: string,
   marshaiHome = getMarshaiHome()
 ): TaskPaths {
-  const taskDir = path.join(getTasksRoot(marshaiHome), taskId);
+  const taskDir = path.join(getTasksRoot(marshaiHome), assertSafeTaskId(taskId));
   return {
     taskDir,
     metaPath: path.join(taskDir, "meta.json"),
@@ -122,7 +127,7 @@ export function getPromptPath(
   taskId: string,
   marshaiHome = getMarshaiHome()
 ): string {
-  return path.join(getTasksRoot(marshaiHome), taskId, "prompt.txt");
+  return path.join(getTaskPaths(taskId, marshaiHome).taskDir, "prompt.txt");
 }
 
 /** Extracts a concise single-line title preview from a raw task prompt. */
@@ -157,7 +162,7 @@ export function saveTaskPrompt(
   const paths = createTaskDir(taskId, marshaiHome);
   const promptPath = path.join(paths.taskDir, "prompt.txt");
   const tmpPath = `${promptPath}.${process.pid}.tmp`;
-  fs.writeFileSync(tmpPath, prompt, "utf8");
+  fs.writeFileSync(tmpPath, prompt, { flag: "wx", mode: 0o600 });
   fs.renameSync(tmpPath, promptPath);
 }
 
@@ -166,7 +171,10 @@ export function createTaskDir(
   marshaiHome = getMarshaiHome()
 ): TaskPaths {
   const paths = getTaskPaths(taskId, marshaiHome);
-  fs.mkdirSync(paths.taskDir, { recursive: true });
+  for (const dir of [path.dirname(paths.taskDir), paths.taskDir]) {
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+    if (!fs.lstatSync(dir).isDirectory()) throw new Error(`Refusing unsafe task directory: ${dir}`);
+  }
   return paths;
 }
 
@@ -177,7 +185,7 @@ export function saveTask(
 ): void {
   const paths = createTaskDir(record.taskId, marshaiHome);
   const tmpPath = `${paths.metaPath}.${process.pid}.tmp`;
-  fs.writeFileSync(tmpPath, `${JSON.stringify(record, null, 2)}\n`, "utf8");
+  fs.writeFileSync(tmpPath, `${JSON.stringify(record, null, 2)}\n`, { flag: "wx", mode: 0o600 });
   fs.renameSync(tmpPath, paths.metaPath);
 }
 
@@ -186,10 +194,8 @@ export function loadTask(
   taskId: string,
   marshaiHome = getMarshaiHome()
 ): TaskRecord | null {
-  const { metaPath } = getTaskPaths(taskId, marshaiHome);
-  if (!fs.existsSync(metaPath)) {
-    return null;
-  }
+  const metaPath = resolveSafeTaskFile(taskId, "meta.json", marshaiHome);
+  if (!metaPath) return null;
   const raw = fs.readFileSync(metaPath, "utf8");
   let parsedJson: unknown;
   try {
@@ -210,7 +216,11 @@ export function loadTask(
     throw new CorruptTaskMetadataError(taskId, metaPath, summary);
   }
 
-  return validated.data;
+  if (validated.data.taskId !== taskId) {
+    throw new CorruptTaskMetadataError(taskId, metaPath, "Mismatched task ID");
+  }
+  const { logPath, outputPath } = getTaskPaths(taskId, marshaiHome);
+  return { ...validated.data, logPath, outputPath };
 }
 
 /** Lists valid recent tasks and reports any skipped corrupt task entries. */
@@ -222,6 +232,7 @@ export function listTasksDetailed(
   if (!fs.existsSync(root)) {
     return { tasks: [], corrupt: [] };
   }
+  if (!fs.lstatSync(root).isDirectory()) throw new Error("Refusing unsafe tasks root.");
   const entries = fs.readdirSync(root, { withFileTypes: true });
   const records: TaskRecord[] = [];
   const corrupt: CorruptTaskEntry[] = [];
@@ -265,7 +276,7 @@ export function listTasks(
 }
 
 export function readLogTail(logPath: string, lines = 40): string {
-  if (!fs.existsSync(logPath) || lines <= 0) {
+  if (lines <= 0 || !fs.lstatSync(logPath, { throwIfNoEntry: false })?.isFile()) {
     return "";
   }
   const content = fs.readFileSync(logPath, "utf8");
