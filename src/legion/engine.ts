@@ -12,6 +12,8 @@ import {
 import { loadTask } from "../store.js";
 import type { AdapterHealth, EffortLevel, SandboxMode, TaskRecord } from "../types.js";
 import { removeManagedWorktreeSafe, stripGitLocationEnv } from "../worktree.js";
+import { activeWorktreeLease, WorktreeLeaseConflictError } from "../worktree-lease.js";
+import { managedWorktreeForCwd } from "../worktree-paths.js";
 import {
   assertNoMainChannelMention,
   parseBoardMessage,
@@ -1416,6 +1418,10 @@ export class LegionEngine {
         throw new Error(`Legion member "${params.name}" not found in "${params.legionId}".`);
       }
       const current = freshMembers[idx]!;
+      if (current.worktreePath && fs.existsSync(current.worktreePath)) {
+        const role = activeWorktreeLease(current.worktreePath, home);
+        if (role && role !== "agent") throw new WorktreeLeaseConflictError(role);
+      }
       if (current.worktreePath && !params.force && hasDirtyWorktree(current.worktreePath)) {
         throw new Error(
           `Refusing to kill "${params.name}": managed worktree "${current.worktreePath}" has uncommitted changes. Commit/stash them or pass force=true.`
@@ -1726,6 +1732,13 @@ export class LegionEngine {
         ) {
           return;
         }
+        try {
+          const target = member.worktreePath ?? managedWorktreeForCwd(member.cwd, home);
+          if (target && activeWorktreeLease(target, home)) return;
+        } catch (err) {
+          console.error(`[marshai-legion] cannot verify worktree lease for @${targetName}: ${String(err)}`);
+          return;
+        }
         const nextHops = hopIncrement ? (member.autoWakeHops ?? 0) + 1 : 0;
         if (hopIncrement && nextHops > legion.maxAutoWakeHops) {
           return;
@@ -1797,19 +1810,24 @@ export class LegionEngine {
           });
         }
       } catch (err) {
-        console.error(
-          `[marshai-legion] failed to wake @${targetName}: ${
-            err instanceof Error ? err.message : String(err)
-          }`
-        );
+        const blocked = err instanceof WorktreeLeaseConflictError;
+        if (!blocked) {
+          console.error(
+            `[marshai-legion] failed to wake @${targetName}: ${
+              err instanceof Error ? err.message : String(err)
+            }`
+          );
+        }
         // Roll back claimed "working" status unless member was killed concurrently.
         await this.withLegionLock(legion.legionId, () => {
           const freshMembers = loadMembers(legion.legionId, home);
           const freshIdx = freshMembers.findIndex((m) => m.name === targetName);
           if (freshIdx >= 0 && freshMembers[freshIdx]!.status !== "killed") {
+            // A takeover can win after the preflight check but before TaskRunner acquires the lease.
             freshMembers[freshIdx] = {
               ...freshMembers[freshIdx]!,
-              status: "stopped",
+              status: blocked ? member.status : "stopped",
+              ...(blocked ? { autoWakeHops: member.autoWakeHops } : {}),
               currentTaskId: undefined,
               updatedAt: new Date().toISOString(),
             };

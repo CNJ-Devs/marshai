@@ -136,6 +136,8 @@ All shells stay single-source-of-truth synced from `skills/marshai/`, `assets/ic
 3. **Audit**: Commander inspects `git status`, `git diff`, and objective `git_snapshot` facts in the verified `worktree_path` for isolated tasks and in `cwd` for ordinary tasks (applying the active strategy's checks such as `edd` + `CNJ-Devs/trust-gates` when enabled). A `worktree_path_verified: false` signal requires locating the execution checkout manually before accepting edits.
 4. **Iterate / Review**: Calls `marshai_resume` with `task_id` for targeted fixes, and `marshai_review` for a second-pass diff check.
 
+A managed checkout stays leased while its task runs in the background. If an agent holds the lease, wait for its task to finish or cancel it before retrying. Use separate worktrees for parallel edits. Even `marshai worktree clean --force` preserves active leases and Git index locks.
+
 ---
 
 ## MCP Tools

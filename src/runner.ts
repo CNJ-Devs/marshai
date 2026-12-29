@@ -23,9 +23,11 @@ import { ensureRuntimeSchemaFile } from "./schema.js";
 import { createTaskDir, createTaskId, derivePromptPreview, listTasksDetailed, loadTask, readLogTail, saveTask, saveTaskPrompt, type CorruptTaskEntry } from "./store.js";
 import { isTerminalStatus, waitForTasks } from "./wait.js";
 import {
-  captureExecutionBaseline, createManagedWorktree, finalizeExecutionSnapshot,
-  GIT_LOCATION_ENV_KEYS, removeManagedWorktree, stripGitLocationEnv, validateManagedWorktree,
+  captureExecutionBaseline, createLeasedWorktree, finalizeExecutionSnapshot,
+  GIT_LOCATION_ENV_KEYS, stripGitLocationEnv, validateManagedWorktree,
 } from "./worktree.js";
+import { acquireWorktreeLease, type WorktreeLease } from "./worktree-lease.js";
+import { managedWorktreeForCwd } from "./worktree-paths.js";
 import type {
   EffortLevel, ExecutorAdapter, ExecutorProfileConfig, MarshaiConfig, ParsedFinalOutput, SandboxMode,
   SessionOwner, SpawnFn, SpawnSpec, TaskKind, TaskPaths, TaskRecord,
@@ -215,6 +217,34 @@ export interface ReviewTaskParams {
   waitMs?: number;
   timeoutMs?: number;
   onProgress?: ProgressCallback;
+}
+
+interface ExecutionSpec {
+  taskId: string;
+  kind: TaskKind;
+  executor: string;
+  adapter: ExecutorAdapter;
+  model?: string;
+  effort?: EffortLevel;
+  sandbox?: SandboxMode;
+  useOutputSchema?: boolean;
+  prompt?: string;
+  sessionOwner: SessionOwner;
+  cwd: string;
+  parentTaskId?: string;
+  initialSessionId?: string;
+  worktreePath?: string;
+  worktree?: boolean;
+  depth: number;
+  spec: SpawnSpec;
+  extraEnv?: Record<string, string>;
+  logPath: string;
+  outputPath: string;
+  waitMs: number;
+  timeoutMs: number;
+  onProgress?: ProgressCallback;
+  onSpawned?: () => void;
+  lease?: WorktreeLease;
 }
 
 interface ActiveExecution {
@@ -470,11 +500,12 @@ export class TaskRunner {
     const useOutputSchema = params.useOutputSchema ?? profile.useOutputSchema ?? true;
     const schemaPath = useOutputSchema ? ensureRuntimeSchemaFile(this.home()) : undefined;
     const taskId = createTaskId();
-    const managed = params.worktree
-      ? createManagedWorktree(cwd, taskId, this.home(), {
+    const allocation = params.worktree
+      ? createLeasedWorktree(cwd, taskId, this.home(), {
           branchName: params.worktreeBranch,
         })
       : undefined;
+    const managed = allocation?.checkout;
     let paths: TaskPaths | undefined;
     let spawned = false;
     try {
@@ -511,6 +542,7 @@ export class TaskRunner {
         cwd,
         worktree: params.worktree,
         worktreePath: managed?.worktreePath,
+        lease: allocation?.lease,
         depth: nextDepth,
         spec,
         extraEnv: {
@@ -534,7 +566,9 @@ export class TaskRunner {
         try {
           if (paths) fs.rmSync(paths.taskDir, { recursive: true, force: true });
         } finally {
-          if (managed) removeManagedWorktree(managed.repoRoot, managed.worktreePath);
+          if (allocation) {
+            try { allocation.rollback(); } finally { allocation.lease.release(); }
+          }
         }
       }
       throw err;
@@ -566,7 +600,7 @@ export class TaskRunner {
     if (parentTask?.worktree) {
       if (!parentTask.worktreePath || parentTask.worktreePathVerified === false) throw new Error(`Task "${parentTask.taskId}" has no verified worktree path to resume.`);
       if (sessionId !== parentTask.sessionId) throw new Error(`Session ID does not match the worktree task "${parentTask.taskId}".`);
-      const validated = validateManagedWorktree(parentTask.worktreePath, parentTask.cwd);
+      const validated = validateManagedWorktree(parentTask.worktreePath, parentTask.cwd, home);
       if (validated !== parentTask.worktreePath || validated !== fs.realpathSync.native(parentTask.worktreePath)) throw new Error(`Cannot resume task "${parentTask.taskId}": invalid worktree "${parentTask.worktreePath}".`);
       worktreePath = validated;
     } else if (params.worktree) {
@@ -1031,33 +1065,26 @@ export class TaskRunner {
     await Promise.all(ids.map((id) => this.cancel(id).catch(() => undefined)));
   }
 
-  private async executeSpec(input: {
-    taskId: string;
-    kind: TaskKind;
-    executor: string;
-    adapter: ExecutorAdapter;
-    model?: string;
-    effort?: EffortLevel;
-    sandbox?: SandboxMode;
-    useOutputSchema?: boolean;
-    prompt?: string;
-    sessionOwner: SessionOwner;
-    cwd: string;
-    parentTaskId?: string;
-    initialSessionId?: string;
-    worktreePath?: string;
-    worktree?: boolean;
-    depth: number;
-    spec: SpawnSpec;
-    extraEnv?: Record<string, string>;
-    logPath: string;
-    outputPath: string;
-    waitMs: number;
-    timeoutMs: number;
-    onProgress?: ProgressCallback;
-    onSpawned?: () => void;
-  }): Promise<TaskRecord> {
+  private async executeSpec(input: ExecutionSpec): Promise<TaskRecord> {
     const home = this.home();
+    const target = input.worktreePath ?? managedWorktreeForCwd(input.spec.cwd, home);
+    if (input.lease || !target) return this.spawnSpec(input, home);
+
+    const lease = acquireWorktreeLease({ worktreePath: target, role: "agent", marshaiHome: home });
+    let spawned = false;
+    try {
+      return await this.spawnSpec({
+        ...input,
+        lease,
+        onSpawned: () => { spawned = true; input.onSpawned?.(); },
+      }, home);
+    } finally {
+      // A background response can return long before the child exits.
+      if (!spawned) lease.release();
+    }
+  }
+
+  private async spawnSpec(input: ExecutionSpec, home: string): Promise<TaskRecord> {
     const startedAtMs = Date.now();
     const nowIso = new Date(startedAtMs).toISOString();
     const owner = captureCurrentProcessIdentity();
@@ -1302,8 +1329,6 @@ export class TaskRunner {
         if (prevStatus !== "failed") applyExecutionSnapshot();
         this.recordUnsavedTerminal(record);
       }
-      this.emitTaskTerminal(record);
-      resolveCompletion(record);
     };
     const finalize = (exitCode: number | null, spawnError?: Error) => {
       if (execution.finalizing || !this.active.has(input.taskId)) return;
@@ -1311,7 +1336,19 @@ export class TaskRunner {
 
       clearTimeout(execution.timeoutTimer);
       if (execution.killTimer) clearTimeout(execution.killTimer);
-      const done = () => finishRecord(exitCode, spawnError);
+      const done = () => {
+        try {
+          finishRecord(exitCode, spawnError);
+        } finally {
+          try {
+            input.lease?.release();
+          } catch (err) {
+            console.error(`[marshai] failed to release worktree lease for "${input.taskId}": ${String(err)}`);
+          }
+        }
+        this.emitTaskTerminal(record);
+        resolveCompletion(record);
+      };
       if (logStream.destroyed || logStream.writableFinished) done();
       else {
         logStream.once("close", done);
@@ -1319,8 +1356,15 @@ export class TaskRunner {
       }
     };
 
+    const spawnCwd = input.lease ? fs.realpathSync.native(input.spec.cwd) : input.spec.cwd;
+    if (input.lease) {
+      input.lease.assertHeld();
+      if (managedWorktreeForCwd(spawnCwd, home) !== input.lease.worktreePath) {
+        throw new Error("Managed worktree changed before spawn.");
+      }
+    }
     const child = this.spawnFn(input.spec.command, input.spec.args, {
-      cwd: input.spec.cwd,
+      cwd: spawnCwd,
       env: childEnv,
       stdio: ["pipe", "pipe", "pipe"],
     });
@@ -1337,13 +1381,17 @@ export class TaskRunner {
     };
     let activeReady = false;
     let earlyClose: { code: number | null } | undefined;
+    let childError: Error | undefined;
     let logFd: number | undefined;
     try {
       child.on("close", (code) => {
-        if (activeReady) finalize(code);
+        if (activeReady) finalize(code, childError);
         else earlyClose = { code };
       });
+      const initialPid = child.pid;
       if (child instanceof ChildProcess) {
+        // Record the PID before yielding or probing OS start time. A live, unverified child still blocks recovery.
+        if (isValidPid(initialPid)) input.lease?.trackChild(initialPid);
         await new Promise<void>((resolve, reject) => {
           const onSpawn = () => { child.off("error", onError); resolve(); };
           const onError = (err: Error) => { child.off("spawn", onSpawn); reject(err); };
@@ -1358,6 +1406,7 @@ export class TaskRunner {
           if (childStartedAt) {
             record.pidStartedAt = childStartedAt;
           }
+          if (childStartedAt || child.pid !== initialPid) input.lease?.trackChild(child.pid, childStartedAt);
         }
         record.updatedAt = new Date().toISOString();
         try {
@@ -1375,7 +1424,9 @@ export class TaskRunner {
       child.stderr?.on("data", onStderr);
       child.on("error", (err) => {
         if (!logStream.destroyed) logStream.write(`\n[marshai] spawn error: ${err.message}\n`);
-        finalize(null, err);
+        // A failed signal can emit error while the executor is still writing.
+        if (input.lease && child.exitCode === null && child.signalCode === null) childError = err;
+        else finalize(null, err);
       });
       if (input.timeoutMs > 0) {
         execution.timeoutTimer = setTimeout(() => {
