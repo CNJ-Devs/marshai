@@ -129,6 +129,8 @@ export interface ExecutorLegionContext {
   onSupervisorExit?: (taskId: string) => void;
 }
 
+export type LegionRunContext = ExecutorLegionContext;
+
 const NO_SHELL_PLAN_ADAPTERS = new Set(["antigravity", "claude", "cursor", "opencode"]);
 
 /** Prepends an explicit worker-identity header so dispatched sessions recognize they are Executors, not the Commander. */
@@ -209,6 +211,7 @@ export interface RunTaskParams {
 export interface SteerTaskParams {
   taskId: string;
   instruction: string;
+  legionContext?: LegionRunContext;
   waitMs?: number;
   timeoutMs?: number;
   onProgress?: ProgressCallback;
@@ -1051,7 +1054,7 @@ export class TaskRunner {
     const result = {
       previous_task: previous, git_index_lock_detected: lock.locked, warning: lock.warning,
     };
-    const next = { prompt, waitMs, timeoutMs, onProgress, skipGitRepoCheck };
+    const next = { prompt, waitMs, timeoutMs, onProgress, skipGitRepoCheck, legionContext: params.legionContext };
     if (!fallback) {
       const task = await this.resume({ ...next, taskId, sessionId });
       return { ...result, mode: "interrupt_resume", resumed_with_session: true, task };

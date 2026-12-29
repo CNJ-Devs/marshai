@@ -11,8 +11,10 @@ import {
 } from "../hosts/primitives.js";
 import type { HostDashboardContext } from "../hosts/types.js";
 import { MARSHAI_LEGION_ID_ENV, MARSHAI_MEMBER_NAME_ENV } from "../runner.js";
+import { InterventionTier } from "../takeover-store.js";
 import { DagNodeInputSchema } from "./dag.js";
 import type { BoardWaitProgressEvent, LegionEngine } from "./engine.js";
+import { formatMemberAction } from "./intervention.js";
 import { WargameConfigSchema, WargameProfileSchema } from "./wargame.js";
 
 type ToolExtra = RequestHandlerExtra<ServerRequest, ServerNotification>;
@@ -121,7 +123,7 @@ export function registerLegionTools(
     {
       title: "Manage Multi-Agent Missions",
       description:
-        "Create and coordinate a persistent mission for a MarshAI Legion. Manage workers, task DAGs, shard groups, forks, warm model switches, channels, and plans. Check for stalls or view progress.",
+        "Create and coordinate a persistent mission for a MarshAI Legion. Manage workers, steering, human takeovers, task DAGs, shard groups, forks, warm model switches, channels, and plans. Check for stalls or view progress.",
       annotations: WORKSPACE_MUTATING_ANNOTATIONS,
       inputSchema: {
         action: z
@@ -134,6 +136,9 @@ export function registerLegionTools(
             "add",
             "configure_member",
             "switch_model",
+            "take_over",
+            "resume_takeover",
+            "steer",
             "kill",
             "channel",
             "plan",
@@ -190,12 +195,15 @@ export function registerLegionTools(
         summary: z.string().optional().describe("Summary message for finish or view."),
         force: z.boolean().optional().describe("Force kill even when managed worktree has uncommitted changes."),
         wake: z.boolean().optional().describe("For switch_model: automatically wake the switched member with handoff context."),
-        reason: z.string().optional().describe("For switch_model: reason posted on the board."),
+        reason: z.string().optional().describe("Reason for take_over or switch_model."),
+        tier: InterventionTier.optional().describe("Human intervention tier for take_over. Defaults to deep_takeover."),
+        instruction: z.string().optional().describe("Required direction for steer or optional reply for resume_takeover."),
+        continue_run: z.boolean().optional().describe("Set false to resolve a takeover without launching another task."),
         check_health: z.boolean().optional().describe("For models: run live CLI auth & quota healthchecks."),
         auto_monitor: z.boolean().optional().describe("For create: enable active background stall monitor alerts."),
         monitor_interval_ms: z.number().int().min(1000).optional().describe("For create: stall monitor check interval in ms."),
         limit: z.number().int().min(1).max(100).optional().describe("Max legions to return for list."),
-        wait_ms: z.number().int().min(0).optional().describe("Optional initial wait_ms when adding worker(s)."),
+        wait_ms: z.number().int().min(0).optional().describe("Initial wait for add, steer or resume_takeover."),
         timeout_ms: z
           .number()
           .int()
@@ -318,6 +326,29 @@ export function registerLegionTools(
               silentThresholdMs: args.silent_threshold_ms,
               statusNote: args.status_note,
             }));
+          }
+          case "take_over":
+          case "resume_takeover":
+          case "steer": {
+            if (!args.legion_id || !args.name) {
+              throw new Error(`action="${args.action}" requires "legion_id" and "name".`);
+            }
+            const target = { legionId: args.legion_id, name: args.name };
+            if (args.action === "take_over") {
+              return jsonResult(formatMemberAction(await engine.takeOverMember({
+                ...target, tier: args.tier, reason: args.reason,
+              })));
+            }
+            const timing = { waitMs: args.wait_ms, timeoutMs: args.timeout_ms };
+            if (args.action === "resume_takeover") {
+              return jsonResult(formatMemberAction(await engine.resumeMemberTakeover({
+                ...target, ...timing, instruction: args.instruction, continueRun: args.continue_run,
+              })));
+            }
+            if (!args.instruction?.trim()) throw new Error('action="steer" requires "instruction".');
+            return jsonResult(formatMemberAction(await engine.steerMember({
+              ...target, ...timing, instruction: args.instruction,
+            })));
           }
           case "switch_model": {
             engine.assertCommanderAllowed();
