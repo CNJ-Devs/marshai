@@ -11,6 +11,7 @@ import type {
 } from "../types";
 import { MarkdownView } from "../markdown";
 import { formatRelativeAge } from "../utils";
+import { DropdownSelect } from "./DropdownSelect";
 import { ImageIcon, SearchIcon, SendIcon } from "./Icons";
 
 interface LegionBoardTabProps {
@@ -190,6 +191,7 @@ export const LegionBoardTab: React.FC<LegionBoardTabProps> = ({
             <button
               type="button"
               className={`btn xs ghost ${showFilters ? "active" : ""}`}
+              aria-expanded={showFilters}
               onClick={() => setShowFilters((s) => !s)}
             >
               Filters
@@ -224,34 +226,29 @@ export const LegionBoardTab: React.FC<LegionBoardTabProps> = ({
             ))}
           </div>
 
-          <div className={`collapse-wrap ${showFilters ? "open" : ""}`}>
+          <div className={`collapse-wrap ${showFilters ? "open" : ""}`} inert={!showFilters}>
             <div className="collapse-inner">
               <div className="board-filter-row">
-                <select
-                  className="select xs"
+                <DropdownSelect
+                  className="xs"
                   value={authorFilter}
-                  onChange={(e) => setAuthorFilter(e.target.value)}
-                  aria-label="Filter by author"
-                >
-                  <option value="">From anyone</option>
-                  {members.map((m) => (
-                    <option key={m.name} value={m.name}>
-                      @{m.name}
-                    </option>
-                  ))}
-                </select>
-                <select
-                  className="select xs"
+                  onChange={setAuthorFilter}
+                  ariaLabel="Filter by author"
+                  options={[
+                    { value: "", label: "From anyone" },
+                    ...members.map((m) => ({ value: m.name, label: `@${m.name}` })),
+                  ]}
+                />
+                <DropdownSelect
+                  className="xs"
                   value={tagFilter}
-                  onChange={(e) => setTagFilter(e.target.value as "" | LegionTag)}
-                  aria-label="Filter by tag"
-                >
-                  <option value="">Any tag</option>
-                  <option value="done">[done]</option>
-                  <option value="checkpoint">[checkpoint]</option>
-                  <option value="stall">[stall]</option>
-                  <option value="quota">[quota]</option>
-                </select>
+                  onChange={(tag) => setTagFilter(tag as "" | LegionTag)}
+                  ariaLabel="Filter by tag"
+                  options={[
+                    { value: "", label: "Any tag" },
+                    ...["done", "checkpoint", "stall", "quota"].map((tag) => ({ value: tag, label: `[${tag}]` })),
+                  ]}
+                />
                 {(authorFilter || tagFilter || search) && (
                   <button
                     type="button"
@@ -382,18 +379,13 @@ export const LegionBoardTab: React.FC<LegionBoardTabProps> = ({
               <span role="status">{preview}</span>
             </div>
             <div className="composer-chips">
-              <select
-                className="select xs"
+              <DropdownSelect
+                className="xs"
                 value={draftChannel}
-                onChange={(e) => setDraftChannel(e.target.value)}
-                aria-label="Target channel"
-              >
-                {channels.filter((c) => !c.archived).map((c) => (
-                  <option key={c.name} value={c.name}>
-                    #{c.name}
-                  </option>
-                ))}
-              </select>
+                onChange={setDraftChannel}
+                ariaLabel="Target channel"
+                options={channels.filter((c) => !c.archived).map((c) => ({ value: c.name, label: `#${c.name}` }))}
+              />
               {members
                 .filter((m) => m.role !== "coordinator" && m.status !== "killed")
                 .slice(0, 6)

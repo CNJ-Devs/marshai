@@ -11,6 +11,7 @@ import type {
   LegionWorkspaceMode,
 } from "../types";
 import { formatRelativeAge } from "../utils";
+import { DropdownSelect } from "./DropdownSelect";
 import {
   ChevronRightIcon,
   GitBranchIcon,
@@ -47,6 +48,7 @@ const EFFORTS: Array<"" | EffortLevel> = [
   "ultra",
   "persistent",
 ];
+const EFFORT_OPTIONS = EFFORTS.map((value) => ({ value, label: value || "default" }));
 
 function shortPath(p: string): string {
   const segs = p.replace(/\\/g, "/").split("/").filter(Boolean);
@@ -392,23 +394,20 @@ export const LegionMembersTab: React.FC<LegionMembersTabProps> = ({
               {switching && (
                 <div className="inline-popover">
                   <div className="form-grid compact">
-                    <select
-                      className="select xs full"
-                      aria-label="Switch executor"
+                    <DropdownSelect
+                      className="xs full"
+                      ariaLabel="Switch executor"
                       value={swExecutor}
-                      onChange={(e) => selectSwitchExecutor(e.target.value)}
-                    >
-                      {!swTarget && (
-                        <option value={swExecutor} disabled>
-                          {swExecutor ? `${swExecutor} (unavailable)` : "Choose an executor"}
-                        </option>
-                      )}
-                      {executors.map((ex) => (
-                        <option key={ex.name} value={ex.name}>
-                          {ex.name}
-                        </option>
-                      ))}
-                    </select>
+                      onChange={selectSwitchExecutor}
+                      options={[
+                        ...(swTarget ? [] : [{
+                          value: swExecutor,
+                          label: swExecutor ? `${swExecutor} (unavailable)` : "Choose an executor",
+                          disabled: true,
+                        }]),
+                        ...executors.map((ex) => ({ value: ex.name, label: ex.name })),
+                      ]}
+                    />
                     <input
                       type="text"
                       className="input xs"
@@ -416,17 +415,13 @@ export const LegionMembersTab: React.FC<LegionMembersTabProps> = ({
                       value={swModel}
                       onChange={(e) => setSwModel(e.target.value)}
                     />
-                    <select
-                      className="select xs full"
+                    <DropdownSelect
+                      className="xs full"
+                      ariaLabel="Switch effort"
                       value={swEffort}
-                      onChange={(e) => setSwEffort(e.target.value as "" | EffortLevel)}
-                    >
-                      {EFFORTS.map((ef) => (
-                        <option key={ef || "default"} value={ef}>
-                          {ef || "default"}
-                        </option>
-                      ))}
-                    </select>
+                      onChange={(next) => setSwEffort(next as "" | EffortLevel)}
+                      options={EFFORT_OPTIONS}
+                    />
                   </div>
                   <label className="inline-toggle xs">
                     <input type="checkbox" checked={swWake} onChange={(e) => setSwWake(e.target.checked)} />
@@ -537,29 +532,23 @@ export const LegionMembersTab: React.FC<LegionMembersTabProps> = ({
                   </label>
                   <label className="form-field">
                     <span className="xs muted">Role</span>
-                    <select
-                      className="select sm full"
+                    <DropdownSelect
+                      className="sm full"
+                      ariaLabel="Role"
                       value={role}
-                      onChange={(e) => setRole(e.target.value as LegionMemberRole)}
-                    >
-                      <option value="worker">worker</option>
-                      <option value="monitor">monitor</option>
-                      <option value="narrator">narrator</option>
-                    </select>
+                      onChange={(next) => setRole(next as LegionMemberRole)}
+                      options={["worker", "monitor", "narrator"].map((value) => ({ value, label: value }))}
+                    />
                   </label>
                   <label className="form-field">
                     <span className="xs muted">Executor Profile</span>
-                    <select
-                      className="select sm full"
+                    <DropdownSelect
+                      className="sm full"
+                      ariaLabel="Executor Profile"
                       value={executor}
-                      onChange={(e) => setExecutor(e.target.value)}
-                    >
-                      {executors.map((ex) => (
-                        <option key={ex.name} value={ex.name}>
-                          {ex.name} ({ex.adapter})
-                        </option>
-                      ))}
-                    </select>
+                      onChange={setExecutor}
+                      options={executors.map((ex) => ({ value: ex.name, label: `${ex.name} (${ex.adapter})` }))}
+                    />
                   </label>
                   <label className="form-field">
                     <span className="xs muted">Model (optional)</span>
@@ -573,56 +562,54 @@ export const LegionMembersTab: React.FC<LegionMembersTabProps> = ({
                   </label>
                   <label className="form-field">
                     <span className="xs muted">Effort</span>
-                    <select
-                      className="select sm full"
+                    <DropdownSelect
+                      className="sm full"
+                      ariaLabel="Effort"
                       value={effort}
-                      onChange={(e) => setEffort(e.target.value as "" | EffortLevel)}
-                    >
-                      {EFFORTS.map((ef) => (
-                        <option key={ef || "default"} value={ef}>
-                          {ef || "default"}
-                        </option>
-                      ))}
-                    </select>
+                      onChange={(next) => setEffort(next as "" | EffortLevel)}
+                      options={EFFORT_OPTIONS}
+                    />
                   </label>
                   <label className="form-field">
                     <span className="xs muted">Workspace</span>
-                    <select
-                      className="select sm full"
+                    <DropdownSelect
+                      className="sm full"
+                      ariaLabel="Workspace"
                       value={workspace}
-                      onChange={(e) => setWorkspace(e.target.value as LegionWorkspaceMode)}
-                    >
-                      <option value="inherit">inherit (shared cwd)</option>
-                      <option value="share">share (isolated worktree)</option>
-                      <option value="branch">branch (isolated worktree)</option>
-                    </select>
+                      onChange={(next) => setWorkspace(next as LegionWorkspaceMode)}
+                      options={[
+                        { value: "inherit", label: "inherit (shared cwd)" },
+                        { value: "share", label: "share (isolated worktree)" },
+                        { value: "branch", label: "branch (isolated worktree)" },
+                      ]}
+                    />
                   </label>
                   <label className="form-field">
                     <span className="xs muted">Fork Context From</span>
-                    <select
-                      className="select sm full"
+                    <DropdownSelect
+                      className="sm full"
+                      ariaLabel="Fork Context From"
                       value={fork}
-                      onChange={(e) => setFork(e.target.value)}
-                    >
-                      <option value="">None (fresh)</option>
-                      {members.map((m) => (
-                        <option key={m.name} value={m.name}>
-                          @{m.name}
-                        </option>
-                      ))}
-                    </select>
+                      onChange={setFork}
+                      options={[
+                        { value: "", label: "None (fresh)" },
+                        ...members.map((m) => ({ value: m.name, label: `@${m.name}` })),
+                      ]}
+                    />
                   </label>
                   <label className="form-field">
                     <span className="xs muted">Shard Mode</span>
-                    <select
-                      className="select sm full"
+                    <DropdownSelect
+                      className="sm full"
+                      ariaLabel="Shard Mode"
                       value={shardMode}
-                      onChange={(e) => setShardMode(e.target.value as "single" | "clones" | "tasks")}
-                    >
-                      <option value="single">Single worker</option>
-                      <option value="clones">Homogeneous clones (n)</option>
-                      <option value="tasks">Task slices (lines)</option>
-                    </select>
+                      onChange={(next) => setShardMode(next as typeof shardMode)}
+                      options={[
+                        { value: "single", label: "Single worker" },
+                        { value: "clones", label: "Homogeneous clones (n)" },
+                        { value: "tasks", label: "Task slices (lines)" },
+                      ]}
+                    />
                   </label>
                 </div>
 

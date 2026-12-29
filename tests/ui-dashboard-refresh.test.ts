@@ -3,10 +3,8 @@ import { act, createElement, useEffect, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "../ui/src/App";
-import { createDashboardClient, type DashboardClient } from "../ui/src/client";
+import type { DashboardClient } from "../ui/src/client";
 import { LegionView } from "../ui/src/components/LegionView";
-
-vi.mock("../ui/src/client", () => ({ createDashboardClient: vi.fn() }));
 
 function dashboard(working = 0, running = 0) {
   const counts = { total: 1, working, waiting: 0, stopped: 0, killed: 0, messages: 0, doneCount: 0 };
@@ -177,14 +175,16 @@ describe("LegionView refresh", () => {
 
   it("removes both listeners and stops polling on unmount", async () => {
     const addVisibility = vi.spyOn(document, "addEventListener");
-    const addFocus = vi.spyOn(window, "addEventListener");
+    const addFocus = vi.fn(window.addEventListener);
+    vi.stubGlobal("addEventListener", addFocus);
     const { client } = await mountLegion();
     const visibility = addVisibility.mock.calls.find(([name]) => name === "visibilitychange");
     const focus = addFocus.mock.calls.find(([name]) => name === "focus");
     expect(visibility).toBeDefined();
     expect(focus).toBeDefined();
     const removeVisibility = vi.spyOn(document, "removeEventListener");
-    const removeFocus = vi.spyOn(window, "removeEventListener");
+    const removeFocus = vi.fn(window.removeEventListener);
+    vi.stubGlobal("removeEventListener", removeFocus);
     act(() => root.render(null));
     expect(removeVisibility).toHaveBeenCalledWith("visibilitychange", visibility![1]);
     expect(removeFocus).toHaveBeenCalledWith("focus", focus![1]);
@@ -200,8 +200,7 @@ it.each([[0, 15000], [1, 2500]])(
   "refreshes Tasks only while active, coalesces focus and visibility, and polls with %i running at %ims",
   async (running, interval) => {
     const { client } = dashboard(0, running);
-    vi.mocked(createDashboardClient).mockResolvedValue(client);
-    await act(async () => root.render(createElement(App)));
+    await act(async () => root.render(createElement(App, { client })));
     await advance(1);
     vi.mocked(client.listTasks).mockClear();
     await focusWindow();

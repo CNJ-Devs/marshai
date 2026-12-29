@@ -7,11 +7,9 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { readTaskLogWindow } from "../src/ui/log-reader.js";
 import { App } from "../ui/src/App";
-import { createDashboardClient, type DashboardClient } from "../ui/src/client";
+import type { DashboardClient } from "../ui/src/client";
 import { TaskDetail } from "../ui/src/components/TaskDetail";
 import type { DashboardTaskItem, DashboardTasksResponse, TaskLogResponse, TaskStatus } from "../ui/src/types";
-
-vi.mock("../ui/src/client", () => ({ createDashboardClient: vi.fn() }));
 
 let root: Root;
 let container: HTMLDivElement;
@@ -110,8 +108,7 @@ async function click(label: string, selector = "button") {
 }
 
 async function mountApp(client: DashboardClient) {
-  vi.mocked(createDashboardClient).mockResolvedValue(client);
-  await act(async () => root.render(createElement(App)));
+  await act(async () => root.render(createElement(App, { client })));
   await advance(1);
 }
 
@@ -156,11 +153,12 @@ describe("Legion task navigation", () => {
       return snapshot([task("stale")]);
     });
     const input = container.querySelector<HTMLInputElement>(".search-input")!;
+    for (const trigger of container.querySelectorAll<HTMLElement>('.filter-panel [role="combobox"]')) {
+      await act(async () => trigger.click());
+      const list = document.getElementById(trigger.getAttribute("aria-controls")!)!;
+      await act(async () => list.querySelectorAll<HTMLElement>('[role="option"]')[2]!.click());
+    }
     await act(async () => {
-      for (const select of container.querySelectorAll<HTMLSelectElement>(".filter-panel select")) {
-        select.selectedIndex = 2;
-        select.dispatchEvent(new Event("change", { bubbles: true }));
-      }
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "missing");
       input.dispatchEvent(new Event("input", { bubbles: true }));
     });
