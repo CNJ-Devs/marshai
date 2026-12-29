@@ -35,11 +35,10 @@ function taskIntervention(task: DashboardTaskItem): Intervention | undefined {
   };
 }
 
-interface Target {
+interface MissionHold {
   legionId: string;
-  member: string;
   finished: boolean;
-  updatedAt: string;
+  intervention: LegionHumanIntervention;
   first: boolean;
   multiple: boolean;
 }
@@ -61,7 +60,7 @@ function isCheckoutLink(url: string, checkout: string) {
 }
 
 // Task responses carry no member identity. Resolve it only on expansion, by exact active task ID.
-async function findMissionTarget(client: DashboardClient, taskId: string, signal: AbortSignal): Promise<Target | null> {
+async function findMissionHold(client: DashboardClient, taskId: string, signal: AbortSignal): Promise<MissionHold | null> {
   const list = await client.listLegions(100);
   if (!list.can_mutate_legions) return null;
   // Counts track member status. A CLI or historical hold can predate a roster update.
@@ -79,8 +78,8 @@ async function findMissionTarget(client: DashboardClient, taskId: string, signal
     const match = items.find((entry) => entry.taskId === taskId && entry.activeTakeover);
     if (match && overview.legion.kind !== "wargame") {
       return {
-        legionId: overview.legion.legionId, member: match.member, finished: overview.legion.status === "finished",
-        updatedAt: match.updatedAt, ...holdPosition(items, match),
+        legionId: overview.legion.legionId, finished: overview.legion.status === "finished",
+        intervention: match, ...holdPosition(items, match),
       };
     }
   }
@@ -109,7 +108,9 @@ export function HumanInterventionBanner(props: BannerProps) {
     <section className="intervention-banner" aria-label="Human interventions" ref={bannerRef}>
       {items.map((item) => (
         <InterventionRow
-          key={`${props.legionId}:${item.member}:${item.taskId}:${item.tier}:${item.member && item.activeTakeover ? item.updatedAt : ""}`}
+          key={item.member
+            ? `${props.legionId}:${item.member}:${item.taskId}:${item.tier}:${item.activeTakeover ? item.updatedAt : ""}`
+            : item.taskId}
           {...props}
           {...holdPosition(items, item)}
           item={item}
@@ -128,32 +129,42 @@ function InterventionRow(props: BannerProps & {
   multiple: boolean;
   first: boolean;
 }) {
-  const { item, legionId, canMutate, client, open, onToggle, onToast } = props;
-  const { tier, taskId, member, remediation, reason, editorUrl } = item;
+  const { canMutate, client, open, onToggle, onToast } = props;
+  const { taskId, tier: previewTier, reason: previewReason, reasonCode: previewCode } = props.item;
   const id = useId();
   const [draft, setDraft] = useState<{ updatedAt?: string; text: string }>();
-  const [lookup, setLookup] = useState<Target | null | "checking" | "failed">("checking");
+  const [lookup, setLookup] = useState<MissionHold | null | "checking" | "failed">("checking");
   const [attempt, setAttempt] = useState(0);
   const { run, busy } = useLegionAction(props);
-  const resolveOwner = !legionId && canMutate && item.activeTakeover;
+  const resolveOwner = !!props.task && canMutate && props.item.activeTakeover;
   useEffect(() => {
-    if (!open || !resolveOwner) return;
+    if (!open || !resolveOwner) {
+      setLookup("checking");
+      return;
+    }
     const controller = new AbortController();
-    setLookup("checking");
-    void findMissionTarget(client, taskId, controller.signal).then(
+    // A summary poll can catch up with a hold already on screen. Keep its input mounted.
+    setLookup((previous) => previous && typeof previous === "object" ? previous : "checking");
+    void findMissionHold(client, taskId, controller.signal).then(
       (target) => { if (!controller.signal.aborted) setLookup(target); },
       () => { if (!controller.signal.aborted) setLookup("failed"); }
     );
     return () => controller.abort();
-  }, [attempt, client, open, resolveOwner, taskId]);
+  }, [attempt, client, open, previewCode, previewReason, previewTier, resolveOwner, taskId]);
 
-  const owner = resolveOwner && typeof lookup === "object" ? lookup : null;
-  const target = legionId && member ? { legionId, member, finished: props.finished, updatedAt: item.updatedAt } : owner;
+  // The task preview can predate a replacement hold. Show and act on the same mission record.
+  const owner = open && resolveOwner && typeof lookup === "object" ? lookup : null;
+  const item = owner?.intervention ?? props.item;
+  const { tier, member, remediation, reason, updatedAt } = item;
+  const legionId = owner?.legionId ?? props.legionId;
   const multiple = owner?.multiple ?? props.multiple;
-  const mutable = target && canMutate && item.activeTakeover && (owner?.first ?? props.first);
-  const canContinue = mutable && !target.finished && !multiple;
-  const text = draft && draft.updatedAt === target?.updatedAt ? draft.text : "";
-  const checkout = item.worktreePath ?? item.cwd;
+  const mutable = !!legionId && !!member && canMutate && item.activeTakeover && (owner?.first ?? props.first);
+  const canContinue = mutable && !(owner?.finished ?? props.finished) && !multiple;
+  const holdTime = member && item.activeTakeover ? updatedAt : undefined;
+  const text = draft && draft.updatedAt === holdTime ? draft.text : "";
+  const unverified = props.task?.worktree_path_verified === false;
+  const checkout = unverified ? props.item.cwd : item.worktreePath ?? item.cwd;
+  const editorUrl = unverified ? undefined : item.editorUrl;
   const inline = tier === "inline_reply";
   const auth = tier === "lightweight_auth_trust";
   const deep = tier === "deep_takeover";
@@ -174,9 +185,9 @@ function InterventionRow(props: BannerProps & {
 
   function replyCommand() {
     const instruction = text.trim() || "Your reply";
-    if (target && item.activeTakeover) {
+    if (legionId && member && item.activeTakeover) {
       return `marshai_mission(${JSON.stringify({
-        action: "resume_takeover", legion_id: target.legionId, name: target.member, instruction,
+        action: "resume_takeover", legion_id: legionId, name: member, instruction,
       })})`;
     }
     if (!item.activeTakeover) return `marshai_resume(${JSON.stringify({ task_id: taskId, prompt: instruction })})`;
@@ -184,14 +195,14 @@ function InterventionRow(props: BannerProps & {
   }
 
   async function resume(release: boolean) {
-    if (!mutable || !target || (!release && (!canContinue || (inline && !text.trim())))) return;
+    if (!mutable || !legionId || !member || (!release && (!canContinue || (inline && !text.trim())))) return;
     const ok = await run({
-      action: "resume_takeover", legion_id: target.legionId, name: target.member,
+      action: "resume_takeover", legion_id: legionId, name: member,
       ...(release ? { continue_run: false } : text.trim() ? { instruction: text.trim() } : {}),
-    }, `${release ? "Released" : "Resumed"} @${target.member}`, (overview) => {
-      const holds = overview.humanInterventions?.filter((entry) => entry.member === target.member && entry.activeTakeover);
+    }, `${release ? "Released" : "Resumed"} @${member}`, (overview) => {
+      const holds = overview.humanInterventions?.filter((entry) => entry.member === member && entry.activeTakeover);
       const current = holds?.[0]?.taskId === taskId && holds[0].tier === tier &&
-        holds[0].updatedAt === target.updatedAt && (release || holds.length === 1);
+        holds[0].updatedAt === updatedAt && (release || holds.length === 1);
       if (!current && resolveOwner) {
         setDraft(undefined);
         setAttempt((value) => value + 1);
@@ -247,7 +258,7 @@ function InterventionRow(props: BannerProps & {
                   className="input xs" type="text" value={text} disabled={busy}
                   placeholder={inline ? "Your reply" : "Handoff note (optional)"}
                   aria-label={`${inline ? "Reply" : "Handoff note"} for ${label}`}
-                  onChange={(event) => setDraft({ updatedAt: target?.updatedAt, text: event.target.value })}
+                  onChange={(event) => setDraft({ updatedAt: holdTime, text: event.target.value })}
                 />
               )}
               {canContinue && (

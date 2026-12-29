@@ -377,6 +377,64 @@ describe("Inline human intervention", () => {
     });
   });
 
+  it("shows the current mission question when the task preview predates expansion", async () => {
+    const overview = mission([reply]);
+    const { render, client, task } = taskHarness(overview);
+    await render();
+    const cached = trigger("Which branch?");
+    overview.humanInterventions = [{
+      ...reply, updatedAt: "2026-12-29T11:15:00Z", reason: "Which package?",
+      remediation: { message: "Reply with a package name." },
+    }];
+    await click(cached);
+    const panel = find(".intervention-banner");
+    expect(panel.textContent).toContain("Which package?");
+    expect(panel.textContent).toContain("Reply with a package name.");
+    expect(panel.textContent).not.toMatch(/Which branch|Reply with a branch/);
+    const field = find<HTMLInputElement>(".intervention-drawer input");
+    await type(field, "app-core");
+    field.focus();
+    task.human_intervention!.reason = "Which package?";
+    await render();
+    expect(document.activeElement).toBe(field);
+    expect(field.value).toBe("app-core");
+    await click("Send & Resume");
+    expect(client.runLegionAction).toHaveBeenCalledExactlyOnceWith({
+      action: "resume_takeover", legion_id: "team", name: "dev", instruction: "app-core",
+    });
+  });
+
+  it("refreshes an open task drawer when a new question arrives through the task list", async () => {
+    const overview = mission([reply]);
+    const { render, task } = taskHarness(overview);
+    await render();
+    await click(trigger("Reply needed"));
+    await type(find(".intervention-drawer input"), "Answer for the first hold");
+    task.human_intervention!.reason = "Which package?";
+    overview.humanInterventions = [{ ...reply, updatedAt: "2026-12-29T11:15:00Z", reason: "Which package?" }];
+    await render();
+    expect(find(".intervention-drawer").textContent).toContain("Which package?");
+    expect(find<HTMLInputElement>(".intervention-drawer input").value).toBe("");
+    expect(button("Send & Resume").disabled).toBe(true);
+  });
+
+  it("uses the resolved tier, checkout and handoff controls together after a takeover escalates", async () => {
+    const overview = mission([reply]);
+    const { render, client } = taskHarness(overview);
+    await render();
+    overview.humanInterventions = [{
+      ...deep, taskId: reply.taskId, member: reply.member, updatedAt: "2026-12-29T11:15:00Z",
+    }];
+    await click(trigger("Reply needed"));
+    expect(find(".intervention-banner").textContent).toMatch(/Human takeover.*Edit the settings.*Resume & Continue/);
+    expect(find(".intervention-banner").textContent).not.toMatch(/Reply needed|Which branch|Send & Resume/);
+    expect(find(".intervention-code").textContent).toBe(deep.worktreePath);
+    client.openFileInPane.mockResolvedValueOnce(true);
+    await click("Open checkout");
+    expect(client.openFileInPane).toHaveBeenCalledWith(deep.worktreePath);
+    expect(client.runLegionAction).not.toHaveBeenCalled();
+  });
+
   it.each(["listLegions", "getLegionOverview"] as const)("reports %s failure and retries without suggesting a standalone resume", async (call) => {
     const { render, client } = taskHarness(mission([reply]));
     client[call].mockRejectedValueOnce(new Error("Disconnected"));
