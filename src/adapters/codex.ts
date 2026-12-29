@@ -1,7 +1,10 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { getMarshaiHome } from "../config.js";
+import { assertSafeLegionDir } from "../legion/store.js";
 import { ensureRuntimeSchemaFile } from "../schema.js";
+import { readBoundedTextFile } from "../ui/safe-fs.js";
 import type {
   AdapterHealth,
   EffortLevel,
@@ -140,6 +143,92 @@ function buildEnv(profile: ExecutorProfileConfig): NodeJS.ProcessEnv {
     ...process.env,
     ...profile.env,
   };
+}
+
+type CodexRunRequest = RunRequest & {
+  env?: NodeJS.ProcessEnv;
+  legionContext?: { legionId: string };
+};
+
+function gitLine(file: string): string {
+  const data = readBoundedTextFile(file, 8192);
+  if (!data || data.truncated) return "";
+  return /^([^\0\r\n]+)(?:\r?\n)?$/.exec(data.text)?.[1] ?? "";
+}
+
+function gitPath(base: string, value: string): string | undefined {
+  if (!value) return undefined;
+  // Preserve ".." until the filesystem has resolved any preceding symlinks.
+  const raw = path.isAbsolute(value) ? value : base + path.sep + value;
+  const resolved = path.resolve(raw);
+  return fs.realpathSync.native(raw) === resolved ? resolved : undefined;
+}
+
+function worktreeWriteDirs(cwd: string): string[] {
+  try {
+    const root = fs.realpathSync.native(cwd);
+    const marker = path.join(root, ".git");
+    const pointer = /^gitdir: (.+)$/.exec(gitLine(marker))?.[1];
+    const gitDir = pointer && gitPath(root, pointer);
+    if (!gitDir) return [];
+    const worktrees = path.dirname(gitDir);
+    const common = path.dirname(worktrees);
+    if (path.basename(common) !== ".git" || path.basename(worktrees) !== "worktrees" ||
+        gitPath(gitDir, gitLine(path.join(gitDir, "commondir"))) !== common ||
+        gitPath(gitDir, gitLine(path.join(gitDir, "gitdir"))) !== marker) return [];
+
+    // Detached commits write HEAD locally. Branch lockfiles and reflogs live in the shared repository.
+    const dirs = [gitDir, path.join(common, "objects")];
+    const head = gitLine(path.join(gitDir, "HEAD"));
+    const ref = /^ref: (refs\/heads\/[^\s\\:]+)$/.exec(head)?.[1];
+    if (ref && !ref.includes("/.") && !ref.includes("//") && !ref.endsWith("/")) {
+      const parent = path.dirname(ref);
+      dirs.push(path.join(common, parent));
+      const logs = path.join(common, "logs", parent);
+      if (fs.existsSync(logs)) dirs.push(logs);
+    } else if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(head)) return [];
+    return dirs.every(dir => fs.realpathSync.native(dir) === dir && fs.statSync(dir).isDirectory())
+      ? dirs : [];
+  } catch {
+    return [];
+  }
+}
+
+function legionWriteDirs(req: CodexRunRequest, profile: ExecutorProfileConfig, paths: TaskPaths): string[] {
+  // TaskRunner injects the child environment after building the spec. Only its task-bound prefix is authoritative.
+  const header = /^\[MarshAI Executor Context: role=executor, task_id=([^,\r\n]+), executor=[^,\r\n]+, depth=\d+, legion_id=([^,\r\n]+), member=@/.exec(req.prompt);
+  const tasks = path.dirname(paths.taskDir);
+  const fromRunner = header && header[1] === path.basename(paths.taskDir) && path.basename(tasks) === "tasks";
+  const id = req.legionContext?.legionId ?? req.env?.MARSHAI_LEGION_ID ??
+    (fromRunner ? header[2] : profile.env?.MARSHAI_LEGION_ID);
+  if (!id) return [];
+  try {
+    const home = path.resolve(req.env?.MARSHAI_HOME || profile.env?.MARSHAI_HOME ||
+      (fromRunner ? path.dirname(tasks) : getMarshaiHome()));
+    if (!fs.lstatSync(home).isDirectory()) return [];
+    const { legionDir } = assertSafeLegionDir(id, home);
+    const real = fs.realpathSync.native(legionDir);
+    return real === path.join(fs.realpathSync.native(home), "legions", id) ? [real] : [];
+  } catch {
+    return [];
+  }
+}
+
+function workspaceFlags(req: CodexRunRequest, profile: ExecutorProfileConfig, paths: TaskPaths): string[] {
+  const dirs = new Set([...worktreeWriteDirs(req.cwd), ...legionWriteDirs(req, profile, paths)]);
+  const extra = profile.extraArgs ?? [];
+  for (let i = 0; i < extra.length && extra[i] !== "--"; i++) {
+    const arg = extra[i];
+    const dir = arg === "--add-dir" ? extra[i + 1] : arg.match(/^--add-dir=(.+)$/)?.[1];
+    if (dir && dirs.size) {
+      try {
+        dirs.delete(fs.realpathSync.native(path.resolve(req.cwd, dir)));
+      } catch {
+        // Leave nonexistent user-supplied paths for the CLI to diagnose.
+      }
+    }
+  }
+  return [...dirs].flatMap(dir => ["--add-dir", dir]);
 }
 
 function readReviewModel(env: NodeJS.ProcessEnv): string | undefined {
@@ -303,7 +392,7 @@ export class CodexAdapter implements ExecutorAdapter {
   }
 
   buildRunSpec(
-    req: RunRequest,
+    req: CodexRunRequest,
     profile: ExecutorProfileConfig,
     paths: TaskPaths
   ): SpawnSpec {
@@ -323,9 +412,12 @@ export class CodexAdapter implements ExecutorAdapter {
       paths.outputPath,
       schemaPath
     );
+    const grants = sandbox === "workspace-write" ? workspaceFlags(req, profile, paths) : [];
+    const end = common.indexOf("--");
+    common.splice(end < 0 ? common.length : end, 0, ...grants, "-s", sandbox);
     return {
       command: profile.command,
-      args: ["exec", ...common, "-s", sandbox, "-"],
+      args: ["exec", ...common, "-"],
       cwd: req.cwd,
       env: buildEnv(profile),
       stdin: req.prompt,
