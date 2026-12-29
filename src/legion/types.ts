@@ -38,6 +38,8 @@ export interface LegionMember {
   pendingHandoff?: string;
   forkedFrom?: string;
   currentTaskId?: string;
+  silentThresholdMs?: number;
+  statusNote?: string;
   lastTaskId?: string;
   sessionId?: string;
   taskIds: string[];

@@ -1,4 +1,6 @@
+import { isProcessAlive } from "../ui/safe-fs.js";
 import { parseBoardMessage, resolveMentionRecipients } from "./mentions.js";
+import { readTaskActivity } from "./store.js";
 import type {
   LegionBoardMessage,
   LegionChannelRecord,
@@ -24,9 +26,28 @@ function parseTimeMs(iso: string | undefined): number {
   return Number.isFinite(ms) ? ms : 0;
 }
 
+function formatDuration(ms: number): string {
+  if (ms < 1000) return `${Math.floor(ms)}ms`;
+  const seconds = Math.floor(ms / 1000);
+  if (seconds < 60) return `${seconds}s`;
+  const minutes = Math.floor(seconds / 60);
+  if (minutes >= 60) return `${Math.floor(minutes / 60)}h${minutes % 60 ? ` ${minutes % 60}m` : ""}`;
+  return `${minutes}m${seconds % 60 ? ` ${seconds % 60}s` : ""}`;
+}
+
+function silentWorkerAction(task: ReturnType<typeof readTaskActivity> | undefined): string {
+  // A live PID can still be blocked. Use it for triage, never as a heartbeat.
+  const alive = isProcessAlive(task?.pid);
+  if (alive === false) return "The recorded process is gone. Check the log, then retry or reassign the task.";
+  if (alive) return "The process appears to be running. Check the log for a blocked command or input prompt.";
+  return task?.log?.size
+    ? "Check the last log entry and ask the worker for an update."
+    : "Check whether the task started and ask the worker for an update.";
+}
+
 /**
  * Deterministic 4-class legion stall detector:
- * 1. `silent_working`: working member silent past threshold
+ * 1. `silent_working`: neither the worker nor its current execution has reported progress
  * 2. `unanswered_mention`: waiting/stopped member has unanswered @mention past threshold
  * 3. `no_coordinator_activity`: worker posted [done]/[checkpoint]/[stall] with no coordinator follow-up
  * 4. `stuck_wait`: idle legion with waiting member(s) and zero working members past threshold
@@ -35,6 +56,7 @@ export function detectLegionStall(params: {
   members: readonly LegionMember[];
   messages: readonly LegionBoardMessage[];
   channels?: readonly LegionChannelRecord[];
+  marshaiHome?: string;
   nowMs?: number;
   thresholds?: LegionStallThresholds;
 }): LegionStallFinding[] {
@@ -64,19 +86,30 @@ export function detectLegionStall(params: {
   // 1. silent_working
   for (const member of members) {
     if (member.status !== "working") continue;
-    const lastActivity = Math.max(
+    const threshold = member.silentThresholdMs ?? workingSilentMs;
+    const silentSinceMs = nowMs - threshold;
+    const lastMemberActivity = Math.max(
       parseTimeMs(member.lastSeenAt),
       parseTimeMs(member.updatedAt),
       lastPostTimeByAuthor.get(member.name) ?? 0
     );
-    const ageMs = Math.max(0, nowMs - lastActivity);
-    if (lastActivity > 0 && ageMs >= workingSilentMs) {
+    if (lastMemberActivity > silentSinceMs) continue;
+    const task = member.currentTaskId
+      ? readTaskActivity(member.currentTaskId, silentSinceMs, params.marshaiHome)
+      : undefined;
+    const lastActivity = Math.max(
+      lastMemberActivity,
+      task?.log?.mtimeMs ?? 0,
+      parseTimeMs(task?.updatedAt)
+    );
+    const ageMs = Math.max(0, Math.floor(nowMs - lastActivity));
+    if (lastActivity > 0 && ageMs >= threshold) {
       findings.push({
         kind: "silent_working",
         member: member.name,
         ageMs,
-        message: `Member "${member.name}" has been working silently for ${Math.round(ageMs / 1000)}s.`,
-        recommendedAction: `Inspect task log (${member.currentTaskId ?? "active task"}) or cancel/resume "${member.name}".`,
+        message: `No task or board activity from "${member.name}" for ${formatDuration(ageMs)}.`,
+        recommendedAction: silentWorkerAction(task),
       });
     }
   }
@@ -104,8 +137,8 @@ export function detectLegionStall(params: {
         member: target,
         seq: msg.seq,
         ageMs,
-        message: `Mention to "${target}" in #${msg.seq} from "${msg.author}" has gone unanswered for ${Math.round(ageMs / 1000)}s.`,
-        recommendedAction: `Post a follow-up @${target} to wake it, or reassign work.`,
+        message: `"${target}" has not replied to "${msg.author}" in #${msg.seq} for ${formatDuration(ageMs)}.`,
+        recommendedAction: `Mention @${target} again to wake the worker or reassign the request.`,
       });
     }
   }
@@ -134,8 +167,8 @@ export function detectLegionStall(params: {
           member: "coordinator",
           seq: latestWorkerSignal.seq,
           ageMs,
-          message: `Coordinator has not responded to #${latestWorkerSignal.seq} (${latestWorkerSignal.author}) for ${Math.round(ageMs / 1000)}s.`,
-          recommendedAction: "Review the latest board update and coordinate next steps or finish the legion.",
+          message: `Coordinator has not responded to "${latestWorkerSignal.author}" in #${latestWorkerSignal.seq} for ${formatDuration(ageMs)}.`,
+          recommendedAction: "Review the update, then assign the next step or finish the legion.",
         });
       }
     }
@@ -159,8 +192,8 @@ export function detectLegionStall(params: {
           kind: "stuck_wait",
           member: member.name,
           ageMs,
-          message: `No members are working and "${member.name}" has been waiting for ${Math.round(ageMs / 1000)}s.`,
-          recommendedAction: `Dispatch next instruction to "${member.name}" or finish/kill idle workers.`,
+          message: `No one is working. "${member.name}" has been waiting for ${formatDuration(ageMs)}.`,
+          recommendedAction: "Send the worker a new assignment or finish the legion.",
         });
       }
     }

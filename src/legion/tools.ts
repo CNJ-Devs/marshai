@@ -95,6 +95,7 @@ export function registerLegionTools(
             "title",
             "models",
             "add",
+            "configure_member",
             "switch_model",
             "kill",
             "channel",
@@ -114,6 +115,12 @@ export function registerLegionTools(
           .optional()
           .describe("Role for newly added member."),
         brief: z.string().optional().describe("Public assignment brief posted on the legion board."),
+        silent_threshold_ms: z.number().int().positive().safe().nullish().describe(
+          "For add/configure_member: alert after this many ms without task or board activity. Null restores the default (10 min)."
+        ),
+        status_note: z.string().trim().min(1).max(240).nullish().describe(
+          "For add/configure_member: expected phase shown in the overview. Null clears the note."
+        ),
         executor: z.string().optional().describe("Executor profile name."),
         model: z.string().optional().describe("Model override."),
         effort: EffortLevelSchema.optional().describe("Reasoning/effort level override."),
@@ -226,6 +233,8 @@ export function registerLegionTools(
               name: args.name,
               role: args.role,
               brief: args.brief,
+              silentThresholdMs: args.silent_threshold_ms ?? undefined,
+              statusNote: args.status_note ?? undefined,
               executor: args.executor,
               model: args.model,
               effort: args.effort,
@@ -252,6 +261,17 @@ export function registerLegionTools(
               ...added,
               ...(openBoard ? { open_board: openBoard } : {}),
             });
+          }
+          case "configure_member": {
+            if (!args.legion_id || !args.name) {
+              throw new Error('action="configure_member" requires "legion_id" and "name".');
+            }
+            return jsonResult(await engine.configureMember({
+              legionId: args.legion_id,
+              name: args.name,
+              silentThresholdMs: args.silent_threshold_ms,
+              statusNote: args.status_note,
+            }));
           }
           case "switch_model": {
             engine.assertCommanderAllowed();

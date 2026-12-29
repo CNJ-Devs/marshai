@@ -73,6 +73,8 @@ export interface AddWorkerParams {
   name: string;
   role?: LegionMemberRole;
   brief: string;
+  silentThresholdMs?: number;
+  statusNote?: string;
   executor?: string;
   model?: string;
   effort?: EffortLevel;
@@ -615,6 +617,7 @@ export class LegionEngine {
     const view = loadView(legionId, home);
     const messages = readBoardMessages(legionId, undefined, home);
     const stalls = detectLegionStall({
+      marshaiHome: home,
       members,
       messages,
       channels: legion.channels,
@@ -1011,6 +1014,8 @@ export class LegionEngine {
         lastSeenAt: now,
         autoWakeHops: 0,
         brief: spec.brief,
+        silentThresholdMs: params.silentThresholdMs,
+        statusNote: params.statusNote,
         ...(spec.slice ? { slice: spec.slice } : {}),
       };
       return { spec, worktreeBranch, member };
@@ -1074,6 +1079,7 @@ export class LegionEngine {
       preparedSpecs.map(async ({ spec, worktreeBranch, member }) => {
         const briefMsg = reservedBriefs.get(spec.name)!;
         let task: TaskRecord;
+        let taskLinkStarted = false;
         try {
           task = await this.runner.run({
             cwd: targetCwd,
@@ -1090,6 +1096,25 @@ export class LegionEngine {
             worktree: workspaceMode === "share" || workspaceMode === "branch",
             worktreeBranch,
             waitMs: params.waitMs ?? 0,
+            onProgress: ({ taskId }) => {
+              // A foreground run emits its ID before waiting. Timer ticks aren't worker activity.
+              if (taskLinkStarted) return;
+              taskLinkStarted = true;
+              void this.withLegionLock(params.legionId, () => {
+                const members = loadMembers(params.legionId, home);
+                const pending = members.find((m) => m.name === spec.name);
+                if (
+                  pending?.status !== "working" ||
+                  pending.createdAt !== member.createdAt ||
+                  pending.currentTaskId
+                ) return;
+                pending.currentTaskId = taskId;
+                saveMembers(params.legionId, members, home);
+              }).catch((err) => {
+                taskLinkStarted = false;
+                console.error(`[marshai-legion] could not link running task ${taskId}:`, err);
+              });
+            },
             timeoutMs: params.timeoutMs,
             legionContext: {
               legionId: legion.legionId,
@@ -1110,15 +1135,6 @@ export class LegionEngine {
           throw err;
         }
 
-        member.currentTaskId = task.status === "running" ? task.taskId : undefined;
-        member.lastTaskId = task.taskId;
-        member.sessionId = task.sessionId;
-        member.worktreePath = task.worktreePath;
-        member.taskIds.push(task.taskId);
-        if (task.status !== "running") {
-          member.status = task.status === "completed" && task.sessionId ? "waiting" : "stopped";
-        }
-
         let killedDuringSpawn = false;
         let shouldPostImmediateDone = false;
         await this.withLegionLock(params.legionId, () => {
@@ -1127,6 +1143,16 @@ export class LegionEngine {
           if (freshIdx >= 0 && freshMembers[freshIdx]!.status === "killed") {
             killedDuringSpawn = true;
             return;
+          }
+          // A Commander may configure the reserved worker while run() is still pending.
+          member = freshMembers[freshIdx] ?? member;
+          member.currentTaskId = task.status === "running" ? task.taskId : undefined;
+          member.lastTaskId = task.taskId;
+          member.sessionId = task.sessionId;
+          member.worktreePath = task.worktreePath;
+          member.taskIds.push(task.taskId);
+          if (task.status !== "running") {
+            member.status = task.status === "completed" && task.sessionId ? "waiting" : "stopped";
           }
           if (freshIdx >= 0) {
             freshMembers[freshIdx] = member;
@@ -1210,6 +1236,44 @@ export class LegionEngine {
 
     const updatedLegion = this.requireLegion(params.legionId);
     return { legion: updatedLegion, added, briefMessages, tasks };
+  }
+
+  async configureMember(params: {
+    legionId: string;
+    name: string;
+    silentThresholdMs?: number | null;
+    statusNote?: string | null;
+  }): Promise<{ member: LegionMember }> {
+    this.assertCommanderAllowed();
+    if (this.getSessionContext().role !== "commander") {
+      throw new Error("Only the Commander can configure legion members.");
+    }
+    const name = validateMemberName(params.name);
+    if (params.silentThresholdMs === undefined && params.statusNote === undefined) {
+      throw new Error('Specify "silent_threshold_ms" or "status_note".');
+    }
+    const home = this.getHome();
+    return this.withLegionLock(params.legionId, () => {
+      const legion = this.requireLegion(params.legionId);
+      const members = loadMembers(params.legionId, home);
+      const member = members.find((m) => m.name === name);
+      if (!member) throw new Error(`Legion member "${name}" not found.`);
+      if (
+        legion.status !== "active" ||
+        member.role === "coordinator" ||
+        (member.status !== "working" && member.status !== "waiting")
+      ) {
+        throw new Error("Only working or waiting workers in an active legion can be configured.");
+      }
+      // Commander edits are not worker activity. Preserve both silence clocks.
+      if (params.silentThresholdMs !== undefined) {
+        member.silentThresholdMs = params.silentThresholdMs ?? undefined;
+      }
+      if (params.statusNote !== undefined) member.statusNote = params.statusNote ?? undefined;
+      saveMembers(params.legionId, members, home);
+      this.touchLegion(legion);
+      return { member };
+    });
   }
 
   async switchModel(params: {
@@ -1858,6 +1922,8 @@ export class LegionEngine {
     this.stopStallMonitor(legionId);
     const intervalMs = Math.max(50, options?.intervalMs ?? 60_000);
     const seen = new Set<string>();
+    const alertKey = (finding: LegionStallFinding) =>
+      `${finding.kind}:${finding.member ?? ""}:${finding.seq ?? ""}`;
     this.emittedStallKeys.set(legionId, seen);
     let inFlight = false;
     let timer!: NodeJS.Timeout;
@@ -1873,9 +1939,14 @@ export class LegionEngine {
           return;
         }
         const { stalls } = this.checkStall(legionId, options?.thresholds);
+        // Working silence has no board sequence. Re-arm only after an episode clears.
+        const active = new Set(stalls.map(alertKey));
+        for (const key of seen) {
+          if (key.startsWith("silent_working:") && !active.has(key)) seen.delete(key);
+        }
         for (const finding of stalls) {
           if (this.stallMonitors.get(legionId) !== timer) return;
-          const key = `${finding.kind}:${finding.member ?? ""}:${finding.seq ?? ""}`;
+          const key = alertKey(finding);
           if (seen.has(key)) continue;
           seen.add(key);
           const mention =
@@ -1930,6 +2001,7 @@ export class LegionEngine {
     const messages = readBoardMessages(legionId, undefined, home);
     return {
       stalls: detectLegionStall({
+        marshaiHome: home,
         members,
         messages,
         channels: legion.channels,
@@ -2000,6 +2072,7 @@ export class LegionEngine {
     const messages = readBoardMessages(legionId, undefined, home);
     const counts = this.computeCounts(members, messages);
     const stalls = detectLegionStall({
+      marshaiHome: home,
       members,
       messages,
       channels: legion.channels,

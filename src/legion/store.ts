@@ -2,6 +2,8 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { getMarshaiHome } from "../config.js";
+import { TaskRecordSchema } from "../store.js";
+import { readBoundedTextFile, resolveSafeTaskFile, statSafeRegularFile } from "../ui/safe-fs.js";
 import type {
   LegionBoardMessage,
   LegionMember,
@@ -11,6 +13,44 @@ import type {
 } from "./types.js";
 
 const LEGION_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/;
+const MAX_ACTIVITY_META_BYTES = 64 * 1024;
+const ActivityMetaSchema = TaskRecordSchema.pick({
+  taskId: true,
+  status: true,
+  updatedAt: true,
+  pid: true,
+});
+
+export function readTaskActivity(
+  taskId: string,
+  silentSinceMs: number,
+  marshaiHome = getMarshaiHome()
+) {
+  let log: ReturnType<typeof statSafeRegularFile> = null;
+  try {
+    const home = path.resolve(marshaiHome);
+    if (!fs.lstatSync(home, { throwIfNoEntry: false })?.isDirectory()) return { log };
+    const logPath = resolveSafeTaskFile(taskId, "output.log", home);
+    log = logPath ? statSafeRegularFile(logPath) : null;
+    if (log && log.mtimeMs > silentSinceMs) return { log };
+
+    const metaPath = resolveSafeTaskFile(taskId, "meta.json", home);
+    const raw = metaPath && readBoundedTextFile(metaPath, MAX_ACTIVITY_META_BYTES);
+    if (raw && !raw.truncated) {
+      const meta = ActivityMetaSchema.safeParse(JSON.parse(raw.text));
+      if (meta.success && meta.data.taskId === taskId) {
+        return {
+          log,
+          updatedAt: meta.data.updatedAt,
+          pid: meta.data.status === "running" ? meta.data.pid : undefined,
+        };
+      }
+    }
+  } catch {
+    // Missing, unsafe or partially written metadata must never discard a safe log timestamp.
+  }
+  return { log };
+}
 
 export interface LegionPaths {
   legionDir: string;
