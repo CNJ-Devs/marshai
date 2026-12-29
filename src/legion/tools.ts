@@ -13,6 +13,7 @@ import type { HostDashboardContext } from "../hosts/types.js";
 import { MARSHAI_LEGION_ID_ENV, MARSHAI_MEMBER_NAME_ENV } from "../runner.js";
 import { DagNodeInputSchema } from "./dag.js";
 import type { BoardWaitProgressEvent, LegionEngine } from "./engine.js";
+import { WargameConfigSchema, WargameProfileSchema } from "./wargame.js";
 
 type ToolExtra = RequestHandlerExtra<ServerRequest, ServerNotification>;
 
@@ -47,6 +48,19 @@ function jsonResult(payload: unknown, isError = false) {
     ],
     ...(isError ? { isError: true } : {}),
   };
+}
+
+function wargameResult({ legion, wargame, members }: ReturnType<LegionEngine["getWargameStatus"]>) {
+  return jsonResult({
+    legion_id: legion.legionId, legion, base_commit: wargame.baseCommit,
+    max_concurrency: wargame.config.maxConcurrency, judge: wargame.config.judge,
+    candidates: wargame.candidates.map(item => ({
+      name: item.name, status: item.status, task_id: item.revision || item.launchFailed ? undefined : item.taskId,
+      worktree_branch: item.worktreeBranch,
+      worktree_path: members.find(member => member.name === item.name)?.worktreePath,
+      ...(item.launchFailed ? { launch_failed: true } : {}),
+    })),
+  });
 }
 
 const PlanStepSchema = z.object({
@@ -193,9 +207,12 @@ export function registerLegionTools(
     },
     async (args, extra) => {
       try {
+        if (args.legion_id && !["create", "list", "models"].includes(args.action)) {
+          engine.requireMission(args.legion_id);
+        }
         switch (args.action) {
           case "list":
-            return jsonResult({ legions: engine.listLegions(args.limit ?? 50) });
+            return jsonResult({ legions: engine.listLegions(args.limit ?? 50, "mission") });
           case "models":
             return jsonResult(
               await engine.listModels({ checkHealth: args.check_health })
@@ -455,6 +472,100 @@ export function registerLegionTools(
   );
 
   server.registerTool(
+    "marshai_wargame",
+    {
+      title: "Compare Isolated Wargame Candidates",
+      description:
+        "Run one goal in independent named Git worktrees. Compare anonymous task and Git facts, request revisions, promote a candidate or dismiss it. Judging is reserved.",
+      annotations: WORKSPACE_MUTATING_ANNOTATIONS,
+      inputSchema: {
+        action: z.enum(["create", "list", "status", "matrix", "promote", "revise", "dismiss"]),
+        legion_id: z.string().min(1).optional().describe("Wargame ID returned by create."),
+        cwd: z.string().trim().min(1).optional().describe("Git working directory for create."),
+        goal: z.string().trim().min(1).optional().describe("Shared assignment for every candidate."),
+        title: z.string().optional(),
+        candidates: z.array(WargameProfileSchema).min(1).optional()
+          .describe("Executor names or profiles with optional executor, model, effort and sandbox."),
+        sandbox: z.enum(["read-only", "workspace-write", "danger-full-access"]).optional(),
+        max_concurrency: WargameConfigSchema.shape.maxConcurrency.optional().describe("Concurrent candidates, default 3."),
+        timeout_ms: WargameConfigSchema.shape.timeoutMs,
+        judge: WargameConfigSchema.shape.judge.optional().describe("Reserved configuration, default true. No verdict is produced."),
+        judges: WargameConfigSchema.shape.judges.describe("Reserved judge profiles."),
+        candidate: z.string().min(1).optional().describe("Candidate codename, e.g. cand-1."),
+        feedback: z.string().trim().min(1).optional().describe("Private instructions for revise."),
+        mode: z.enum(["merge", "pr"]).optional().describe("Merge locally or push the candidate branch for a PR."),
+        target_branch: z.string().min(1).optional(),
+        strategy: z.enum(["ff", "merge", "squash"]).optional(),
+        remote: z.string().min(1).optional(),
+        open_pr: z.boolean().optional().describe("Also open a PR with gh in pr mode."),
+        dismiss_others: z.boolean().optional().describe("Dismiss other candidates safely after a successful promotion."),
+        force: z.boolean().optional().describe("Allow dismissal of an uncommitted checkout after approval."),
+        limit: z.number().int().positive().max(100).optional(),
+      },
+    },
+    async (args, extra) => {
+      try {
+        engine.assertCommanderAllowed();
+        if (engine.getSessionContext().role !== "commander") throw new Error("Only the Commander can manage Wargames.");
+        const confirm = async (request: HighRiskConfirmationRequest) => {
+          const decision = await options?.confirmHighRiskAction?.({ ...request, mode: "fail-closed", signal: extra?.signal });
+          if (decision?.allowed !== true || decision.source !== "elicitation") {
+            throw new Error(decision?.reason ?? "Explicit MCP confirmation required.");
+          }
+          return decision;
+        };
+        const approveSandbox = (names: string[]) => confirm({
+          action: `marshai_wargame(${args.action}, sandbox=danger-full-access)`,
+          message: `Allow ${names.join(", ")} to run with sandbox="danger-full-access"?`,
+          detail: "These candidates can run without workspace sandbox containment, including after waiting in the queue.",
+        });
+        if (args.action === "list") return jsonResult({ wargames: engine.listWargames(args.limit) });
+        if (args.action === "create") {
+          if (!args.goal || !args.cwd || !args.candidates) throw new Error("Create requires goal, cwd and candidates.");
+          const candidates = engine.resolveWargameProfiles(args.candidates, args.sandbox, options?.resolveEffectiveSandbox);
+          const dangerous = candidates.flatMap((item, i) => item.sandbox === "danger-full-access" ? [`cand-${i + 1}`] : []);
+          if (dangerous.length) await approveSandbox(dangerous);
+          return wargameResult(await engine.createWargame({
+            cwd: args.cwd, title: args.title, goal: args.goal, candidates, maxConcurrency: args.max_concurrency,
+            timeoutMs: args.timeout_ms, judge: args.judge, judges: args.judges,
+          }));
+        }
+        const legionId = args.legion_id;
+        if (!legionId) throw new Error(`${args.action} requires legion_id.`);
+        if (args.action === "status") return wargameResult(await engine.reconcileWargame(legionId));
+        if (args.action === "matrix") {
+          await engine.reconcileWargame(legionId);
+          return jsonResult(engine.buildWargameMatrix(legionId));
+        }
+        const candidate = args.candidate;
+        if (!candidate) throw new Error(`${args.action} requires candidate.`);
+        const expected = engine.getWargameStatus(legionId).wargame.candidates.find(entry => entry.name === candidate);
+        if (!expected) throw new Error(`Unknown Wargame candidate "${candidate}".`);
+        const target = { legionId, candidate, expected };
+        if (args.action === "revise") {
+          if (!args.feedback) throw new Error("Revise requires feedback.");
+          if (expected.sandbox === "danger-full-access") await approveSandbox([candidate]);
+          return wargameResult(await engine.reviseWargameCandidate({ ...target, feedback: args.feedback }));
+        }
+        if (args.action === "dismiss") {
+          if (args.force) await confirm({
+            action: "marshai_wargame(dismiss, force=true)",
+            message: `Force-dismiss ${candidate} in "${legionId}"?`,
+            detail: "Uncommitted work in this managed checkout will be lost.",
+          });
+          return jsonResult(await engine.dismissWargameCandidate({ ...target, force: args.force }));
+        }
+        return jsonResult(await engine.promoteWargameCandidate({
+          ...target, mode: args.mode ?? "merge", targetBranch: args.target_branch, strategy: args.strategy,
+          remote: args.remote, openPr: args.open_pr, dismissOthers: args.dismiss_others, confirmFn: confirm,
+        }));
+      } catch (err) {
+        return jsonResult({ error: err instanceof Error ? err.message : String(err) }, true);
+      }
+    }
+  );
+
+  server.registerTool(
     "marshai_board",
     {
       title: "Legion Message Board",
@@ -544,6 +655,7 @@ export function registerLegionTools(
             return jsonResult(
               engine.readBoard({
                 legionId,
+                viewer: isExecutor ? effectiveAuthor : undefined,
                 channel: args.channel,
                 sinceSeq: args.since_seq,
                 author: args.author,
@@ -554,6 +666,7 @@ export function registerLegionTools(
             return jsonResult(
               await engine.waitBoard({
                 legionId,
+                viewer: isExecutor ? effectiveAuthor : undefined,
                 sinceSeq: args.since_seq,
                 channel: args.channel,
                 mentionsOnly: args.mentions_only,

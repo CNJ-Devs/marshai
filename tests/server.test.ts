@@ -97,6 +97,7 @@ describe("MarshAI MCP Server", () => {
       "marshai_review",
       "marshai_run",
       "marshai_status",
+      "marshai_wargame",
     ]);
 
     const appOnlyNames = tools.tools

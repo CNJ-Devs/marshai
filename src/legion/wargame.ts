@@ -1,0 +1,160 @@
+import crypto from "node:crypto";
+import path from "node:path";
+import { z } from "zod";
+import { EffortLevelSchema, ExecutorProfileConfigSchema } from "../config.js";
+import { loadTask } from "../store.js";
+import type { TaskRecord } from "../types.js";
+import { assertSafeTaskId } from "../ui/safe-fs.js";
+import { computeCombinedWorktreeDiff, validateManagedWorktree, worktreeGit } from "../worktree.js";
+import type {
+  LegionBoardMessage, LegionRecord, WargameCandidateRecord, WargameMatrix, WargameMatrixRow, WargameRecord,
+} from "./types.js";
+
+const profile = z.object({
+  executor: z.string().trim().min(1).optional(),
+  model: z.string().trim().min(1).optional(),
+  effort: EffortLevelSchema.optional(),
+  sandbox: ExecutorProfileConfigSchema.shape.sandbox,
+}).strict();
+
+export const WargameProfileSchema = z.union([
+  z.string().trim().min(1).transform(executor => ({ executor })),
+  profile,
+]);
+export const WargameConfigSchema = z.object({
+  maxConcurrency: z.number().int().positive().safe().default(3),
+  judge: z.boolean().default(true),
+  judges: z.array(WargameProfileSchema).optional(),
+  timeoutMs: z.number().int().safe().refine(ms => ms === 0 || ms >= 1000).optional(),
+});
+
+const taskId = z.string().refine(value => assertSafeTaskId(value) === value);
+const candidate = profile.extend({
+  executor: z.string().min(1),
+  sandbox: ExecutorProfileConfigSchema.shape.sandbox.unwrap(),
+  name: z.string().regex(/^cand-[1-9][0-9]*$/),
+  worktreeBranch: z.string().regex(/^marshai\/wg-[a-f0-9]+-c[1-9][0-9]*$/),
+  status: z.enum(["queued", "dispatching", "running", "completed", "failed", "cancelled", "timed_out", "promoted", "dismissed"]),
+  worktreeTaskId: taskId.optional(),
+  taskId: taskId.optional(),
+  dispatchOwner: z.object({
+    claimId: z.string().min(1), pid: z.number().int().positive(),
+    pidStartedAt: z.string().optional(), threadId: z.number().int().optional(),
+  }).optional(),
+  revision: z.object({ parentTaskId: taskId, feedback: z.string().min(1), requestedAt: z.string() }).optional(),
+  launchFailed: z.boolean().optional(),
+});
+
+export const WargameRecordSchema = z.object({
+  legionId: z.string(),
+  baseCommit: z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/),
+  config: WargameConfigSchema,
+  candidates: z.array(candidate).min(1),
+  updatedAt: z.string(),
+}).superRefine(({ candidates }, ctx) => {
+  const owners = new Map<string, string>();
+  for (const [i, item] of candidates.entries()) {
+    if (item.name !== `cand-${i + 1}` || !item.worktreeBranch.endsWith(`-c${i + 1}`) ||
+        (isActiveCandidate(item) && (!item.taskId || !item.worktreeTaskId)) ||
+        (item.revision && (item.taskId !== item.revision.parentTaskId || !item.worktreeTaskId ||
+          !["queued", "dispatching"].includes(item.status)))) {
+      ctx.addIssue({ code: "custom", message: "Invalid Wargame assignment." });
+    }
+    for (const id of [item.taskId, item.worktreeTaskId, item.revision?.parentTaskId]) {
+      if (!id) continue;
+      if (owners.has(id) && owners.get(id) !== item.name) {
+        ctx.addIssue({ code: "custom", message: "Candidates cannot share tasks or worktrees." });
+      }
+      owners.set(id, item.name);
+    }
+  }
+});
+
+export function newCandidates(
+  assignments: Pick<WargameCandidateRecord, "executor" | "model" | "effort" | "sandbox">[]
+): WargameCandidateRecord[] {
+  const code = crypto.randomBytes(4).toString("hex");
+  return assignments.map((assignment, i) => ({
+    ...assignment, name: `cand-${i + 1}`, worktreeBranch: `marshai/wg-${code}-c${i + 1}`, status: "queued",
+  }));
+}
+
+export function isActiveCandidate(item: WargameCandidateRecord): boolean {
+  return item.status === "dispatching" || item.status === "running";
+}
+
+export function readyCandidates({ candidates, config }: WargameRecord): WargameCandidateRecord[] {
+  const slots = Math.max(0, config.maxConcurrency - candidates.filter(isActiveCandidate).length);
+  return candidates.filter(item => item.status === "queued").slice(0, slots);
+}
+
+export function visibleWargameMessages(
+  messages: LegionBoardMessage[], viewer?: string
+): LegionBoardMessage[] {
+  if (!viewer || viewer === "coordinator") return messages;
+  return messages.filter(m => m.author === "coordinator" || m.author === "system" || m.author === viewer);
+}
+
+export function assertCandidateMentions(author: string, mentions: string[], channels: string[]): void {
+  if (channels.length || mentions.some(name =>
+    name === "all" || name === "cand" || (name.startsWith("cand-") && name !== author)
+  )) throw new Error("Wargame candidates cannot mention other candidates or broadcast.");
+}
+
+export function candidateWorktree(
+  item: WargameCandidateRecord, task: TaskRecord | null, legion: LegionRecord, home: string
+): string {
+  const dir = task?.worktreePath;
+  if (!dir || !item.worktreeTaskId || path.basename(dir) !== item.worktreeTaskId ||
+      task.worktreePathVerified === false || validateManagedWorktree(dir, legion.cwd, home) !== dir ||
+      worktreeGit(dir, ["symbolic-ref", "--quiet", "HEAD"]) !== `refs/heads/${item.worktreeBranch}`) {
+    throw new Error(`No verified managed worktree for "${item.name}".`);
+  }
+  return dir;
+}
+
+export function quotaHit(task: TaskRecord): boolean {
+  const messages = [task.error, ...(task.result?.blockers ?? [])];
+  if (task.status !== "completed" || (task.result && task.result.status !== "completed")) {
+    messages.push(task.result?.summary, task.rawLastMessage);
+  }
+  return messages.some(text => text && /\b429\b|quota|rate[ _-]?limit|resource[ _-]?exhausted|too many requests|usage limit/i.test(text));
+}
+
+export function buildMatrix(legion: LegionRecord, record: WargameRecord, home: string): WargameMatrix {
+  const rows = record.candidates.map((item): WargameMatrixRow => {
+    const checkout = item.taskId ? loadTask(item.taskId, home) : null;
+    // A queued or failed resume still needs its parent to locate the checkout, not to score the new attempt.
+    const task = item.revision || item.launchFailed ? null : checkout;
+    const result = task?.result;
+    const commands = result?.commands_run ?? [];
+    const passed = commands.filter(command => command.passed).length;
+    const elapsed = task?.completedAt ? Date.parse(task.completedAt) - Date.parse(task.createdAt) : NaN;
+    const row: WargameMatrixRow = {
+      candidate: item.name, task_id: task?.taskId ?? null,
+      status: isActiveCandidate(item) && task ? task.status : item.status,
+      ...(item.launchFailed ? { launch_failed: true } : {}),
+      result: result ? { status: result.status } : null,
+      duration_ms: task?.durationMs ?? (elapsed >= 0 ? elapsed : null),
+      tokens_used: task?.tokensUsed ?? null, quota_hit: task ? quotaHit(task) : false,
+      commands_run: { total: commands.length, passed, failed: commands.length - passed },
+      changed_files_count: result?.changed_files.length ?? 0,
+      summary: result?.summary.trim().slice(0, 1500) || null,
+      files_changed: null, insertions: null, deletions: null, dirty_files: null,
+    };
+    if (item.status === "dismissed" || !checkout?.worktreePath) return row;
+    try {
+      const dir = candidateWorktree(item, checkout, legion, home);
+      const diff = computeCombinedWorktreeDiff(dir, { baseCommit: record.baseCommit, statsOnly: true });
+      if (diff.truncated) return row;
+      row.files_changed = diff.diff_stats.length;
+      row.insertions = diff.diff_stats.reduce((count, file) => count + (file.added ?? 0), 0);
+      row.deletions = diff.diff_stats.reduce((count, file) => count + (file.deleted ?? 0), 0);
+      row.dirty_files = diff.status_files.length;
+    } catch {
+      // A checkout may be missing or mid-cleanup. Unknown counts must stay distinct from a clean diff.
+    }
+    return row;
+  });
+  return { legion_id: record.legionId, base_commit: record.baseCommit, rows };
+}

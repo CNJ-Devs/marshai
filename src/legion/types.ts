@@ -1,6 +1,6 @@
-import type { AdapterKind, EffortLevel, SandboxMode, StructuredTaskResult } from "../types.js";
+import type { AdapterKind, EffortLevel, SandboxMode, StructuredTaskResult, TaskStatus } from "../types.js";
 
-export type LegionMemberRole = "coordinator" | "worker" | "monitor" | "narrator";
+export type LegionMemberRole = "coordinator" | "worker" | "monitor" | "narrator" | "candidate";
 
 export type LegionMemberStatus = "working" | "waiting" | "stopped" | "killed";
 
@@ -35,6 +35,13 @@ export interface LegionDagNodeInput extends LegionDagAssignment {
   onUpstreamFailure?: LegionDagUpstreamFailurePolicy;
 }
 
+export interface LegionDispatchOwner {
+  claimId: string;
+  pid: number;
+  pidStartedAt?: string;
+  threadId?: number;
+}
+
 export interface LegionDagNode extends LegionDagNodeInput {
   memberName: string;
   dependsOn: string[];
@@ -43,7 +50,7 @@ export interface LegionDagNode extends LegionDagNodeInput {
   attempt: number;
   taskId?: string;
   dispatchedAt?: string;
-  dispatchOwner?: { claimId: string; pid: number; pidStartedAt?: string; threadId?: number };
+  dispatchOwner?: LegionDispatchOwner;
   worktreeBaseCommit?: string;
   upstreamContext?: string;
   completedAt?: string;
@@ -58,6 +65,66 @@ export interface LegionDagRecord {
   legionId: string;
   nodes: LegionDagNode[];
   updatedAt: string;
+}
+
+export interface WargameProfile {
+  executor?: string;
+  model?: string;
+  effort?: EffortLevel;
+  sandbox?: SandboxMode;
+}
+
+export interface WargameConfig {
+  maxConcurrency: number;
+  judge: boolean;
+  judges?: WargameProfile[];
+  timeoutMs?: number;
+}
+
+export interface WargameCandidateRecord extends WargameProfile {
+  name: string;
+  executor: string;
+  sandbox: SandboxMode;
+  worktreeBranch: string;
+  status: "queued" | "dispatching" | TaskStatus | "promoted" | "dismissed";
+  // A resume gets a new task ID, but the checkout belongs to the initial run.
+  worktreeTaskId?: string;
+  taskId?: string;
+  dispatchOwner?: LegionDispatchOwner;
+  revision?: { parentTaskId: string; feedback: string; requestedAt: string };
+  launchFailed?: boolean;
+}
+
+export interface WargameRecord {
+  legionId: string;
+  baseCommit: string;
+  config: WargameConfig;
+  candidates: WargameCandidateRecord[];
+  updatedAt: string;
+}
+
+export interface WargameMatrixRow {
+  candidate: string;
+  task_id: string | null;
+  status: WargameCandidateRecord["status"];
+  launch_failed?: boolean;
+  result: { status: StructuredTaskResult["status"] } | null;
+  duration_ms: number | null;
+  tokens_used: number | null;
+  quota_hit: boolean;
+  commands_run: { total: number; passed: number; failed: number };
+  changed_files_count: number;
+  files_changed: number | null;
+  insertions: number | null;
+  deletions: number | null;
+  dirty_files: number | null;
+  summary: string | null;
+}
+
+export interface WargameMatrix {
+  legion_id: string;
+  base_commit: string;
+  rows: WargameMatrixRow[];
 }
 
 export type LegionTag = "done" | "checkpoint" | "stall" | "quota";
