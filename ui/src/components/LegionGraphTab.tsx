@@ -1,4 +1,4 @@
-import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   ChessPieceIcon,
   ChessPieceTile,
@@ -362,7 +362,6 @@ export const LegionGraphTab: React.FC<LegionGraphTabProps> = ({
   const mapBoxRef = useRef<HTMLDivElement | null>(null);
   const clusterGridRef = useRef<HTMLDivElement | null>(null);
   const nodeElRefs = useRef<Record<string, HTMLElement | null>>({});
-  const [mapSize, setMapSize] = useState({ width: 640, height: 320 });
   const [beams, setBeams] = useState<RenderedBeam[]>([]);
 
   useEffect(() => {
@@ -518,15 +517,10 @@ export const LegionGraphTab: React.FC<LegionGraphTabProps> = ({
     [clusters, selectedClusterId]
   );
 
-  // Measure DOM bounding boxes & route port-anchored SVG connectors (ZERO text overlap!)
-  const computeBeams = () => {
+  const computeBeams = useEffectEvent(() => {
     const box = mapBoxRef.current;
     if (!box) return;
     const br = box.getBoundingClientRect();
-    setMapSize({
-      width: Math.max(200, Math.round(br.width)),
-      height: Math.max(160, Math.round(br.height)),
-    });
 
     const boxOf = (name: string): NodeBox | null => {
       const el = nodeElRefs.current[name];
@@ -689,18 +683,20 @@ export const LegionGraphTab: React.FC<LegionGraphTabProps> = ({
     }
 
     setBeams(next);
-  };
+  });
 
   useLayoutEffect(() => {
-    if (graphMode !== "map") return;
-    computeBeams();
+    if (graphMode === "map") computeBeams();
+  }, [activeMsg, aggregatedHandoffs, clusters, expandAll, focusMember, graphMode, showAmbientTrails, visibleMembers]);
+
+  // Re-observing on every focus change would trigger a second measurement even at the same size.
+  useLayoutEffect(() => {
     const el = mapBoxRef.current;
     if (!el || typeof ResizeObserver === "undefined") return;
     const ro = new ResizeObserver(() => computeBeams());
     ro.observe(el);
     return () => ro.disconnect();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeMsg, aggregatedHandoffs, clusters, expandAll, focusMember, graphMode, showAmbientTrails, visibleMembers]);
+  }, [graphMode]);
 
   // Mentions graph layout (compact radial with hover spotlight)
   const { edges, selfPosts, allBroadcasts } = useMemo(
@@ -990,8 +986,10 @@ export const LegionGraphTab: React.FC<LegionGraphTabProps> = ({
             <span className="flow-legend-item">
               <i className="leg-swatch is-in" /> Incoming
             </span>
-            <span className="meta-spacer" />
-            <span className="flow-legend-hint">
+            <span
+              className="flow-legend-hint truncate"
+              title={focusMember ? `@${focusMember}` : undefined}
+            >
               {focusMember ? `Tracing @${focusMember}` : "Hover or click piece to trace"}
             </span>
           </div>
@@ -999,12 +997,8 @@ export const LegionGraphTab: React.FC<LegionGraphTabProps> = ({
           <div key={graphMode} className="tab-transition-panel">
             {graphMode === "map" ? (
               <div className="ws-map-wrap" ref={mapBoxRef}>
-                {/* Port-Anchored SVG Message Flow Overlay (NEVER overlaps card text!) */}
-                <svg
-                  className="ws-beam-svg"
-                  viewBox={`0 0 ${mapSize.width} ${mapSize.height}`}
-                  aria-hidden="true"
-                >
+                {/* A rounded viewBox would rescale ports measured in fractional CSS pixels. */}
+                <svg className="ws-beam-svg" aria-hidden="true">
                   <defs>
                     <marker
                       id="beam-arr-king"
@@ -1155,6 +1149,7 @@ export const LegionGraphTab: React.FC<LegionGraphTabProps> = ({
                         className={`ws-cluster status-${tone} ${isSel ? "selected" : ""}`}
                         onClick={() => setSelectedClusterId((prev) => (prev === cl.id ? null : cl.id))}
                         onKeyDown={(e) => {
+                          if (e.target !== e.currentTarget) return;
                           if (e.key === "Enter" || e.key === " ") {
                             e.preventDefault();
                             setSelectedClusterId((prev) => (prev === cl.id ? null : cl.id));
@@ -1215,54 +1210,60 @@ export const LegionGraphTab: React.FC<LegionGraphTabProps> = ({
                   })}
                 </div>
 
-                {/* Synchronized Handoff Trail Inspector (explains every line!) */}
-                {handoffTrail.length > 0 && (
-                  <div className="ws-handoff-strip">
-                    <div className="ws-handoff-head">
-                      <span className="strong xs">
-                        {focusMember ? `Handoffs · @${focusMember}` : "Recent Handoffs"}
-                      </span>
-                      <span className="meta-spacer" />
-                      {focusMember && (
-                        <>
-                          <button
-                            type="button"
-                            className="link-btn xs"
-                            onClick={() => onJumpToMember(focusMember)}
-                          >
-                            Inspect @{focusMember} →
-                          </button>
-                          {pinnedMember && (
-                            <button
-                              type="button"
-                              className="link-btn xs muted"
-                              onClick={() => setPinnedMember(null)}
-                            >
-                              Clear pin
-                            </button>
-                          )}
-                        </>
-                      )}
-                    </div>
-                    <div className="ws-handoff-list">
-                      {handoffTrail.map((item) => (
-                        <button
-                          key={`${item.seq}-${item.from}-${item.to}`}
-                          type="button"
-                          className={`ws-handoff-row dir-${item.direction} ${activeMsg?.seq === item.seq ? "is-current" : ""}`}
-                          onClick={() => jumpToSeq(item.seq)}
-                          title="Click to jump replay to this handoff"
-                        >
-                          <span className="mono muted xs">#{item.seq}</span>
-                          <span className="ws-handoff-route mono xs">
-                            @{item.from} → @{item.to}
-                          </span>
-                          <span className="ws-handoff-msg xs truncate">{item.text}</span>
-                        </button>
-                      ))}
-                    </div>
+                <div className="ws-handoff-strip">
+                  <div className="ws-handoff-head xs">
+                    <span
+                      className="strong truncate"
+                      title={focusMember ? `@${focusMember}` : undefined}
+                    >
+                      {focusMember ? `Handoffs · @${focusMember}` : "Recent Handoffs"}
+                    </span>
+                    {focusMember && (
+                      <button
+                        type="button"
+                        className="link-btn"
+                        aria-label={`Inspect @${focusMember}`}
+                        onClick={() => onJumpToMember(focusMember)}
+                      >
+                        Inspect →
+                      </button>
+                    )}
+                    {pinnedMember && (
+                      <button
+                        type="button"
+                        className="link-btn muted"
+                        onClick={() => setPinnedMember(null)}
+                      >
+                        Clear pin
+                      </button>
+                    )}
                   </div>
-                )}
+                  <div className="ws-handoff-list">
+                    {handoffTrail.length === 0 && (
+                      <span className="ws-handoff-empty xs muted">
+                        {focusMember ? "No handoffs for this member." : "No handoffs yet."}
+                      </span>
+                    )}
+                    {handoffTrail.map((item) => (
+                      <button
+                        key={`${item.seq}-${item.from}-${item.to}`}
+                        type="button"
+                        className={`ws-handoff-row dir-${item.direction} ${activeMsg?.seq === item.seq ? "is-current" : ""}`}
+                        onClick={() => jumpToSeq(item.seq)}
+                        title="Click to jump replay to this handoff"
+                      >
+                        <span className="mono muted xs">#{item.seq}</span>
+                        <span
+                          className="ws-handoff-route mono xs truncate"
+                          title={`@${item.from} → @${item.to}`}
+                        >
+                          @{item.from} → @{item.to}
+                        </span>
+                        <span className="ws-handoff-msg xs truncate">{item.text}</span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
 
                 {/* Selected Workstream Detail Card */}
                 <div className={`collapse-wrap ${selectedCluster ? "open" : ""}`}>
