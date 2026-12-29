@@ -5,6 +5,7 @@ import type {
   DashboardLegionListItem,
   LegionOverview,
 } from "../types";
+import { useDashboardPolling } from "../useDashboardPolling";
 import { formatRelativeAge } from "../utils";
 import {
   AlertIcon,
@@ -78,6 +79,9 @@ export const LegionView: React.FC<LegionViewProps> = ({
 
   const inFlightRef = useRef(false);
   const mountedRef = useRef(true);
+  // Parent clock ticks can replace callbacks faster than the polling interval.
+  const callbacksRef = useRef({ onLegionsMeta, onRefreshingChange });
+  callbacksRef.current = { onLegionsMeta, onRefreshingChange };
   const selectedIdRef = useRef<string | null>(selectedId);
   selectedIdRef.current = selectedId;
   const pendingForceRef = useRef<{ silent?: boolean; forceLegionId?: string } | null>(null);
@@ -98,7 +102,7 @@ export const LegionView: React.FC<LegionViewProps> = ({
         return;
       }
       inFlightRef.current = true;
-      if (!opts?.silent) onRefreshingChange?.(true);
+      if (!opts?.silent) callbacksRef.current.onRefreshingChange?.(true);
       try {
         const listRes = await client.listLegions(50);
         if (!mountedRef.current) return;
@@ -106,7 +110,7 @@ export const LegionView: React.FC<LegionViewProps> = ({
         setCanMutate(listRes.can_mutate_legions);
         const activeCount = listRes.legions.filter((s) => s.status === "active").length;
         const workingCount = listRes.legions.reduce((acc, s) => acc + s.counts.working, 0);
-        onLegionsMeta?.(activeCount, workingCount);
+        callbacksRef.current.onLegionsMeta?.(activeCount, workingCount);
 
         const currentSelected = selectedIdRef.current;
         const targetId =
@@ -140,7 +144,7 @@ export const LegionView: React.FC<LegionViewProps> = ({
         inFlightRef.current = false;
         if (mountedRef.current) {
           setLoading(false);
-          onRefreshingChange?.(false);
+          callbacksRef.current.onRefreshingChange?.(false);
           const queued = pendingForceRef.current;
           if (queued) {
             pendingForceRef.current = null;
@@ -151,7 +155,7 @@ export const LegionView: React.FC<LegionViewProps> = ({
         }
       }
     },
-    [client, onLegionsMeta, onRefreshingChange]
+    [client]
   );
   refreshAllRef.current = refreshAll;
 
@@ -160,9 +164,9 @@ export const LegionView: React.FC<LegionViewProps> = ({
     return () => {
       mountedRef.current = false;
       pendingForceRef.current = null;
-      onRefreshingChange?.(false);
+      callbacksRef.current.onRefreshingChange?.(false);
     };
-  }, [onRefreshingChange]);
+  }, []);
 
   // Initial load on mount / client change.
   const lastFocusNonceRef = useRef<number | null>(focusRequest?.nonce ?? null);
@@ -213,16 +217,8 @@ export const LegionView: React.FC<LegionViewProps> = ({
     };
   }, [client, selectedId]);
 
-  // Adaptive polling: 2.5s when any worker working, 10s otherwise
   const hasWorking = legions.some((s) => s.counts.working > 0);
-  useEffect(() => {
-    const ms = hasWorking ? 2500 : 10000;
-    const t = window.setInterval(() => {
-      if (document.visibilityState === "hidden") return;
-      void refreshAll({ silent: true });
-    }, ms);
-    return () => window.clearInterval(t);
-  }, [hasWorking, refreshAll]);
+  useDashboardPolling(refreshAll, hasWorking ? 2500 : 4000);
 
   const handleCreateLegion = async (e: React.FormEvent) => {
     e.preventDefault();
