@@ -28,6 +28,8 @@
   --marsh-card-shadow: 0 1px 0 rgba(255, 255, 255, 0.03) inset, 0 4px 16px rgba(0, 0, 0, 0.24);
   --marsh-font: var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif);
   --marsh-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+  --marsh-ctl-xs: 26px;
+  --marsh-ctl-sm: 30px;
   --marsh-radius: 9px;
   --marsh-radius-sm: 6px;
 }
@@ -250,7 +252,8 @@ body,
 /* Segmented Controls & Buttons */
 .segmented {
   display: inline-flex;
-  align-items: center;
+  align-items: stretch;
+  height: var(--marsh-ctl-xs);
   padding: 2px;
   border-radius: 7px;
   background: var(--marsh-surface-2);
@@ -267,15 +270,21 @@ body,
   font: inherit;
   font-size: 11px;
   font-weight: 500;
-  padding: 3px 9px;
+  height: 100%;
+  padding: 0 9px;
+  line-height: 1;
   border-radius: 5px;
   cursor: pointer;
   transition: background 0.12s, color 0.12s;
 }
 
+.segmented.sm {
+  height: var(--marsh-ctl-sm);
+}
+
 .segmented.sm button {
   font-size: 12px;
-  padding: 4px 10px;
+  padding: 0 10px;
 }
 
 .segmented button.active {
@@ -307,22 +316,31 @@ body,
 
 .btn.xs,
 .icon-btn.xs {
+  height: var(--marsh-ctl-xs);
   font-size: 11px;
-  padding: 3px 7px;
+  line-height: 1;
+  padding: 0 8px;
+}
+
+.icon-btn.xs {
+  min-width: var(--marsh-ctl-xs);
+  padding: 0 6px;
 }
 
 .icon-btn.topbar-refresh-btn,
 .icon-btn.legion-menu-trigger {
-  width: 26px;
-  height: 26px;
+  width: var(--marsh-ctl-xs);
+  height: var(--marsh-ctl-xs);
   padding: 0;
   flex-shrink: 0;
 }
 
 .btn.sm,
 .icon-btn.sm {
+  height: var(--marsh-ctl-sm);
   font-size: 12px;
-  padding: 4px 9px;
+  line-height: 1;
+  padding: 0 11px;
 }
 
 .btn.ghost,
@@ -534,7 +552,7 @@ body,
 
 .search-input {
   width: 100%;
-  height: 27px;
+  height: var(--marsh-ctl-xs);
   padding: 0 8px 0 26px;
   border-radius: 6px;
   border: 1px solid var(--marsh-border);
@@ -552,7 +570,7 @@ body,
   gap: 6px;
   min-width: 0;
   max-width: 150px;
-  height: 27px;
+  height: var(--marsh-ctl-xs);
   padding: 0 7px;
   border: 1px solid transparent;
   border-radius: 8px;
@@ -570,8 +588,9 @@ body,
   max-width: none;
 }
 
+.dropdown-select.sm,
 .form-field .dropdown-select {
-  height: 30px;
+  height: var(--marsh-ctl-sm);
 }
 
 .dropdown-select:hover:not(:disabled),
@@ -2165,7 +2184,7 @@ body,
 
 .input {
   width: 100%;
-  height: 30px;
+  height: var(--marsh-ctl-sm);
   padding: 0 9px;
   border-radius: 6px;
   border: 1px solid var(--marsh-border);
@@ -2177,7 +2196,7 @@ body,
 }
 
 .input.xs {
-  height: 26px;
+  height: var(--marsh-ctl-xs);
   font-size: 11px;
 }
 
@@ -2241,7 +2260,6 @@ body,
 .legion-kind-filter button {
   flex: 1;
   justify-content: center;
-  min-height: 24px;
 }
 
 .legion-header {
@@ -2277,36 +2295,6 @@ body,
   display: flex;
   flex-direction: column;
   overflow: hidden;
-}
-
-.legion-ref-tray,
-.legion-ref-list {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  white-space: nowrap;
-}
-
-.legion-ref-tray {
-  flex-shrink: 0;
-  padding: 5px 12px;
-  background: var(--marsh-surface);
-  border-bottom: 1px solid var(--marsh-border);
-}
-
-.legion-ref-list {
-  flex: 1;
-  min-width: 0;
-  overflow-x: auto;
-  scrollbar-width: thin;
-}
-
-.legion-ref-chip {
-  flex: none;
-  max-width: 230px;
-  gap: 5px;
-  padding: 2px 6px;
-  border-radius: 6px;
 }
 
 .ref-pin {
@@ -2350,13 +2338,12 @@ body,
 }
 
 .ref-tile:hover > .ref-pin,
-.ref-tile:focus-within > .ref-pin,
-.ref-tile > .ref-pin[aria-pressed="true"] {
+.ref-tile:focus-within > .ref-pin {
   opacity: 1;
   pointer-events: auto;
 }
 
-.ref-pin:is(:hover, :focus-visible, [aria-pressed="true"]) {
+.ref-pin:is(:hover, :focus-visible) {
   background: var(--marsh-accent-bg);
   color: var(--marsh-accent);
 }
@@ -2889,6 +2876,17 @@ body,
   gap: 4px;
 }
 
+.composer-chips .chip.clickable {
+  display: inline-flex;
+  align-items: center;
+  height: var(--marsh-ctl-xs);
+  padding: 0 8px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  font-size: 11px;
+  line-height: 1;
+}
+
 .composer-input-row {
   display: flex;
   gap: 8px;
@@ -3088,6 +3086,12 @@ body,
   flex-wrap: wrap;
 }
 
+.player-row .filter-chip {
+  height: var(--marsh-ctl-xs);
+  padding: 0 9px;
+  line-height: 1;
+}
+
 .btn-group {
   display: inline-flex;
   align-items: center;
@@ -3147,6 +3151,9 @@ body,
 }
 
 @media (max-width: 560px) {
+  .topbar-tabs button {
+    padding: 0 7px;
+  }
   .legion-tabs .tab-btn {
     padding: 6px 7px;
     font-size: 11px;
@@ -3954,9 +3961,8 @@ body,
 }
 
 .compact-select {
-  width: 56px;
-  min-width: 52px;
-  padding: 0 4px;
+  width: 58px;
+  min-width: 54px;
   gap: 3px;
 }
 
@@ -4008,10 +4014,6 @@ body,
   }
   .topbar-left {
     gap: 6px;
-  }
-  .topbar-tabs button {
-    padding: 3px 7px;
-    font-size: 11px;
   }
   .topbar-actions {
     gap: 4px;
@@ -4215,7 +4217,7 @@ body,
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  height: 22px;
+  height: var(--marsh-ctl-xs);
   padding: 0 8px;
   border-radius: 999px;
   font-size: 11px;
@@ -4282,14 +4284,14 @@ body,
 .legion-compact-row {
   display: flex;
   align-items: center;
-  min-height: 26px;
+  min-height: var(--marsh-ctl-xs);
 }
 
 .legion-menu-slot {
   display: flex;
   flex-shrink: 0;
   overflow: hidden;
-  max-width: 26px;
+  max-width: var(--marsh-ctl-xs);
   margin-right: 8px;
   opacity: 1;
   transition: max-width 0.18s ease, margin-right 0.18s ease, opacity 0.15s ease;
@@ -5677,7 +5679,8 @@ body,
 /* Explicit Topbar Theme Switcher (System / Light / Dark) */
 .theme-switcher {
   display: inline-flex;
-  align-items: center;
+  align-items: stretch;
+  height: var(--marsh-ctl-xs);
   padding: 2px;
   gap: 1px;
   border-radius: 7px;
@@ -5691,7 +5694,7 @@ body,
   align-items: center;
   justify-content: center;
   width: 22px;
-  height: 20px;
+  height: 100%;
   padding: 0;
   border: 0;
   border-radius: 5px;
@@ -5714,7 +5717,6 @@ body,
 
 .theme-switcher .theme-cycle-btn {
   width: 24px;
-  height: 20px;
   color: var(--marsh-text-secondary);
 }
 
