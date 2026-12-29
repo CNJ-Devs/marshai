@@ -1,0 +1,3 @@
+# Managed by Trust Gates — local overrides and ephemeral runtime artifacts
+*.local.*
+runtime/

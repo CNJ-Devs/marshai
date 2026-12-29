@@ -1,7 +1,7 @@
 {
-  "$schema": "https://raw.githubusercontent.com/CNJ-Devs/ofidd/3700dbec7ebd2febf3f4c4211099045aa48602d6/skills/ofidd/assets/templates/ofidd.schema.json",
+  "$schema": "https://raw.githubusercontent.com/CNJ-Devs/ofidd/33af2465592a6d35585430be0c7cb48db69176f1/skills/ofidd/assets/templates/ofidd.schema.json",
   "version": 1,
-  "ref": "3700dbec7ebd2febf3f4c4211099045aa48602d6",
+  "ref": "33af2465592a6d35585430be0c7cb48db69176f1",
   "host": "github",
   "templates": {
     ".github/ISSUE_TEMPLATE/bug.yml": "sha256:ff4ab848313a45b7f46788661d5114958550e23f3488a27ec9ee1aa54d576d79",
@@ -10,6 +10,7 @@
     ".github/pull_request_template.md": "sha256:f456da03b4760a464b08cc3d685bcd654291aaecf8fe671b12313ba5b620ae90"
   },
   "skills": {
-    "trust-gates": "enabled"
+    "trust-gates": "enabled",
+    "truth-lines": "enabled"
   }
 }

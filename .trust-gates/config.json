@@ -1,0 +1,18 @@
+{
+  "$schema": "https://raw.githubusercontent.com/CNJ-Devs/trust-gates/4bc2458e9c84b513d79544e65c569f744d367ad1/skills/trust-gates/assets/templates/trust-gates.schema.json",
+  "version": 2,
+  "ref": "4bc2458e9c84b513d79544e65c569f744d367ad1",
+  "receiptPath": ".trust-gates/runtime/receipt.json",
+  "gates": [
+    {
+      "id": "L0:static-and-types",
+      "command": "pnpm check:static --prebuild && pnpm typecheck",
+      "budgetMs": 15000
+    },
+    {
+      "id": "L1:verify-full",
+      "command": "pnpm verify",
+      "budgetMs": 60000
+    }
+  ]
+}

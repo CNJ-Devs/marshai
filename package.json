@@ -51,7 +51,7 @@
     "test": "vitest run",
     "test:e2e": "vitest run --config vitest.e2e.config.ts",
     "verify": "node --import tsx scripts/verify.ts",
-    "gates": "node scripts/trust-gates/run-gates.mjs",
+    "gates": "npx --yes --package=https://github.com/CNJ-Devs/trust-gates/archive/4bc2458e9c84b513d79544e65c569f744d367ad1.tar.gz -- trust-gates-run --repo .",
     "sync:plugins": "node --import tsx scripts/sync-plugins.ts",
     "build:mcpb": "node --import tsx scripts/build-mcpb.ts",
     "prepublishOnly": "pnpm verify",
