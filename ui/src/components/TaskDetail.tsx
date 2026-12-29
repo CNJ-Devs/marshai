@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { DashboardClient } from "../client";
 import { MarkdownView } from "../markdown";
 import type {
@@ -8,6 +8,7 @@ import type {
   TaskGitDiffReport,
   TimelineEvent,
 } from "../types";
+import { useDashboardPolling } from "../useDashboardPolling";
 import {
   buildResumePrompt,
   buildTriagePrompt,
@@ -46,10 +47,12 @@ type ActivityFilter = "all" | "commentary" | "command" | "file_change" | "error"
 
 interface TaskDetailProps {
   client: DashboardClient;
-  taskSummary: DashboardTaskItem;
+  taskId?: string;
+  taskSummary: DashboardTaskItem | null;
   nowMs: number;
   isNarrow: boolean;
   onBack: () => void;
+  onBackToLegion?: () => void;
   onPrev?: () => void;
   onNext?: () => void;
   onSelectTask: (taskId: string) => void;
@@ -81,13 +84,18 @@ function mergeEvents(existing: TimelineEvent[], incoming: TimelineEvent[]): Time
       next.push(ev);
     }
   }
-  return next.length > 400 ? next.slice(-400) : next;
+  return next;
+}
+
+function offsetLines<T extends { line_number: number }>(lines: T[], offset: number): T[] {
+  return lines.map((line) => ({ ...line, line_number: line.line_number + offset }));
 }
 
 const EventRow: React.FC<{
   event: TimelineEvent;
+  onOpenLink?: (url: string) => void;
   defaultOpen?: boolean;
-}> = ({ event, defaultOpen = false }) => {
+}> = ({ event, onOpenLink, defaultOpen = false }) => {
   const [open, setOpen] = useState(defaultOpen || event.kind === "error");
   const hasDetail = Boolean(event.detail && event.detail.trim().length > 0);
 
@@ -139,7 +147,7 @@ const EventRow: React.FC<{
         {open && hasDetail && (
           <div className="tl-detail">
             {event.kind === "commentary" ? (
-              <MarkdownView source={event.detail!} />
+              <MarkdownView source={event.detail!} onOpenLink={onOpenLink} />
             ) : (
               <pre className="mono-pre">{event.detail}</pre>
             )}
@@ -153,26 +161,31 @@ const EventRow: React.FC<{
   );
 };
 
-export const TaskDetail: React.FC<TaskDetailProps> = ({
+export const TaskDetail: React.FC<TaskDetailProps> = (props) => {
+  const taskId = props.taskId ?? props.taskSummary?.task_id;
+  return taskId ? <TaskPane key={taskId} {...props} taskId={taskId} /> : null;
+};
+
+const TaskPane: React.FC<TaskDetailProps & { taskId: string }> = ({
   client,
+  taskId,
   taskSummary,
   nowMs,
   isNarrow,
   onBack,
+  onBackToLegion,
   onPrev,
   onNext,
   onSelectTask,
   onTaskChanged,
   onToast,
 }) => {
-  const [activeTab, setActiveTab] = useState<DetailTab>(
-    taskSummary.status === "running" ? "activity" : "overview"
-  );
+  const [activeTab, setActiveTab] = useState<DetailTab | null>(null);
   const [detail, setDetail] = useState<DashboardTaskDetail | null>(null);
   const [detailLoading, setDetailLoading] = useState(true);
   const [detailError, setDetailError] = useState<string | null>(null);
   const [promptOpen, setPromptOpen] = useState(false);
-  const [outputMode, setOutputMode] = useState<"rendered" | "raw">("rendered");
+  const [outputMode, setOutputMode] = useState<"rendered" | "raw" | null>(null);
 
   // Log state (Activity + Raw)
   const [events, setEvents] = useState<TimelineEvent[]>([]);
@@ -211,87 +224,80 @@ export const TaskDetail: React.FC<TaskDetailProps> = ({
   const [triaging, setTriaging] = useState(false);
 
   const cursorRef = useRef<number | null>(null);
-  const logRequestInFlightRef = useRef(false);
+  const lineCountRef = useRef(0);
+  const logLimitsRef = useRef({ events: 400, lines: 800 });
+  const logRequestRef = useRef<{ flush: boolean } | null>(null);
   const logScrollRef = useRef<HTMLDivElement | null>(null);
-  const activeTaskIdRef = useRef(taskSummary.task_id);
-  activeTaskIdRef.current = taskSummary.task_id;
-  const taskId = taskSummary.task_id;
-  const currentTask = detail?.task ?? taskSummary;
-  const isRunning = currentTask.status === "running";
+  const activeTaskIdRef = useRef<string | null>(taskId);
+  const currentTask = taskSummary && taskSummary.status !== "running" && detail?.task.status === "running"
+    ? taskSummary
+    : detail?.task ?? taskSummary;
+  const isRunning = currentTask?.status === "running";
 
-  // Reset per-task state on task change
   useEffect(() => {
-    setActiveTab(taskSummary.status === "running" ? "activity" : "overview");
-    setDetail(null);
-    setDetailError(null);
-    setDetailLoading(true);
-    setPromptOpen(false);
-    setOutputMode("rendered");
-    setEvents([]);
-    setRawLines([]);
-    setLogError(null);
-    setLogMeta({
-      fileSize: 0,
-      startByte: 0,
-      nextCursorByte: 0,
-      hasMoreBefore: false,
-      eventsTruncated: false,
-      inFlightCount: 0,
-      exists: true,
-    });
-    cursorRef.current = null;
-    logRequestInFlightRef.current = false;
-    setDiffReport(null);
-    setDiffLoading(false);
-    setDiffError(null);
-    setConfirmCancel(false);
-    setCancelling(false);
-    setTriaging(false);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    activeTaskIdRef.current = taskId;
+    return () => {
+      activeTaskIdRef.current = null;
+      logRequestRef.current = null;
+    };
   }, [taskId]);
 
-  // Load detail (and refresh when summary transitions)
-  const detailSignature = `${taskId}:${taskSummary.status}:${taskSummary.updated_at}`;
   useEffect(() => {
-    let cancelled = false;
-    const load = async () => {
-      try {
-        const res = await client.getTaskDetail(taskId);
-        if (!cancelled) {
-          setDetail(res);
-          setDetailError(null);
-        }
-      } catch (err) {
-        if (!cancelled) {
-          setDetailError(err instanceof Error ? err.message : String(err));
-        }
-      } finally {
-        if (!cancelled) {
-          setDetailLoading(false);
-        }
-      }
-    };
-    void load();
-    return () => {
-      cancelled = true;
-    };
-  }, [client, taskId, detailSignature]);
+    if (currentTask && !activeTab) setActiveTab(isRunning ? "activity" : "overview");
+  }, [activeTab, currentTask, isRunning]);
 
-  // Load initial log window when entering activity/raw tab (or immediately for running tasks)
+  const detailRequestRef = useRef<Promise<DashboardTaskDetail> | null>(null);
+  const loadDetail = useCallback(async () => {
+    if (detailRequestRef.current) return;
+    const request = client.getTaskDetail(taskId);
+    detailRequestRef.current = request;
+    try {
+      const res = await request;
+      if (detailRequestRef.current !== request) return;
+      setDetail(res);
+      setDetailError(null);
+    } catch (err) {
+      if (detailRequestRef.current === request) {
+        setDetailError(err instanceof Error ? err.message : String(err));
+      }
+    } finally {
+      if (detailRequestRef.current === request) {
+        detailRequestRef.current = null;
+        setDetailLoading(false);
+      }
+    }
+  }, [client, taskId]);
+
+  useEffect(() => {
+    void loadDetail();
+    return () => { detailRequestRef.current = null; };
+  }, [loadDetail, taskSummary?.status, taskSummary?.updated_at]);
+  useDashboardPolling(loadDetail, !taskSummary && isRunning ? 2500 : null);
+
   const fetchLogWindow = async (opts: { incremental?: boolean; beforeByte?: number } = {}) => {
-    if (logRequestInFlightRef.current) return;
-    logRequestInFlightRef.current = true;
+    if (logRequestRef.current) return;
+    const reqTaskId = taskId;
+    const request = { flush: false };
+    logRequestRef.current = request;
+    const isCurrent = () => activeTaskIdRef.current === reqTaskId && logRequestRef.current === request;
     if (!opts.incremental) setLogLoading(true);
     try {
       const res = await client.getTaskLog({
-        taskId,
+        taskId: reqTaskId,
         mode: "both",
         cursorByte: opts.incremental && cursorRef.current !== null ? cursorRef.current : undefined,
         beforeByte: opts.beforeByte,
       });
+      if (!isCurrent()) return;
+      // Line numbers restart in each bounded byte window, including any truncated prefix.
+      const lineCount = res.raw_lines.at(-1)?.line_number ?? 0;
       if (opts.beforeByte !== undefined) {
-        setEvents((prev) => mergeEvents(res.events, prev));
-        setRawLines((prev) => [...res.raw_lines, ...prev].slice(0, 800));
+        setAutoFollow(false);
+        logLimitsRef.current.events += res.events.length;
+        logLimitsRef.current.lines += res.raw_lines.length;
+        setEvents((prev) => mergeEvents(res.events, offsetLines(prev, lineCount)));
+        setRawLines((prev) => [...res.raw_lines, ...offsetLines(prev, lineCount)]);
+        lineCountRef.current += lineCount;
         setLogMeta((prev) => ({
           ...prev,
           startByte: Math.min(prev.startByte, res.start_byte),
@@ -301,11 +307,13 @@ export const TaskDetail: React.FC<TaskDetailProps> = ({
         }));
       } else if (opts.incremental) {
         if (res.events.length > 0 || res.raw_lines.length > 0) {
-          setEvents((prev) => mergeEvents(prev, res.events));
-          setRawLines((prev) => {
-            const combined = [...prev, ...res.raw_lines];
-            return combined.length > 800 ? combined.slice(-800) : combined;
-          });
+          const offset = lineCountRef.current;
+          const incoming = offsetLines(res.events, offset);
+          const lines = offsetLines(res.raw_lines, offset);
+          const { events: eventLimit, lines: lineLimit } = logLimitsRef.current;
+          setEvents((prev) => mergeEvents(prev, incoming).slice(-eventLimit));
+          setRawLines((prev) => [...prev, ...lines].slice(-lineLimit));
+          lineCountRef.current += lineCount;
         }
         cursorRef.current = res.next_cursor_byte;
         setLogMeta((prev) => ({
@@ -318,6 +326,7 @@ export const TaskDetail: React.FC<TaskDetailProps> = ({
       } else {
         setEvents(res.events);
         setRawLines(res.raw_lines);
+        lineCountRef.current = lineCount;
         cursorRef.current = res.next_cursor_byte;
         setLogMeta({
           fileSize: res.file_size,
@@ -331,14 +340,25 @@ export const TaskDetail: React.FC<TaskDetailProps> = ({
       }
       setLogError(null);
     } catch (err) {
-      setLogError(err instanceof Error ? err.message : String(err));
+      if (isCurrent()) setLogError(err instanceof Error ? err.message : String(err));
     } finally {
-      logRequestInFlightRef.current = false;
-      if (!opts.incremental) setLogLoading(false);
+      if (isCurrent()) {
+        logRequestRef.current = null;
+        if (!opts.incremental) setLogLoading(false);
+        if (request.flush) void fetchLogWindow({ incremental: cursorRef.current !== null });
+      }
     }
   };
 
+  const wasRunning = useRef(isRunning);
   useEffect(() => {
+    const finished = wasRunning.current && !isRunning;
+    wasRunning.current = isRunning;
+    if (finished) {
+      // A poll begun before completion can still be holding back the last partial line.
+      if (logRequestRef.current) logRequestRef.current.flush = true;
+      else if (cursorRef.current !== null) void fetchLogWindow({ incremental: true });
+    }
     if (activeTab !== "activity" && activeTab !== "raw") return;
     if (cursorRef.current === null) {
       void fetchLogWindow();
@@ -405,6 +425,25 @@ export const TaskDetail: React.FC<TaskDetailProps> = ({
     }
     return counts;
   }, [events]);
+
+  const backToLegion = onBackToLegion && (
+    <button type="button" className="btn xs ghost" onClick={onBackToLegion}>
+      ← Back to Legion
+    </button>
+  );
+  if (!currentTask) {
+    return (
+      <section className="detail-empty">
+        {backToLegion}
+        {isNarrow && <button type="button" className="btn xs ghost" onClick={onBack}>← Tasks</button>}
+        {detailError ? <div className="callout err">{detailError}</div> : "Loading task details…"}
+      </section>
+    );
+  }
+
+  const onOpenLink = client.capabilities.canOpenExternalLink
+    ? (url: string) => void client.openExternalLink(url)
+    : undefined;
 
   const handleCopy = async (label: string, text: string) => {
     const ok = await copyText(text);
@@ -516,6 +555,7 @@ export const TaskDetail: React.FC<TaskDetailProps> = ({
       <header className="detail-header">
         <div className="detail-nav-row">
           <div className="detail-nav-left">
+            {backToLegion}
             {isNarrow && (
               <button type="button" className="icon-btn ghost sm" onClick={onBack} title="Back to list (Esc)">
                 <ChevronLeftIcon size={15} />
@@ -803,14 +843,7 @@ export const TaskDetail: React.FC<TaskDetailProps> = ({
                               <CopyIcon size={11} /> Copy Prompt
                             </button>
                           </div>
-                          <MarkdownView
-                            source={detail.prompt}
-                            onOpenLink={
-                              client.capabilities.canOpenExternalLink
-                                ? (url) => void client.openExternalLink(url)
-                                : undefined
-                            }
-                          />
+                          <MarkdownView source={detail.prompt} onOpenLink={onOpenLink} />
                           {detail.prompt_truncated && (
                             <div className="trunc-note">
                               Prompt truncated to 128 KB (total {formatBytes(detail.prompt_bytes)}).
@@ -926,7 +959,7 @@ export const TaskDetail: React.FC<TaskDetailProps> = ({
                 )}
 
                 {/* Raw / Markdown Output (crucial for use_output_schema: false!) */}
-                {detail.raw_output && (!detail.result || outputMode === "raw") && (
+                {detail.raw_output && (!detail.result || outputMode !== null) && (
                   <div className="card">
                     <div className="card-header">
                       <span className="card-title">
@@ -936,7 +969,7 @@ export const TaskDetail: React.FC<TaskDetailProps> = ({
                         <div className="segmented xs">
                           <button
                             type="button"
-                            className={outputMode === "rendered" ? "active" : ""}
+                            className={outputMode !== "raw" ? "active" : ""}
                             onClick={() => setOutputMode("rendered")}
                           >
                             Rendered
@@ -959,15 +992,8 @@ export const TaskDetail: React.FC<TaskDetailProps> = ({
                       </div>
                     </div>
                     <div className="card-body">
-                      {outputMode === "rendered" ? (
-                        <MarkdownView
-                          source={detail.raw_output}
-                          onOpenLink={
-                            client.capabilities.canOpenExternalLink
-                              ? (url) => void client.openExternalLink(url)
-                              : undefined
-                          }
-                        />
+                      {outputMode !== "raw" ? (
+                        <MarkdownView source={detail.raw_output} onOpenLink={onOpenLink} />
                       ) : (
                         <pre className="mono-pre wrap">{detail.raw_output}</pre>
                       )}
@@ -980,7 +1006,7 @@ export const TaskDetail: React.FC<TaskDetailProps> = ({
                   </div>
                 )}
 
-                {detail.result && detail.raw_output && outputMode !== "raw" && (
+                {detail.result && detail.raw_output && outputMode === null && (
                   <div className="muted-link-row">
                     <button
                       type="button"
@@ -1127,6 +1153,7 @@ export const TaskDetail: React.FC<TaskDetailProps> = ({
                   <EventRow
                     key={ev.id}
                     event={ev}
+                    onOpenLink={onOpenLink}
                     defaultOpen={idx === filteredEvents.length - 1 && ev.status === "running"}
                   />
                 ))}

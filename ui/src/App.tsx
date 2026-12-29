@@ -47,6 +47,7 @@ import {
 
 type MainView = DashboardMainView;
 type GroupMode = "flat" | "cwd";
+type TaskSource = "list" | "legion" | "direct";
 
 interface ToastState {
   id: number;
@@ -75,7 +76,9 @@ export const App: React.FC = () => {
   const [listLoading, setListLoading] = useState(true);
   const [listRefreshing, setListRefreshing] = useState(false);
   const [listError, setListError] = useState<string | null>(null);
-  const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
+  const [selection, setSelection] = useState<{ id: string; source: TaskSource } | null>(null);
+  const selectedTaskId = selection?.id;
+  const fromLegion = selection?.source === "legion";
   const [mobileShowDetail, setMobileShowDetail] = useState(false);
   const [isNarrow, setIsNarrow] = useState(() =>
     typeof window !== "undefined" ? window.innerWidth < NARROW_BREAKPOINT : false
@@ -95,22 +98,18 @@ export const App: React.FC = () => {
     return subscribeTheme((pref) => setThemePref(pref));
   }, []);
 
-  const listInFlightRef = useRef(false);
   const bootstrappedRef = useRef(false);
   const focusNonceRef = useRef(0);
   const toastTimerRef = useRef<number | null>(null);
-  const filtersRef = useRef({
+  const filters = useMemo(() => ({
     status: statusFilter,
-    executor: executorFilter,
-    cwd: cwdFilter,
-    query: searchQuery,
-  });
-  filtersRef.current = {
-    status: statusFilter,
-    executor: executorFilter,
-    cwd: cwdFilter,
-    query: searchQuery,
-  };
+    executor: executorFilter || undefined,
+    cwd: cwdFilter || undefined,
+    query: searchQuery || undefined,
+    limit: 80,
+  }), [statusFilter, executorFilter, cwdFilter, searchQuery]);
+  const listInFlightRef = useRef<typeof filters | null>(null);
+  const appliedFiltersRef = useRef<typeof filters | null>(null);
 
   const showToast = useCallback((message: string, tone: ToastState["tone"] = "info") => {
     setToast({ id: Date.now(), message, tone });
@@ -203,10 +202,10 @@ export const App: React.FC = () => {
         setSnapshot(payload.snapshot);
         setListLoading(false);
         if (payload.initial_task_id) {
-          setSelectedTaskId(payload.initial_task_id);
+          setSelection({ id: payload.initial_task_id, source: "direct" });
           setMobileShowDetail(true);
-        } else if (window.innerWidth >= NARROW_BREAKPOINT && payload.snapshot.tasks[0]) {
-          setSelectedTaskId((prev) => prev ?? payload.snapshot.tasks[0]!.task_id);
+        } else {
+          setSelection((prev) => prev?.source === "list" ? prev : null);
         }
         if (payload.initial_view === "stats") {
           setStatsRefreshTick((v) => v + 1);
@@ -242,34 +241,28 @@ export const App: React.FC = () => {
 
   const fetchTasks = useCallback(
     async (opts?: { silent?: boolean }) => {
-      if (!client || listInFlightRef.current) return;
-      listInFlightRef.current = true;
+      if (!client || listInFlightRef.current === filters) return;
+      listInFlightRef.current = filters;
       if (!opts?.silent) setListRefreshing(true);
       try {
-        const f = filtersRef.current;
-        const data = await client.listTasks({
-          status: f.status,
-          executor: f.executor || undefined,
-          cwd: f.cwd || undefined,
-          query: f.query || undefined,
-          limit: 80,
-        });
+        const data = await client.listTasks(filters);
+        if (listInFlightRef.current !== filters) return;
+        appliedFiltersRef.current = filters;
         setSnapshot(data);
         setListError(null);
-        setSelectedTaskId((prev) => {
-          if (prev && data.tasks.some((t) => t.task_id === prev)) return prev;
-          if (!isNarrow && data.tasks.length > 0) return data.tasks[0]!.task_id;
-          return prev;
-        });
       } catch (err) {
-        setListError(err instanceof Error ? err.message : String(err));
+        if (listInFlightRef.current === filters) {
+          setListError(err instanceof Error ? err.message : String(err));
+        }
       } finally {
-        listInFlightRef.current = false;
-        setListLoading(false);
-        setListRefreshing(false);
+        if (listInFlightRef.current === filters) {
+          listInFlightRef.current = null;
+          setListLoading(false);
+          setListRefreshing(false);
+        }
       }
     },
-    [client, isNarrow]
+    [client, filters]
   );
 
   // Refetch on filter changes (with tiny debounce for search input)
@@ -281,11 +274,35 @@ export const App: React.FC = () => {
     }, delay);
     return () => window.clearTimeout(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [client, statusFilter, executorFilter, cwdFilter, searchQuery]);
+  }, [fetchTasks]);
 
   const hasRunning = (snapshot?.status_counts.running ?? 0) > 0;
   const taskPollMs = hasRunning ? 2500 : 15000;
   useDashboardPolling(fetchTasks, client && view === "tasks" ? taskPollMs : null);
+
+  const watchWorkers = view === "legions" && legionWorkingCount > 0;
+  const [workerTasks, setWorkerTasks] = useState<DashboardTaskItem[] | null>(null);
+  const workerRequestRef = useRef<Promise<DashboardTasksResponse> | null>(null);
+  const refreshWorkers = useCallback(async () => {
+    if (!client || workerRequestRef.current) return;
+    const request = client.listTasks({ status: "running", limit: 80 });
+    workerRequestRef.current = request;
+    try {
+      const data = await request;
+      if (workerRequestRef.current === request) setWorkerTasks(data.tasks);
+    } catch {
+      // Keep the last live headlines until the next poll.
+    } finally {
+      if (workerRequestRef.current === request) workerRequestRef.current = null;
+    }
+  }, [client]);
+  useEffect(() => {
+    if (!watchWorkers) {
+      workerRequestRef.current = null;
+      setWorkerTasks(null);
+    }
+  }, [watchWorkers]);
+  useDashboardPolling(refreshWorkers, watchWorkers ? 2500 : null);
 
   const tasks = snapshot?.tasks ?? [];
   const selectedIndex = tasks.findIndex((t) => t.task_id === selectedTaskId);
@@ -294,13 +311,11 @@ export const App: React.FC = () => {
     statusFilter !== "all" || executorFilter || cwdFilter || searchQuery.trim()
   );
 
-  // On wide viewports, keep the latest visible task selected so the right detail pane is never left blank.
+  // Explicit jumps can outlive the bounded list, even after a successful refresh.
   useEffect(() => {
-    if (isNarrow || view !== "tasks" || tasks.length === 0) return;
-    if (!selectedTaskId || !tasks.some((t) => t.task_id === selectedTaskId)) {
-      setSelectedTaskId(tasks[0]!.task_id);
-    }
-  }, [isNarrow, view, tasks, selectedTaskId]);
+    if (isNarrow || view !== "tasks" || selectedTask || (selection && selection.source !== "list")) return;
+    setSelection(tasks[0] ? { id: tasks[0].task_id, source: "list" } : null);
+  }, [isNarrow, view, tasks, selectedTask, selection]);
 
   const resetTaskFilters = useCallback(() => {
     setStatusFilter("all");
@@ -309,8 +324,18 @@ export const App: React.FC = () => {
     setSearchQuery("");
   }, []);
 
-  const selectTask = useCallback((taskId: string) => {
-    setSelectedTaskId(taskId);
+  const releaseTaskJump = () => {
+    if (selection && selection.source !== "list") setSelection(null);
+  };
+
+  const returnToLegion = () => {
+    setView("legions");
+    setMobileShowDetail(false);
+    setSelection(null);
+  };
+
+  const selectTask = useCallback((taskId: string, source: TaskSource = "list") => {
+    setSelection({ id: taskId, source });
     setMobileShowDetail(true);
   }, []);
 
@@ -320,22 +345,29 @@ export const App: React.FC = () => {
   }, []);
 
   const handleJumpToTask = useCallback((taskId: string) => {
+    setFocusLegionRequest(null);
     setView("tasks");
-    selectTask(taskId);
-    void fetchTasks({ silent: true });
-  }, [fetchTasks, selectTask]);
+    selectTask(taskId, "legion");
+    const knownMatch = appliedFiltersRef.current === filters && tasks.some((task) => task.task_id === taskId);
+    if (hasActiveFilters && !knownMatch) {
+      resetTaskFilters();
+    } else {
+      void fetchTasks({ silent: true });
+    }
+  }, [fetchTasks, filters, hasActiveFilters, resetTaskFilters, selectTask, tasks]);
 
   const handleRefresh = useCallback(() => {
     if (view === "legions") {
       setLegionRefreshTick((n) => n + 1);
-      void fetchTasks({ silent: true });
+      if (watchWorkers) void refreshWorkers();
+      else void fetchTasks({ silent: true });
     } else if (view === "stats") {
       setStatsRefreshTick((n) => n + 1);
       void fetchTasks({ silent: true });
     } else {
       void fetchTasks();
     }
-  }, [fetchTasks, view]);
+  }, [fetchTasks, refreshWorkers, view, watchWorkers]);
 
   const handleToggleFullscreen = useCallback(async () => {
     if (!client || !canToggleFullscreen) return;
@@ -371,16 +403,16 @@ export const App: React.FC = () => {
       } else if (e.key === "j" && tasks.length > 0 && view === "tasks") {
         e.preventDefault();
         const nextIdx = selectedIndex < tasks.length - 1 ? selectedIndex + 1 : 0;
-        setSelectedTaskId(tasks[nextIdx]!.task_id);
+        selectTask(tasks[nextIdx]!.task_id);
       } else if (e.key === "k" && tasks.length > 0 && view === "tasks") {
         e.preventDefault();
         const prevIdx = selectedIndex > 0 ? selectedIndex - 1 : tasks.length - 1;
-        setSelectedTaskId(tasks[prevIdx]!.task_id);
+        selectTask(tasks[prevIdx]!.task_id);
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [handleRefresh, isNarrow, mobileShowDetail, selectedIndex, tasks, view]);
+  }, [handleRefresh, isNarrow, mobileShowDetail, selectedIndex, selectTask, tasks, view]);
 
   const groupedTasks = useMemo(() => {
     if (groupMode !== "cwd") return null;
@@ -481,7 +513,8 @@ export const App: React.FC = () => {
 
   const liveByTaskId = useMemo(() => {
     const map: Record<string, { headline?: string; liveness?: string; startedAt?: string }> = {};
-    for (const t of tasks) {
+    const liveTasks = workerTasks ? [...tasks.filter((t) => t.status !== "running"), ...workerTasks] : tasks;
+    for (const t of liveTasks) {
       map[t.task_id] = {
         headline: t.live_headline || t.result_summary || t.error,
         liveness: t.liveness,
@@ -489,7 +522,7 @@ export const App: React.FC = () => {
       };
     }
     return map;
-  }, [tasks]);
+  }, [tasks, workerTasks]);
 
   const showListColumn = !isNarrow || !mobileShowDetail || view !== "tasks";
   const showDetailColumn = view === "tasks" && (!isNarrow || mobileShowDetail);
@@ -513,7 +546,7 @@ export const App: React.FC = () => {
                 role="tab"
                 aria-selected={view === "legions"}
                 className={view === "legions" ? "active" : ""}
-                onClick={() => setView("legions")}
+                onClick={() => fromLegion ? returnToLegion() : setView("legions")}
               >
                 <CrownIcon size={11} />
                 <span>Legions</span>
@@ -645,22 +678,26 @@ export const App: React.FC = () => {
       </header>
 
       {/* Main Content with smooth view enter transitions */}
-      {view === "legions" && client ? (
-        <div key="view-legions" className="view-stage">
-          <LegionView
-            client={client}
-            focusRequest={focusLegionRequest}
-            isNarrow={isNarrow}
-            nowMs={nowMs}
-            liveByTaskId={liveByTaskId}
-            refreshTick={legionRefreshTick}
-            onRefreshingChange={setLegionRefreshing}
-            onLegionsMeta={handleLegionsMeta}
-            onJumpToTask={handleJumpToTask}
-            onToast={showToast}
-          />
-        </div>
-      ) : view === "stats" && client ? (
+      {/* LegionView owns the selected Legion and tab. Hide it during a jump to pause its effects. */}
+      {client && (view === "legions" || fromLegion) && (
+        <React.Activity mode={view === "legions" ? "visible" : "hidden"}>
+          <div className="view-stage">
+            <LegionView
+              client={client}
+              focusRequest={focusLegionRequest}
+              isNarrow={isNarrow}
+              nowMs={nowMs}
+              liveByTaskId={liveByTaskId}
+              refreshTick={legionRefreshTick}
+              onRefreshingChange={setLegionRefreshing}
+              onLegionsMeta={handleLegionsMeta}
+              onJumpToTask={handleJumpToTask}
+              onToast={showToast}
+            />
+          </div>
+        </React.Activity>
+      )}
+      {view === "stats" && client ? (
         <div key="view-stats" className="view-stage">
           <StatsHealthView
             client={client}
@@ -670,7 +707,7 @@ export const App: React.FC = () => {
             onToast={showToast}
           />
         </div>
-      ) : (
+      ) : view === "tasks" ? (
         <div key="view-tasks" className="view-stage">
           <main className={`workspace ${isNarrow ? "narrow" : "split"}`}>
           {showListColumn && (
@@ -679,7 +716,7 @@ export const App: React.FC = () => {
               {hasRunning && <div className="macro-progress-bar" />}
 
               {/* Compact Fleet Summary + Filters */}
-              <div className="filter-panel">
+              <div className="filter-panel" onChange={releaseTaskJump}>
                 <div className="status-pills">
                   {(
                     [
@@ -700,7 +737,10 @@ export const App: React.FC = () => {
                         key={st}
                         type="button"
                         className={`filter-chip xs ${statusFilter === st ? "active" : ""} ${st === "running" && c > 0 ? "is-running" : ""}`}
-                        onClick={() => setStatusFilter(st)}
+                        onClick={() => {
+                          releaseTaskJump();
+                          setStatusFilter(st);
+                        }}
                       >
                         {statusLabel(st)}
                         <span className="chip-count">{c}</span>
@@ -835,24 +875,26 @@ export const App: React.FC = () => {
           )}
 
           {showDetailColumn && (
-            client && selectedTask ? (
+            client && selectedTaskId ? (
               <TaskDetail
                 client={client}
+                taskId={selectedTaskId}
                 taskSummary={selectedTask}
                 nowMs={nowMs}
                 isNarrow={isNarrow}
                 onBack={() => setMobileShowDetail(false)}
+                onBackToLegion={fromLegion ? returnToLegion : undefined}
                 onPrev={
                   selectedIndex > 0
-                    ? () => setSelectedTaskId(tasks[selectedIndex - 1]!.task_id)
+                    ? () => selectTask(tasks[selectedIndex - 1]!.task_id)
                     : undefined
                 }
                 onNext={
                   selectedIndex >= 0 && selectedIndex < tasks.length - 1
-                    ? () => setSelectedTaskId(tasks[selectedIndex + 1]!.task_id)
+                    ? () => selectTask(tasks[selectedIndex + 1]!.task_id)
                     : undefined
                 }
-                onSelectTask={selectTask}
+                onSelectTask={(id) => selectTask(id, "direct")}
                 onTaskChanged={() => void fetchTasks({ silent: true })}
                 onToast={showToast}
               />
@@ -896,7 +938,7 @@ export const App: React.FC = () => {
           )}
           </main>
         </div>
-      )}
+      ) : null}
 
       {toast && (
         <div className={`toast toast-${toast.tone}`} role="status">
