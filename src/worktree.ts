@@ -20,6 +20,8 @@ function git(cwd: string, args: string[]): string {
   }).replace(/\r?\n$/, "");
 }
 
+export { git as worktreeGit };
+
 export interface GitStatusFile {
   status: string;
   path: string;
@@ -989,6 +991,7 @@ function emptyCleanReport(params: {
 /** Safely cleans selected or stale managed worktrees with fail-closed symlink & unmerged guards. */
 export function cleanManagedWorktrees(options: {
   taskIds?: string[];
+  expectedHeadCommit?: string;
   all?: boolean;
   olderThanMs?: number;
   dryRun?: boolean;
@@ -1192,6 +1195,9 @@ export function cleanManagedWorktrees(options: {
         );
         const rechecked = inspectWorktreeGitState(canonicalTarget);
         const freshReasons: ManagedWorktreeBlockReason[] = [];
+        if (options.expectedHeadCommit && rechecked.headCommit !== options.expectedHeadCommit) {
+          freshReasons.push("unverified_git");
+        }
         if (rechecked.kind !== "worktree") {
           freshReasons.push("orphan_dir");
         }
