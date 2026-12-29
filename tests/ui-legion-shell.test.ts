@@ -1,0 +1,312 @@
+// @vitest-environment happy-dom
+import { readFileSync } from "node:fs";
+import { act, createElement } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { App } from "../ui/src/App";
+import { createDashboardClient, type DashboardClient } from "../ui/src/client";
+import { LegionBoardTab } from "../ui/src/components/LegionBoardTab";
+import { LegionView, type FocusLegionRequest } from "../ui/src/components/LegionView";
+import type { LegionBoardMessage } from "../ui/src/types";
+
+vi.mock("../ui/src/client", () => ({ createDashboardClient: vi.fn() }));
+
+const timestamp = "2026-12-29T00:00:00Z";
+const channels = ["main", "ops"].map((name) => ({ name, createdAt: timestamp, members: [] }));
+
+function post(seq: number, channel = "main", legionId = "alpha"): LegionBoardMessage {
+  return {
+    seq, channel, legionId, timestamp, author: "worker", text: `${legionId} post ${seq}`,
+    mentions: [], channelMentions: [], citations: [], tags: [], screenshots: [],
+  };
+}
+
+let root: Root;
+let container: HTMLDivElement;
+const find = <T extends HTMLElement = HTMLElement>(selector: string) => container.querySelector<T>(selector)!;
+
+beforeEach(() => {
+  vi.useFakeTimers();
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  container = document.body.appendChild(document.createElement("div"));
+  root = createRoot(container);
+});
+
+afterEach(() => {
+  act(() => root.unmount());
+  container.remove();
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+  vi.useRealTimers();
+});
+
+async function click(label: string) {
+  const button = [...container.querySelectorAll("button")].find((b) =>
+    b.getAttribute("role") === "tab" ? b.firstElementChild?.textContent === label : b.textContent.trim() === label
+  );
+  expect(button, label).toBeDefined();
+  await act(async () => button!.click());
+}
+
+function loadStyles() {
+  const style = container.appendChild(document.createElement("style"));
+  style.textContent = readFileSync("ui/src/styles.css", "utf8");
+}
+
+async function openDrawer() {
+  const trigger = find<HTMLButtonElement>('[aria-label="Toggle Legion list"]');
+  await act(async () => trigger.click());
+  expect(trigger.getAttribute("aria-expanded")).toBe("true");
+  expect(find(".legion-sidebar").hasAttribute("inert")).toBe(false);
+  return trigger;
+}
+
+async function switchLegion(title: string) {
+  const trigger = await openDrawer();
+  const card = [...container.querySelectorAll<HTMLButtonElement>(".legion-card")].find(
+    (item) => item.querySelector(".task-card-title")?.textContent === title
+  );
+  await act(async () => card!.click());
+  expect(trigger.getAttribute("aria-expanded")).toBe("false");
+  expect(find(".legion-sidebar").hasAttribute("inert")).toBe(true);
+}
+
+async function mount({ ids = ["alpha"], narrow = true, working = 1, canMutate = true } = {}) {
+  const counts = { total: 1, working, waiting: 0, stopped: 0, killed: 0, messages: 432, doneCount: 0 };
+  const client = {
+    capabilities: { canMutateLegions: canMutate },
+    listLegions: vi.fn(async () => ({
+      can_mutate_legions: canMutate,
+      legions: ids.map((id) => ({ legion_id: id, title: id, status: "active", counts, updated_at: timestamp })),
+    })),
+    getLegionOverview: vi.fn(async (id: string) => ({
+      legion: { legionId: id, title: id, status: "active", channels },
+      counts, members: [{ name: "worker", role: "worker", status: working ? "working" : "waiting", taskIds: [] }],
+      recentScreenshots: [], latestMessages: [post(2, "ops", id)],
+      stalls: [{ kind: "unanswered_mention", seq: 2, message: "Needs reply", recommendedAction: "Reply" }],
+    })),
+    getLegionBoard: vi.fn(async ({ legionId }: { legionId: string }) => ({
+      channels, messages: [post(1, "main", legionId), post(2, "ops", legionId)],
+    })),
+    getExecutors: async () => ({ executors: [], default_executor: "" }),
+    getLegionRaw: async () => ({ exists: false }),
+    runLegionAction: vi.fn(async () => ({})),
+  };
+  const render = (focusRequest?: FocusLegionRequest, isNarrow = narrow) => act(async () => {
+    root.render(createElement(LegionView, {
+      client: client as unknown as DashboardClient, isNarrow, focusRequest,
+      nowMs: Date.parse(timestamp), liveByTaskId: {}, onJumpToTask: vi.fn(), onToast: vi.fn(),
+    }));
+  });
+  await render();
+  return { client, render };
+}
+
+it("reserves scrollbar space on the mounted Legion panes and separates the collapsed preview from the header", async () => {
+  await mount({ narrow: false });
+  loadStyles();
+  const gutter = (selector: string) => {
+    expect(getComputedStyle(find(selector)).getPropertyValue("scrollbar-gutter"), selector).toBe("stable");
+  };
+  gutter(".legion-sidebar .task-list-scroll");
+  gutter(".legion-ov-scroll");
+  const preview = getComputedStyle(find('.ov-thread-head[aria-expanded="false"] + .ov-thread-now'));
+  expect(parseFloat(preview.paddingTop) + parseFloat(preview.marginTop || "0")).toBeGreaterThan(0);
+  for (const [tab, pane] of [["Flow", ".graph-stage-scroll"], ["Board", ".board-feed"],
+    ["Members", ".legion-members-pane"], ["Raw", ".legion-raw-pre"]]) {
+    await click(tab);
+    gutter(pane);
+  }
+});
+
+it("opens the shared list left of the title for one Legion and closes it for creation", async () => {
+  await mount();
+  const title = find("h2.legion-title.truncate");
+  expect(title.textContent).toBe("alpha");
+  expect(title.previousElementSibling?.querySelector(".legion-menu-trigger")).toBeTruthy();
+  expect(find(".legion-compact-row select")).toBeNull();
+  const trigger = await openDrawer();
+  expect(trigger.getAttribute("aria-controls")).toBe(find(".legion-sidebar").id);
+  expect(find(".legion-sidebar-head .mono").textContent).toBe("1");
+  expect(find(".legion-card.selected").textContent).toContain("1 active");
+  await click("New");
+  expect(trigger.getAttribute("aria-expanded")).toBe("false");
+  expect(find('[role="dialog"]')).toBeTruthy();
+});
+
+it("dismisses the drawer on Escape, backdrop and resize, reusing the desktop cards", async () => {
+  const { render } = await mount({ ids: ["alpha", "beta"] });
+  loadStyles();
+  const sidebar = find(".legion-sidebar");
+  const card = find(".legion-card");
+  expect(getComputedStyle(sidebar).transform).toBe("translateX(-100%)");
+  const trigger = await openDrawer();
+  expect(document.activeElement).toBe(find('[aria-label="Close Legion list"]'));
+  await act(async () => { window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" })); });
+  expect(document.activeElement).toBe(trigger);
+  expect(sidebar.hasAttribute("inert")).toBe(true);
+  await openDrawer();
+  await act(async () => find(".legion-drawer-backdrop.open").click());
+  expect(trigger.getAttribute("aria-expanded")).toBe("false");
+  await openDrawer();
+  await render(undefined, false);
+  expect(trigger.disabled).toBe(true);
+  expect(find(".legion-drawer-backdrop")).toBeNull();
+  expect(find(".legion-card")).toBe(card);
+  expect(sidebar.hasAttribute("inert")).toBe(false);
+  await render(undefined, true);
+  expect(trigger.disabled).toBe(false);
+  expect(sidebar.hasAttribute("inert")).toBe(true);
+  await switchLegion("beta");
+  expect(find("h2.legion-title").textContent).toBe("beta");
+  expect(find(".legion-card.selected .task-card-title").textContent).toBe("beta");
+});
+
+it("requires confirmation to finish and warns about working members", async () => {
+  const { client } = await mount();
+  await click("Finish");
+  expect(find('[role="alert"]').textContent).toContain("1 member is still working");
+  await click("Cancel");
+  expect(client.runLegionAction).not.toHaveBeenCalled();
+  await click("Finish");
+  await click("Confirm Finish");
+  expect(client.runLegionAction).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({ action: "finish", legion_id: "alpha" })
+  );
+});
+
+it("exposes the drawer without granting read-only users mutation controls", async () => {
+  await mount({ canMutate: false });
+  await openDrawer();
+  expect(find(".legion-sidebar-head .btn")).toBeNull();
+  expect(find('[title="Mark legion finished"]')).toBeNull();
+});
+
+it("keeps creation accessible from the empty drawer", async () => {
+  await mount({ ids: [] });
+  await openDrawer();
+  expect(find(".sidebar-empty-title").textContent).toBe("No legions yet");
+  await click("New");
+  expect(find('[role="dialog"]')).toBeTruthy();
+});
+
+it.each([390, 1024])("keeps both topbar icon buttons at 26px with no padding at %ipx", async (width) => {
+  vi.stubGlobal("innerWidth", width);
+  const { client } = await mount();
+  vi.mocked(createDashboardClient).mockResolvedValue({
+    ...client,
+    capabilities: { canToggleFullscreen: true, canMutateLegions: true },
+    getDisplayMode: () => "inline",
+    onDisplayModeChange: vi.fn(),
+    onCapabilitiesChange: vi.fn(),
+    onBootstrap: vi.fn(),
+    dispose: vi.fn(),
+    listTasks: async () => ({ tasks: [], status_counts: {}, facets: { executors: [], cwds: [] } }),
+  } as unknown as DashboardClient);
+  await act(async () => root.render(createElement(App)));
+  loadStyles();
+  expect(!!find(".theme-cycle-btn")).toBe(width === 390);
+  const buttons = container.querySelectorAll(".icon-btn.topbar-refresh-btn");
+  expect(buttons).toHaveLength(2);
+  for (const button of buttons) {
+    const style = getComputedStyle(button);
+    expect([style.width, style.height]).toEqual(["26px", "26px"]);
+    expect([style.paddingLeft, style.paddingRight, style.paddingTop, style.paddingBottom].map(parseFloat))
+      .toEqual([0, 0, 0, 0]);
+    expect(button.querySelector("svg")?.getAttribute("width")).toBe("13");
+  }
+});
+
+it("opens the requested channel, consumes Ping once and isolates tabs across a forced focus change", async () => {
+  vi.spyOn(Element.prototype, "scrollHeight", "get").mockReturnValue(2500);
+  const scroll = vi.spyOn(Element.prototype, "scrollTo");
+  const { client, render } = await mount({ ids: ["alpha", "beta"], working: 0 });
+  expect(client.getLegionOverview).toHaveBeenCalledTimes(1);
+  expect(client.getLegionBoard).toHaveBeenCalledTimes(1);
+  expect(find(".sw-utab-count").textContent).toBe("432");
+  await act(async () => find(".attention-bar-head").click());
+  await click("Open board");
+  const target = () => find<HTMLSelectElement>('[aria-label="Target channel"]').value;
+  expect(target()).toBe("ops");
+  await click("Members");
+  await click("Ping");
+  const draft = () => find<HTMLTextAreaElement>(".composer-textarea").value;
+  expect(draft()).toBe("@worker ");
+  await click("Overview");
+  await click("Board");
+  expect(draft()).toBe("");
+  expect(find(".board-feed").scrollTop).toBe(2500);
+  expect(scroll).not.toHaveBeenCalled();
+  await click("Filters");
+  await click("Finish");
+  expect(find('[role="alert"]').textContent).not.toContain("still working");
+  await render({ legionId: "beta", nonce: 1 });
+  expect(client.getLegionOverview).toHaveBeenCalledTimes(2);
+  expect(client.getLegionBoard).toHaveBeenCalledTimes(2);
+  expect(find('[role="alert"]')).toBeNull();
+  expect(find(".board-toolbar .collapse-wrap.open")).toBeNull();
+  expect(find(".board-feed").textContent).toContain("beta post 1");
+  expect(target()).toBe("main");
+});
+
+it("discards a superseded load when the user switches during an in-flight refresh", async () => {
+  const { client, render } = await mount({ ids: ["alpha", "beta"] });
+  let reject!: (reason: Error) => void;
+  client.getLegionBoard.mockImplementationOnce(() => new Promise((_, fail) => { reject = fail; }));
+  await render({ legionId: "alpha", nonce: 1 });
+  await switchLegion("beta");
+  expect(find(".legion-tab-content")).toBeNull();
+  await act(async () => reject(new Error("stale failure")));
+  expect(find(".callout.err")).toBeNull();
+  expect(find(".ov-thread-now").textContent).toContain("beta post 2");
+  expect(client.getLegionOverview.mock.calls.map(([id]) => id)).toEqual(["alpha", "alpha", "beta"]);
+});
+
+it("clears the previous feed on a failed switch and keeps the drawer available for recovery", async () => {
+  const { client } = await mount({ ids: ["alpha", "beta"] });
+  await click("Board");
+  client.getLegionBoard.mockRejectedValueOnce(new Error("Board unavailable"));
+  await switchLegion("beta");
+  expect(find(".callout.err").textContent).toContain("Board unavailable");
+  expect(find(".legion-tab-content")).toBeNull();
+  await switchLegion("alpha");
+  expect(find(".callout.err")).toBeNull();
+  expect(find(".board-feed").textContent).toContain("alpha post 1");
+});
+
+it("pins on entry, layout settlement and channel changes, then follows visible new sequences past the cap", async () => {
+  const height = vi.spyOn(Element.prototype, "scrollHeight", "get").mockReturnValue(15000);
+  const scroll = vi.spyOn(Element.prototype, "scrollTo").mockImplementation(() => {});
+  const render = (start: number, initialChannel?: string) => act(async () => {
+    root.render(createElement(LegionBoardTab, {
+      client: {} as DashboardClient, legionId: "alpha", channels, initialChannel, members: [],
+      messages: Array.from({ length: 300 }, (_, i) => post(start + i)),
+      canMutate: true, nowMs: Date.parse(timestamp), onRefresh: vi.fn(), onJumpToTask: vi.fn(), onToast: vi.fn(),
+    }));
+  });
+  await render(1);
+  const feed = find(".board-feed");
+  expect(feed.scrollTop).toBe(15000);
+  height.mockReturnValue(16000);
+  act(() => vi.advanceTimersToNextFrame());
+  expect(feed.scrollTop).toBe(16000);
+  expect(scroll).not.toHaveBeenCalled();
+  await render(2);
+  expect(scroll).toHaveBeenCalledExactlyOnceWith({ top: 16000, behavior: "smooth" });
+  await act(async () => {
+    feed.scrollTop = 5000;
+    feed.dispatchEvent(new Event("scroll"));
+  });
+  const follow = find<HTMLInputElement>(".board-toolbar input[type=checkbox]");
+  expect(follow.checked).toBe(false);
+  await render(3);
+  expect(feed.scrollTop).toBe(5000);
+  await act(async () => follow.click());
+  expect(feed.scrollTop).toBe(16000);
+  height.mockReturnValue(1800);
+  await render(3, "ops");
+  expect(feed.scrollTop).toBe(1800);
+  expect(find<HTMLSelectElement>('[aria-label="Target channel"]').value).toBe("ops");
+  await render(4, "ops");
+  expect(scroll).toHaveBeenCalledTimes(1);
+});
