@@ -98,8 +98,8 @@ function main(): void {
           'Expected model-visible MCP tool "marshai_dashboard" to be registered in src/ui/mcp-app.ts'
         );
         assert.ok(
-          modelVisibleTools.includes("marshai_legion"),
-          'Expected model-visible MCP tool "marshai_legion" to be registered in src/legion/tools.ts'
+          modelVisibleTools.includes("marshai_mission"),
+          'Expected model-visible MCP tool "marshai_mission" to be registered in src/legion/tools.ts'
         );
         assert.ok(
           modelVisibleTools.includes("marshai_board"),

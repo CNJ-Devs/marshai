@@ -57,6 +57,27 @@ afterEach(() => {
 });
 
 describe("LegionEngine & store safety", () => {
+  it("defaults legacy Legion metadata to mission on read and preserves explicit kinds in dashboard lists", () => {
+    const home = makeTempDir();
+    const engine = new LegionEngine({ marshaiHome: home, runner: new TaskRunner({ marshaiHome: home }) });
+    const dashboard = new MarshaiDashboardService({
+      marshaiHome: home, mode: "http", runtimeInfoFn: () => { throw new Error("unused"); },
+    });
+    const { legion } = engine.createLegion({ title: "Legacy", cwd: home });
+    const { metaPath } = getLegionPaths(legion.legionId, home);
+    const legacy = JSON.stringify({ ...legion, kind: undefined });
+    fs.writeFileSync(metaPath, legacy);
+    expect(engine.getStatus(legion.legionId).legion).toMatchObject({ ...legion, kind: "mission" });
+    expect(dashboard.listLegions().legions).toMatchObject([{ kind: "mission", title: "Legacy" }]);
+    expect(fs.readFileSync(metaPath, "utf8")).toBe(legacy);
+
+    fs.writeFileSync(metaPath, JSON.stringify({ ...legion, kind: "wargame" }));
+    engine.setTitle(legion.legionId, "Exercise");
+    expect(dashboard.listLegions().legions).toMatchObject([{ kind: "wargame", title: "Exercise" }]);
+    fs.writeFileSync(metaPath, JSON.stringify({ ...legion, kind: "unknown" }));
+    expect(dashboard.listLegions().legions).toEqual([]);
+  });
+
   it("applies Commander settings without changing worker activity across monitor and dashboard reads", async () => {
     const home = makeTempDir();
     const configPath = path.join(home, "config.json");
@@ -77,7 +98,7 @@ describe("LegionEngine & store safety", () => {
     const [ct, st] = InMemoryTransport.createLinkedPair();
     await Promise.all([server.connect(st), client.connect(ct)]);
     const call = (args: Record<string, unknown>) => client.callTool({
-      name: "marshai_legion",
+      name: "marshai_mission",
       arguments: { action: "configure_member", legion_id: legionId, name: "builder", ...args },
     });
     const minute = 60_000;

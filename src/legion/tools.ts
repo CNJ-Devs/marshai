@@ -73,18 +73,17 @@ export interface RegisterLegionToolsOptions {
   onLifecycleLog?: (level: LoggingLevel, data: Record<string, unknown>) => void;
 }
 
-/** Registers `marshai_legion` and `marshai_board` MCP tools for multi-agent legion orchestration. */
 export function registerLegionTools(
   server: McpServer,
   engine: LegionEngine,
   options?: RegisterLegionToolsOptions
 ): void {
   server.registerTool(
-    "marshai_legion",
+    "marshai_mission",
     {
-      title: "Manage Multi-Agent Legion",
+      title: "Manage Multi-Agent Missions",
       description:
-        "Create, inspect, and orchestrate a persistent multi-agent MarshAI legion (workers, shard groups, fork, warm model switching, channels, plans, stall checks, and overview).",
+        "Create and coordinate a persistent mission for a MarshAI Legion. Manage workers, shard groups, forks, warm model switches, channels, and plans. Check for stalls or view progress.",
       annotations: WORKSPACE_MUTATING_ANNOTATIONS,
       inputSchema: {
         action: z
@@ -104,7 +103,7 @@ export function registerLegionTools(
             "finish",
             "overview",
           ])
-          .describe("Legion operation to execute."),
+          .describe("Mission operation to execute."),
         legion_id: z.string().optional().describe("Target legion ID (required for most actions except create/list/models)."),
         title: z.string().optional().describe("Legion title (for create/title)."),
         goal: z.string().optional().describe("Legion goal description."),
@@ -219,7 +218,7 @@ export function registerLegionTools(
               options?.resolveEffectiveSandbox?.(args.executor, args.sandbox) ?? args.sandbox;
             if (effectiveSandbox === "danger-full-access" && options?.confirmHighRiskAction) {
               const check = await options.confirmHighRiskAction({
-                action: "marshai_legion(add, sandbox=danger-full-access)",
+                action: "marshai_mission(add, sandbox=danger-full-access)",
                 message: `Allow adding worker "${args.name}" to legion "${args.legion_id}" with sandbox="danger-full-access"?`,
                 detail: "danger-full-access disables workspace sandbox containment for the spawned worker CLI.",
                 signal: extra?.signal,
@@ -303,7 +302,7 @@ export function registerLegionTools(
             }
             if (args.force === true && options?.confirmHighRiskAction) {
               const check = await options.confirmHighRiskAction({
-                action: "marshai_legion(kill, force=true)",
+                action: "marshai_mission(kill, force=true)",
                 message: `Force-kill legion member "${args.name}" in "${args.legion_id}"?`,
                 detail: "force=true bypasses dirty-worktree protection and removes the member's managed worktree.",
                 signal: extra?.signal,

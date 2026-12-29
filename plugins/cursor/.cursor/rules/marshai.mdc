@@ -9,7 +9,7 @@ alwaysApply: false
 When delegating work through the `marshai` MCP server from Cursor:
 
 1. **Discover first**: Call `marshai_list` to verify enabled executor profiles, active strategy, and workspace roots before dispatching.
-2. **Isolate concurrent edits**: Pass `worktree: true` on `marshai_run` (or `workspace: "share"` / `"branch"` on `marshai_legion(action="add")`) whenever running parallel coding agents so working trees never collide.
+2. **Isolate concurrent edits**: Pass `worktree: true` on `marshai_run` (or `workspace: "share"` / `"branch"` on `marshai_mission(action="add")`) whenever running parallel coding agents so working trees never collide.
 3. **Preserve Context Firewall**: Rely on structured task results (`status`, `summary`, `changed_files`, `commands_run`, `blockers`, `next_steps`). Only pass `include_raw: true` or large `tail_lines` when debugging a failure or inspecting a `use_output_schema: false` analysis.
 4. **Zero-polling waits**: For long-running tasks or multi-agent Legions, prefer background `marshai wait <task_id>` or `marshai legion wait <legion_id> --since <seq>` over tight `marshai_status` polling loops.
 5. **Visual inspection**: Call `marshai_dashboard({})` for inline status or open files directly via `cursor://file/...` links in the MarshAI dashboard.

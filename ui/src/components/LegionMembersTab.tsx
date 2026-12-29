@@ -714,7 +714,7 @@ export const LegionMembersTab: React.FC<LegionMembersTabProps> = ({
           retiredWorkers.length === 0 && (
             <div className="empty-state compact">
               <div className="muted xs">
-                No specialists deployed yet — add a worker above or via <code>marshai_legion</code>.
+                No specialists deployed yet — add a worker above or via <code>marshai_mission</code>.
               </div>
             </div>
           )}

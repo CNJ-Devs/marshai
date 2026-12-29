@@ -2155,6 +2155,17 @@ body,
   flex-shrink: 0;
 }
 
+.legion-kind-filter {
+  margin: 8px 8px 0;
+  flex-shrink: 0;
+}
+
+.legion-kind-filter button {
+  flex: 1;
+  justify-content: center;
+  min-height: 24px;
+}
+
 .legion-header {
   padding-bottom: 0;
 }

@@ -486,7 +486,7 @@ describe("Claude Channels, HostEventDispatcher, Standard MCP Tasks & .mcpb (PR #
     await Promise.all([server.connect(st), client.connect(ct)]);
     try {
       const createdRes = await client.callTool({
-        name: "marshai_legion",
+        name: "marshai_mission",
         arguments: { action: "create", title: "Channel Legion", cwd: repo },
       });
       const legionId = (
@@ -589,6 +589,7 @@ describe("Claude Channels, HostEventDispatcher, Standard MCP Tasks & .mcpb (PR #
     expect(fs.existsSync(built.archivePath)).toBe(true);
     expect(built.manifest.manifest_version).toBe("0.3");
     expect(built.manifest.name).toBe("marshai");
+    expect(built.manifest.tools.map((tool) => tool.name)).toContain("marshai_mission");
     expect(built.manifest.server.mcp_config.env.MARSHAI_HOST).toBe("claude");
     expect(built.fileCount).toBeGreaterThanOrEqual(6);
 
@@ -627,6 +628,7 @@ describe("Claude Channels, HostEventDispatcher, Standard MCP Tasks & .mcpb (PR #
         await mcpbClient.connect(transport);
         const { tools } = await mcpbClient.listTools();
         expect(tools.some((t) => t.name === "marshai_run")).toBe(true);
+        expect(tools.some((t) => t.name === "marshai_mission")).toBe(true);
         const dashRes = await mcpbClient.readResource({ uri: "ui://marshai/dashboard.html" });
         const html = (dashRes.contents[0] as { text?: string } | undefined)?.text ?? "";
         expect(html).toContain("MarshAI");

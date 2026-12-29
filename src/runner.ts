@@ -137,7 +137,7 @@ export function wrapExecutorPrompt(
     : "";
   if (context.legion) {
     const ch = context.legion.primaryChannel ?? "main";
-    return `[MarshAI Executor Context: role=executor, task_id=${context.taskId}, executor=${context.executor}, depth=${context.depth}, legion_id=${context.legion.legionId}, member=@${context.legion.memberName}, channel=#${ch}. You are a specialist worker inside a MarshAI Legion. Execute your task directly in cwd. You MAY use marshai_board (read/post) to ask questions, coordinate with @peers, or share [checkpoint]/[done] updates on #${ch}, but do NOT spawn nested tasks via marshai_run, marshai_resume, marshai_review, or marshai_legion.${noShellNote}]\n\n${prompt}`;
+    return `[MarshAI Executor Context: role=executor, task_id=${context.taskId}, executor=${context.executor}, depth=${context.depth}, legion_id=${context.legion.legionId}, member=@${context.legion.memberName}, channel=#${ch}. You are a specialist worker inside a MarshAI Legion. Execute your task directly in cwd. You MAY use marshai_board (read/post) to ask questions, coordinate with @peers, or share [checkpoint]/[done] updates on #${ch}, but do NOT spawn nested tasks via marshai_run, marshai_resume, marshai_review, or marshai_mission.${noShellNote}]\n\n${prompt}`;
   }
   return `[MarshAI Executor Context: role=executor, task_id=${context.taskId}, executor=${context.executor}, depth=${context.depth}. You are an execution worker dispatched by a Commander, not the Commander. Execute this task directly in cwd and do NOT delegate back through marshai_* tools.${noShellNote}]\n\n${prompt}`;
 }

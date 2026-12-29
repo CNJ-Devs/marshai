@@ -30,6 +30,7 @@ import type {
   LegionChannelRecord,
   LegionOverview,
   LegionPlanStep,
+  LegionRecord,
   LegionScreenshotRef,
   LegionTag,
   LegionWorkspaceMode,
@@ -180,6 +181,7 @@ export type LegionRawFileKind = "meta" | "members" | "board" | "plan" | "view";
 
 export interface DashboardLegionListItem {
   legion_id: string;
+  kind?: LegionRecord["kind"];
   title: string;
   goal?: string;
   cwd: string;
@@ -951,6 +953,7 @@ export class MarshaiDashboardService {
       const overview = this.getLegionOverview(rec.legionId);
       return {
         legion_id: rec.legionId,
+        kind: rec.kind,
         title: rec.title,
         ...(rec.goal ? { goal: rec.goal } : {}),
         cwd: rec.cwd,

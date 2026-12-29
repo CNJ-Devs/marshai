@@ -7,7 +7,7 @@ import { App } from "../ui/src/App";
 import { createDashboardClient, type DashboardClient } from "../ui/src/client";
 import { LegionBoardTab } from "../ui/src/components/LegionBoardTab";
 import { LegionView, type FocusLegionRequest } from "../ui/src/components/LegionView";
-import type { LegionBoardMessage } from "../ui/src/types";
+import type { DashboardLegionListItem, LegionBoardMessage } from "../ui/src/types";
 
 vi.mock("../ui/src/client", () => ({ createDashboardClient: vi.fn() }));
 
@@ -71,13 +71,19 @@ async function switchLegion(title: string) {
   expect(find(".legion-sidebar").hasAttribute("inert")).toBe(true);
 }
 
-async function mount({ ids = ["alpha"], narrow = true, working = 1, canMutate = true } = {}) {
+async function mount({
+  ids = ["alpha"], narrow = true, working = 1, canMutate = true,
+  kinds = {} as Record<string, DashboardLegionListItem["kind"]>,
+} = {}) {
   const counts = { total: 1, working, waiting: 0, stopped: 0, killed: 0, messages: 432, doneCount: 0 };
   const client = {
     capabilities: { canMutateLegions: canMutate },
     listLegions: vi.fn(async () => ({
       can_mutate_legions: canMutate,
-      legions: ids.map((id) => ({ legion_id: id, title: id, status: "active", counts, updated_at: timestamp })),
+      legions: ids.map((id) => ({
+        legion_id: id, title: id, status: "active", counts, updated_at: timestamp,
+        ...(kinds[id] ? { kind: kinds[id] } : {}),
+      })),
     })),
     getLegionOverview: vi.fn(async (id: string) => ({
       legion: { legionId: id, title: id, status: "active", channels },
@@ -101,6 +107,50 @@ async function mount({ ids = ["alpha"], narrow = true, working = 1, canMutate = 
   await render();
   return { client, render };
 }
+
+it.each([
+  { layout: "desktop sidebar", narrow: false },
+  { layout: "narrow drawer", narrow: true },
+])("filters Legion cards by type in the $layout without changing the open board", async ({ narrow }) => {
+  const { client } = await mount({
+    narrow, ids: ["legacy", "alpha", "beta"], kinds: { alpha: "mission", beta: "wargame" },
+  });
+  await click("Board");
+  if (narrow) await openDrawer();
+  const cards = () => [...container.querySelectorAll(".legion-sidebar .legion-card")].map((card) => [
+    card.querySelector(".task-card-title")?.textContent, card.querySelector(".chip")?.textContent,
+  ]);
+  const missions = [["legacy", "Mission"], ["alpha", "Mission"]];
+  const wargames = [["beta", "Wargame"]];
+  expect(find('.legion-kind-filter [aria-pressed="true"]').textContent).toBe("All");
+  expect(cards()).toEqual([...missions, ...wargames]);
+  await click("Mission");
+  expect(cards()).toEqual(missions);
+  await click("Wargame");
+  expect(cards()).toEqual(wargames);
+  expect(find(".legion-sidebar").hasAttribute("inert")).toBe(false);
+  expect(find(".legion-card.selected")).toBeNull();
+  expect(find(".board-feed").textContent).toContain("legacy post 1");
+  expect(client.listLegions).toHaveBeenCalledTimes(1);
+  await click("All");
+  expect(cards()).toEqual([...missions, ...wargames]);
+  expect(find('.legion-card[aria-current="true"] .task-card-title').textContent).toBe("legacy");
+});
+
+it("keeps the selected Legion through an empty filter and a background refresh", async () => {
+  const { client, render } = await mount({ ids: ["alpha", "beta"] });
+  await render({ legionId: "beta", nonce: 1 });
+  await openDrawer();
+  await click("Wargame");
+  expect(find(".legion-card")).toBeNull();
+  expect(find(".sidebar-empty-title").textContent).toBe("No wargames");
+  await act(async () => { window.dispatchEvent(new Event("focus")); });
+  expect(client.getLegionOverview.mock.calls.map(([id]) => id)).toEqual(["alpha", "beta", "beta"]);
+  expect(find("h2.legion-title").textContent).toBe("beta");
+  expect(find('.legion-kind-filter [aria-pressed="true"]').textContent).toBe("Wargame");
+  await click("Mission");
+  expect(find(".legion-card.selected .task-card-title").textContent).toBe("beta");
+});
 
 it("reserves scrollbar space on the mounted Legion panes and separates the collapsed preview from the header", async () => {
   await mount({ narrow: false });
