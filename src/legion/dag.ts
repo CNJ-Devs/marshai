@@ -38,7 +38,8 @@ const DagNodeSchema = DagNodeInputSchema.extend({
   taskId: z.string().refine(id => assertSafeTaskId(id) === id).optional(),
   dispatchedAt: z.string().optional(),
   dispatchOwner: z.object({
-    pid: z.number().int().positive(), pidStartedAt: z.string().optional(), threadId: z.number().int().optional(),
+    claimId: z.string().min(1), pid: z.number().int().positive(),
+    pidStartedAt: z.string().optional(), threadId: z.number().int().optional(),
   }).optional(),
   worktreeBaseCommit: z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/).optional(),
   upstreamContext: z.string().optional(),

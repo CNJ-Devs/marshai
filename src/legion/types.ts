@@ -43,7 +43,7 @@ export interface LegionDagNode extends LegionDagNodeInput {
   attempt: number;
   taskId?: string;
   dispatchedAt?: string;
-  dispatchOwner?: { pid: number; pidStartedAt?: string; threadId?: number };
+  dispatchOwner?: { claimId: string; pid: number; pidStartedAt?: string; threadId?: number };
   worktreeBaseCommit?: string;
   upstreamContext?: string;
   completedAt?: string;

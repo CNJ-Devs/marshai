@@ -32,6 +32,12 @@ function result(status: StructuredTaskResult["status"], summary = "Report"): Str
   return { status, summary, changed_files: [], commands_run: [], blockers: [], next_steps: [] };
 }
 
+function signal() {
+  let release!: () => void;
+  const ready = new Promise<void>(resolve => { release = resolve; });
+  return { ready, release };
+}
+
 function record(home: string, taskId: string, fields: Partial<TaskRecord> = {}): TaskRecord {
   const now = new Date().toISOString();
   const { logPath, outputPath } = getTaskPaths(taskId, home);
@@ -180,31 +186,73 @@ describe("persistent mission DAG", () => {
     const { home, legionId, seed, restart, run, node, members } = fixture();
     const taskId = seed();
     const dispatchedAt = node("root").dispatchedAt;
-    let release!: () => void;
-    let started!: () => void;
-    const waiting = new Promise<void>(resolve => { release = resolve; });
-    const entered = new Promise<void>(resolve => { started = resolve; });
+    const waiting = signal();
+    const entered = signal();
     run.mockImplementationOnce(async params => {
-      started();
-      await waiting;
+      entered.release();
+      await waiting.ready;
       const task = record(home, params.taskId!);
       saveTask(task, home);
       return task;
     });
     const first = restart().reconcileDag(legionId);
-    await entered;
+    await entered.ready;
     try {
       await Promise.all(Array.from({ length: 6 }, () => restart().reconcileDag(legionId)));
       expect(run).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ taskId }));
       expect(node("root")).toMatchObject({ status: "dispatching", taskId, dispatchedAt, attempt: 3 });
     } finally {
-      release();
+      waiting.release();
       await first;
     }
     await restart().reconcileDag(legionId);
     expect(node("root")).toMatchObject({ status: "running", taskId, dispatchedAt, attempt: 3 });
     expect(members()[1]).toMatchObject({ currentTaskId: taskId, taskIds: [taskId] });
     expect(run).toHaveBeenCalledTimes(1);
+  });
+
+  it("ignores a late supervisor failure after the same task ID has been reclaimed during fan-out", async () => {
+    const { home, legionId, add, restart, run, node, board, finish } = fixture();
+    const deadPid = Number(execFileSync(process.execPath, ["-p", "process.pid"], { encoding: "utf8" }));
+    const handedOff = signal(), finishSibling = signal(), replacementStarted = signal(), publish = signal();
+    const launch = run.getMockImplementation()!;
+    run.mockImplementationOnce(async params => {
+      await params.legionContext!.onSupervisorReady!(deadPid);
+      handedOff.release();
+      throw new Error("Supervisor exited before startup");
+    }).mockImplementationOnce(async params => {
+      await finishSibling.ready;
+      return launch(params);
+    }).mockImplementationOnce(async params => {
+      replacementStarted.release();
+      await publish.ready;
+      return launch(params);
+    });
+    const first = add(
+      { id: "root", brief: "Start" }, { id: "sibling", brief: "Independent" },
+      { id: "join", brief: "Join", dependsOn: ["root", "sibling"] },
+    );
+    await handedOff.ready;
+    const taskId = node("root").taskId;
+    const takeover = restart().reconcileDag(legionId);
+    await replacementStarted.ready;
+    try {
+      finishSibling.release();
+      await first;
+      expect(node("root")).toMatchObject({ taskId, status: "dispatching", attempt: 1 });
+      await restart().reconcileDag(legionId);
+      expect(node("join").status).toBe("pending");
+      expect(board()).toEqual([]);
+      expect(run).toHaveBeenCalledTimes(3);
+    } finally {
+      publish.release();
+      await takeover;
+    }
+    expect(node("root")).toMatchObject({ taskId, status: "running", attempt: 1 });
+    await finish("sibling");
+    await finish("root");
+    expect(node("join").status).toBe("running");
+    expect(run).toHaveBeenCalledTimes(4);
   });
 
   it("admits one cross-process launcher while the recovered task still has no metadata", async () => {

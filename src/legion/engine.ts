@@ -91,7 +91,12 @@ interface DagDispatch {
   member: LegionMember;
   node: LegionDagNode;
   taskId: string;
+  claimId: string;
 }
+
+type DagObservation =
+  | { claimId: string; outcome: TaskRecord | Error }
+  | { claimId?: undefined; outcome: TaskRecord };
 
 // A launcher can outlive a failed attempt to publish its result. In the owning
 // process, track actual in-flight calls across engine instances as well as PID.
@@ -100,7 +105,7 @@ const activeDagLaunches = new Set<string>();
 function hasLiveDagLauncher(node: LegionDagNode): boolean {
   const owner = node.dispatchOwner;
   if (!owner) return false;
-  if (owner.pid === process.pid && owner.threadId === threadId) return activeDagLaunches.has(node.taskId!);
+  if (owner.pid === process.pid && owner.threadId === threadId) return activeDagLaunches.has(owner.claimId);
   return inspectRecordedProcess(owner).status !== "dead";
 }
 
@@ -1010,8 +1015,12 @@ export class LegionEngine {
     return member;
   }
 
-  private readDagTask(taskId: string, observed?: TaskRecord | Error): TaskRecord | Error | undefined {
-    const stored = loadTask(taskId, this.getHome());
+  private readDagTask(node: LegionDagNode, observation?: DagObservation): TaskRecord | Error | undefined {
+    const stored = loadTask(node.taskId!, this.getHome());
+    // A takeover keeps the task ID. A delayed result from the abandoned launch
+    // must not settle its replacement while the latter is still starting.
+    const observed = observation?.claimId && observation.claimId !== node.dispatchOwner?.claimId
+      ? undefined : observation?.outcome;
     if (!stored) return observed;
     if (stored.status !== "running") return stored;
     // A final save can fail after the executor exits. The owner still knows its outcome.
@@ -1019,7 +1028,7 @@ export class LegionEngine {
     return this.runner.reconcileTaskRecord(stored);
   }
 
-  private prepareDagBatch(legionId: string, observations: Map<string, TaskRecord | Error>) {
+  private prepareDagBatch(legionId: string, observations: Map<string, DagObservation>) {
     const home = this.getHome();
     const legion = this.requireLegion(legionId);
     const dag = loadDag(legionId, home) ?? { legionId, nodes: [], updatedAt: legion.updatedAt };
@@ -1055,7 +1064,7 @@ export class LegionEngine {
       if (node.status === "dispatching" || node.status === "running") {
         const taskId = node.taskId!;
         const member = members.get(node.memberName);
-        let observed = this.readDagTask(taskId, observations.get(taskId));
+        let observed = this.readDagTask(node, observations.get(taskId));
         if (!observed) {
           // Only a dispatch with no metadata and no live launcher can be replayed.
           if (node.status === "running" || legion.status !== "active") continue;
@@ -1129,28 +1138,30 @@ export class LegionEngine {
       const { pid, startedAt } = captureCurrentProcessIdentity();
       for (const node of ready) {
         const member = link(node);
-        node.dispatchOwner = { pid, pidStartedAt: startedAt, threadId };
-        launches.push({ legion, member, node, taskId: node.taskId! });
+        const claimId = crypto.randomUUID();
+        node.dispatchOwner = { claimId, pid, pidStartedAt: startedAt, threadId };
+        launches.push({ legion, member, node, taskId: node.taskId!, claimId });
       }
       saveMembers(legionId, [...members.values()], home);
       this.touchLegion(legion);
       saveDag(legionId, dag, home);
-      for (const launch of launches) activeDagLaunches.add(launch.taskId);
+      for (const launch of launches) activeDagLaunches.add(launch.claimId);
     } else if (changed) {
       this.touchLegion(legion);
     }
     return { dag, launches, events };
   }
 
-  private async dispatchDagNode({ legion, member, node, taskId }: DagDispatch): Promise<TaskRecord | Error> {
+  private async dispatchDagNode({ legion, member, node, taskId, claimId }: DagDispatch): Promise<TaskRecord | Error> {
     const { legionId } = legion;
     const home = this.getHome();
     const updateClaim = (update: (current: LegionDagNode) => void) => this.withLegionLock(legionId, () => {
       const dag = this.getDagStatus(legionId);
       const current = dag.nodes.find(entry => entry.taskId === taskId);
       const reserved = loadMembers(legionId, home).find(entry => entry.name === member.name);
-      if (current?.status !== "dispatching" || current.dispatchOwner?.pid !== process.pid ||
-          current.dispatchOwner.threadId !== threadId || reserved?.currentTaskId !== taskId ||
+      if (current?.status !== "dispatching" || current.dispatchOwner?.claimId !== claimId ||
+          current.dispatchOwner.pid !== process.pid || current.dispatchOwner.threadId !== threadId ||
+          reserved?.currentTaskId !== taskId ||
           this.requireLegion(legionId).status !== "active") {
         throw new Error(`Lost DAG dispatch claim for "${taskId}".`);
       }
@@ -1177,7 +1188,7 @@ export class LegionEngine {
           legionId, memberName: member.name, primaryChannel: "main",
           recoverWorktree: !!node.worktreeBaseCommit,
           onSupervisorReady: pid => updateClaim(current => {
-            current.dispatchOwner = { pid, pidStartedAt: captureProcessStartTime(pid) };
+            current.dispatchOwner = { claimId, pid, pidStartedAt: captureProcessStartTime(pid) };
           }),
           onSupervisorExit: id => this.notifySupervisorCompletion(legionId, id),
         },
@@ -1197,23 +1208,23 @@ export class LegionEngine {
   }
 
   async reconcileDag(legionId: string, completion?: TaskRecord): Promise<LegionDagRecord> {
-    let observations = new Map<string, TaskRecord | Error>();
-    if (completion) observations.set(completion.taskId, completion);
+    let observations = new Map<string, DagObservation>();
+    if (completion) observations.set(completion.taskId, { outcome: completion });
     let active: DagDispatch[] = [];
     try {
       for (;;) {
         const batch = await this.withLegionLock(legionId, () => this.prepareDagBatch(legionId, observations));
-        for (const launch of active) activeDagLaunches.delete(launch.taskId);
+        for (const launch of active) activeDagLaunches.delete(launch.claimId);
         active = batch.launches;
         for (const event of batch.events) this.emitBoardEvent(event);
         if (!active.length) return batch.dag;
         // Worktree setup and detached startup can outlive the legion lock timeout.
         observations = new Map(await Promise.all(active.map(async launch =>
-          [launch.taskId, await this.dispatchDagNode(launch)] as const
+          [launch.taskId, { claimId: launch.claimId, outcome: await this.dispatchDagNode(launch) }] as const
         )));
       }
     } finally {
-      for (const launch of active) activeDagLaunches.delete(launch.taskId);
+      for (const launch of active) activeDagLaunches.delete(launch.claimId);
     }
   }
 
