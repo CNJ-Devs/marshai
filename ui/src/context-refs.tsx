@@ -1,5 +1,4 @@
-import React, { createContext, useContext, useEffect, useRef, useState } from "react";
-import type { DashboardClient } from "./client";
+import React, { createContext, useContext } from "react";
 import { AtSignIcon } from "./components/Icons";
 import type { LegionBoardMessage, LegionMember, LegionOverview, LegionStallFinding } from "./types";
 import { formatDurationMs } from "./utils";
@@ -48,7 +47,6 @@ export function describeRef(ref: LegionRef, overview: LegionOverview) {
   }
   const live = overview.stalls.find((st) => refKey(st) === refKey(ref));
   const stall = live ?? ref;
-  // Avoid rewriting host context on every poll for a long-running alert.
   const age = stall.ageMs >= 60_000 ? `${Math.floor(stall.ageMs / 60_000)}m` : formatDurationMs(stall.ageMs);
   const badge = live ? age : "resolved";
   const subject = stall.member ? `Stall @${stall.member}` : "Stall";
@@ -59,25 +57,26 @@ export function describeRef(ref: LegionRef, overview: LegionOverview) {
 }
 
 export const LegionRefContext = createContext<{
-  keys: ReadonlySet<string>;
-  toggle: (ref: LegionRef) => void;
+  attach: (ref: LegionRef, mode: "attach" | "copy") => void;
 } | null>(null);
 
 function canReference(event: React.MouseEvent) {
-  return !event.defaultPrevented && !window.getSelection()?.toString() &&
-    event.target instanceof Element && !event.target.closest("input, textarea, select, [contenteditable], a");
+  if (event.defaultPrevented || window.getSelection()?.toString() || !(event.target instanceof Element)) {
+    return false;
+  }
+  const control = event.target.closest("button, [role=button], input, textarea, select, [contenteditable], a, label");
+  return !control || control === event.currentTarget || control.matches(".ref-tile > button:not(.ref-pin)");
 }
 
 export function useRefControls() {
   const context = useContext(LegionRefContext);
   return (ref: LegionRef) => {
     if (!context) return {};
-    const active = context.keys.has(refKey(ref));
     const label = refLabel(ref);
-    const toggle = (event: React.MouseEvent) => {
+    const attach = (event: React.MouseEvent) => {
       event.preventDefault();
       event.stopPropagation();
-      context.toggle(ref);
+      context.attach(ref, event.shiftKey ? "copy" : "attach");
     };
     return {
       events: {
@@ -85,18 +84,17 @@ export function useRefControls() {
           if (event.button === 2 && canReference(event)) event.preventDefault();
         },
         onContextMenu(event: React.MouseEvent) {
-          if (canReference(event)) toggle(event);
+          if (canReference(event)) attach(event);
         },
       },
       button: (
         <button
           type="button"
           className="icon-btn ref-pin"
-          title={`${active ? "Remove" : "Add"} ${label} ${active ? "from" : "to"} Commander chat context (or right-click)`}
-          aria-label={`${active ? "Remove" : "Reference"} ${label}`}
-          aria-pressed={active}
+          title={`Attach ${label} to Commander chat (right-click, or Shift+click to copy)`}
+          aria-label={`Attach ${label} to chat`}
           onMouseDown={(event) => event.preventDefault()}
-          onClick={toggle}
+          onClick={attach}
         >
           <AtSignIcon size={12} />
         </button>
@@ -114,32 +112,4 @@ export function RefTile({ member, ...props }: React.ComponentProps<"button"> & {
       {reference.button}
     </div>
   );
-}
-
-export function useSyncRefs(client: DashboardClient, blocks: string[]) {
-  const enabled = client.capabilities.canUpdateModelContext && blocks.length > 0;
-  // Polls rebuild the array even when every host-visible block is unchanged.
-  const contentKey = JSON.stringify(blocks);
-  const [failed, setFailed] = useState(false);
-  // A slow host must finish an earlier write before a clear or a newer selection can replace it.
-  const pending = useRef(Promise.resolve(true));
-  useEffect(() => {
-    if (!enabled) return;
-    return () => {
-      pending.current = pending.current.then(() => client.syncAttachedContext([])).catch(() => false);
-    };
-  }, [client, enabled]);
-
-  useEffect(() => {
-    if (!enabled) return;
-    let stale = false;
-    pending.current = pending.current
-      .then(() => stale ? false : client.syncAttachedContext(blocks))
-      .catch(() => false);
-    void pending.current.then((ok) => {
-      if (!stale) setFailed(!ok);
-    });
-    return () => { stale = true; };
-  }, [client, enabled, contentKey]);
-  return enabled && !failed;
 }

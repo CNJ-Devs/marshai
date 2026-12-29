@@ -1,6 +1,6 @@
-import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useId, useRef, useState } from "react";
 import type { DashboardClient } from "../client";
-import { describeRef, LegionRefContext, refKey, useSyncRefs, type LegionRef } from "../context-refs";
+import { describeRef, LegionRefContext, type LegionRef } from "../context-refs";
 import type {
   DashboardLegionBoardResponse,
   DashboardLegionListItem,
@@ -12,7 +12,6 @@ import {
   AlertIcon,
   CheckIcon,
   CloseIcon,
-  CopyIcon,
   CrownIcon,
   PanelLeftOpenIcon,
   PlusIcon,
@@ -73,7 +72,7 @@ export const LegionView: React.FC<LegionViewProps> = ({
   const [tab, setTab] = useState<LegionTab>("overview");
   const [overview, setOverview] = useState<LegionOverview | null>(null);
   const [board, setBoard] = useState<DashboardLegionBoardResponse | null>(null);
-  const [pinnedRefs, setPinnedRefs] = useState<LegionRef[]>([]);
+  const pendingAttach = useRef(Promise.resolve());
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -130,7 +129,6 @@ export const LegionView: React.FC<LegionViewProps> = ({
     setSelectedId(id);
     setOverview(null);
     setBoard(null);
-    setPinnedRefs([]);
     setBoardChannel(undefined);
     setComposerPrefill(undefined);
     setHighlightedMember(null);
@@ -291,22 +289,23 @@ export const LegionView: React.FC<LegionViewProps> = ({
     setTab("members");
   }, []);
 
-  const toggleRef = (ref: LegionRef) => {
-    const key = refKey(ref);
-    setPinnedRefs((prev) => {
-      const rest = prev.filter((p) => refKey(p) !== key);
-      return rest.length === prev.length ? [...prev, ref] : rest;
+  const attach = (ref: LegionRef, mode: "attach" | "copy") => {
+    if (!overview) return;
+    const { label, text } = describeRef(ref, overview);
+    const copy = async (failure: string) => {
+      const ok = await copyText(text);
+      onToast(ok ? `Copied ${label} ref` : failure, ok ? "success" : "error");
+    };
+    if (mode === "copy" || !client.capabilities.canUpdateModelContext) {
+      void copy("Copy failed");
+      return;
+    }
+
+    pendingAttach.current = pendingAttach.current.then(async () => {
+      const ok = await client.syncAttachedContext([text]).catch(() => false);
+      if (ok) onToast(`Attached ${label} to chat`, "success");
+      else await copy("Attach failed");
     });
-  };
-  const refs = useMemo(
-    () => overview ? pinnedRefs.map((ref) => ({ ref, ...describeRef(ref, overview) })) : [],
-    [overview, pinnedRefs]
-  );
-  const blocks = refs.map(({ text }) => text);
-  const canSync = useSyncRefs(client, blocks);
-  const copyRefs = async () => {
-    const ok = await copyText(blocks.join("\n\n"));
-    onToast(ok ? "Copied Legion refs" : "Copy failed", ok ? "success" : "error");
   };
 
   const visibleLegions = kindFilter === "All"
@@ -540,45 +539,6 @@ export const LegionView: React.FC<LegionViewProps> = ({
         )}
         {error && <div className="callout err margin-sm">{error}</div>}
 
-        {refs.length > 0 && (
-          <div className="legion-ref-tray" role="group" aria-label="Commander chat references">
-            <span className="xs strong">{canSync ? "Chat refs" : "Local refs"}</span>
-            <div className="legion-ref-list">
-              {refs.map(({ ref, label, badge, text }) => (
-                <button
-                  key={refKey(ref)}
-                  type="button"
-                  className="chip xs clickable legion-ref-chip"
-                  aria-label={`Remove ${label} reference`}
-                  title={text}
-                  onMouseDown={(event) => event.preventDefault()}
-                  onClick={() => toggleRef(ref)}
-                >
-                  <span className="mono truncate">{label}</span>
-                  <span className="muted">{badge}</span>
-                  <CloseIcon size={10} />
-                </button>
-              ))}
-            </div>
-            <button
-              type="button"
-              className={`btn xs ${canSync ? "ghost" : "primary"}`}
-              onClick={() => void copyRefs()}
-            >
-              <CopyIcon size={11} /> Copy refs
-            </button>
-            <button
-              type="button"
-              className="link-btn xs"
-              aria-label="Clear refs"
-              onMouseDown={(event) => event.preventDefault()}
-              onClick={() => setPinnedRefs([])}
-            >
-              Clear
-            </button>
-          </div>
-        )}
-
         {!overview && !error && (
           <div className="detail-empty">
             <div className="empty-emblem is-king">
@@ -610,7 +570,7 @@ export const LegionView: React.FC<LegionViewProps> = ({
           </div>
         )}
         {overview && (
-          <LegionRefContext value={{ keys: new Set(pinnedRefs.map(refKey)), toggle: toggleRef }}>
+          <LegionRefContext value={{ attach }}>
             <div key={`${selectedId ?? "none"}-${tab}`} className="legion-tab-content tab-transition-panel">
               {tab === "overview" && (
                 <LegionOverviewTab

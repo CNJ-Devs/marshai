@@ -37,8 +37,8 @@ async function tab(title: string) {
   await act(async () => button.click());
 }
 
-async function rightClick(selector: string) {
-  const event = new MouseEvent("contextmenu", { bubbles: true, cancelable: true, button: 2 });
+async function rightClick(selector: string, shiftKey = false) {
+  const event = new MouseEvent("contextmenu", { bubbles: true, cancelable: true, button: 2, shiftKey });
   await act(async () => { find(selector).dispatchEvent(event); });
   return event.defaultPrevented;
 }
@@ -87,10 +87,7 @@ async function mount(canUpdateModelContext = true) {
     }));
   });
   await render();
-  return {
-    client, render, members, messages, stalls, onToast,
-    summary: () => client.syncAttachedContext.mock.lastCall![0].join("\n\n"),
-  };
+  return { client, render, members, stalls, onToast };
 }
 
 const legion = 'Legion "Team alpha" (alpha)';
@@ -103,7 +100,6 @@ it("keeps outlined @ badges outside the chess squares and Commander controls in 
   await mount();
   const style = container.appendChild(document.createElement("style"));
   style.textContent = readFileSync("ui/src/styles.css", "utf8");
-  const theme = getComputedStyle(document.documentElement);
   expect(style.textContent).toContain(".ref-tile:hover > .ref-pin");
   expect(style.textContent).toContain(".ref-tile:focus-within > .ref-pin");
 
@@ -116,8 +112,8 @@ it("keeps outlined @ badges outside the chess squares and Commander controls in 
 
     const selector = `${tile}.status-working + .ref-pin`;
     const button = find(selector);
-    expect(button.getAttribute("aria-label")).toBe("Reference @dev");
-    expect(button.title).toBe("Add @dev to Commander chat context (or right-click)");
+    expect(button.getAttribute("aria-label")).toBe("Attach @dev to chat");
+    expect(button.title).toBe("Attach @dev to Commander chat (right-click, or Shift+click to copy)");
     expect(button.textContent).toBe("");
     const svg = button.querySelector("svg")!;
     expect(svg.getAttribute("viewBox")).toBe("0 0 24 24");
@@ -139,200 +135,198 @@ it("keeps outlined @ badges outside the chess squares and Commander controls in 
     expect(gutter - parseFloat(idle.right) - parseFloat(idle.width)).toBeGreaterThan(2);
 
     await click(selector);
-    expect(button.getAttribute("aria-label")).toBe("Remove @dev");
-    expect(button.title).toBe("Remove @dev from Commander chat context (or right-click)");
-    expect(button.getAttribute("aria-pressed")).toBe("true");
-    const active = getComputedStyle(button);
-    expect([active.opacity, active.pointerEvents]).toEqual(["1", "auto"]);
-    expect(active.color).toBe(theme.getPropertyValue("--marsh-accent"));
-    expect(active.backgroundColor).toBe(theme.getPropertyValue("--marsh-accent-bg"));
+    expect(button.getAttribute("aria-label")).toBe("Attach @dev to chat");
+    expect(button.hasAttribute("aria-pressed")).toBe(false);
+    expect(getComputedStyle(button).opacity).toBe("0");
     expect(["", "none"]).toContain(getComputedStyle(svg).fill);
-    await click(selector);
   }
 });
 
-it("references all four kinds across views without changing focus, tracing, filters or host turns", async () => {
-  const { client, summary, render, messages, onToast } = await mount();
-  expect(tray()).toBeNull();
+const dev = '[aria-label="Attach @dev to chat"]';
+const commander = '[aria-label="Attach @coordinator to chat"]';
+
+it("attaches one block per gesture without changing filters, tabs, draft focus or host turns", async () => {
+  const { client, onToast } = await mount();
   expect(client.syncAttachedContext).not.toHaveBeenCalled();
-  await click('.crew-filter-row [aria-label="Reference @dev"]');
+  await click(`.crew-filter-row ${dev}`);
   expect(find(".filter-banner")).toBeNull();
   expect(client.syncAttachedContext).toHaveBeenCalledExactlyOnceWith([workerBlock]);
+  expect(onToast).toHaveBeenCalledWith("Attached @dev to chat", "success");
   expect(await rightClick(".deck-lead")).toBe(true);
-  expect(summary()).toContain(commanderBlock);
   await click(".attention-bar-head");
   await click(".attention-row .ref-pin");
-  expect(summary()).toContain(stallBlock);
   expect(find('[role="tab"][aria-selected="true"]').textContent).toContain("Overview");
+  expect(tray()).toBeNull();
 
   await tab("Members");
-  expect(find(".mrow.is-coord .ref-pin").getAttribute("aria-pressed")).toBe("true");
   await click(".mrow.status-working .ref-pin");
-  expect(summary()).not.toMatch(/^@dev /m);
   expect(await rightClick(".mrow.status-working")).toBe(true);
-  expect(summary()).toContain(workerBlock);
+  expect(find(".ref-pin[aria-pressed]")).toBeNull();
   await tab("Board");
   const draft = find<HTMLTextAreaElement>(".board-composer textarea");
   draft.focus();
-  const down = new MouseEvent("mousedown", { bubbles: true, cancelable: true });
-  find(".board-msg-head .ref-pin").dispatchEvent(down);
-  expect(down.defaultPrevented).toBe(true);
-  await click(".board-msg-head .ref-pin");
-  expect(document.activeElement).toBe(draft);
+  for (const [selector, button] of [[".board-msg-head .ref-pin", 0], [".board-author", 2]] as const) {
+    const down = new MouseEvent("mousedown", { bubbles: true, cancelable: true, button });
+    find(selector).dispatchEvent(down);
+    expect(down.defaultPrevented).toBe(true);
+    if (button === 0) await click(selector);
+    else expect(await rightClick(selector)).toBe(true);
+    expect(document.activeElement).toBe(draft);
+  }
   expect(find('[role="tab"][aria-selected="true"]').textContent).toContain("Board");
-  expect(tray().querySelectorAll(".legion-ref-chip")).toHaveLength(4);
-  expect(client.syncAttachedContext).toHaveBeenLastCalledWith([
-    commanderBlock, stallBlock, workerBlock, postBlock,
+  expect(client.syncAttachedContext.mock.calls).toEqual([
+    [[workerBlock]], [[commanderBlock]], [[stallBlock]], [[workerBlock]], [[workerBlock]],
+    [[postBlock]], [[postBlock]],
   ]);
-  expect(summary()).not.toContain("hidden tail");
-  messages.length = 0;
-  await render(1);
-  expect(client.syncAttachedContext).toHaveBeenCalledTimes(6);
-  await click('[aria-label="Remove @dev reference"]');
-  expect(summary()).not.toMatch(/^@dev /m);
-  expect(summary()).toContain(postBlock);
-  expect(client.syncAttachedContext).not.toHaveBeenCalledWith([]);
-  await click('[aria-label="Clear refs"]');
+  expect(onToast).toHaveBeenLastCalledWith("Attached #42 to chat", "success");
   expect(tray()).toBeNull();
-  expect(client.syncAttachedContext).toHaveBeenLastCalledWith([]);
-  expect(client.syncAttachedContext).toHaveBeenCalledTimes(8);
   expect(client.startBackgroundConversation).not.toHaveBeenCalled();
   expect(client.runLegionAction).not.toHaveBeenCalled();
-  expect(onToast).not.toHaveBeenCalled();
 });
 
 it("keeps Flow references separate from pinned handoffs in the fixed inspector and Mentions", async () => {
-  const { client, summary } = await mount();
+  const { client } = await mount();
   const style = container.appendChild(document.createElement("style"));
   style.textContent = readFileSync("ui/src/styles.css", "utf8");
   await tab("Flow");
   await click(".ws-hub-row .ref-pin");
-  expect(summary()).toContain(commanderBlock);
+  expect(client.syncAttachedContext).toHaveBeenCalledExactlyOnceWith([commanderBlock]);
   expect(await rightClick(".ws-piece-btn.status-working")).toBe(true);
   expect(find(".ws-handoff-head").textContent).toContain("Recent Handoffs");
   expect(find(".ws-detail-card")).toBeNull();
   await click(".ws-piece-btn.status-working");
   const strip = find(".ws-handoff-strip");
   await click(".ws-handoff-head .ref-pin");
-  expect(summary()).not.toMatch(/^@dev /m);
   expect(await rightClick(".ws-handoff-head")).toBe(true);
-  expect(summary()).toContain(workerBlock);
+  await click(`.ws-cluster-pieces ${dev}`);
   expect(strip.textContent).toContain("Handoffs · @dev");
   expect(getComputedStyle(strip).height).toBe("172px");
-  await click(".ws-cluster-pieces [aria-label='Remove @dev']");
   expect(find(".ws-detail-card")).toBeNull();
   await click(".player-row .segmented button:last-child");
-  await click('.mentions-svg [aria-label="Reference @dev"]');
-  expect(summary()).toContain(workerBlock);
-  expect(await rightClick('.mentions-svg [aria-label="Trace handoffs for @dev"]')).toBe(true);
-  expect(summary()).not.toMatch(/^@dev /m);
+  const trace = '.mentions-svg [aria-label="Trace handoffs for @dev"]';
+  const pinned = find(trace).getAttribute("aria-pressed");
+  await click(`.mentions-svg ${dev}`);
+  expect(await rightClick(trace)).toBe(true);
+  expect(find(trace).getAttribute("aria-pressed")).toBe(pinned);
+  expect(client.syncAttachedContext.mock.calls.slice(1)).toEqual(Array(6).fill([[workerBlock]]));
   expect(client.startBackgroundConversation).not.toHaveBeenCalled();
+  expect(client.runLegionAction).not.toHaveBeenCalled();
 });
 
-it("honors selected text and offers one-click copy without host sync", async () => {
-  const { client, onToast } = await mount(false);
-  const copy = vi.spyOn(utils, "copyText").mockResolvedValue(true);
+it("leaves text selections and nested interactive controls to the browser", async () => {
+  const { client } = await mount();
   await tab("Board");
   window.getSelection()!.selectAllChildren(find(".board-author"));
   expect(await rightClick(".board-msg-head")).toBe(false);
   expect(window.getSelection()?.toString()).toBe("@dev");
-  expect(tray()).toBeNull();
   window.getSelection()!.removeAllRanges();
-  expect(await rightClick(".board-msg-head")).toBe(true);
   await tab("Members");
-  await click(".mrow.status-working .ref-pin");
-  await click(".legion-ref-tray .btn.primary");
-  expect(copy).toHaveBeenCalledExactlyOnceWith(`${postBlock}\n\n${workerBlock}`);
-  expect(onToast).toHaveBeenCalledWith("Copied Legion refs", "success");
-  await click(".mrow.status-working .ref-pin");
-  await tab("Board");
-  await click(".board-msg-head .ref-pin");
-  expect(tray()).toBeNull();
+  expect(await rightClick(".mrow.status-working .mrow-act-btn")).toBe(false);
+  const model = [...container.querySelectorAll<HTMLButtonElement>(".mrow-act-btn")]
+    .find((button) => button.textContent?.trim() === "Model" && !button.disabled)!;
+  await act(async () => model.click());
+  expect(await rightClick(".inline-popover .input")).toBe(false);
+  expect(await rightClick(".inline-popover .dropdown-select")).toBe(false);
+  expect(client.syncAttachedContext).not.toHaveBeenCalled();
+});
+
+it("copies on Shift+click and Shift+right-click without sending context", async () => {
+  const { client, onToast } = await mount();
+  const copy = vi.spyOn(utils, "copyText").mockResolvedValue(true);
+  const event = new MouseEvent("click", { bubbles: true, cancelable: true, shiftKey: true });
+  await act(async () => { find(dev).dispatchEvent(event); });
+  expect(event.defaultPrevented).toBe(true);
+  expect(find(".filter-banner")).toBeNull();
+  expect(copy).toHaveBeenCalledExactlyOnceWith(workerBlock);
+  expect(onToast).toHaveBeenCalledWith("Copied @dev ref", "success");
+  expect(await rightClick(".deck-lead", true)).toBe(true);
+  expect(copy).toHaveBeenLastCalledWith(commanderBlock);
   expect(client.syncAttachedContext).not.toHaveBeenCalled();
   expect(client.startBackgroundConversation).not.toHaveBeenCalled();
+  expect(client.runLegionAction).not.toHaveBeenCalled();
 });
 
-it("refreshes worker and alert badges, preserves removability and resets on Legion switch", async () => {
-  const { render, members, stalls, client, summary } = await mount();
-  await click('[aria-label="Reference @dev"]');
+it.each([false, true])("falls back to copying when attachment is unavailable (supported=%s)", async (supported) => {
+  const { client, onToast } = await mount(supported);
+  client.syncAttachedContext.mockResolvedValue(false);
+  const copy = vi.spyOn(utils, "copyText").mockResolvedValueOnce(true).mockResolvedValueOnce(false);
+  await tab("Board");
+  await rightClick(".board-msg-head");
+  expect(copy).toHaveBeenCalledExactlyOnceWith(postBlock);
+  expect(onToast).toHaveBeenLastCalledWith("Copied #42 ref", "success");
+  await click(".board-msg-head .ref-pin");
+  expect(copy).toHaveBeenCalledTimes(2);
+  expect(onToast).toHaveBeenLastCalledWith(supported ? "Attach failed" : "Copy failed", "error");
+  expect(client.syncAttachedContext).toHaveBeenCalledTimes(supported ? 2 : 0);
+  expect(tray()).toBeNull();
+});
+
+it("restores Board draft focus even if the legacy clipboard command throws", async () => {
+  const { onToast } = await mount(false);
+  await tab("Board");
+  const draft = find<HTMLTextAreaElement>(".board-composer textarea");
+  draft.focus();
+  vi.stubGlobal("isSecureContext", false);
+  const command = vi.fn().mockReturnValueOnce(true).mockImplementationOnce(() => { throw new Error("denied"); });
+  Object.defineProperty(document, "execCommand", { configurable: true, value: command });
+  try {
+    for (const expected of ["Copied #42 ref", "Copy failed"]) {
+      await click(".board-msg-head .ref-pin");
+      expect(onToast.mock.lastCall?.[0]).toBe(expected);
+      expect(document.activeElement).toBe(draft);
+      expect(document.querySelector("body > textarea")).toBeNull();
+    }
+    expect(command).toHaveBeenCalledTimes(2);
+  } finally {
+    Reflect.deleteProperty(document, "execCommand");
+  }
+});
+
+it("does not rewrite or clear host context on polling, Legion switch or unmount", async () => {
+  const { render, members, stalls, client } = await mount();
+  await click(dev);
   await click(".attention-bar-head");
   await rightClick(".attention-row");
-  stalls[0].ageMs += 2500;
-  await render(1);
-  expect(client.syncAttachedContext).toHaveBeenCalledTimes(2);
-  stalls[0].ageMs = 180000;
-  await render(2);
-  expect(tray().textContent).toContain("3m");
-  stalls.length = 0;
   members[1].status = "waiting";
-  await render(3);
-  expect(tray().textContent).toMatch(/done.*resolved/);
-  expect(summary()).toContain("@dev (waiting · codex)");
-  expect(summary()).toContain('Stall @dev (resolved · silent_working) — "Inspect the worker log"');
-  members[1].status = "stopped";
-  await render(4);
-  expect(tray().textContent).toContain("stopped");
-  members[1].status = "killed";
-  await render(5);
-  expect(tray().textContent).toContain("killed");
-  members.splice(1, 1);
-  await render(6);
-  expect(tray().textContent).toContain("ended");
-  expect(summary()).toContain("@dev (ended · codex)");
-  await click('[aria-label="Remove @dev reference"]');
-  expect(summary()).not.toContain("@dev (ended");
+  stalls[0].ageMs = 180000;
+  await render(1);
+  expect(client.syncAttachedContext.mock.calls).toEqual([[[workerBlock]], [[stallBlock]]]);
+  await click(dev);
+  expect(client.syncAttachedContext).toHaveBeenLastCalledWith([workerBlock.replace("working", "waiting")]);
   await click(".legion-card:not(.selected)");
-  expect(tray()).toBeNull();
-  expect(client.syncAttachedContext).toHaveBeenLastCalledWith([]);
-  await click('[aria-label="Reference @coordinator"]');
-  expect(summary()).toContain("Team beta");
-  expect(summary()).not.toMatch(/alpha|Stall/);
-  await click('[aria-label="Remove @coordinator"]');
-  expect(client.syncAttachedContext).toHaveBeenLastCalledWith([]);
-  expect(client.syncAttachedContext.mock.calls.filter(([blocks]) => !blocks.length)).toHaveLength(2);
+  expect(client.syncAttachedContext).toHaveBeenCalledTimes(3);
+  await click(commander);
+  expect(client.syncAttachedContext).toHaveBeenLastCalledWith([commanderBlock.replaceAll("alpha", "beta")]);
+  await act(async () => root.render(null));
+  expect(client.syncAttachedContext).toHaveBeenCalledTimes(4);
+  expect(client.syncAttachedContext).not.toHaveBeenCalledWith([]);
 });
 
-it("omits missing worker metadata and keeps only the latest queued selection", async () => {
+it("serializes rapid attaches and recovers after a rejected host write", async () => {
   const { client, members, render } = await mount();
   Object.assign(members[1], {
     executor: undefined, model: undefined, currentTaskId: undefined, taskIds: [], worktreePath: null,
   });
   await render(1);
-  let finish!: (ok: boolean) => void;
-  client.syncAttachedContext.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
-  await click('[aria-label="Reference @dev"]');
-  expect(client.syncAttachedContext).toHaveBeenCalledExactlyOnceWith([`@dev (working) — ${legion}`]);
-  await click('[aria-label="Reference @coordinator"]');
-  await click('[aria-label="Remove @dev"]');
-  expect(client.syncAttachedContext).toHaveBeenCalledTimes(1);
-  await act(async () => finish(true));
-  expect(client.syncAttachedContext).toHaveBeenCalledTimes(2);
-  expect(client.syncAttachedContext).toHaveBeenLastCalledWith([commanderBlock]);
-});
-
-it("orders a slow host write before a clear and keeps copy available after a failed sync", async () => {
-  const { client, summary } = await mount();
   const copy = vi.spyOn(utils, "copyText").mockResolvedValue(true);
   let finish!: (ok: boolean) => void;
-  client.syncAttachedContext.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
-  await click('[aria-label="Reference @dev"]');
-  await click(".legion-ref-tray .btn");
-  expect(copy).toHaveBeenCalledWith(summary());
-  await click('[aria-label="Clear refs"]');
-  expect(client.syncAttachedContext).not.toHaveBeenCalledWith([]);
+  client.syncAttachedContext.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }))
+    .mockRejectedValueOnce(new Error("disconnected"));
+  const minimal = `@dev (working) — ${legion}`;
+  await click(dev);
+  await click(commander);
+  await click(dev);
+  expect(client.syncAttachedContext).toHaveBeenCalledExactlyOnceWith([minimal]);
   await act(async () => finish(true));
-  expect(client.syncAttachedContext.mock.calls).toEqual([[[workerBlock]], [[]]]);
-  client.syncAttachedContext.mockResolvedValueOnce(false);
-  await click('[aria-label="Reference @coordinator"]');
-  await click(".legion-ref-tray .btn.primary");
-  expect(copy).toHaveBeenLastCalledWith(summary());
+  expect(copy).toHaveBeenCalledExactlyOnceWith(commanderBlock);
+  expect(client.syncAttachedContext.mock.calls).toEqual([[[minimal]], [[commanderBlock]], [[minimal]]]);
 });
 
 it("previews board delivery and wake effects using actual mention and channel rules", async () => {
   const { client, onToast } = await mount();
   await tab("Board");
   const preview = () => find(".board-composer-semantics").textContent;
-  expect(preview()).toMatch(/#main.*@coordinator.*aren't sent to the host Commander chat.*Use @ or right-click to reference items there/);
+  expect(preview()).toMatch(/#main.*@coordinator.*aren't sent to the host Commander chat.*Click @ or right-click an item to attach it there .*Shift\+click to copy/);
   const draft = find<HTMLTextAreaElement>(".board-composer textarea");
   expect(draft.placeholder).toContain("Legion board");
   const type = (text: string) => act(async () => {
