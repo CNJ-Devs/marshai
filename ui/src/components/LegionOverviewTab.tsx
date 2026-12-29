@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from "react";
 import { ChessPieceIcon, ChessPieceTile } from "../chess-pieces";
+import { RefTile, useRefControls } from "../context-refs";
 import type { LegionMember, LegionOverview, LegionPlanStep, LegionStallFinding, LegionViewGroup } from "../types";
 import { copyText, formatRelativeAge } from "../utils";
 import {
@@ -79,6 +80,7 @@ export const LegionOverviewTab: React.FC<LegionOverviewTabProps> = ({
   onToast,
 }) => {
   const { legion, plan, view, members, counts, recentScreenshots, stalls, latestMessages } = overview;
+  const refControls = useRefControls();
 
   const [filterWho, setFilterWho] = useState<string | null>(null);
   const [doneOpen, setDoneOpen] = useState(false);
@@ -386,7 +388,8 @@ export const LegionOverviewTab: React.FC<LegionOverviewTabProps> = ({
           </div>
 
           {coordinator && (
-            <button
+            <RefTile
+              member={coordinator}
               type="button"
               className="lead-strip deck-lead"
               onClick={() => onJumpToMember(coordinator.name)}
@@ -401,7 +404,7 @@ export const LegionOverviewTab: React.FC<LegionOverviewTabProps> = ({
               />
               <div className="lead-strip-body">
                 <div className="lead-strip-top">
-                  <span className="team-lead-name mono">@{coordinator.name}</span>
+                  <span className="team-lead-name mono truncate">@{coordinator.name}</span>
                   <span className="lead-role-tag">Commander</span>
                   <span className="meta-spacer" />
                   <span className="mono muted xs">
@@ -410,7 +413,7 @@ export const LegionOverviewTab: React.FC<LegionOverviewTabProps> = ({
                 </div>
                 <div className="lead-strip-note xs truncate">{latestCoordNote}</div>
               </div>
-            </button>
+            </RefTile>
           )}
         </section>
 
@@ -438,8 +441,9 @@ export const LegionOverviewTab: React.FC<LegionOverviewTabProps> = ({
               {crew.map((m) => {
                 const isSelected = activeFilter === m.name;
                 return (
-                  <button
+                  <RefTile
                     key={m.name}
+                    member={m}
                     type="button"
                     className={`crew-mini-btn status-${m.status} ${isSelected ? "on" : ""}`}
                     aria-pressed={isSelected}
@@ -448,7 +452,7 @@ export const LegionOverviewTab: React.FC<LegionOverviewTabProps> = ({
                   >
                     <ChessPieceTile member={m} size="md" />
                     <span className="crew-mini-name mono">{m.name}</span>
-                  </button>
+                  </RefTile>
                 );
               })}
             </div>
@@ -507,11 +511,12 @@ export const LegionOverviewTab: React.FC<LegionOverviewTabProps> = ({
               <div className="collapse-inner">
                 <div className="attention-list">
                   {stalls.map((st, idx) => {
+                    const pin = refControls(st);
                     const member = st.member ? memberByName.get(st.member) : undefined;
                     const taskId = st.kind === "silent_working" ? member?.currentTaskId : undefined;
                     const channel = latestMessages.find((m) => m.seq === st.seq)?.channel;
                     return (
-                      <div key={`${st.kind}-${st.member ?? idx}-${st.seq ?? 0}`} className="attention-row">
+                      <div key={`${st.kind}-${st.member ?? idx}-${st.seq ?? 0}`} className="attention-row" {...pin.events}>
                         <div className="attention-row-top">
                           <strong className="xs">{STALL_TITLES[st.kind]}</strong>
                           {st.member && (
@@ -524,6 +529,8 @@ export const LegionOverviewTab: React.FC<LegionOverviewTabProps> = ({
                               @{st.member}
                             </button>
                           )}
+                          <span className="meta-spacer" />
+                          {pin.button}
                         </div>
                         <div className="xs">{st.message}</div>
                         {member?.statusNote && (

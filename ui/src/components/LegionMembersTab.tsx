@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { ChessPieceTile } from "../chess-pieces";
 import type { DashboardClient } from "../client";
+import { useRefControls } from "../context-refs";
 import type {
   DashboardExecutorEntry,
   EffortLevel,
@@ -74,6 +75,7 @@ export const LegionMembersTab: React.FC<LegionMembersTabProps> = ({
   onJumpToTask,
   onToast,
 }) => {
+  const refControls = useRefControls();
   const [executors, setExecutors] = useState<DashboardExecutorEntry[]>([]);
   const [search, setSearch] = useState("");
   const [showAdd, setShowAdd] = useState(false);
@@ -271,6 +273,7 @@ export const LegionMembersTab: React.FC<LegionMembersTabProps> = ({
   };
 
   const renderRow = (m: LegionMember, isCoord: boolean) => {
+    const pin = refControls(m);
     const isHighlighted = highlightedMember === m.name;
     const switching = switchingName === m.name && canMutate && !isCoord && m.status !== "killed";
     const activeTask = m.currentTaskId ?? m.lastTaskId;
@@ -291,6 +294,7 @@ export const LegionMembersTab: React.FC<LegionMembersTabProps> = ({
     return (
       <article
         key={m.name}
+        {...pin.events}
         ref={(el) => {
           rowRefs.current[m.name] = el;
         }}
@@ -307,7 +311,9 @@ export const LegionMembersTab: React.FC<LegionMembersTabProps> = ({
 
         <div className="mrow-col">
           <div className="mrow-head">
-            <span className={`mrow-name mono ${isCoord ? "is-king-name" : ""}`}>@{m.name}</span>
+            <span className={`mrow-name mono truncate ${isCoord ? "is-king-name" : ""}`} title={`@${m.name}`}>
+              @{m.name}
+            </span>
             {isCoord ? (
               <span className="lead-role-tag">Commander</span>
             ) : (
@@ -315,6 +321,7 @@ export const LegionMembersTab: React.FC<LegionMembersTabProps> = ({
             )}
             <span className="meta-spacer" />
             <span className="mono muted xs truncate mrow-meta">{metaParts.join(" · ")}</span>
+            {pin.button}
           </div>
 
           {(m.executor || m.worktreePath || m.forkedFrom) && !isCoord && (
