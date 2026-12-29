@@ -33,19 +33,19 @@ export interface GitDiffFileStat {
   deleted: number | null;
 }
 
-function parseStatusPorcelain(raw: string): GitStatusFile[] {
+function parseStatusPorcelain(raw: string, limit = 120): GitStatusFile[] {
   if (!raw.trim()) return [];
   const lines = raw.replace(/\r\n/g, "\n").split("\n").filter(Boolean);
-  return lines.slice(0, 120).map((line) => ({
+  return lines.slice(0, limit).map((line) => ({
     status: line.slice(0, 2).trim() || "?",
     path: line.slice(3).trim(),
   }));
 }
 
-function parseNumstat(raw: string): GitDiffFileStat[] {
+function parseNumstat(raw: string, limit = 120): GitDiffFileStat[] {
   if (!raw.trim()) return [];
   const lines = raw.replace(/\r\n/g, "\n").split("\n").filter(Boolean);
-  return lines.slice(0, 120).map((line) => {
+  return lines.slice(0, limit).map((line) => {
     const parts = line.split("\t");
     const added = parts[0] === "-" ? null : Number.parseInt(parts[0] ?? "", 10);
     const deleted = parts[1] === "-" ? null : Number.parseInt(parts[1] ?? "", 10);
@@ -89,6 +89,8 @@ export interface CombinedWorktreeDiffOptions {
   baseCommit?: string;
   baseRef?: string;
   maxDiffBytes?: number;
+  /** Skip patch output and retain all tracked stats within the Git read budget for aggregation. */
+  statsOnly?: boolean;
   env?: NodeJS.ProcessEnv;
 }
 
@@ -154,10 +156,11 @@ export function computeCombinedWorktreeDiff(worktreeDir: string, options: Combin
   };
 
   const { head, base, mergeBase } = resolveDiffBase(read, worktreeDir, options.baseRef ?? options.baseCommit);
-  const status = parseStatusPorcelain(read("status", "--porcelain=v1", "-uall"));
+  const limitFiles = options.statsOnly ? Infinity : undefined;
+  const status = parseStatusPorcelain(read("status", "--porcelain=v1", "-uall"), limitFiles);
   const diffArgs = ["diff", "--no-color", "--no-ext-diff", "--no-textconv"];
-  const stats = parseNumstat(read(...diffArgs, "--numstat", mergeBase, "--"));
-  let patch = read(...diffArgs, mergeBase, "--");
+  const stats = parseNumstat(read(...diffArgs, "--numstat", mergeBase, "--"), limitFiles);
+  let patch = options.statsOnly ? "" : read(...diffArgs, mergeBase, "--");
 
   const raw = read("ls-files", "--others", "--exclude-standard", "-z");
   const names = raw.slice(0, raw.lastIndexOf("\0") + 1).split("\0", MAX_UNTRACKED_FILES + 1).filter(Boolean);
@@ -183,7 +186,7 @@ export function computeCombinedWorktreeDiff(worktreeDir: string, options: Combin
       const entry = untrackedPatch(prefix + name, data.buffer, Boolean(stat.mode & 0o111));
       untracked.push(entry.stat.path);
       stats.push(entry.stat);
-      patch += entry.patch;
+      if (!options.statsOnly) patch += entry.patch;
     } catch {
       // A concurrently edited or removed file must not invalidate the tracked diff.
       incomplete = true;

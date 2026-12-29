@@ -4,18 +4,25 @@ import fs from "node:fs";
 import path from "node:path";
 import { threadId } from "node:worker_threads";
 import { getAdapter } from "../adapters/index.js";
-import { getConfigPath, getMarshaiHome, loadConfig } from "../config.js";
+import { getConfigPath, getMarshaiHome, loadConfig, resolveExecutorProfile } from "../config.js";
+import type { WargameDispatchContext } from "../detached.js";
 import { captureCurrentProcessIdentity, captureProcessStartTime, inspectRecordedProcess } from "../liveness.js";
 import {
   assertDelegationAllowed,
+  MARSHAI_LEGION_ID_ENV,
+  MARSHAI_MEMBER_NAME_ENV,
   type MarshaiSessionContext,
   type TaskRunner,
 } from "../runner.js";
-import { createTaskId, loadTask } from "../store.js";
+import { createTaskId, listTasks, loadTask } from "../store.js";
 import type { AdapterHealth, EffortLevel, ExecutorProfileConfig, SandboxMode, TaskRecord } from "../types.js";
-import { assertSafeWorktreesRoot, removeManagedWorktreeSafe, stripGitLocationEnv, worktreeGit } from "../worktree.js";
+import {
+  assertSafeWorktreesRoot, cleanManagedWorktrees, removeManagedWorktreeSafe, resolveRepoRoot,
+  stripGitLocationEnv, worktreeGit,
+} from "../worktree.js";
 import { activeWorktreeLease, WorktreeLeaseConflictError } from "../worktree-lease.js";
 import { managedWorktreeForCwd } from "../worktree-paths.js";
+import { previewWorktreeMerge, promoteWorktree, type PromoteWorktreeOptions } from "../worktree-promote.js";
 import {
   DagAssignmentSchema,
   dagTaskOutcome,
@@ -42,6 +49,7 @@ import {
   loadPlan,
   loadLegion,
   loadView,
+  loadWargame,
   readBoardMessages,
   readLatestBoardSeq,
   saveDag,
@@ -49,12 +57,18 @@ import {
   savePlan,
   saveLegion,
   saveView,
+  saveWargame,
   withLegionFileLock,
   withLegionFileLockSync,
 } from "./store.js";
+import {
+  assertCandidateMentions, buildMatrix, candidateWorktree, isActiveCandidate, newCandidates,
+  quotaHit, readyCandidates, visibleWargameMessages, WargameConfigSchema, WargameProfileSchema,
+} from "./wargame.js";
 import type {
   LegionBoardMessage,
   LegionChannelRecord,
+  LegionDispatchOwner,
   LegionDagAssignment,
   LegionDagNode,
   LegionDagNodeInput,
@@ -70,6 +84,11 @@ import type {
   LegionTag,
   LegionView,
   LegionWorkspaceMode,
+  WargameCandidateRecord,
+  WargameConfig,
+  WargameMatrix,
+  WargameProfile,
+  WargameRecord,
 } from "./types.js";
 
 export interface LegionBoardEvent {
@@ -86,6 +105,31 @@ export interface LegionEngineOptions {
   onBoardEvent?: (event: LegionBoardEvent) => void;
 }
 
+interface CreateLegionParams {
+  title: string;
+  goal?: string;
+  cwd: string;
+  maxAutoWakeHops?: number;
+  autoMonitor?: boolean;
+  monitorIntervalMs?: number;
+}
+
+interface WargameLaunch {
+  candidate: WargameCandidateRecord;
+  claimId: string;
+}
+
+interface CandidateTarget {
+  legionId: string;
+  candidate: string;
+  expected?: WargameCandidateRecord;
+}
+
+// The runner persists the first prompt line with the task before it starts the executor.
+function revisionMarker(claimId: string): string {
+  return `[MarshAI Wargame: revision=${claimId},`;
+}
+
 interface DagDispatch {
   legion: LegionRecord;
   member: LegionMember;
@@ -94,18 +138,18 @@ interface DagDispatch {
   claimId: string;
 }
 
-type DagObservation =
+type DispatchObservation =
   | { claimId: string; outcome: TaskRecord | Error }
   | { claimId?: undefined; outcome: TaskRecord };
 
 // A launcher can outlive a failed attempt to publish its result. In the owning
 // process, track actual in-flight calls across engine instances as well as PID.
-const activeDagLaunches = new Set<string>();
+const activeLaunches = new Set<string>();
 
-function hasLiveDagLauncher(node: LegionDagNode): boolean {
+function hasLiveLauncher(node: { dispatchOwner?: LegionDispatchOwner }): boolean {
   const owner = node.dispatchOwner;
   if (!owner) return false;
-  if (owner.pid === process.pid && owner.threadId === threadId) return activeDagLaunches.has(owner.claimId);
+  if (owner.pid === process.pid && owner.threadId === threadId) return activeLaunches.has(owner.claimId);
   return inspectRecordedProcess(owner).status !== "dead";
 }
 
@@ -187,6 +231,7 @@ export interface BoardWaitProgressEvent {
 
 export interface WaitLegionBoardOptions {
   legionId: string;
+  viewer?: string;
   sinceSeq?: number;
   channel?: string;
   mentionsOnly?: boolean;
@@ -205,6 +250,17 @@ export interface WaitLegionBoardResult {
   timedOut: boolean;
 }
 
+function boardViewer(legion: LegionRecord, viewer?: string): string | undefined {
+  if (legion.kind !== "wargame") return undefined;
+  return viewer ?? (process.env[MARSHAI_LEGION_ID_ENV] === legion.legionId
+    ? process.env[MARSHAI_MEMBER_NAME_ENV] : undefined);
+}
+
+function latestVisibleSeq(legionId: string, home: string, viewer?: string): number {
+  if (!viewer) return readLatestBoardSeq(legionId, home);
+  return visibleWargameMessages(readBoardMessages(legionId, undefined, home), viewer).at(-1)?.seq ?? 0;
+}
+
 /**
  * Event-driven board wait (`fs.watch` on the legion directory + low-frequency safety fallback)
  * with optional progress heartbeats. Usable both from MCP `marshai_board(action="wait")`
@@ -219,7 +275,9 @@ export async function waitForLegionBoard(
     throw new Error(`Legion "${params.legionId}" not found.`);
   }
   const paths = assertSafeLegionDir(params.legionId, home);
-  const baseline = params.sinceSeq ?? readLatestBoardSeq(params.legionId, home);
+  const viewer = boardViewer(legion, params.viewer);
+  const latestSeq = () => latestVisibleSeq(params.legionId, home, viewer);
+  const baseline = params.sinceSeq ?? latestSeq();
   const timeoutMs =
     params.timeoutMs === undefined
       ? 60_000
@@ -234,11 +292,11 @@ export async function waitForLegionBoard(
   const normalizedTarget = params.mentionTarget?.trim().replace(/^@/, "").toLowerCase();
 
   const check = (): WaitLegionBoardResult | null => {
-    let messages = readBoardMessages(
+    let messages = visibleWargameMessages(readBoardMessages(
       params.legionId,
       { sinceSeq: baseline, channel: params.channel },
       home
-    );
+    ), viewer);
     if (normalizedTarget) {
       const latestLegion = loadLegion(params.legionId, home) ?? legion;
       const targetChannels = new Set(
@@ -278,7 +336,7 @@ export async function waitForLegionBoard(
   if (params.signal?.aborted || (timeoutMs > 0 && Date.now() >= deadline)) {
     return {
       messages: [],
-      latestSeq: readLatestBoardSeq(params.legionId, home),
+      latestSeq: latestSeq(),
       timedOut: true,
     };
   }
@@ -296,7 +354,7 @@ export async function waitForLegionBoard(
         messages: [],
         latestSeq: (() => {
           try {
-            return readLatestBoardSeq(params.legionId, home);
+            return latestSeq();
           } catch {
             return baseline;
           }
@@ -350,7 +408,7 @@ export async function waitForLegionBoard(
         if (Date.now() >= deadline) {
           finish({
             messages: [],
-            latestSeq: readLatestBoardSeq(params.legionId, home),
+            latestSeq: latestSeq(),
             timedOut: true,
           });
         }
@@ -564,6 +622,12 @@ export class LegionEngine {
     return legion;
   }
 
+  requireMission(legionId: string): LegionRecord {
+    const legion = this.requireLegion(legionId);
+    if (legion.kind === "wargame") throw new Error("Use marshai_wargame to manage a Wargame.");
+    return legion;
+  }
+
   private touchLegion(legion: LegionRecord): LegionRecord {
     const next: LegionRecord = {
       ...legion,
@@ -573,14 +637,13 @@ export class LegionEngine {
     return next;
   }
 
-  createLegion(params: {
-    title: string;
-    goal?: string;
-    cwd: string;
-    maxAutoWakeHops?: number;
-    autoMonitor?: boolean;
-    monitorIntervalMs?: number;
-  }): { legion: LegionRecord; members: LegionMember[] } {
+  createLegion(params: CreateLegionParams) {
+    return this.initializeLegion(params);
+  }
+
+  private initializeLegion(
+    params: CreateLegionParams, game?: Pick<WargameRecord, "baseCommit" | "config" | "candidates">
+  ): { legion: LegionRecord; members: LegionMember[] } {
     const home = this.getHome();
     const resolvedCwd = path.resolve(params.cwd);
     if (!fs.existsSync(resolvedCwd) || !fs.statSync(resolvedCwd).isDirectory()) {
@@ -590,6 +653,7 @@ export class LegionEngine {
     const legionId = createLegionId();
     const legion: LegionRecord = {
       legionId,
+      ...(game ? { kind: "wargame" as const } : {}),
       title: params.title.trim() || "Untitled Legion",
       ...(params.goal?.trim() ? { goal: params.goal.trim() } : {}),
       cwd: resolvedCwd,
@@ -622,8 +686,20 @@ export class LegionEngine {
       lastSeenAt: now,
       autoWakeHops: 0,
     };
-    saveLegion(legion, home);
-    saveMembers(legionId, [coordinator], home);
+    const members = [coordinator];
+    if (game) {
+      saveWargame(legionId, { ...game, legionId, updatedAt: now }, home);
+      for (const candidate of game.candidates) {
+        const { name, worktreeBranch, executor, model, effort, sandbox } = candidate;
+        legion.channels[0].members.push(name);
+        members.push({
+          name, role: "candidate", status: "stopped", executor, model, effort, sandbox,
+          cwd: resolvedCwd, workspaceMode: "branch", worktreeBranch, primaryChannel: "main",
+          taskIds: [], createdAt: now, updatedAt: now,
+        });
+      }
+    }
+    saveMembers(legionId, members, home);
     if (legion.goal) {
       savePlan(
         legionId,
@@ -631,16 +707,17 @@ export class LegionEngine {
         home
       );
     }
+    saveLegion(legion, home);
     if (params.autoMonitor) {
       this.startStallMonitor(legionId, {
         intervalMs: params.monitorIntervalMs,
       });
     }
-    return { legion, members: [coordinator] };
+    return { legion, members };
   }
 
-  listLegions(limit = 50): LegionRecord[] {
-    return listStoredLegions(limit, this.getHome());
+  listLegions(limit = 50, kind?: LegionRecord["kind"]): LegionRecord[] {
+    return listStoredLegions(limit, this.getHome(), kind);
   }
 
   getStatus(legionId: string, thresholds?: LegionStallThresholds): {
@@ -674,6 +751,9 @@ export class LegionEngine {
       legionId,
       () => {
         const legion = this.requireLegion(legionId);
+        if (legion.kind === "wargame" && goal !== undefined && goal.trim() !== legion.goal) {
+          throw new Error("The shared Wargame goal is fixed at creation.");
+        }
         const next: LegionRecord = {
           ...legion,
           title: title.trim() || legion.title,
@@ -881,6 +961,403 @@ export class LegionEngine {
     this.emitBoardEvent({ legion, message, recipients });
   }
 
+  resolveWargameProfiles(
+    candidates: (WargameProfile | string)[], sandbox?: SandboxMode,
+    resolveSandbox?: (executor: string, sandbox?: SandboxMode) => SandboxMode | undefined
+  ) {
+    const cfg = loadConfig(this.getConfigPath());
+    return WargameProfileSchema.array().min(1).parse(candidates).map((input: WargameProfile) => {
+      const { name: executor, profile } = resolveExecutorProfile(cfg, input.executor);
+      const override = input.sandbox ?? sandbox;
+      return {
+        executor, model: input.model ?? profile.model, effort: input.effort ?? profile.effort,
+        sandbox: override ?? resolveSandbox?.(executor) ?? profile.sandbox ?? "workspace-write",
+      };
+    });
+  }
+
+  async createWargame(params: {
+    title?: string; goal: string; cwd: string; candidates: (WargameProfile | string)[];
+    sandbox?: SandboxMode;
+  } & Partial<WargameConfig>) {
+    this.assertCommanderAllowed();
+    const goal = params.goal.trim();
+    if (!goal) throw new Error("A Wargame requires a goal.");
+    const cwd = resolveRepoRoot(params.cwd);
+    const baseCommit = worktreeGit(cwd, ["rev-parse", "--verify", "HEAD^{commit}"]);
+    const candidates = newCandidates(this.resolveWargameProfiles(params.candidates, params.sandbox));
+    const config = WargameConfigSchema.parse(params);
+    const { legion } = this.initializeLegion({
+      title: params.title?.trim() || goal.slice(0, 100), goal, cwd, maxAutoWakeHops: 0,
+    }, { baseCommit, config, candidates });
+    return this.reconcileWargame(legion.legionId);
+  }
+
+  listWargames(limit = 50): LegionRecord[] {
+    return this.listLegions(limit, "wargame");
+  }
+
+  getWargameStatus(legionId: string) {
+    const legion = this.requireLegion(legionId);
+    const home = this.getHome();
+    const wargame = legion.kind === "wargame" && loadWargame(legionId, home);
+    if (!wargame) throw new Error(`Wargame "${legionId}" not found.`);
+    return { legion, wargame, members: loadMembers(legionId, home) };
+  }
+
+  buildWargameMatrix(legionId: string): WargameMatrix {
+    const { legion, wargame } = this.getWargameStatus(legionId);
+    return buildMatrix(legion, wargame, this.getHome());
+  }
+
+  private saveWargameState(legion: LegionRecord, wargame: WargameRecord, members: LegionMember[]) {
+    const home = this.getHome();
+    wargame.updatedAt = new Date().toISOString();
+    saveMembers(legion.legionId, members, home);
+    saveWargame(legion.legionId, wargame, home);
+    if (wargame.candidates.every(item => item.status === "dismissed" || item.status === "promoted")) {
+      legion.status = "finished";
+      legion.finishedAt = wargame.updatedAt;
+    }
+    this.touchLegion(legion);
+  }
+
+  private observeCandidate(item: WargameCandidateRecord, observation?: DispatchObservation) {
+    if (observation?.claimId && item.dispatchOwner?.claimId !== observation.claimId) observation = undefined;
+    const outcome = observation?.outcome;
+    if (item.revision) {
+      const { parentTaskId } = item.revision;
+      const claim = item.dispatchOwner?.claimId;
+      const matches = (task: TaskRecord) => claim && task.kind === "resume" && task.parentTaskId === parentTaskId &&
+        task.promptPreview?.startsWith(revisionMarker(claim)) && task.worktreePath &&
+        path.basename(task.worktreePath) === item.worktreeTaskId;
+      if (outcome && !(outcome instanceof Error) && outcome.parentTaskId === parentTaskId &&
+          (observation?.claimId || matches(outcome))) {
+        return this.readDispatchTask({ taskId: outcome.taskId, dispatchOwner: item.dispatchOwner }, observation);
+      }
+      if (!(outcome instanceof Error) && hasLiveLauncher(item)) return undefined;
+      // A lost reply may hide a started task. Other resumes can share both the parent and checkout.
+      const resumed = listTasks(Number.MAX_SAFE_INTEGER, this.getHome()).find(matches);
+      return resumed ? this.runner.reconcileTaskRecord(resumed) : new Error("Interrupted Wargame revision.");
+    }
+    if (outcome && !(outcome instanceof Error) && outcome.taskId !== item.taskId) observation = undefined;
+    return this.readDispatchTask(item, observation);
+  }
+
+  private prepareWargameBatch(legionId: string, observations: Map<string, DispatchObservation>) {
+    const home = this.getHome();
+    const state = this.getWargameStatus(legionId);
+    const { legion, wargame, members } = state;
+    const now = new Date().toISOString();
+    const events: LegionBoardEvent[] = [];
+    const launches: WargameLaunch[] = [];
+    let changed = false;
+    const memberFor = (name: string) => {
+      const member = members.find(entry => entry.name === name && entry.role === "candidate");
+      if (!member) throw new Error(`Missing Wargame member "${name}".`);
+      return member;
+    };
+    for (const item of wargame.candidates) {
+      if (!isActiveCandidate(item)) continue;
+      let observed = this.observeCandidate(item, observations.get(item.name));
+      if (!observed) {
+        if (hasLiveLauncher(item)) continue;
+        if (item.status === "dispatching") {
+          item.status = "queued";
+          delete item.dispatchOwner;
+          changed = true;
+          continue;
+        }
+        // Another host can observe provisional metadata before a failed spawn rolls it back.
+        // Never replay a run that was already visible or free its slot while a writer survives.
+        if (this.runner.isActive(item.taskId!)) continue;
+        const dir = path.join(assertSafeWorktreesRoot(home).root, item.worktreeTaskId!);
+        if (fs.lstatSync(dir, { throwIfNoEntry: false }) && activeWorktreeLease(dir, home)) continue;
+        observed = new Error("Candidate task disappeared after startup.");
+      }
+      if (!(observed instanceof Error) && observed.status === "running" && item.status === "running") continue;
+      const member = memberFor(item.name);
+      const task = observed instanceof Error ? undefined : observed;
+      changed = true;
+      item.status = task?.status ?? "failed";
+      item.launchFailed = !task || undefined;
+      delete item.revision;
+      if (item.status !== "running") delete item.dispatchOwner;
+      if (task) {
+        item.taskId = task.taskId;
+        member.lastTaskId = task.taskId;
+        if (!member.taskIds.includes(task.taskId)) member.taskIds.push(task.taskId);
+        member.sessionId = task.sessionId;
+        member.adapter = task.adapter;
+        if (task.worktreePath && item.worktreeTaskId &&
+            task.worktreePath === path.join(fs.realpathSync.native(home), "worktrees", item.worktreeTaskId)) {
+          member.worktreePath = task.worktreePath;
+        }
+      }
+      member.currentTaskId = item.status === "running" ? item.taskId : undefined;
+      member.status = item.status === "running" ? "working" : member.sessionId ? "waiting" : "stopped";
+      member.lastSeenAt = member.updatedAt = now;
+      if (!task || task.status === "running" || this.hasWorkerPostedDoneDuringTask(legionId, member.name, task, home)) continue;
+      if (readBoardMessages(legionId, { author: member.name }, home).some(m =>
+        m.taskId === task.taskId && (m.kind === "completion" || m.kind === "stall")
+      )) continue;
+      const tag = quotaHit(task) ? "quota" : task.status === "completed" ? "done" :
+        task.status === "timed_out" ? "stall" : "checkpoint";
+      const message = appendBoardMessage(legionId, {
+        author: member.name, channel: "main", kind: tag === "stall" ? "stall" : "completion",
+        text: `[${tag}] ${task.status} ${task.result?.summary?.trim().slice(0, 1500) ?? ""}`.trim(),
+        mentions: [], channelMentions: [], citations: [], tags: [tag], screenshots: [],
+        taskId: task.taskId, timestamp: now,
+      }, home);
+      events.push({ legion, message, recipients: [] });
+    }
+
+    if (legion.status === "active") {
+      for (const item of readyCandidates(wargame)) {
+        const member = memberFor(item.name);
+        const { pid, startedAt } = captureCurrentProcessIdentity();
+        const claimId = crypto.randomUUID();
+        item.status = "dispatching";
+        item.dispatchOwner = { claimId, pid, pidStartedAt: startedAt, threadId };
+        if (!item.revision) {
+          item.taskId ??= createTaskId();
+          item.worktreeTaskId = item.taskId;
+          member.currentTaskId = item.taskId;
+          if (!member.taskIds.includes(item.taskId)) member.taskIds.push(item.taskId);
+        }
+        member.status = "working";
+        member.lastSeenAt = member.updatedAt = now;
+        launches.push({ candidate: item, claimId });
+      }
+    }
+    if (changed || launches.length) this.saveWargameState(legion, wargame, members);
+    for (const launch of launches) activeLaunches.add(launch.claimId);
+    return { state, launches, events };
+  }
+
+  private async dispatchCandidate(
+    { candidate, claimId }: WargameLaunch, legion: LegionRecord, game: WargameRecord
+  ): Promise<TaskRecord | Error> {
+    const { legionId } = legion;
+    const { name, executor, model, effort, sandbox, worktreeBranch, revision } = candidate;
+    const context: WargameDispatchContext = {
+      wargameContext: {
+        legionId, memberName: name,
+        onSupervisorReady: pid => this.withLegionLock(legionId, () => {
+          const { wargame } = this.getWargameStatus(legionId);
+          const item = wargame.candidates.find(entry => entry.name === name);
+          if (item?.status !== "dispatching" || item.dispatchOwner?.claimId !== claimId) {
+            throw new Error("Lost Wargame dispatch claim.");
+          }
+          item.dispatchOwner = { claimId, pid, pidStartedAt: captureProcessStartTime(pid) };
+          saveWargame(legionId, wargame, this.getHome());
+        }),
+      },
+    };
+    const common = {
+      ...context, executor, model, effort, waitMs: 0, timeoutMs: game.config.timeoutMs,
+      extraEnv: { [MARSHAI_LEGION_ID_ENV]: legionId, [MARSHAI_MEMBER_NAME_ENV]: name },
+      prompt: [
+        `${revision ? revisionMarker(claimId) : "[MarshAI Wargame:"} legion_id=${legionId}, member=@${name}, branch=${worktreeBranch}]`,
+        "Work independently in this checkout. Only committed changes can be promoted. Use marshai_board for questions or updates to @coordinator only.",
+        legion.goal,
+        ...(revision ? ["Revision feedback:\n" + revision.feedback] : []),
+      ].join("\n\n"),
+    };
+    try {
+      let task: TaskRecord;
+      if (revision) {
+        const parent = loadTask(revision.parentTaskId, this.getHome());
+        candidateWorktree(candidate, parent, legion, this.getHome());
+        if (!parent?.sessionId || parent.sandbox !== sandbox || parent.executor !== executor) {
+          throw new Error("Candidate session or sandbox changed.");
+        }
+        task = await this.runner.resume({
+          ...common, taskId: parent.taskId, sessionId: parent.sessionId, worktree: true,
+        });
+        if (task.parentTaskId !== parent.taskId) throw new Error("Unexpected Wargame resume parent.");
+      } else {
+        task = await this.runner.run({
+          ...common, taskId: candidate.taskId, cwd: legion.cwd, sandbox,
+          worktree: true, worktreeBranch, baseRef: game.baseCommit,
+        });
+        if (task.taskId !== candidate.taskId) throw new Error("Unexpected Wargame task ID.");
+      }
+      if (task.status === "running" && !task.detached) this.attachCompletionWatcher(legionId, name, task.taskId);
+      return task;
+    } catch (error) {
+      return error instanceof Error ? error : new Error(String(error));
+    }
+  }
+
+  async reconcileWargame(legionId: string, completion?: { memberName: string; task: TaskRecord }) {
+    let observations = new Map<string, DispatchObservation>();
+    if (completion) observations.set(completion.memberName, { outcome: completion.task });
+    let active: WargameLaunch[] = [];
+    try {
+      for (;;) {
+        const { state, launches, events } = await this.withLegionLock(legionId, () =>
+          this.prepareWargameBatch(legionId, observations)
+        );
+        for (const launch of active) activeLaunches.delete(launch.claimId);
+        active = launches;
+        for (const event of events) this.emitBoardEvent(event);
+        if (!active.length) return state;
+        // Never hold the Legion lock across worktree setup or supervisor startup.
+        observations = new Map(await Promise.all(active.map(async launch => [
+          launch.candidate.name, {
+            claimId: launch.claimId, outcome: await this.dispatchCandidate(launch, state.legion, state.wargame),
+          },
+        ] as const)));
+      }
+    } finally {
+      for (const launch of active) activeLaunches.delete(launch.claimId);
+    }
+  }
+
+  private candidateTarget({ legionId, candidate, expected }: CandidateTarget) {
+    const state = this.getWargameStatus(legionId);
+    const item = state.wargame.candidates.find(entry => entry.name === candidate);
+    const member = state.members.find(entry => entry.name === candidate && entry.role === "candidate");
+    if (!item || !member) throw new Error(`Unknown Wargame candidate "${candidate}".`);
+    if (expected && (item.taskId !== expected.taskId || item.worktreeTaskId !== expected.worktreeTaskId ||
+        item.sandbox !== expected.sandbox || item.revision?.requestedAt !== expected.revision?.requestedAt)) {
+      throw new Error("Candidate changed while awaiting approval.");
+    }
+    const task = item.taskId ? loadTask(item.taskId, this.getHome()) : null;
+    return { ...state, item, member, task };
+  }
+
+  private settledCandidate(target: CandidateTarget) {
+    const state = this.candidateTarget(target);
+    const { item, task, legion } = state;
+    if (legion.status !== "active" || !["completed", "failed", "cancelled", "timed_out"].includes(item.status) ||
+        !task || task.status === "running") {
+      throw new Error("Select a finished, undismissed Wargame candidate.");
+    }
+    const worktreePath = candidateWorktree(item, task, legion, this.getHome());
+    const holder = activeWorktreeLease(worktreePath, this.getHome());
+    if (holder) throw new WorktreeLeaseConflictError(holder);
+    return { ...state, task, worktreePath };
+  }
+
+  async reviseWargameCandidate(params: CandidateTarget & { feedback: string }) {
+    this.assertCommanderAllowed();
+    const feedback = params.feedback.trim();
+    if (!feedback) throw new Error("Revision feedback is required.");
+    await this.withLegionLock(params.legionId, () => {
+      const { legion, wargame, members, item, task } = this.settledCandidate(params);
+      if (!task.sessionId) throw new Error("Candidate has no recorded session to resume.");
+      item.revision = { parentTaskId: task.taskId, feedback, requestedAt: new Date().toISOString() };
+      item.status = "queued";
+      delete item.launchFailed;
+      this.saveWargameState(legion, wargame, members);
+    });
+    return this.reconcileWargame(params.legionId);
+  }
+
+  async dismissWargameCandidate(params: CandidateTarget & { force?: boolean }) {
+    this.assertCommanderAllowed();
+    const { legionId, candidate, force } = params;
+    const home = this.getHome();
+    const before = this.candidateTarget(params);
+    if (before.item.status === "dispatching") throw new Error("Wait for candidate startup before dismissal.");
+    if (before.item.status === "running") {
+      const dir = candidateWorktree(before.item, before.task, before.legion, home);
+      const holder = activeWorktreeLease(dir, home);
+      if (holder && holder !== "agent") throw new WorktreeLeaseConflictError(holder);
+      if (!force && worktreeGit(dir, ["--no-optional-locks", "status", "--porcelain", "-uall", "--ignore-submodules=none"])) {
+        throw new Error("Refusing to dismiss a dirty worktree without force=true.");
+      }
+      const { task } = await this.runner.cancel(before.item.taskId!);
+      if (task.status === "running") throw new Error("Wait for cancellation before removing the worktree.");
+      await this.completeWorkerTask(legionId, candidate, task);
+    }
+    return this.withLegionLock(legionId, () => {
+      const { legion, wargame, members, member, item, task } = this.candidateTarget(params);
+      if (isActiveCandidate(item) || item.taskId !== before.item.taskId || item.status === "promoted" ||
+          item.status === "dismissed" || item.revision?.requestedAt !== before.item.revision?.requestedAt) {
+        throw new Error("Candidate changed or is no longer eligible for dismissal.");
+      }
+      let worktreeCleaned = false;
+      if (item.worktreeTaskId) {
+        const target = path.join(assertSafeWorktreesRoot(home).root, item.worktreeTaskId);
+        if (fs.lstatSync(target, { throwIfNoEntry: false })) {
+          candidateWorktree(item, task, legion, home, {
+            path: path.join(fs.realpathSync.native(home), "worktrees", item.worktreeTaskId),
+            baseCommit: wargame.baseCommit,
+          });
+          const report = cleanManagedWorktrees({
+            marshaiHome: home, taskIds: [item.worktreeTaskId], force,
+            expectedHeadCommit: task ? undefined : wargame.baseCommit,
+          });
+          if (!report.ok || report.removed_count !== 1) {
+            const reason = report.results[0]?.reasons?.join(", ") || "cleanup failed";
+            throw new Error(`Refusing to dismiss "${candidate}" (${reason}).`);
+          }
+          worktreeCleaned = true;
+        }
+      }
+      item.status = "dismissed";
+      delete item.revision;
+      member.status = "killed";
+      member.updatedAt = new Date().toISOString();
+      member.worktreePath = null;
+      delete member.currentTaskId;
+      this.saveWargameState(legion, wargame, members);
+      return { candidate, status: item.status, worktreeCleaned };
+    });
+  }
+
+  async promoteWargameCandidate(params: CandidateTarget & {
+    dismissOthers?: boolean;
+  } & Pick<PromoteWorktreeOptions, "mode" | "strategy" | "targetBranch" | "remote" | "openPr" | "confirmFn">) {
+    this.assertCommanderAllowed();
+    const { legionId, candidate, mode, strategy, targetBranch, remote, openPr, dismissOthers } = params;
+    const { legion, item, worktreePath } = this.settledCandidate(params);
+    const location = { repoDir: legion.cwd, worktreePath, marshaiHome: this.getHome(), targetBranch };
+    const preview = previewWorktreeMerge(location);
+    const result = await promoteWorktree({
+      ...location, mode, strategy, remote, openPr, expectedPreviewHash: preview.preview_hash,
+      confirmFn: async request => {
+        const decision = await params.confirmFn?.({
+          ...request, action: `marshai_wargame(promote, mode=${mode})`,
+          message: `Promote ${candidate} (${preview.worktree_head}) via ${mode} to ${preview.target_branch}?`,
+          detail: `${request.detail}, branch ${item.worktreeBranch}, open PR ${!!openPr}, dismiss others ${!!dismissOthers}`,
+        });
+        if (!decision?.allowed || decision.source === "skipped") return { allowed: false };
+        // Bind approval to this attempt as well as the Git preview.
+        const current = this.candidateTarget({ ...params, expected: item });
+        if (current.item.status !== item.status ||
+            candidateWorktree(current.item, current.task, current.legion, this.getHome()) !== worktreePath) {
+          throw new Error("Candidate changed while awaiting approval.");
+        }
+        return decision;
+      },
+    });
+    const others = await this.withLegionLock(legionId, () => {
+      const state = this.candidateTarget(params);
+      state.item.status = "promoted";
+      this.saveWargameState(state.legion, state.wargame, state.members);
+      return state.wargame.candidates.filter(entry => entry.name !== candidate && entry.status !== "dismissed")
+        .sort((a, b) => Number(isActiveCandidate(a)) - Number(isActiveCandidate(b)));
+    });
+    const dismissed: string[] = [];
+    const retained: { candidate: string; reason: string }[] = [];
+    if (dismissOthers) {
+      // A successful promotion must remain visible even if a dirty or leased checkout needs attention.
+      for (const other of others) {
+        try {
+          await this.dismissWargameCandidate({ legionId, candidate: other.name });
+          dismissed.push(other.name);
+        } catch (error) {
+          retained.push({ candidate: other.name, reason: error instanceof Error ? error.message : String(error) });
+        }
+      }
+    }
+    return { ...result, candidate, preview_hash: preview.preview_hash, dismissed, retained };
+  }
+
   getDagStatus(legionId: string): LegionDagRecord {
     const legion = this.requireLegion(legionId);
     return loadDag(legionId, this.getHome()) ?? { legionId, nodes: [], updatedAt: legion.updatedAt };
@@ -904,7 +1381,7 @@ export class LegionEngine {
     if (!nodes.length) throw new Error("Add at least one DAG node.");
     const home = this.getHome();
     await this.withLegionLock(legionId, () => {
-      const legion = this.requireLegion(legionId);
+      const legion = this.requireMission(legionId);
       if (legion.status !== "active") throw new Error("Cannot add nodes to a finished legion.");
       const dag = this.getDagStatus(legionId);
       const additions = this.resolveDagAssignments(nodes).map(newDagNode);
@@ -930,7 +1407,7 @@ export class LegionEngine {
     const { legionId, nodeId, ...overrides } = params;
     const home = this.getHome();
     await this.withLegionLock(legionId, () => {
-      const legion = this.requireLegion(legionId);
+      const legion = this.requireMission(legionId);
       if (legion.status !== "active") throw new Error("Cannot retry nodes in a finished legion.");
       const dag = this.getDagStatus(legionId);
       validateDag(dag.nodes);
@@ -1015,7 +1492,9 @@ export class LegionEngine {
     return member;
   }
 
-  private readDagTask(node: LegionDagNode, observation?: DagObservation): TaskRecord | Error | undefined {
+  private readDispatchTask(
+    node: { taskId?: string; dispatchOwner?: LegionDispatchOwner }, observation?: DispatchObservation
+  ): TaskRecord | Error | undefined {
     const stored = loadTask(node.taskId!, this.getHome());
     // A takeover keeps the task ID. A delayed result from the abandoned launch
     // must not settle its replacement while the latter is still starting.
@@ -1028,9 +1507,9 @@ export class LegionEngine {
     return this.runner.reconcileTaskRecord(stored);
   }
 
-  private prepareDagBatch(legionId: string, observations: Map<string, DagObservation>) {
+  private prepareDagBatch(legionId: string, observations: Map<string, DispatchObservation>) {
     const home = this.getHome();
-    const legion = this.requireLegion(legionId);
+    const legion = this.requireMission(legionId);
     const dag = loadDag(legionId, home) ?? { legionId, nodes: [], updatedAt: legion.updatedAt };
     const order = validateDag(dag.nodes);
     const byId = new Map(order.map(node => [node.id, node]));
@@ -1064,11 +1543,11 @@ export class LegionEngine {
       if (node.status === "dispatching" || node.status === "running") {
         const taskId = node.taskId!;
         const member = members.get(node.memberName);
-        let observed = this.readDagTask(node, observations.get(taskId));
+        let observed = this.readDispatchTask(node, observations.get(taskId));
         if (!observed) {
           // Only a dispatch with no metadata and no live launcher can be replayed.
           if (node.status === "running" || legion.status !== "active") continue;
-          if (hasLiveDagLauncher(node)) continue;
+          if (hasLiveLauncher(node)) continue;
           if (member?.status !== "killed") {
             ready.push(node);
             continue;
@@ -1145,7 +1624,7 @@ export class LegionEngine {
       saveMembers(legionId, [...members.values()], home);
       this.touchLegion(legion);
       saveDag(legionId, dag, home);
-      for (const launch of launches) activeDagLaunches.add(launch.claimId);
+      for (const launch of launches) activeLaunches.add(launch.claimId);
     } else if (changed) {
       this.touchLegion(legion);
     }
@@ -1208,13 +1687,13 @@ export class LegionEngine {
   }
 
   async reconcileDag(legionId: string, completion?: TaskRecord): Promise<LegionDagRecord> {
-    let observations = new Map<string, DagObservation>();
+    let observations = new Map<string, DispatchObservation>();
     if (completion) observations.set(completion.taskId, { outcome: completion });
     let active: DagDispatch[] = [];
     try {
       for (;;) {
         const batch = await this.withLegionLock(legionId, () => this.prepareDagBatch(legionId, observations));
-        for (const launch of active) activeDagLaunches.delete(launch.claimId);
+        for (const launch of active) activeLaunches.delete(launch.claimId);
         active = batch.launches;
         for (const event of batch.events) this.emitBoardEvent(event);
         if (!active.length) return batch.dag;
@@ -1224,13 +1703,17 @@ export class LegionEngine {
         )));
       }
     } finally {
-      for (const launch of active) activeDagLaunches.delete(launch.claimId);
+      for (const launch of active) activeLaunches.delete(launch.claimId);
     }
   }
 
   async completeWorkerTask(legionId: string, memberName: string, task: TaskRecord): Promise<void> {
     if (task.status === "running") return;
     const home = this.getHome();
+    if (loadLegion(legionId, home)?.kind === "wargame") {
+      await this.reconcileWargame(legionId, { memberName, task });
+      return;
+    }
     const dag = loadDag(legionId, home);
     if (dag?.nodes.some(node => node.memberName === memberName && node.taskId === task.taskId)) {
       await this.reconcileDag(legionId, task);
@@ -1336,9 +1819,10 @@ export class LegionEngine {
     tasks: TaskRecord[];
   }> {
     const home = this.getHome();
-    const legion = this.requireLegion(params.legionId);
+    const legion = this.requireMission(params.legionId);
     const baseName = validateMemberName(params.name);
     const role: LegionMemberRole = params.role ?? "worker";
+    if (role === "candidate") throw new Error("Candidates require a Wargame.");
     const workspaceMode: LegionWorkspaceMode = params.workspace ?? "inherit";
     const targetCwd = params.cwd ? path.resolve(params.cwd) : legion.cwd;
     const members = loadMembers(params.legionId, home);
@@ -1671,7 +2155,7 @@ export class LegionEngine {
     }
     const home = this.getHome();
     return this.withLegionLock(params.legionId, () => {
-      const legion = this.requireLegion(params.legionId);
+      const legion = this.requireMission(params.legionId);
       const members = loadMembers(params.legionId, home);
       const member = members.find((m) => m.name === name);
       if (!member) throw new Error(`Legion member "${name}" not found.`);
@@ -1708,7 +2192,7 @@ export class LegionEngine {
     let switchedCrossExecutor = false;
 
     await this.withLegionLock(params.legionId, () => {
-      const legion = this.requireLegion(params.legionId);
+      const legion = this.requireMission(params.legionId);
       const members = loadMembers(params.legionId, home);
       const idx = members.findIndex((m) => m.name === params.name);
       if (idx === -1) {
@@ -1826,7 +2310,7 @@ export class LegionEngine {
 
     // Atomically validate dirty-worktree guard & mark status="killed" BEFORE cancel/cleanup so completion watchers cannot race or post spurious messages.
     await this.withLegionLock(params.legionId, () => {
-      const freshLegion = this.requireLegion(params.legionId);
+      const freshLegion = this.requireMission(params.legionId);
       const freshMembers = loadMembers(params.legionId, home);
       const idx = freshMembers.findIndex((m) => m.name === params.name);
       if (idx === -1) {
@@ -1893,7 +2377,7 @@ export class LegionEngine {
 
     let message!: LegionBoardMessage;
     await this.withLegionLock(params.legionId, () => {
-      const freshLegion = this.requireLegion(params.legionId);
+      const freshLegion = this.requireMission(params.legionId);
       if (worktreeCleaned) {
         const freshMembers = loadMembers(params.legionId, home);
         const idx = freshMembers.findIndex((m) => m.name === params.name);
@@ -1938,13 +2422,13 @@ export class LegionEngine {
   } {
     const home = this.getHome();
     if (params.action === "list") {
-      const legion = this.requireLegion(params.legionId);
+      const legion = this.requireMission(params.legionId);
       return { channels: legion.channels.map((c) => ({ ...c, members: [...c.members] })) };
     }
     return withLegionFileLockSync(
       params.legionId,
       () => {
-        const legion = this.requireLegion(params.legionId);
+        const legion = this.requireMission(params.legionId);
         const channels = legion.channels.map((c) => ({ ...c, members: [...c.members] }));
         const now = new Date().toISOString();
         if (!params.name) {
@@ -2002,7 +2486,7 @@ export class LegionEngine {
     return withLegionFileLockSync(
       params.legionId,
       () => {
-        const legion = this.requireLegion(params.legionId);
+        const legion = this.requireMission(params.legionId);
         const now = new Date().toISOString();
         const existingPlan = loadPlan(params.legionId, home);
         const plan: LegionPlan = {
@@ -2066,6 +2550,9 @@ export class LegionEngine {
         throw new Error(`Unknown channel "${channel}" in legion "${params.legionId}".`);
       }
       const parsed = parseBoardMessage(params.text);
+      if (legion.kind === "wargame" && params.author !== "coordinator" && params.author !== "system") {
+        assertCandidateMentions(params.author, parsed.mentions, parsed.channelMentions);
+      }
       assertNoMainChannelMention(parsed.channelMentions);
 
       const now = new Date().toISOString();
@@ -2111,7 +2598,7 @@ export class LegionEngine {
     this.emitBoardEvent({ legion, message, recipients });
 
     const wakePromise =
-      params.wake === false || recipients.length === 0
+      legion.kind === "wargame" || params.wake === false || recipients.length === 0
         ? Promise.resolve([])
         : this.wakeRecipients(
             legion,
@@ -2309,29 +2796,30 @@ export class LegionEngine {
 
   readBoard(params: {
     legionId: string;
+    viewer?: string;
     channel?: string;
     sinceSeq?: number;
     author?: string;
     limit?: number;
   }): { messages: LegionBoardMessage[]; latestSeq: number } {
-    this.requireLegion(params.legionId);
+    const viewer = boardViewer(this.requireLegion(params.legionId), params.viewer);
     const home = this.getHome();
-    const messages = readBoardMessages(
+    const messages = visibleWargameMessages(readBoardMessages(
       params.legionId,
       {
         channel: params.channel,
         sinceSeq: params.sinceSeq,
         author: params.author,
-        limit: params.limit ?? 50,
       },
       home
-    );
-    const latestSeq = readLatestBoardSeq(params.legionId, home);
+    ), viewer).slice(-(params.limit ?? 50));
+    const latestSeq = latestVisibleSeq(params.legionId, home, viewer);
     return { messages, latestSeq };
   }
 
   async waitBoard(params: {
     legionId: string;
+    viewer?: string;
     sinceSeq?: number;
     channel?: string;
     mentionsOnly?: boolean;
@@ -2454,7 +2942,7 @@ export class LegionEngine {
     return withLegionFileLockSync(
       legionId,
       () => {
-        const legion = this.requireLegion(legionId);
+        const legion = this.requireMission(legionId);
         const now = new Date().toISOString();
         const next: LegionRecord = {
           ...legion,

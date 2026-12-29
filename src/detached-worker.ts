@@ -25,7 +25,7 @@ process.once("message", async (request: WorkerRequest) => {
     reply({ task });
     const final = await runner.awaitCompletion(task.taskId);
     stop();
-    const context = request.kind !== "review" && request.params.legionContext;
+    const context = request.kind !== "review" && (request.params.legionContext ?? request.params.wargameContext);
     if (context && final) {
       const engine = new LegionEngine({
         ...options, runner: new TaskRunner({ ...options, supervision: "dispatch" }),

@@ -1,14 +1,19 @@
 import childProcess, { type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import type { ReviewTaskParams, ResumeTaskParams, RunTaskParams } from "./runner.js";
+import type { ExecutorLegionContext, ReviewTaskParams, ResumeTaskParams, RunTaskParams } from "./runner.js";
 import type { TaskRecord } from "./types.js";
 import { resolveSafeTaskFile } from "./ui/safe-fs.js";
 import { WorktreeLeaseConflictError, type WorktreeLeaseRole } from "./worktree-lease.js";
 
+// Candidates need supervisor callbacks without the collaborative Legion prompt prefix.
+export interface WargameDispatchContext {
+  wargameContext?: ExecutorLegionContext;
+}
+
 export type WorkerRequest = (
-  | { kind: "run"; params: RunTaskParams }
-  | { kind: "resume"; params: ResumeTaskParams }
+  | { kind: "run"; params: RunTaskParams & WargameDispatchContext }
+  | { kind: "resume"; params: ResumeTaskParams & WargameDispatchContext }
   | { kind: "review"; params: ReviewTaskParams }
 ) & { home: string; configPath?: string };
 
@@ -69,7 +74,8 @@ export async function startSupervisor(
     });
     // Transfer the launch claim before IPC. A Commander can exit while the supervisor
     // is warming a worktree, before the task has any metadata to reconcile.
-    const handoff = request.kind === "run" && request.params.legionContext?.onSupervisorReady;
+    const handoff = request.kind !== "review" && (request.params.wargameContext?.onSupervisorReady ??
+      (request.kind === "run" && request.params.legionContext?.onSupervisorReady));
     const send = () => worker.send(request, (err) => { if (err) reject(err); });
     if (handoff) {
       void handoff(worker.pid!).then(send).catch(err => {

@@ -308,6 +308,7 @@ export function buildMcpbManifest(pkg: {
       { name: "marshai_status", description: "Inspect status, structured result, or recent tasks." },
       { name: "marshai_cancel", description: "Terminate a running background MarshAI task." },
       { name: "marshai_mission", description: "Manage persistent multi-agent missions and Legion workers." },
+      { name: "marshai_wargame", description: "Run, compare, revise and promote isolated candidate solutions." },
       { name: "marshai_board", description: "Read, post, or wait on a Legion shared message board." },
       { name: "marshai_dashboard", description: "Open the live MarshAI visual dashboard." },
     ],

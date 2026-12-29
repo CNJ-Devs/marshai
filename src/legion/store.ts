@@ -6,6 +6,7 @@ import { getMarshaiHome } from "../config.js";
 import { TaskRecordSchema } from "../store.js";
 import { readBoundedTextFile, resolveSafeTaskFile, statSafeRegularFile } from "../ui/safe-fs.js";
 import { DagRecordSchema, validateDag } from "./dag.js";
+import { WargameRecordSchema } from "./wargame.js";
 import type {
   LegionBoardMessage,
   LegionDagRecord,
@@ -13,6 +14,7 @@ import type {
   LegionPlan,
   LegionRecord,
   LegionView,
+  WargameRecord,
 } from "./types.js";
 
 const LEGION_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/;
@@ -65,6 +67,7 @@ export interface LegionPaths {
   membersPath: string;
   planPath: string;
   dagPath: string;
+  wargamePath: string;
   viewPath: string;
   boardPath: string;
   lockPath: string;
@@ -127,6 +130,7 @@ export function getLegionPaths(
     membersPath: path.join(legionDir, "members.json"),
     planPath: path.join(legionDir, "plan.json"),
     dagPath: path.join(legionDir, "dag.json"),
+    wargamePath: path.join(legionDir, "wargame.json"),
     viewPath: path.join(legionDir, "view.json"),
     boardPath: path.join(legionDir, "board.jsonl"),
     lockPath: path.join(legionDir, ".lock"),
@@ -369,7 +373,8 @@ export function loadLegion(
 
 export function listLegions(
   limit = 50,
-  marshaiHome = getMarshaiHome()
+  marshaiHome = getMarshaiHome(),
+  kind?: LegionRecord["kind"]
 ): LegionRecord[] {
   const root = getLegionsRoot(marshaiHome);
   assertSafeDir(root, "legions root");
@@ -382,7 +387,7 @@ export function listLegions(
     if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
     try {
       const rec = loadLegion(entry.name, marshaiHome);
-      if (rec) results.push(rec);
+      if (rec && (!kind || rec.kind === kind)) results.push(rec);
     } catch {
       // Skip invalid or unreadable legion directories.
     }
@@ -445,6 +450,22 @@ export function loadDag(
   const dag = readJsonSafe(paths.dagPath, "legion DAG", value => DagRecordSchema.parse(value));
   if (dag && dag.legionId !== legionId) throw new Error("Mismatched DAG legion ID.");
   return dag;
+}
+
+export function saveWargame(
+  legionId: string, wargame: WargameRecord, marshaiHome = getMarshaiHome()
+): void {
+  if (wargame.legionId !== legionId) throw new Error("Mismatched Wargame legion ID.");
+  const record = WargameRecordSchema.parse(wargame);
+  const paths = ensureLegionDir(legionId, marshaiHome);
+  writeJsonAtomic(paths.wargamePath, record, "legion Wargame");
+}
+
+export function loadWargame(legionId: string, marshaiHome = getMarshaiHome()): WargameRecord | null {
+  const paths = assertSafeLegionDir(legionId, marshaiHome);
+  const record = readJsonSafe(paths.wargamePath, "legion Wargame", value => WargameRecordSchema.parse(value));
+  if (record && record.legionId !== legionId) throw new Error("Mismatched Wargame legion ID.");
+  return record;
 }
 
 export function saveView(
