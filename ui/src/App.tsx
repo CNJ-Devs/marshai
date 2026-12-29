@@ -33,6 +33,7 @@ import type {
   DisplayMode,
   TaskStatus,
 } from "./types";
+import { useDashboardPolling } from "./useDashboardPolling";
 import {
   formatBytes,
   formatDurationMs,
@@ -282,26 +283,9 @@ export const App: React.FC = () => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [client, statusFilter, executorFilter, cwdFilter, searchQuery]);
 
-  // Adaptive serialized polling: 2.5s when any task running, 15s when idle, paused when hidden
   const hasRunning = (snapshot?.status_counts.running ?? 0) > 0;
-  useEffect(() => {
-    if (!client || view !== "tasks") return;
-    const intervalMs = hasRunning ? 2500 : 15000;
-    const timer = window.setInterval(() => {
-      if (document.visibilityState === "hidden") return;
-      void fetchTasks({ silent: true });
-    }, intervalMs);
-    const onVisibility = () => {
-      if (document.visibilityState === "visible") {
-        void fetchTasks({ silent: true });
-      }
-    };
-    document.addEventListener("visibilitychange", onVisibility);
-    return () => {
-      window.clearInterval(timer);
-      document.removeEventListener("visibilitychange", onVisibility);
-    };
-  }, [client, view, hasRunning, fetchTasks]);
+  const taskPollMs = hasRunning ? 2500 : 15000;
+  useDashboardPolling(fetchTasks, client && view === "tasks" ? taskPollMs : null);
 
   const tasks = snapshot?.tasks ?? [];
   const selectedIndex = tasks.findIndex((t) => t.task_id === selectedTaskId);
@@ -329,6 +313,17 @@ export const App: React.FC = () => {
     setSelectedTaskId(taskId);
     setMobileShowDetail(true);
   }, []);
+
+  const handleLegionsMeta = useCallback((active: number, working: number) => {
+    setLegionActiveCount(active);
+    setLegionWorkingCount(working);
+  }, []);
+
+  const handleJumpToTask = useCallback((taskId: string) => {
+    setView("tasks");
+    selectTask(taskId);
+    void fetchTasks({ silent: true });
+  }, [fetchTasks, selectTask]);
 
   const handleRefresh = useCallback(() => {
     if (view === "legions") {
@@ -660,16 +655,8 @@ export const App: React.FC = () => {
             liveByTaskId={liveByTaskId}
             refreshTick={legionRefreshTick}
             onRefreshingChange={setLegionRefreshing}
-            onLegionsMeta={(act, wrk) => {
-              setLegionActiveCount(act);
-              setLegionWorkingCount(wrk);
-            }}
-            onJumpToTask={(taskId) => {
-              setView("tasks");
-              setSelectedTaskId(taskId);
-              setMobileShowDetail(true);
-              void fetchTasks({ silent: true });
-            }}
+            onLegionsMeta={handleLegionsMeta}
+            onJumpToTask={handleJumpToTask}
             onToast={showToast}
           />
         </div>
