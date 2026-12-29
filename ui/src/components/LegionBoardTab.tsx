@@ -36,16 +36,19 @@ function wakePreview(text: string, members: LegionMember[], channels: LegionChan
   const recipients = new Set(resolveMentionRecipients(parsed, members, channels, "coordinator"));
   const idle: string[] = [];
   const working: string[] = [];
+  const held: string[] = [];
   for (const member of members) {
     if (member.role === "coordinator" || !recipients.has(member.name)) continue;
-    (member.status === "working" ? working : idle).push(`@${member.name}`);
+    const group = member.status === "waiting_for_human" ? held : member.status === "working" ? working : idle;
+    group.push(`@${member.name}`);
   }
-  if (!idle.length && !working.length) return "Mention idle workers to wake them. Active workers keep running.";
+  if (!idle.length && !working.length && !held.length) return "Mention idle workers to wake them. Active workers keep running.";
   const names = (list: string[]) =>
     list.length > 3 ? `${list.slice(0, 3).join(", ")} +${list.length - 3}` : list.join(", ");
   return [
     idle.length ? `Will wake ${names(idle)} (idle)` : "No idle workers to wake",
     working.length ? `Already working ${names(working)}` : "",
+    held.length ? `Waiting for a human ${names(held)}` : "",
   ].filter(Boolean).join(" · ");
 }
 

@@ -2,6 +2,7 @@ import React, { useMemo, useState } from "react";
 import { ChessPieceIcon, ChessPieceTile } from "../chess-pieces";
 import { RefTile, useRefControls } from "../context-refs";
 import type { LegionMember, LegionOverview, LegionPlanStep, LegionStallFinding, LegionViewGroup } from "../types";
+import type { LegionActionProps } from "../useLegionAction";
 import { copyText, formatRelativeAge } from "../utils";
 import {
   AlertIcon,
@@ -12,6 +13,7 @@ import {
   TerminalIcon,
 } from "./Icons";
 import type { LiveTaskSummaryMap } from "./LegionView";
+import { WargameMatrixSection } from "./WargameMatrixSection";
 
 const STALL_TITLES: Record<LegionStallFinding["kind"], string> = {
   silent_working: "No recent worker activity",
@@ -20,14 +22,13 @@ const STALL_TITLES: Record<LegionStallFinding["kind"], string> = {
   stuck_wait: "Team waiting for assignments",
 };
 
-interface LegionOverviewTabProps {
+interface LegionOverviewTabProps extends LegionActionProps {
   overview: LegionOverview;
   nowMs: number;
   liveByTaskId: LiveTaskSummaryMap;
   onJumpToBoard: (channel?: string) => void;
   onJumpToMember: (name: string) => void;
   onJumpToTask: (taskId: string) => void;
-  onToast: (msg: string, tone?: "info" | "success" | "error") => void;
 }
 
 function stepIndicator(status: LegionPlanStep["status"] | "running"): React.ReactNode {
@@ -52,6 +53,7 @@ function memberProgress(members: LegionMember[]) {
     total: members.length,
     done: members.filter((m) => m.status === "waiting" && m.taskIds.length > 0).length,
     active: members.filter((m) => m.status === "working").length,
+    human: members.filter((m) => m.status === "waiting_for_human").length,
     stopped: members.filter((m) => m.status === "stopped").length,
   };
 }
@@ -71,6 +73,9 @@ function planProgress(steps: LegionPlanStep[]) {
 }
 
 export const LegionOverviewTab: React.FC<LegionOverviewTabProps> = ({
+  client,
+  canMutate,
+  onRefresh,
   overview,
   nowMs,
   liveByTaskId,
@@ -96,6 +101,7 @@ export const LegionOverviewTab: React.FC<LegionOverviewTabProps> = ({
 
   const crew = useMemo(() => {
     const rank: Record<LegionMember["status"], number> = {
+      waiting_for_human: -1,
       working: 0,
       stopped: 1,
       waiting: 2,
@@ -111,6 +117,7 @@ export const LegionOverviewTab: React.FC<LegionOverviewTabProps> = ({
   const progress = memberProgress(selectedMember ? [selectedMember] : crew);
   const activeCount = members.length ? progress.active : counts.working;
   const stoppedCount = members.length ? progress.stopped : counts.stopped;
+  const humanCount = activeFilter ? progress.human : counts.waitingForHuman ?? progress.human;
 
   const lastPostByAuthor = useMemo(() => {
     const map = new Map<string, string>();
@@ -166,7 +173,7 @@ export const LegionOverviewTab: React.FC<LegionOverviewTabProps> = ({
           owner,
           activity: liveActivityOf(owner),
           taskId: owner?.currentTaskId ?? owner?.lastTaskId,
-          blocked: step.status === "blocked" || owner?.status === "stopped",
+          blocked: step.status === "blocked" || owner?.status === "stopped" || owner?.status === "waiting_for_human",
         });
       }
     }
@@ -194,7 +201,9 @@ export const LegionOverviewTab: React.FC<LegionOverviewTabProps> = ({
 
   const doneSteps = useMemo(() => planSteps.filter(stepComplete), [planSteps]);
   const queuedSteps = useMemo(() => planSteps.filter((s) => s.status === "pending"), [planSteps]);
-  const { total: totalSteps, done: doneCount, active, stopped } = planProgress(planSteps) ?? progress;
+  const { total: totalSteps, done: doneCount, active, stopped } = planProgress(planSteps) ?? {
+    ...progress, stopped: progress.stopped + progress.human,
+  };
   const percent = (count: number) => (totalSteps ? Math.round((count / totalSteps) * 100) : 0);
   const pctDone = percent(doneCount);
   const pctRun = Math.min(100 - pctDone, percent(active));
@@ -230,7 +239,7 @@ export const LegionOverviewTab: React.FC<LegionOverviewTabProps> = ({
                 ? "active"
                 : states.every((s) => s === "waiting" || s === "killed")
                   ? "done"
-                  : states.some((s) => s === "stopped")
+                  : states.some((s) => s === "stopped" || s === "waiting_for_human")
                     ? "blocked"
                     : "pending";
               return { id: prefix, label: prefix, members: names, status };
@@ -245,7 +254,8 @@ export const LegionOverviewTab: React.FC<LegionOverviewTabProps> = ({
           .map((n) => memberByName.get(n))
           .filter((x): x is LegionMember => Boolean(x));
         const gSteps = planSteps.filter((s) => s.owner && names.includes(s.owner));
-        const group = planProgress(gSteps) ?? memberProgress(gMembers);
+        const workerStats = memberProgress(gMembers);
+        const group = planProgress(gSteps) ?? { ...workerStats, stopped: workerStats.stopped + workerStats.human };
         let status = g.status;
         if (activeFilter) {
           if (group.active) status = "active";
@@ -279,10 +289,21 @@ export const LegionOverviewTab: React.FC<LegionOverviewTabProps> = ({
   return (
     <div className="legion-ov-scroll">
       <div className="legion-col">
+        {legion.kind === "wargame" && overview.wargame && (
+          <WargameMatrixSection
+            client={client}
+            legionId={legion.legionId}
+            wargame={overview.wargame}
+            canMutate={canMutate && legion.status === "active"}
+            onRefresh={onRefresh}
+            onJumpToTask={onJumpToTask}
+            onToast={onToast}
+          />
+        )}
         {/* 1. MarshAI Signature Command Deck (Mission + Horizon Meter + Commander Bar) */}
         <section className="ov-command-deck">
           <div className="deck-head">
-            <span className="deck-kicker">Mission</span>
+            <span className="deck-kicker">{legion.kind === "wargame" ? "Wargame" : "Mission"}</span>
             {executorSummary.length > 0 && (
               <div className="deck-execs" aria-label="Active CLI executors">
                 {executorSummary.map((ex) => (
@@ -324,6 +345,9 @@ export const LegionOverviewTab: React.FC<LegionOverviewTabProps> = ({
               <span className="meta-spacer" />
               {activeCount > 0 && (
                 <span className="deck-mini-tag is-live">{activeCount} active</span>
+              )}
+              {humanCount > 0 && (
+                <span className="deck-mini-tag is-warn">{humanCount} waiting for human</span>
               )}
               {stoppedCount > 0 && (
                 <span className="deck-mini-tag is-warn">{stoppedCount} paused</span>
@@ -700,7 +724,7 @@ export const LegionOverviewTab: React.FC<LegionOverviewTabProps> = ({
                                       <span className="deck-exec-pill mono">{m.executor}</span>
                                     )}
                                     <span className={`member-status-label status-${m.status}`}>
-                                      {m.status}
+                                      {m.status.replaceAll("_", " ")}
                                     </span>
                                     <span className="meta-spacer" />
                                     {tid && (

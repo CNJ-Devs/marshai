@@ -275,7 +275,7 @@ export const ChessPieceTile: React.FC<ChessPieceTileProps> = ({
   const piece = resolveMemberPiece(member);
   const iconSize = size === "lg" ? 23 : size === "md" ? 19 : size === "sm" ? 14 : 11;
   const status = member.status;
-  const showDot = showStatusDot && (status === "working" || status === "stopped");
+  const showDot = showStatusDot && (status === "working" || status === "stopped" || status === "waiting_for_human");
   const isAlive = animate && status === "working";
 
   return (

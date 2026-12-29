@@ -80,6 +80,7 @@ interface RenderedBeam {
 const STATUS_DOT: Record<LegionMember["status"], string> = {
   working: "#38bdf8",
   waiting: "#34d399",
+  waiting_for_human: "#fbbf24",
   stopped: "#fbbf24",
   killed: "#94a3b8",
 };
@@ -481,7 +482,7 @@ export const LegionGraphTab: React.FC<LegionGraphTabProps> = ({
                 ? "active"
                 : sts.every((s) => s === "waiting" || s === "killed")
                   ? "done"
-                  : sts.some((s) => s === "stopped")
+                  : sts.some((s) => s === "stopped" || s === "waiting_for_human")
                     ? "blocked"
                     : "pending";
               return { id: prefix, label: prefix, members: names, status };
@@ -1135,7 +1136,7 @@ export const LegionGraphTab: React.FC<LegionGraphTabProps> = ({
                     const isSel = selectedClusterId === cl.id;
                     const pct = cl.totalN > 0 ? Math.min(100, Math.round((cl.doneN / cl.totalN) * 100)) : 0;
                     const hasActive = cl.members.some((m) => m.status === "working");
-                    const hasStopped = cl.members.some((m) => m.status === "stopped");
+                    const hasStopped = cl.members.some((m) => m.status === "stopped" || m.status === "waiting_for_human");
                     const tone = hasStopped
                       ? "blocked"
                       : hasActive
@@ -1314,7 +1315,7 @@ export const LegionGraphTab: React.FC<LegionGraphTabProps> = ({
                                       <span className="deck-exec-pill mono">{m.executor}</span>
                                     )}
                                     <span className={`member-status-label status-${m.status}`}>
-                                      {m.status}
+                                      {m.status.replaceAll("_", " ")}
                                     </span>
                                     <span className="meta-spacer" />
                                     {tid && (

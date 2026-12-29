@@ -16,6 +16,7 @@ import {
   PanelLeftOpenIcon,
   PlusIcon,
 } from "./Icons";
+import { HumanInterventionBanner } from "./HumanInterventionBanner";
 import { LegionBoardTab } from "./LegionBoardTab";
 import { LegionGraphTab } from "./LegionGraphTab";
 import { LegionMembersTab } from "./LegionMembersTab";
@@ -79,6 +80,7 @@ export const LegionView: React.FC<LegionViewProps> = ({
   const [boardChannel, setBoardChannel] = useState<string | undefined>(undefined);
   const [composerPrefill, setComposerPrefill] = useState<string | undefined>(undefined);
   const [highlightedMember, setHighlightedMember] = useState<string | null>(null);
+  const [expandedTaskId, setExpandedTaskId] = useState<string | null>(null);
   const [confirmFinish, setConfirmFinish] = useState(false);
   const [finishingId, setFinishingId] = useState<string | null>(null);
   const finishing = finishingId !== null && finishingId === selectedId;
@@ -132,6 +134,7 @@ export const LegionView: React.FC<LegionViewProps> = ({
     setBoardChannel(undefined);
     setComposerPrefill(undefined);
     setHighlightedMember(null);
+    setExpandedTaskId(null);
     setConfirmFinish(false);
     setError(null);
     setLoading(true);
@@ -176,6 +179,7 @@ export const LegionView: React.FC<LegionViewProps> = ({
           ]);
           if (!mountedRef.current || selectedIdRef.current !== targetId) return;
           setOverview(ovRes);
+          setExpandedTaskId((id) => ovRes.humanInterventions?.some((item) => item.taskId === id) ? id : null);
           setBoard(bdRes);
         }
         setError(null);
@@ -308,6 +312,7 @@ export const LegionView: React.FC<LegionViewProps> = ({
     });
   };
 
+  const canManageMission = canMutate && overview?.legion.kind !== "wargame";
   const visibleLegions = kindFilter === "All"
     ? legions
     : legions.filter((legion) => kindLabel(legion) === kindFilter);
@@ -429,6 +434,9 @@ export const LegionView: React.FC<LegionViewProps> = ({
                       {" · "}
                       {s.counts.total} members
                     </span>
+                    {(s.waiting_for_human_count ?? s.counts.waitingForHuman ?? 0) > 0 && (
+                      <span className="chip warn">{s.waiting_for_human_count ?? s.counts.waitingForHuman} waiting for human</span>
+                    )}
                     {s.stalls_count > 0 && (
                       <span className="xs warn inline-flex-gap">
                         <AlertIcon size={10} /> {s.stalls_count}
@@ -467,7 +475,7 @@ export const LegionView: React.FC<LegionViewProps> = ({
               <span className="meta-spacer" />
 
               <div className="legion-head-actions">
-                {canMutate && overview?.legion.status === "active" && !confirmFinish && (
+                {canManageMission && overview?.legion.status === "active" && !confirmFinish && (
                   <button
                     type="button"
                     className="btn xs ghost"
@@ -481,7 +489,7 @@ export const LegionView: React.FC<LegionViewProps> = ({
               </div>
             </div>
 
-            {canMutate && overview?.legion.status === "active" && confirmFinish && (
+            {canManageMission && overview?.legion.status === "active" && confirmFinish && (
               <div className="inline-popover danger">
                 <div className="xs" role="alert">
                   Finish <strong>{overview.legion.title}</strong>? This can't be undone.
@@ -571,9 +579,23 @@ export const LegionView: React.FC<LegionViewProps> = ({
         )}
         {overview && (
           <LegionRefContext value={{ attach }}>
+            <HumanInterventionBanner
+              client={client}
+              legionId={overview.legion.kind === "wargame" ? undefined : overview.legion.legionId}
+              finished={overview.legion.status === "finished"}
+              interventions={overview.humanInterventions}
+              expandedTaskId={expandedTaskId}
+              onExpand={setExpandedTaskId}
+              canMutate={canManageMission}
+              onRefresh={() => refreshAll()}
+              onToast={onToast}
+            />
             <div key={`${selectedId ?? "none"}-${tab}`} className="legion-tab-content tab-transition-panel">
               {tab === "overview" && (
                 <LegionOverviewTab
+                  client={client}
+                  canMutate={canMutate}
+                  onRefresh={() => refreshAll()}
                   overview={overview}
                   nowMs={nowMs}
                   liveByTaskId={liveByTaskId}
@@ -611,9 +633,11 @@ export const LegionView: React.FC<LegionViewProps> = ({
                   messages={board?.messages ?? overview.latestMessages}
                   liveByTaskId={liveByTaskId}
                   highlightedMember={highlightedMember}
-                  canMutate={canMutate}
+                  canMutate={canManageMission && overview.legion.status === "active"}
+                  interventions={overview.humanInterventions}
+                  onShowIntervention={setExpandedTaskId}
                   nowMs={nowMs}
-                  onRefresh={() => refreshAll({ silent: true })}
+                  onRefresh={() => refreshAll()}
                   onPingMember={(name) => {
                     setComposerPrefill(`@${name} `);
                     setTab("board");
@@ -636,6 +660,7 @@ export const LegionView: React.FC<LegionViewProps> = ({
               {tab === "raw" && (
                 <LegionRawTab
                   client={client}
+                  kind={overview.legion.kind}
                   legionId={overview.legion.legionId}
                   refreshTick={refreshTick}
                   onToast={onToast}

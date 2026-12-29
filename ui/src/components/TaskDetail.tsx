@@ -24,6 +24,7 @@ import {
   shortTaskId,
   statusLabel,
 } from "../utils";
+import { HumanInterventionBanner } from "./HumanInterventionBanner";
 import {
   ActivityIcon,
   AlertIcon,
@@ -268,11 +269,20 @@ const TaskPane: React.FC<TaskDetailProps & { taskId: string }> = ({
     }
   }, [client, taskId]);
 
+  const intervention = taskSummary?.human_intervention;
   useEffect(() => {
     void loadDetail();
     return () => { detailRequestRef.current = null; };
-  }, [loadDetail, taskSummary?.status, taskSummary?.updated_at]);
-  useDashboardPolling(loadDetail, !taskSummary && isRunning ? 2500 : null);
+  }, [
+    loadDetail, taskSummary?.status, taskSummary?.updated_at, intervention?.active_takeover,
+    intervention?.tier, intervention?.reason, intervention?.reason_code, intervention?.editor_url,
+    intervention?.remediation.message, intervention?.remediation.command,
+  ]);
+  // Off-list tasks have no summary poll to surface a new takeover after completion.
+  const detailPollMs = detailError ? 5000 : taskSummary ? null
+    : isRunning || currentTask?.human_intervention ? 2500 : 15000;
+  useDashboardPolling(loadDetail, detailPollMs);
+  const bannerTask = detailError && taskSummary ? taskSummary : currentTask;
 
   const fetchLogWindow = async (opts: { incremental?: boolean; beforeByte?: number } = {}) => {
     if (logRequestRef.current) return;
@@ -787,6 +797,21 @@ const TaskPane: React.FC<TaskDetailProps & { taskId: string }> = ({
           ))}
         </div>
       </header>
+
+      {bannerTask?.human_intervention && (
+        <HumanInterventionBanner
+          task={bannerTask}
+          client={client}
+          canMutate={client.capabilities.canMutateLegions}
+          onRefresh={async () => {
+            if (activeTaskIdRef.current !== taskId) return;
+            detailRequestRef.current = null;
+            onTaskChanged();
+            await loadDetail();
+          }}
+          onToast={onToast}
+        />
+      )}
 
       {/* Tab Body */}
       <div className="detail-body" ref={logScrollRef}>

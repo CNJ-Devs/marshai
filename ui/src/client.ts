@@ -480,7 +480,7 @@ class HttpDashboardClient implements DashboardClient {
   }
 
   async openExternalLink(url: string): Promise<boolean> {
-    if (!/^https?:\/\//i.test(url)) return false;
+    if (!/^https?:\/\//i.test(url) && !isAllowedEditorUri(url)) return false;
     if (this.sidecar?.ui?.openExternal) {
       try {
         await this.sidecar.ui.openExternal(url);
@@ -489,6 +489,7 @@ class HttpDashboardClient implements DashboardClient {
         return false;
       }
     }
+    if (isAllowedEditorUri(url)) return triggerEditorDeepLink(url);
     window.open(url, "_blank", "noopener,noreferrer");
     return true;
   }
@@ -784,7 +785,7 @@ class OpenAiWidgetDashboardClient implements DashboardClient {
   async runLegionAction(req: LegionActionRequest): Promise<Record<string, unknown>> {
     return this.callAppTool<Record<string, unknown>>(
       "marshai_app_legion_action",
-      req as unknown as Record<string, unknown>
+      { ...req }
     );
   }
 
@@ -815,7 +816,7 @@ class OpenAiWidgetDashboardClient implements DashboardClient {
   }
 
   async openExternalLink(url: string): Promise<boolean> {
-    if (!/^https?:\/\//i.test(url)) return false;
+    if (!/^https?:\/\//i.test(url) && !isAllowedEditorUri(url)) return false;
     if (!this.bridge.openExternal) return false;
     try {
       await this.bridge.openExternal({ href: url });
@@ -1110,7 +1111,7 @@ class McpAppDashboardClient implements DashboardClient {
   async runLegionAction(req: LegionActionRequest): Promise<Record<string, unknown>> {
     return this.callAppTool<Record<string, unknown>>(
       "marshai_app_legion_action",
-      req as unknown as Record<string, unknown>
+      { ...req }
     );
   }
 
@@ -1207,7 +1208,7 @@ class McpAppDashboardClient implements DashboardClient {
   }
 
   async openExternalLink(url: string): Promise<boolean> {
-    if (!/^https?:\/\//i.test(url)) return false;
+    if (!/^https?:\/\//i.test(url) && !isAllowedEditorUri(url)) return false;
     if (!this.capabilities.canOpenExternalLink) return false;
     try {
       const res = await this.app.openLink({ url });
