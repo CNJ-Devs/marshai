@@ -509,7 +509,7 @@ describe("TaskRunner", () => {
     ).rejects.toThrow(/Nested MarshAI delegation is blocked/);
   });
 
-  it("evaluates resume against the diverged managed worktree baseline", async () => {
+  it("preserves the original base and refreshes HEAD when resuming a diverged managed worktree", async () => {
     let deleteWtTestOnClose = false;
     const { repo: callerRepo, runner } = setupWorktreeRunner((cwd) => {
       if (deleteWtTestOnClose) fs.unlinkSync(path.join(cwd, "tests/wt-only.test.ts"));
@@ -562,9 +562,9 @@ describe("TaskRunner", () => {
       waitMs: 5000,
     });
     expect(safeResume.worktreePathVerified).toBe(true);
-    expect(safeResume.gitSnapshot?.base_commit).toBe(
-      gitCmd(wtDir, "rev-parse", "HEAD")
-    );
+    expect(safeResume.gitSnapshot?.base_commit).toBe(runRec.gitSnapshot?.base_commit);
+    expect(safeResume.gitSnapshot?.head_commit).toBe(gitCmd(wtDir, "rev-parse", "HEAD"));
+    expect(safeResume.gitSnapshot?.head_commit).not.toBe(safeResume.gitSnapshot?.base_commit);
     expect(safeResume.gitSnapshot?.has_uncommitted_changes).toBe(false);
 
     deleteWtTestOnClose = true;

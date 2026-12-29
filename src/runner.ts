@@ -239,6 +239,7 @@ interface ExecutionSpec {
   cwd: string;
   parentTaskId?: string;
   initialSessionId?: string;
+  baseCommit?: string;
   worktreePath?: string;
   worktree?: boolean;
   depth: number;
@@ -590,6 +591,7 @@ export class TaskRunner {
         cwd,
         worktree: params.worktree,
         worktreePath: managed?.worktreePath,
+        baseCommit: managed?.headCommit,
         lease: allocation?.lease,
         depth: nextDepth,
         spec,
@@ -718,6 +720,7 @@ export class TaskRunner {
         cwd,
         parentTaskId: parentTask?.taskId,
         initialSessionId: sessionId,
+        baseCommit: parentTask?.gitSnapshot?.base_commit,
         worktreePath,
         worktree: parentTask?.worktree || params.worktree,
         depth: nextDepth,
@@ -1200,8 +1203,12 @@ export class TaskRunner {
 
     const executionBaseline = captureExecutionBaseline(
       input.worktreePath ?? input.cwd,
-      input.worktreePath
+      input.worktreePath,
+      input.baseCommit
     );
+    if (input.kind !== "review" && executionBaseline.baseCommit) {
+      record.gitSnapshot = { base_commit: executionBaseline.baseCommit };
+    }
 
     const mergedBaseEnv: NodeJS.ProcessEnv = {
       ...input.spec.env,
