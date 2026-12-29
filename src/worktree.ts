@@ -7,7 +7,9 @@ import { listTasksDetailed, type CorruptTaskEntry } from "./store.js";
 import type { GitSnapshot, TaskRecord, TaskStatus } from "./types.js";
 import { readFileByteRange } from "./ui/safe-fs.js";
 import { warmUpWorktree } from "./worktree-setup.js";
-import { acquireWorktreeLease, activeWorktreeLease, type WorktreeLease } from "./worktree-lease.js";
+import {
+  acquireWorktreeLease, activeWorktreeLease, inspectWorktreeLease, WorktreeLeaseConflictError, type WorktreeLease,
+} from "./worktree-lease.js";
 import { assertSafeWorktreeTaskId, assertSafeWorktreesRoot, canonicalWorktreePath, getWorktreesRoot, stripGitLocationEnv } from "./worktree-paths.js";
 
 export { assertSafeWorktreeTaskId, assertSafeWorktreesRoot, getWorktreesRoot };
@@ -1063,6 +1065,15 @@ export function cleanManagedWorktrees(options: {
     }
   }
 
+  // Reject the whole selection before deleting siblings when a human is still editing.
+  if (!dryRun) {
+    for (const { entry } of selected) {
+      if (!entry?.blocked_reasons.includes("leased")) continue;
+      const lease = inspectWorktreeLease(entry.path, marshaiHome);
+      if (lease.role === "human" && lease.persistent) throw new WorktreeLeaseConflictError("human");
+    }
+  }
+
   const results: WorktreeCleanResultItem[] = [];
   let removedCount = 0;
   let wouldRemoveCount = 0;
@@ -1250,6 +1261,8 @@ export function cleanManagedWorktrees(options: {
         status: "removed",
       });
     } catch (err) {
+      if (err instanceof WorktreeLeaseConflictError && err.role === "human" &&
+          inspectWorktreeLease(entry.path, marshaiHome).persistent) throw err;
       errorCount += 1;
       results.push({
         task_id: entry.task_id,
