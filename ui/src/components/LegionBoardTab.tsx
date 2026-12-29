@@ -1,6 +1,8 @@
-import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { parseBoardMessage, resolveMentionRecipients } from "../../../src/legion/mentions";
 import { ChessPieceTile } from "../chess-pieces";
 import type { DashboardClient } from "../client";
+import { useRefControls } from "../context-refs";
 import type {
   LegionBoardMessage,
   LegionChannelRecord,
@@ -27,6 +29,25 @@ interface LegionBoardTabProps {
   onToast: (msg: string, tone?: "info" | "success" | "error") => void;
 }
 
+function wakePreview(text: string, members: LegionMember[], channels: LegionChannelRecord[]) {
+  const parsed = parseBoardMessage(text);
+  if (parsed.channelMentions.includes("main")) return "Use @all or @member instead of @#main.";
+  const recipients = new Set(resolveMentionRecipients(parsed, members, channels, "coordinator"));
+  const idle: string[] = [];
+  const working: string[] = [];
+  for (const member of members) {
+    if (member.role === "coordinator" || !recipients.has(member.name)) continue;
+    (member.status === "working" ? working : idle).push(`@${member.name}`);
+  }
+  if (!idle.length && !working.length) return "Mention idle workers to wake them. Active workers keep running.";
+  const names = (list: string[]) =>
+    list.length > 3 ? `${list.slice(0, 3).join(", ")} +${list.length - 3}` : list.join(", ");
+  return [
+    idle.length ? `Will wake ${names(idle)} (idle)` : "No idle workers to wake",
+    working.length ? `Already working ${names(working)}` : "",
+  ].filter(Boolean).join(" · ");
+}
+
 export const LegionBoardTab: React.FC<LegionBoardTabProps> = ({
   client,
   legionId,
@@ -42,6 +63,7 @@ export const LegionBoardTab: React.FC<LegionBoardTabProps> = ({
   onJumpToTask,
   onToast,
 }) => {
+  const refControls = useRefControls();
   const [activeChannel, setActiveChannel] = useState<string>(initialChannel || "");
   const [search, setSearch] = useState("");
   const [authorFilter, setAuthorFilter] = useState("");
@@ -53,6 +75,11 @@ export const LegionBoardTab: React.FC<LegionBoardTabProps> = ({
   const [draftChannel, setDraftChannel] = useState(jumpChannel ?? "main");
   const [draftText, setDraftText] = useState("");
   const [wakeOnPost, setWakeOnPost] = useState(true);
+  const semanticsId = useId();
+  const preview = useMemo(
+    () => wakeOnPost ? wakePreview(draftText, members, channels) : "Board note only — no workers woken",
+    [wakeOnPost, draftText, members, channels]
+  );
   const [sending, setSending] = useState(false);
   const feedRef = useRef<HTMLDivElement | null>(null);
   const position = useRef({ top: 0, atBottom: true });
@@ -131,7 +158,7 @@ export const LegionBoardTab: React.FC<LegionBoardTabProps> = ({
         wake: wakeOnPost,
       });
       setDraftText("");
-      onToast("Posted to board", "success");
+      onToast(`Posted to #${draftChannel} on the Legion board as @coordinator`, "success");
       await onRefresh();
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), "error");
@@ -261,6 +288,7 @@ export const LegionBoardTab: React.FC<LegionBoardTabProps> = ({
             </div>
           ) : (
             filtered.map((msg) => {
+              const pin = refControls(msg);
               const authorMember = members.find((m) => m.name === msg.author);
               const isCoord = authorMember?.role === "coordinator" || msg.author === "coordinator";
               const recipients = [
@@ -279,7 +307,7 @@ export const LegionBoardTab: React.FC<LegionBoardTabProps> = ({
                     animate={false}
                   />
                   <div className="board-msg-main">
-                    <div className="board-msg-head">
+                    <div className="board-msg-head" {...pin.events}>
                       <span className={`board-author mono ${isCoord ? "is-king-name" : ""}`}>
                         @{msg.author}
                       </span>
@@ -310,6 +338,7 @@ export const LegionBoardTab: React.FC<LegionBoardTabProps> = ({
                       <span className="mono muted xs">
                         #{msg.seq} · {formatRelativeAge(msg.timestamp, nowMs)}
                       </span>
+                      {pin.button}
                     </div>
 
                     <div className="board-msg-body">
@@ -345,6 +374,13 @@ export const LegionBoardTab: React.FC<LegionBoardTabProps> = ({
       {canMutate && (
         <div className="board-composer">
           <div className="legion-col board-composer-inner">
+            <div id={semanticsId} className="board-composer-semantics xs">
+              <span>
+                Posts to <strong>#{draftChannel}</strong> as <strong>@coordinator</strong>.
+                {" "}Board posts aren't sent to the host Commander chat. Pin refs to use there.
+              </span>
+              <span role="status">{preview}</span>
+            </div>
             <div className="composer-chips">
               <select
                 className="select xs"
@@ -397,7 +433,9 @@ export const LegionBoardTab: React.FC<LegionBoardTabProps> = ({
               <textarea
                 className="composer-textarea"
                 rows={2}
-                placeholder="Post to legion board (Cmd/Ctrl+Enter to send)…"
+                aria-label="Legion board post"
+                aria-describedby={semanticsId}
+                placeholder="Post to the Legion board (Cmd/Ctrl+Enter)…"
                 value={draftText}
                 onChange={(e) => setDraftText(e.target.value)}
                 onKeyDown={(e) => {
@@ -422,7 +460,7 @@ export const LegionBoardTab: React.FC<LegionBoardTabProps> = ({
                   disabled={sending || !draftText.trim()}
                   onClick={() => void handleSend()}
                 >
-                  <SendIcon size={12} /> {sending ? "Sending…" : "Send"}
+                  <SendIcon size={12} /> {sending ? "Posting…" : "Post"}
                 </button>
               </div>
             </div>

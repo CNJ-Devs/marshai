@@ -2201,6 +2201,75 @@ body,
   overflow: hidden;
 }
 
+.legion-ref-tray,
+.legion-ref-list {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+
+.legion-ref-tray {
+  flex-shrink: 0;
+  padding: 5px 12px;
+  background: var(--marsh-surface);
+  border-bottom: 1px solid var(--marsh-border);
+}
+
+.legion-ref-list {
+  flex: 1;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: thin;
+}
+
+.legion-ref-chip {
+  flex: none;
+  max-width: 230px;
+  gap: 5px;
+  padding: 2px 6px;
+  border-radius: 6px;
+}
+
+.ref-pin {
+  flex: none;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  background: transparent;
+  color: var(--marsh-text-muted);
+}
+
+.ref-pin:is(:hover, :focus-visible, [aria-pressed="true"]) {
+  background: var(--marsh-accent-bg);
+  color: var(--marsh-accent);
+}
+
+.ref-pin[aria-pressed="true"] svg {
+  fill: currentColor;
+}
+
+.ref-tile {
+  position: relative;
+  flex: none;
+  min-width: 0;
+}
+
+.ref-tile > .ref-pin {
+  position: absolute;
+  top: 16px;
+  right: -2px;
+}
+
+.ref-tile > :is(.lead-strip, .ws-hub-card) {
+  padding-right: 32px;
+}
+
+.ref-tile > :is(.lead-strip, .ws-hub-card) + .ref-pin {
+  top: calc(50% - 10px);
+  right: 6px;
+}
+
 .legion-sidebar .task-list-scroll,
 .legion-ov-scroll,
 .legion-members-pane,
@@ -2709,6 +2778,17 @@ body,
   flex-direction: column;
   gap: 6px;
   flex-shrink: 0;
+}
+
+.board-composer-semantics {
+  display: grid;
+  gap: 2px;
+  color: var(--marsh-text-muted);
+  overflow-wrap: anywhere;
+}
+
+.board-composer-semantics :is(strong, [role="status"]) {
+  color: var(--marsh-text-secondary);
 }
 
 .composer-chips {
@@ -4225,13 +4305,11 @@ body,
   animation: pieceFloat 2.1s ease-in-out infinite;
 }
 
-.crew-mini-btn:nth-child(2n) .piece-tile.is-alive .piece-glyph-wrap,
-.ws-piece-btn:nth-child(2n) .piece-tile.is-alive .piece-glyph-wrap {
+.ref-tile:nth-child(2n) :is(.crew-mini-btn, .ws-piece-btn) .piece-tile.is-alive .piece-glyph-wrap {
   animation-delay: -0.7s;
 }
 
-.crew-mini-btn:nth-child(3n) .piece-tile.is-alive .piece-glyph-wrap,
-.ws-piece-btn:nth-child(3n) .piece-tile.is-alive .piece-glyph-wrap {
+.ref-tile:nth-child(3n) :is(.crew-mini-btn, .ws-piece-btn) .piece-tile.is-alive .piece-glyph-wrap {
   animation-delay: -1.35s;
 }
 

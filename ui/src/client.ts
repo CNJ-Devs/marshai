@@ -88,6 +88,7 @@ export interface DashboardClient {
   runLegionAction(req: LegionActionRequest): Promise<Record<string, unknown>>;
   openFileInPane(absPath: string, line?: number): Promise<boolean>;
   attachContextToChat(label: string, text: string): Promise<boolean>;
+  clearAttachedContext(): Promise<boolean>;
   startBackgroundConversation(prompt: string): Promise<boolean>;
   openExternalLink(url: string): Promise<boolean>;
   getDisplayMode(): DisplayMode;
@@ -450,6 +451,10 @@ class HttpDashboardClient implements DashboardClient {
     return false;
   }
 
+  async clearAttachedContext(): Promise<boolean> {
+    return false;
+  }
+
   async startBackgroundConversation(prompt: string): Promise<boolean> {
     if (this.vscodeBridgeToken && typeof window !== "undefined" && window.parent !== window) {
       try {
@@ -783,6 +788,10 @@ class OpenAiWidgetDashboardClient implements DashboardClient {
   }
 
   async attachContextToChat(): Promise<boolean> {
+    return false;
+  }
+
+  async clearAttachedContext(): Promise<boolean> {
     return false;
   }
 
@@ -1152,6 +1161,16 @@ class McpAppDashboardClient implements DashboardClient {
           },
         ],
       });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async clearAttachedContext(): Promise<boolean> {
+    if (!this.capabilities.canUpdateModelContext) return false;
+    try {
+      await this.app.updateModelContext({ content: [] });
       return true;
     } catch {
       return false;

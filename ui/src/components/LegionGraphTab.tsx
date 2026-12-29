@@ -5,6 +5,7 @@ import {
   drawChessPieceGlyph,
   resolveMemberPiece,
 } from "../chess-pieces";
+import { RefTile, useRefControls } from "../context-refs";
 import { encodeGif89a } from "../gif-encoder";
 import {
   aggregateHandoffs,
@@ -355,6 +356,7 @@ export const LegionGraphTab: React.FC<LegionGraphTabProps> = ({
   // Interactive spotlight focus (hover or pinned click on any piece or Commander)
   const [hoveredMember, setHoveredMember] = useState<string | null>(null);
   const [pinnedMember, setPinnedMember] = useState<string | null>(null);
+  const refControls = useRefControls();
 
   const [exporting, setExporting] = useState(false);
   const [gifModal, setGifModal] = useState<{ url: string; bytes: number; frames: number } | null>(null);
@@ -417,6 +419,8 @@ export const LegionGraphTab: React.FC<LegionGraphTabProps> = ({
     const candidate = hoveredMember ?? pinnedMember;
     return candidate && knownNames.has(candidate) ? candidate : null;
   }, [hoveredMember, knownNames, pinnedMember]);
+  const traced = pinnedMember && pinnedMember === focusMember ? memberByName.get(pinnedMember) : null;
+  const handoffPin = traced && refControls(traced);
 
   const slicedMessages = useMemo(
     () => (isLive ? messages : messages.slice(0, Math.min(messages.length, cursorIdx + 1))),
@@ -1094,7 +1098,8 @@ export const LegionGraphTab: React.FC<LegionGraphTabProps> = ({
                 {/* Central Command Hub (King) */}
                 {coordinator && (
                   <div className="ws-hub-row">
-                    <button
+                    <RefTile
+                      member={coordinator}
                       type="button"
                       ref={(el) => {
                         nodeElRefs.current[coordinator.name] = el;
@@ -1123,7 +1128,7 @@ export const LegionGraphTab: React.FC<LegionGraphTabProps> = ({
                           {doneSteps} of {totalSteps} done · {overview.counts.working} working
                         </div>
                       </div>
-                    </button>
+                    </RefTile>
                   </div>
                 )}
 
@@ -1179,8 +1184,9 @@ export const LegionGraphTab: React.FC<LegionGraphTabProps> = ({
                               spotlightNeighbors && !spotlightNeighbors.has(m.name)
                             );
                             return (
-                              <button
+                              <RefTile
                                 key={m.name}
+                                member={m}
                                 type="button"
                                 ref={(el) => {
                                   nodeElRefs.current[m.name] = el;
@@ -1201,7 +1207,7 @@ export const LegionGraphTab: React.FC<LegionGraphTabProps> = ({
                               >
                                 <ChessPieceTile member={m} size="md" />
                                 <span className="ws-piece-name mono">{m.name}</span>
-                              </button>
+                              </RefTile>
                             );
                           })}
                         </div>
@@ -1211,13 +1217,14 @@ export const LegionGraphTab: React.FC<LegionGraphTabProps> = ({
                 </div>
 
                 <div className="ws-handoff-strip">
-                  <div className="ws-handoff-head xs">
+                  <div className="ws-handoff-head xs" {...handoffPin?.events}>
                     <span
                       className="strong truncate"
                       title={focusMember ? `@${focusMember}` : undefined}
                     >
                       {focusMember ? `Handoffs · @${focusMember}` : "Recent Handoffs"}
                     </span>
+                    {handoffPin?.button}
                     {focusMember && (
                       <button
                         type="button"
@@ -1233,6 +1240,7 @@ export const LegionGraphTab: React.FC<LegionGraphTabProps> = ({
                         type="button"
                         className="link-btn muted"
                         onClick={() => setPinnedMember(null)}
+                        title="Clear the handoff trace"
                       >
                         Clear pin
                       </button>
@@ -1345,7 +1353,7 @@ export const LegionGraphTab: React.FC<LegionGraphTabProps> = ({
                 <svg
                   viewBox={`0 0 ${mentionNodes.w} ${mentionNodes.h}`}
                   className="mentions-svg compact-mentions"
-                  role="img"
+                  role="group"
                   aria-label="Legion mention graph"
                 >
                   <defs>
@@ -1429,6 +1437,7 @@ export const LegionGraphTab: React.FC<LegionGraphTabProps> = ({
                     return (
                       <g
                         key={node.member.name}
+                        {...refControls(node.member).events}
                         role="button"
                         tabIndex={0}
                         aria-label={`Trace handoffs for @${node.member.name}`}
@@ -1512,6 +1521,11 @@ export const LegionGraphTab: React.FC<LegionGraphTabProps> = ({
                       </g>
                     );
                   })}
+                  {mentionNodes.nodes.map(({ member, x, y, r }) => (
+                    <foreignObject key={member.name} x={x + r + 1} y={y - 10} width={20} height={20}>
+                      {refControls(member).button}
+                    </foreignObject>
+                  ))}
                 </svg>
               </div>
             )}
