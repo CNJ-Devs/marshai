@@ -2,18 +2,28 @@ import { execFileSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { threadId } from "node:worker_threads";
 import { getAdapter } from "../adapters/index.js";
 import { getConfigPath, getMarshaiHome, loadConfig } from "../config.js";
+import { captureCurrentProcessIdentity, captureProcessStartTime, inspectRecordedProcess } from "../liveness.js";
 import {
   assertDelegationAllowed,
   type MarshaiSessionContext,
   type TaskRunner,
 } from "../runner.js";
-import { loadTask } from "../store.js";
-import type { AdapterHealth, EffortLevel, SandboxMode, TaskRecord } from "../types.js";
-import { removeManagedWorktreeSafe, stripGitLocationEnv } from "../worktree.js";
+import { createTaskId, loadTask } from "../store.js";
+import type { AdapterHealth, EffortLevel, ExecutorProfileConfig, SandboxMode, TaskRecord } from "../types.js";
+import { assertSafeWorktreesRoot, removeManagedWorktreeSafe, stripGitLocationEnv, worktreeGit } from "../worktree.js";
 import { activeWorktreeLease, WorktreeLeaseConflictError } from "../worktree-lease.js";
 import { managedWorktreeForCwd } from "../worktree-paths.js";
+import {
+  DagAssignmentSchema,
+  dagTaskOutcome,
+  dagUpstreamContext,
+  evaluateUpstream,
+  newDagNode,
+  validateDag,
+} from "./dag.js";
 import {
   assertNoMainChannelMention,
   parseBoardMessage,
@@ -27,12 +37,14 @@ import {
   assertSafeLegionDir,
   createLegionId,
   listLegions as listStoredLegions,
+  loadDag,
   loadMembers,
   loadPlan,
   loadLegion,
   loadView,
   readBoardMessages,
   readLatestBoardSeq,
+  saveDag,
   saveMembers,
   savePlan,
   saveLegion,
@@ -43,6 +55,10 @@ import {
 import type {
   LegionBoardMessage,
   LegionChannelRecord,
+  LegionDagAssignment,
+  LegionDagNode,
+  LegionDagNodeInput,
+  LegionDagRecord,
   LegionMember,
   LegionMemberRole,
   LegionOverview,
@@ -68,6 +84,29 @@ export interface LegionEngineOptions {
   runner: TaskRunner;
   defaultMaxAutoWakeHops?: number;
   onBoardEvent?: (event: LegionBoardEvent) => void;
+}
+
+interface DagDispatch {
+  legion: LegionRecord;
+  member: LegionMember;
+  node: LegionDagNode;
+  taskId: string;
+  claimId: string;
+}
+
+type DagObservation =
+  | { claimId: string; outcome: TaskRecord | Error }
+  | { claimId?: undefined; outcome: TaskRecord };
+
+// A launcher can outlive a failed attempt to publish its result. In the owning
+// process, track actual in-flight calls across engine instances as well as PID.
+const activeDagLaunches = new Set<string>();
+
+function hasLiveDagLauncher(node: LegionDagNode): boolean {
+  const owner = node.dispatchOwner;
+  if (!owner) return false;
+  if (owner.pid === process.pid && owner.threadId === threadId) return activeDagLaunches.has(owner.claimId);
+  return inspectRecordedProcess(owner).status !== "dead";
 }
 
 export interface AddWorkerParams {
@@ -842,9 +881,361 @@ export class LegionEngine {
     this.emitBoardEvent({ legion, message, recipients });
   }
 
+  getDagStatus(legionId: string): LegionDagRecord {
+    const legion = this.requireLegion(legionId);
+    return loadDag(legionId, this.getHome()) ?? { legionId, nodes: [], updatedAt: legion.updatedAt };
+  }
+
+  resolveDagAssignments(
+    nodes: LegionDagNodeInput[],
+    resolveSandbox?: (executor: string, sandbox?: SandboxMode) => SandboxMode | undefined
+  ) {
+    const cfg = loadConfig(this.getConfigPath());
+    return nodes.map(node => {
+      const executor = node.executor ?? cfg.defaultExecutor;
+      const sandbox = node.sandbox ?? resolveSandbox?.(executor) ?? cfg.executors[executor]?.sandbox ?? "workspace-write";
+      return { ...node, executor, sandbox };
+    });
+  }
+
+  async addDagNodes(params: { legionId: string; nodes: LegionDagNodeInput[] }): Promise<LegionDagRecord> {
+    this.assertCommanderAllowed();
+    const { legionId, nodes } = params;
+    if (!nodes.length) throw new Error("Add at least one DAG node.");
+    const home = this.getHome();
+    await this.withLegionLock(legionId, () => {
+      const legion = this.requireLegion(legionId);
+      if (legion.status !== "active") throw new Error("Cannot add nodes to a finished legion.");
+      const dag = this.getDagStatus(legionId);
+      const additions = this.resolveDagAssignments(nodes).map(newDagNode);
+      dag.nodes.push(...additions);
+      validateDag(dag.nodes);
+      const taken = new Set(loadMembers(legionId, home).map(member => member.name));
+      for (const node of additions) {
+        if (taken.has(node.memberName)) throw new Error(`Legion member "${node.memberName}" already exists.`);
+        node.cwd = node.cwd ? path.resolve(node.cwd) : legion.cwd;
+      }
+      dag.updatedAt = new Date().toISOString();
+      saveDag(legionId, dag, home);
+      this.touchLegion(legion);
+    });
+    return this.reconcileDag(legionId);
+  }
+
+  async retryDagNode(params: {
+    legionId: string;
+    nodeId: string;
+  } & Partial<LegionDagAssignment>): Promise<LegionDagRecord> {
+    this.assertCommanderAllowed();
+    const { legionId, nodeId, ...overrides } = params;
+    const home = this.getHome();
+    await this.withLegionLock(legionId, () => {
+      const legion = this.requireLegion(legionId);
+      if (legion.status !== "active") throw new Error("Cannot retry nodes in a finished legion.");
+      const dag = this.getDagStatus(legionId);
+      validateDag(dag.nodes);
+      const index = dag.nodes.findIndex(node => node.id === nodeId);
+      const node = dag.nodes[index];
+      if (!node) throw new Error(`DAG node "${nodeId}" not found.`);
+      if (node.status !== "failed" && node.status !== "blocked") {
+        throw new Error("Only failed or blocked DAG nodes can be retried.");
+      }
+      const member = loadMembers(legionId, home).find(entry => entry.name === node.memberName);
+      if (member?.status === "working") throw new Error(`Member "${node.memberName}" is busy.`);
+      const changes = DagAssignmentSchema.partial().strict().parse(
+        Object.fromEntries(Object.entries(overrides).filter(([, value]) => value !== undefined))
+      );
+      const switching = changes.executor !== undefined && changes.executor !== node.executor;
+      const [assignment] = this.resolveDagAssignments([{
+        ...DagAssignmentSchema.parse(node),
+        ...(switching ? { model: undefined, effort: undefined, sandbox: undefined } : {}),
+        ...changes,
+        id: node.id,
+        memberName: node.memberName,
+        dependsOn: node.dependsOn,
+        onUpstreamFailure: node.onUpstreamFailure,
+      }]);
+      const next = newDagNode(assignment);
+      if (changes.cwd) next.cwd = path.resolve(changes.cwd);
+      next.attempt = node.attempt;
+      dag.nodes[index] = next;
+      dag.updatedAt = new Date().toISOString();
+      saveDag(legionId, dag, home);
+    });
+    return this.reconcileDag(legionId);
+  }
+
+  private linkDagMember(
+    legion: LegionRecord, members: Map<string, LegionMember>, node: LegionDagNode,
+    brief: string, now: string, profile?: ExecutorProfileConfig, task?: TaskRecord
+  ): LegionMember {
+    const previous = members.get(node.memberName);
+    const taskId = node.taskId!;
+    const history = previous?.taskIds ?? [];
+    const sameAttempt = history.includes(taskId) || previous?.currentTaskId === taskId;
+    if (previous && !sameAttempt && (previous.dagNodeId !== node.id || previous.status === "working")) {
+      throw new Error(`DAG member "${node.memberName}" is already in use.`);
+    }
+    const active = node.status === "dispatching" || node.status === "running";
+    const member: LegionMember = {
+      ...previous,
+      name: node.memberName,
+      dagNodeId: node.id,
+      role: "worker",
+      status: active ? "working" : task?.sessionId && node.status === "completed" ? "waiting" : "stopped",
+      executor: task?.executor ?? node.executor,
+      adapter: task?.adapter ?? profile?.adapter,
+      model: task?.model ?? node.model ?? profile?.model,
+      effort: task?.effort ?? node.effort ?? profile?.effort,
+      sandbox: task?.sandbox ?? node.sandbox,
+      cwd: node.cwd ?? legion.cwd,
+      workspaceMode: node.workspace ?? "inherit",
+      worktreeBranch: node.workspace === "branch"
+        ? (sameAttempt && previous?.worktreeBranch) || buildBranchNameForMember(node.memberName)
+        : undefined,
+      primaryChannel: "main",
+      brief: sameAttempt && previous?.brief ? previous.brief : brief,
+      taskIds: history.includes(taskId) ? history : [...history, taskId],
+      currentTaskId: active ? taskId : undefined,
+      lastTaskId: taskId,
+      sessionId: task?.sessionId,
+      worktreePath: task?.worktreePath,
+      createdAt: previous?.createdAt ?? now,
+      updatedAt: now,
+      lastSeenAt: now,
+      autoWakeHops: 0,
+    };
+    if (previous?.status === "killed" && sameAttempt) {
+      member.status = "killed";
+      member.currentTaskId = undefined;
+    }
+    members.set(member.name, member);
+    const main = legion.channels.find(channel => channel.name === "main")!;
+    if (!main.members.includes(member.name)) main.members.push(member.name);
+    return member;
+  }
+
+  private readDagTask(node: LegionDagNode, observation?: DagObservation): TaskRecord | Error | undefined {
+    const stored = loadTask(node.taskId!, this.getHome());
+    // A takeover keeps the task ID. A delayed result from the abandoned launch
+    // must not settle its replacement while the latter is still starting.
+    const observed = observation?.claimId && observation.claimId !== node.dispatchOwner?.claimId
+      ? undefined : observation?.outcome;
+    if (!stored) return observed;
+    if (stored.status !== "running") return stored;
+    // A final save can fail after the executor exits. The owner still knows its outcome.
+    if (observed && !(observed instanceof Error) && observed.status !== "running") return observed;
+    return this.runner.reconcileTaskRecord(stored);
+  }
+
+  private prepareDagBatch(legionId: string, observations: Map<string, DagObservation>) {
+    const home = this.getHome();
+    const legion = this.requireLegion(legionId);
+    const dag = loadDag(legionId, home) ?? { legionId, nodes: [], updatedAt: legion.updatedAt };
+    const order = validateDag(dag.nodes);
+    const byId = new Map(order.map(node => [node.id, node]));
+    const members = new Map(loadMembers(legionId, home).map(member => [member.name, member]));
+    const ready: LegionDagNode[] = [];
+    const launches: DagDispatch[] = [];
+    const events: LegionBoardEvent[] = [];
+    const now = new Date().toISOString();
+    let changed = false;
+    let membersChanged = false;
+    let posted: Set<string | undefined> | undefined;
+    let profiles: Record<string, ExecutorProfileConfig> | undefined;
+    const link = (node: LegionDagNode, task?: TaskRecord) => {
+      profiles ??= loadConfig(this.getConfigPath()).executors;
+      const brief = node.upstreamContext ? `${node.brief}\n\n${node.upstreamContext}` : node.brief;
+      return this.linkDagMember(legion, members, node, brief, now, profiles[node.executor ?? ""], task);
+    };
+    const post = (dagEventKey: string, draft: Pick<LegionBoardMessage,
+      "author" | "text" | "kind" | "mentions" | "tags" | "taskId">) => {
+      // An append can survive a crash before the DAG snapshot that acknowledges it.
+      posted ??= new Set(readBoardMessages(legionId, undefined, home).map(message => message.dagEventKey));
+      if (posted.has(dagEventKey)) return;
+      const message = appendBoardMessage(legionId, {
+        ...draft, dagEventKey, timestamp: now, channel: "main",
+        channelMentions: [], citations: [], screenshots: [],
+      }, home);
+      events.push({ legion, message, recipients: draft.mentions });
+    };
+
+    for (const node of order) {
+      if (node.status === "dispatching" || node.status === "running") {
+        const taskId = node.taskId!;
+        const member = members.get(node.memberName);
+        let observed = this.readDagTask(node, observations.get(taskId));
+        if (!observed) {
+          // Only a dispatch with no metadata and no live launcher can be replayed.
+          if (node.status === "running" || legion.status !== "active") continue;
+          if (hasLiveDagLauncher(node)) continue;
+          if (member?.status !== "killed") {
+            ready.push(node);
+            continue;
+          }
+          observed = new Error("Worker killed before dispatch.");
+        }
+        const task = observed instanceof Error ? undefined : observed;
+        if (task?.status === "running" && node.status === "running" && member?.currentTaskId === taskId) continue;
+        const outcome = observed instanceof Error ? {
+          status: "failed" as const, completedAt: now, dispatchOwner: undefined, failureReason: observed.message,
+        } : dagTaskOutcome(observed);
+        Object.assign(node, outcome);
+        changed = membersChanged = true;
+        const linked = link(node, task);
+        if (outcome.status === "running" || linked.status === "killed") continue;
+        if (task && outcome.status === "completed" && this.hasWorkerPostedDoneDuringTask(legionId, linked.name, task, home)) {
+          continue;
+        }
+        const tag = outcome.status === "completed" ? "done" : "checkpoint";
+        post(`completion:${taskId}`, {
+          author: linked.name, kind: "completion", mentions: [], tags: [tag], taskId,
+          text: `[${tag}] DAG node ${node.id} (${outcome.status}) — ${node.failureReason ?? node.summary ?? taskId}`,
+        });
+        continue;
+      }
+
+      if (legion.status !== "active" || (node.status !== "pending" && node.status !== "paused_upstream")) continue;
+      const upstream = node.dependsOn.map(id => byId.get(id)!);
+      const decision = evaluateUpstream(node, upstream);
+      if (decision.failureKey) {
+        if (node.notifiedFailureKey !== decision.failureKey) {
+          node.status = "paused_upstream";
+          node.blockedBy = decision.blockedBy;
+          node.notifiedFailureKey = decision.failureKey;
+          changed = true;
+          post(`stall:${node.id}:${decision.failureKey}`, {
+            author: "monitor", kind: "stall", mentions: ["coordinator"], tags: ["stall"],
+            text: `[stall] @coordinator DAG node ${node.id} paused by ${decision.blockedBy.join(", ")}.`,
+          });
+        }
+        continue;
+      }
+      if (node.status === "paused_upstream") {
+        node.status = "pending";
+        delete node.blockedBy;
+        delete node.notifiedFailureKey;
+        changed = true;
+      }
+      if (!decision.ready) continue;
+      node.status = "dispatching";
+      node.taskId = createTaskId();
+      node.attempt++;
+      node.dispatchedAt = now;
+      node.upstreamContext = dagUpstreamContext(node, upstream);
+      ready.push(node);
+      changed = true;
+    }
+
+    // Publish the IDs first. A crash while reserving members leaves replayable,
+    // unclaimed dispatches instead of busy members with no corresponding attempt.
+    if (changed) {
+      dag.updatedAt = now;
+      if (membersChanged) saveMembers(legionId, [...members.values()], home);
+      saveDag(legionId, dag, home);
+    }
+    if (ready.length) {
+      const { pid, startedAt } = captureCurrentProcessIdentity();
+      for (const node of ready) {
+        const member = link(node);
+        const claimId = crypto.randomUUID();
+        node.dispatchOwner = { claimId, pid, pidStartedAt: startedAt, threadId };
+        launches.push({ legion, member, node, taskId: node.taskId!, claimId });
+      }
+      saveMembers(legionId, [...members.values()], home);
+      this.touchLegion(legion);
+      saveDag(legionId, dag, home);
+      for (const launch of launches) activeDagLaunches.add(launch.claimId);
+    } else if (changed) {
+      this.touchLegion(legion);
+    }
+    return { dag, launches, events };
+  }
+
+  private async dispatchDagNode({ legion, member, node, taskId, claimId }: DagDispatch): Promise<TaskRecord | Error> {
+    const { legionId } = legion;
+    const home = this.getHome();
+    const updateClaim = (update: (current: LegionDagNode) => void) => this.withLegionLock(legionId, () => {
+      const dag = this.getDagStatus(legionId);
+      const current = dag.nodes.find(entry => entry.taskId === taskId);
+      const reserved = loadMembers(legionId, home).find(entry => entry.name === member.name);
+      if (current?.status !== "dispatching" || current.dispatchOwner?.claimId !== claimId ||
+          current.dispatchOwner.pid !== process.pid || current.dispatchOwner.threadId !== threadId ||
+          reserved?.currentTaskId !== taskId ||
+          this.requireLegion(legionId).status !== "active") {
+        throw new Error(`Lost DAG dispatch claim for "${taskId}".`);
+      }
+      update(current);
+      saveDag(legionId, dag, home);
+    });
+    try {
+      const worktree = member.workspaceMode !== "inherit";
+      let baseRef = node.worktreeBaseCommit;
+      if (worktree && !baseRef) {
+        // Pin the checkout before Git creates it. HEAD may advance during a restart.
+        const target = path.join(assertSafeWorktreesRoot(home).root, taskId);
+        if (fs.lstatSync(target, { throwIfNoEntry: false })) throw new Error(`Worktree destination already exists: ${target}`);
+        baseRef = worktreeGit(member.cwd, ["rev-parse", "--verify", "HEAD^{commit}"]);
+        await updateClaim(current => { current.worktreeBaseCommit = baseRef; });
+      }
+      const task = await this.runner.run({
+        taskId, cwd: member.cwd, executor: member.executor,
+        model: node.model, effort: node.effort, sandbox: node.sandbox ?? "workspace-write",
+        worktree, worktreeBranch: member.worktreeBranch, baseRef,
+        prompt: this.buildWorkerPrompt({ legion, member, brief: member.brief! }),
+        waitMs: 0, timeoutMs: node.timeoutMs,
+        legionContext: {
+          legionId, memberName: member.name, primaryChannel: "main",
+          recoverWorktree: !!node.worktreeBaseCommit,
+          onSupervisorReady: pid => updateClaim(current => {
+            current.dispatchOwner = { claimId, pid, pidStartedAt: captureProcessStartTime(pid) };
+          }),
+          onSupervisorExit: id => this.notifySupervisorCompletion(legionId, id),
+        },
+      });
+      if (task.taskId !== taskId) throw new Error("Runner returned a different reserved task ID.");
+      if (task.status === "running") {
+        if (!task.detached) this.attachCompletionWatcher(legionId, member.name, taskId);
+        const current = loadMembers(legionId, this.getHome()).find(entry => entry.name === member.name);
+        if (current?.status === "killed" && current.lastTaskId === taskId) {
+          return (await this.runner.cancel(taskId)).task;
+        }
+      }
+      return task;
+    } catch (error) {
+      return error instanceof Error ? error : new Error(String(error));
+    }
+  }
+
+  async reconcileDag(legionId: string, completion?: TaskRecord): Promise<LegionDagRecord> {
+    let observations = new Map<string, DagObservation>();
+    if (completion) observations.set(completion.taskId, { outcome: completion });
+    let active: DagDispatch[] = [];
+    try {
+      for (;;) {
+        const batch = await this.withLegionLock(legionId, () => this.prepareDagBatch(legionId, observations));
+        for (const launch of active) activeDagLaunches.delete(launch.claimId);
+        active = batch.launches;
+        for (const event of batch.events) this.emitBoardEvent(event);
+        if (!active.length) return batch.dag;
+        // Worktree setup and detached startup can outlive the legion lock timeout.
+        observations = new Map(await Promise.all(active.map(async launch =>
+          [launch.taskId, { claimId: launch.claimId, outcome: await this.dispatchDagNode(launch) }] as const
+        )));
+      }
+    } finally {
+      for (const launch of active) activeDagLaunches.delete(launch.claimId);
+    }
+  }
+
   async completeWorkerTask(legionId: string, memberName: string, task: TaskRecord): Promise<void> {
     if (task.status === "running") return;
     const home = this.getHome();
+    const dag = loadDag(legionId, home);
+    if (dag?.nodes.some(node => node.memberName === memberName && node.taskId === task.taskId)) {
+      await this.reconcileDag(legionId, task);
+      return;
+    }
 
     let postChannel = "main";
     let shouldPostCompletion = false;
@@ -854,6 +1245,7 @@ export class LegionEngine {
       const idx = members.findIndex((m) => m.name === memberName);
       if (idx === -1) return;
       const current = members[idx]!;
+      if (current.dagNodeId && current.taskIds.includes(task.taskId) && current.currentTaskId !== task.taskId) return;
       if (current.status === "killed" || (current.currentTaskId && current.currentTaskId !== task.taskId)) {
         return;
       }
@@ -1047,8 +1439,10 @@ export class LegionEngine {
     await this.withLegionLock(params.legionId, () => {
       const freshLegion = this.requireLegion(params.legionId);
       const freshMembers = loadMembers(params.legionId, home);
+      const dag = loadDag(params.legionId, home);
       for (const { spec } of preparedSpecs) {
-        if (freshMembers.some((m) => m.name === spec.name && m.status !== "killed")) {
+        if (dag?.nodes.some(node => node.memberName === spec.name) ||
+            freshMembers.some((m) => m.name === spec.name && m.status !== "killed")) {
           throw new Error(`Legion member "${spec.name}" already exists in "${params.legionId}".`);
         }
       }
@@ -1753,6 +2147,9 @@ export class LegionEngine {
         ) {
           return;
         }
+        if (member.dagNodeId && loadDag(legion.legionId, home)?.nodes.find(
+          node => node.id === member.dagNodeId
+        )?.status !== "completed") return;
         try {
           const target = member.worktreePath ?? managedWorktreeForCwd(member.cwd, home);
           if (target && activeWorktreeLease(target, home)) return;

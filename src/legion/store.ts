@@ -5,8 +5,10 @@ import { z } from "zod";
 import { getMarshaiHome } from "../config.js";
 import { TaskRecordSchema } from "../store.js";
 import { readBoundedTextFile, resolveSafeTaskFile, statSafeRegularFile } from "../ui/safe-fs.js";
+import { DagRecordSchema, validateDag } from "./dag.js";
 import type {
   LegionBoardMessage,
+  LegionDagRecord,
   LegionMember,
   LegionPlan,
   LegionRecord,
@@ -62,6 +64,7 @@ export interface LegionPaths {
   metaPath: string;
   membersPath: string;
   planPath: string;
+  dagPath: string;
   viewPath: string;
   boardPath: string;
   lockPath: string;
@@ -84,6 +87,7 @@ export function assertSafeLegionId(legionId: string): string {
 }
 
 export function getLegionsRoot(marshaiHome = getMarshaiHome()): string {
+  assertSafeDir(path.resolve(marshaiHome), "MARSHAI_HOME");
   return path.join(marshaiHome, "legions");
 }
 
@@ -122,6 +126,7 @@ export function getLegionPaths(
     metaPath: path.join(legionDir, "meta.json"),
     membersPath: path.join(legionDir, "members.json"),
     planPath: path.join(legionDir, "plan.json"),
+    dagPath: path.join(legionDir, "dag.json"),
     viewPath: path.join(legionDir, "view.json"),
     boardPath: path.join(legionDir, "board.jsonl"),
     lockPath: path.join(legionDir, ".lock"),
@@ -312,20 +317,35 @@ export async function withLegionFileLock<T>(
 function writeJsonAtomic(filePath: string, value: unknown, label: string): void {
   assertNotSymlinkIfExists(filePath, label);
   const tmpPath = `${filePath}.${process.pid}.${crypto.randomBytes(3).toString("hex")}.tmp`;
-  fs.writeFileSync(tmpPath, `${JSON.stringify(value, null, 2)}\n`, "utf8");
-  fs.renameSync(tmpPath, filePath);
+  const fd = fs.openSync(tmpPath, "wx", 0o600);
+  try {
+    try {
+      fs.writeFileSync(fd, `${JSON.stringify(value, null, 2)}\n`, "utf8");
+    } finally {
+      fs.closeSync(fd);
+    }
+    fs.renameSync(tmpPath, filePath);
+  } catch (error) {
+    fs.rmSync(tmpPath, { force: true });
+    throw error;
+  }
 }
 
-function readJsonSafe<T>(filePath: string, label: string): T | null {
-  assertNotSymlinkIfExists(filePath, label);
-  if (!fs.existsSync(filePath)) {
-    return null;
-  }
-  const stat = fs.lstatSync(filePath);
+function readJsonSafe<T>(filePath: string, label: string, parse?: (value: unknown) => T): T | null {
+  const stat = fs.lstatSync(filePath, { throwIfNoEntry: false });
+  if (!stat) return null;
+  if (stat.isSymbolicLink()) throw new Error(`Refusing symlink for ${label}: ${filePath}`);
   if (!stat.isFile()) {
     throw new Error(`Expected regular file for ${label}: ${filePath}`);
   }
-  return JSON.parse(fs.readFileSync(filePath, "utf8")) as T;
+  const fd = fs.openSync(filePath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+  try {
+    if (!fs.fstatSync(fd).isFile()) throw new Error(`Expected regular file for ${label}: ${filePath}`);
+    const value = JSON.parse(fs.readFileSync(fd, "utf8"));
+    return parse ? parse(value) : value as T;
+  } finally {
+    fs.closeSync(fd);
+  }
 }
 
 export function saveLegion(
@@ -403,6 +423,28 @@ export function loadPlan(
 ): LegionPlan | null {
   const paths = assertSafeLegionDir(legionId, marshaiHome);
   return readJsonSafe<LegionPlan>(paths.planPath, "legion plan");
+}
+
+export function saveDag(
+  legionId: string,
+  dag: LegionDagRecord,
+  marshaiHome = getMarshaiHome()
+): void {
+  if (dag.legionId !== legionId) throw new Error("Mismatched DAG legion ID.");
+  const record = DagRecordSchema.parse(dag);
+  validateDag(record.nodes);
+  const paths = ensureLegionDir(legionId, marshaiHome);
+  writeJsonAtomic(paths.dagPath, record, "legion DAG");
+}
+
+export function loadDag(
+  legionId: string,
+  marshaiHome = getMarshaiHome()
+): LegionDagRecord | null {
+  const paths = assertSafeLegionDir(legionId, marshaiHome);
+  const dag = readJsonSafe(paths.dagPath, "legion DAG", value => DagRecordSchema.parse(value));
+  if (dag && dag.legionId !== legionId) throw new Error("Mismatched DAG legion ID.");
+  return dag;
 }
 
 export function saveView(

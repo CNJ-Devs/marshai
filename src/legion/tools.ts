@@ -11,6 +11,7 @@ import {
 } from "../hosts/primitives.js";
 import type { HostDashboardContext } from "../hosts/types.js";
 import { MARSHAI_LEGION_ID_ENV, MARSHAI_MEMBER_NAME_ENV } from "../runner.js";
+import { DagNodeInputSchema } from "./dag.js";
 import type { BoardWaitProgressEvent, LegionEngine } from "./engine.js";
 
 type ToolExtra = RequestHandlerExtra<ServerRequest, ServerNotification>;
@@ -61,6 +62,28 @@ const ViewGroupSchema = z.object({
   status: z.enum(["pending", "active", "done", "blocked"]),
 });
 
+const MissionDagNodeSchema = DagNodeInputSchema.extend({
+  member_name: DagNodeInputSchema.shape.memberName,
+  depends_on: DagNodeInputSchema.shape.dependsOn,
+  on_upstream_failure: DagNodeInputSchema.shape.onUpstreamFailure,
+  timeout_ms: DagNodeInputSchema.shape.timeoutMs,
+}).transform(({ member_name, depends_on, on_upstream_failure, timeout_ms, ...node }, ctx) => {
+  if ((member_name !== undefined && node.memberName !== undefined) ||
+      (depends_on !== undefined && node.dependsOn !== undefined) ||
+      (on_upstream_failure !== undefined && node.onUpstreamFailure !== undefined) ||
+      (timeout_ms !== undefined && node.timeoutMs !== undefined)) {
+    ctx.addIssue({ code: "custom", message: "Specify each DAG node field only once." });
+    return z.NEVER;
+  }
+  return {
+    ...node,
+    memberName: member_name ?? node.memberName,
+    dependsOn: depends_on ?? node.dependsOn,
+    onUpstreamFailure: on_upstream_failure ?? node.onUpstreamFailure,
+    timeoutMs: timeout_ms ?? node.timeoutMs,
+  };
+});
+
 export interface RegisterLegionToolsOptions {
   confirmHighRiskAction?: (
     req: HighRiskConfirmationRequest
@@ -83,7 +106,7 @@ export function registerLegionTools(
     {
       title: "Manage Multi-Agent Missions",
       description:
-        "Create and coordinate a persistent mission for a MarshAI Legion. Manage workers, shard groups, forks, warm model switches, channels, and plans. Check for stalls or view progress.",
+        "Create and coordinate a persistent mission for a MarshAI Legion. Manage workers, task DAGs, shard groups, forks, warm model switches, channels, and plans. Check for stalls or view progress.",
       annotations: WORKSPACE_MUTATING_ANNOTATIONS,
       inputSchema: {
         action: z
@@ -99,6 +122,7 @@ export function registerLegionTools(
             "kill",
             "channel",
             "plan",
+            "dag",
             "stall",
             "finish",
             "overview",
@@ -142,6 +166,11 @@ export function registerLegionTools(
         member: z.string().optional().describe("Member name for channel subscribe/unsubscribe."),
         description: z.string().optional().describe("Channel description."),
         steps: z.array(PlanStepSchema).optional().describe("Plan checklist steps when action='plan'."),
+        dag_action: z.enum(["add", "status", "retry", "reconcile"]).optional()
+          .describe("Add and start ready nodes, inspect status, retry a failed or blocked node, or reconcile persisted tasks."),
+        dag_nodes: z.array(MissionDagNodeSchema).min(1).optional()
+          .describe("Nodes for dag_action=add. depends_on lists node IDs. on_upstream_failure defaults to block. Use continue to wait for all outcomes."),
+        node_id: z.string().min(1).optional().describe("Node to retry with optional brief, executor, model, effort, sandbox, cwd, workspace or timeout_ms overrides."),
         view_groups: z.array(ViewGroupSchema).optional().describe("Optional UI overview groups when action='plan'."),
         summary: z.string().optional().describe("Summary message for finish or view."),
         force: z.boolean().optional().describe("Force kill even when managed worktree has uncommitted changes."),
@@ -361,6 +390,41 @@ export function registerLegionTools(
                   : {}),
               })
             );
+          }
+          case "dag": {
+            const legionId = args.legion_id;
+            if (!legionId || !args.dag_action) throw new Error('action="dag" requires "legion_id" and "dag_action".');
+            if (args.dag_action === "status") return jsonResult(engine.getDagStatus(legionId));
+            engine.assertCommanderAllowed();
+            if (args.dag_action === "reconcile") return jsonResult(await engine.reconcileDag(legionId));
+            const retry = args.dag_action === "retry";
+            if (retry && !args.node_id) throw new Error('dag_action="retry" requires "node_id".');
+            if (!retry && !args.dag_nodes) throw new Error('dag_action="add" requires "dag_nodes".');
+            const current = retry ? engine.getDagStatus(legionId).nodes.find(node => node.id === args.node_id) : undefined;
+            if (retry && !current) throw new Error(`DAG node "${args.node_id}" not found.`);
+            const assignments = engine.resolveDagAssignments(current ? [{
+              id: current.id, brief: current.brief,
+              executor: args.executor ?? current.executor,
+              sandbox: args.sandbox ?? (args.executor && args.executor !== current.executor ? undefined : current.sandbox),
+            }] : args.dag_nodes!, options?.resolveEffectiveSandbox);
+            const dangerous = assignments.filter(node => node.sandbox === "danger-full-access");
+            if (dangerous.length && options?.confirmHighRiskAction) {
+              const check = await options.confirmHighRiskAction({
+                action: `marshai_mission(dag, ${args.dag_action}, sandbox=danger-full-access)`,
+                message: `Allow DAG nodes ${dangerous.map(node => node.id).join(", ")} in "${legionId}" to run with sandbox="danger-full-access"?`,
+                detail: "These workers can run without workspace sandbox containment when their dependencies settle.",
+                signal: extra?.signal,
+              });
+              if (!check.allowed) return jsonResult({ error: check.reason ?? "Action declined." }, true);
+            }
+            if (current) {
+              return jsonResult(await engine.retryDagNode({
+                legionId, nodeId: current.id, brief: args.brief, executor: assignments[0].executor,
+                model: args.model, effort: args.effort, sandbox: assignments[0].sandbox,
+                cwd: args.cwd, workspace: args.workspace, timeoutMs: args.timeout_ms,
+              }));
+            }
+            return jsonResult(await engine.addDagNodes({ legionId, nodes: assignments }));
           }
           case "stall": {
             if (!args.legion_id) throw new Error('action="stall" requires "legion_id".');

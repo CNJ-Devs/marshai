@@ -23,15 +23,15 @@ import {
   type RecordedProcessStatus,
 } from "./liveness.js";
 import { ensureRuntimeSchemaFile } from "./schema.js";
-import { resolveSafeTaskFile } from "./ui/safe-fs.js";
-import { createTaskDir, createTaskId, derivePromptPreview, listTasksDetailed, loadTask, readLogTail, saveTask, saveTaskPrompt, type CorruptTaskEntry } from "./store.js";
+import { assertSafeTaskId, resolveSafeTaskFile } from "./ui/safe-fs.js";
+import { createTaskDir, createTaskId, derivePromptPreview, getTaskPaths, listTasksDetailed, loadTask, readLogTail, saveTask, saveTaskPrompt, type CorruptTaskEntry } from "./store.js";
 import { isTerminalStatus, waitForTasks } from "./wait.js";
 import {
-  captureExecutionBaseline, createLeasedWorktree, finalizeExecutionSnapshot,
-  GIT_LOCATION_ENV_KEYS, stripGitLocationEnv, validateManagedWorktree,
+  assertSafeWorktreesRoot, captureExecutionBaseline, createLeasedWorktree, finalizeExecutionSnapshot,
+  GIT_LOCATION_ENV_KEYS, resolveRepoRoot, stripGitLocationEnv, validateManagedWorktree, worktreeGit,
 } from "./worktree.js";
 import { acquireWorktreeLease, type WorktreeLease } from "./worktree-lease.js";
-import { slotEnvironment } from "./worktree-setup.js";
+import { slotEnvironment, warmUpWorktree } from "./worktree-setup.js";
 import { managedWorktreeForCwd } from "./worktree-paths.js";
 import type {
   EffortLevel, ExecutorAdapter, ExecutorProfileConfig, MarshaiConfig, ParsedFinalOutput, SandboxMode,
@@ -117,6 +117,8 @@ export interface ExecutorLegionContext {
   legionId: string;
   memberName: string;
   primaryChannel?: string;
+  recoverWorktree?: boolean;
+  onSupervisorReady?: (pid: number) => Promise<void>;
   onSupervisorExit?: (taskId: string) => void;
 }
 
@@ -173,6 +175,8 @@ function startProgressHeartbeat(
 }
 
 export interface RunTaskParams {
+  /** Internal reservation for a persisted mission dispatch. */
+  taskId?: string;
   cwd: string;
   prompt: string;
   executor?: string;
@@ -274,6 +278,37 @@ const SESSION_ISOLATION_ENV_KEYS = [
   "XDG_CONFIG_HOME",
   "HOME",
 ] as const;
+
+function allocateRunWorktree(params: RunTaskParams, cwd: string, taskId: string, home: string) {
+  const branchName = params.worktreeBranch;
+  const headCommit = params.baseRef;
+  if (params.taskId && params.legionContext?.recoverWorktree && headCommit) {
+    const target = path.resolve(assertSafeWorktreesRoot(home).root, taskId);
+    if (fs.lstatSync(target, { throwIfNoEntry: false })) {
+      const lease = acquireWorktreeLease({ worktreePath: target, role: "agent", marshaiHome: home });
+      try {
+        const { worktreePath } = lease;
+        const repoRoot = resolveRepoRoot(cwd);
+        const ref = branchName ? `refs/heads/${branchName}` : "HEAD";
+        if (validateManagedWorktree(worktreePath, cwd, home) !== worktreePath ||
+            worktreeGit(worktreePath, ["rev-parse", "--verify", "HEAD"]) !== headCommit ||
+            worktreeGit(worktreePath, ["rev-parse", "--symbolic-full-name", "HEAD"]) !== ref ||
+            worktreeGit(worktreePath, ["status", "--porcelain"])) {
+          throw new Error(`Cannot verify reserved worktree for "${taskId}".`);
+        }
+        // This attempt did not create the checkout. Never remove it on a startup error.
+        return {
+          checkout: { worktreePath, headCommit }, lease, rollback: undefined,
+          warmUp: (env: NodeJS.ProcessEnv) => warmUpWorktree(repoRoot, lease, home, taskId, env),
+        };
+      } catch (err) {
+        lease.release();
+        throw err;
+      }
+    }
+  }
+  return createLeasedWorktree(cwd, taskId, home, { branchName, baseRef: headCommit });
+}
 
 function assertWorktreeProfile(profile: ExecutorProfileConfig): void {
   const conflicts = GIT_LOCATION_ENV_KEYS.filter(key => profile.env?.[key] !== undefined);
@@ -414,6 +449,30 @@ export class TaskRunner {
     return cached ? structuredClone(cached) : loadTask(taskId, home);
   }
 
+  private failReservedStartup(taskId: string, error: unknown, rollbackWorktree: boolean): TaskRecord | null {
+    const home = this.home();
+    return withTaskStateLock(taskId, home, () => {
+      const current = loadTask(taskId, home);
+      if (!current || current.status !== "running" || current.ownerPid !== process.pid) return current;
+      const now = new Date().toISOString();
+      const failed: TaskRecord = {
+        ...current,
+        status: "failed",
+        error: error instanceof Error ? error.message : String(error),
+        updatedAt: now,
+        completedAt: now,
+        ...(rollbackWorktree ? { worktreePath: null, worktreePathVerified: false } : {}),
+      };
+      try {
+        saveTask(failed, home);
+        clearDeadObservedMarker(taskId, home);
+      } catch {
+        this.recordUnsavedTerminal(failed);
+      }
+      return failed;
+    });
+  }
+
   /** Inspects whether a task's recorded OS process is still alive and verified. */
   inspectTaskLiveness(record: TaskRecord): RecordedProcessStatus {
     if (this.active.has(record.taskId)) {
@@ -538,6 +597,18 @@ export class TaskRunner {
 
   async run(params: RunTaskParams): Promise<TaskRecord> {
     const session = assertDelegationAllowed(this.currentEnv());
+    if (params.taskId !== undefined) {
+      const taskId = assertSafeTaskId(params.taskId);
+      const { taskDir } = getTaskPaths(taskId, this.home());
+      // The first atomic metadata write precedes spawn. An interrupted rename
+      // may leave just its private temporary file in a reserved task directory.
+      if (loadTask(taskId, this.home()) || (fs.existsSync(taskDir) &&
+          fs.readdirSync(taskDir, { withFileTypes: true }).some(file =>
+            !params.legionContext || !file.isFile() || !/^meta\.json\.\d+\.tmp$/.test(file.name)))) {
+        throw new Error(`Task "${taskId}" already exists or has unsafe artifacts.`);
+      }
+      params = { ...params, taskId };
+    }
     if (this.supervision === "dispatch") {
       const task = await this.dispatch({ kind: "run", params, home: this.home(), configPath: this.configPath });
       if (task) return task;
@@ -552,13 +623,8 @@ export class TaskRunner {
     const sandbox = params.sandbox ?? profile.sandbox;
     const useOutputSchema = params.useOutputSchema ?? profile.useOutputSchema ?? true;
     const schemaPath = useOutputSchema ? ensureRuntimeSchemaFile(this.home()) : undefined;
-    const taskId = createTaskId();
-    const allocation = params.worktree
-      ? createLeasedWorktree(cwd, taskId, this.home(), {
-          branchName: params.worktreeBranch,
-          baseRef: params.baseRef,
-        })
-      : undefined;
+    const taskId = params.taskId ?? createTaskId();
+    const allocation = params.worktree ? allocateRunWorktree(params, cwd, taskId, this.home()) : undefined;
     const managed = allocation?.checkout;
     let paths: TaskPaths | undefined;
     let spawned = false;
@@ -626,12 +692,22 @@ export class TaskRunner {
       });
     } catch (err) {
       if (!spawned) {
+        let reserved: TaskRecord | null = null;
         try {
-          if (paths) fs.rmSync(paths.taskDir, { recursive: true, force: true });
+          // Once a DAG task is visible to other reconcilers it cannot disappear
+          // on startup rollback, even when the launching Commander has exited.
+          if (paths && params.taskId && params.legionContext) {
+            reserved = this.failReservedStartup(taskId, err, !!allocation?.rollback);
+          }
+          if (paths && !reserved) fs.rmSync(paths.taskDir, { recursive: true, force: true });
         } finally {
           if (allocation) {
-            try { allocation.rollback(); } finally { allocation.lease.release(); }
+            try { allocation.rollback?.(); } finally { allocation.lease.release(); }
           }
+        }
+        if (reserved) {
+          if (isTerminalStatus(reserved.status)) this.emitTaskTerminal(reserved);
+          return reserved;
         }
       }
       throw err;

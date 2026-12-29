@@ -1,10 +1,64 @@
-import type { AdapterKind, EffortLevel, SandboxMode } from "../types.js";
+import type { AdapterKind, EffortLevel, SandboxMode, StructuredTaskResult } from "../types.js";
 
 export type LegionMemberRole = "coordinator" | "worker" | "monitor" | "narrator";
 
 export type LegionMemberStatus = "working" | "waiting" | "stopped" | "killed";
 
 export type LegionWorkspaceMode = "inherit" | "share" | "branch";
+
+export type LegionDagNodeStatus =
+  | "pending"
+  | "dispatching"
+  | "running"
+  | "completed"
+  | "failed"
+  | "blocked"
+  | "paused_upstream";
+
+export type LegionDagUpstreamFailurePolicy = "block" | "continue";
+
+export interface LegionDagAssignment {
+  brief: string;
+  executor?: string;
+  model?: string;
+  effort?: EffortLevel;
+  sandbox?: SandboxMode;
+  cwd?: string;
+  workspace?: LegionWorkspaceMode;
+  timeoutMs?: number;
+}
+
+export interface LegionDagNodeInput extends LegionDagAssignment {
+  id: string;
+  memberName?: string;
+  dependsOn?: string[];
+  onUpstreamFailure?: LegionDagUpstreamFailurePolicy;
+}
+
+export interface LegionDagNode extends LegionDagNodeInput {
+  memberName: string;
+  dependsOn: string[];
+  onUpstreamFailure: LegionDagUpstreamFailurePolicy;
+  status: LegionDagNodeStatus;
+  attempt: number;
+  taskId?: string;
+  dispatchedAt?: string;
+  dispatchOwner?: { claimId: string; pid: number; pidStartedAt?: string; threadId?: number };
+  worktreeBaseCommit?: string;
+  upstreamContext?: string;
+  completedAt?: string;
+  lastResultStatus?: StructuredTaskResult["status"];
+  summary?: string;
+  failureReason?: string;
+  blockedBy?: string[];
+  notifiedFailureKey?: string;
+}
+
+export interface LegionDagRecord {
+  legionId: string;
+  nodes: LegionDagNode[];
+  updatedAt: string;
+}
 
 export type LegionTag = "done" | "checkpoint" | "stall" | "quota";
 
@@ -37,6 +91,7 @@ export interface LegionMember {
   primaryChannel?: string;
   pendingHandoff?: string;
   forkedFrom?: string;
+  dagNodeId?: string;
   currentTaskId?: string;
   silentThresholdMs?: number;
   statusNote?: string;
@@ -73,6 +128,7 @@ export interface LegionBoardMessage {
   tags: LegionTag[];
   screenshots: LegionScreenshotRef[];
   taskId?: string;
+  dagEventKey?: string;
   timestamp: string;
   kind?: LegionMessageKind;
 }
