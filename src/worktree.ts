@@ -1,9 +1,11 @@
+import { isUtf8 } from "node:buffer";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { getMarshaiHome } from "./config.js";
 import { listTasksDetailed, type CorruptTaskEntry } from "./store.js";
 import type { GitSnapshot, TaskRecord, TaskStatus } from "./types.js";
+import { readFileByteRange } from "./ui/safe-fs.js";
 import { acquireWorktreeLease, activeWorktreeLease, type WorktreeLease } from "./worktree-lease.js";
 import { assertSafeWorktreeTaskId, assertSafeWorktreesRoot, canonicalWorktreePath, getWorktreesRoot } from "./worktree-paths.js";
 
@@ -24,6 +26,194 @@ function git(cwd: string, args: string[]): string {
   return execFileSync("git", args, {
     cwd, env: stripGitLocationEnv(process.env), encoding: "utf8", stdio: ["ignore", "pipe", "pipe"],
   }).replace(/\r?\n$/, "");
+}
+
+export interface GitStatusFile {
+  status: string;
+  path: string;
+}
+
+export interface GitDiffFileStat {
+  path: string;
+  added: number | null;
+  deleted: number | null;
+}
+
+function parseStatusPorcelain(raw: string): GitStatusFile[] {
+  if (!raw.trim()) return [];
+  const lines = raw.replace(/\r\n/g, "\n").split("\n").filter(Boolean);
+  return lines.slice(0, 120).map((line) => ({
+    status: line.slice(0, 2).trim() || "?",
+    path: line.slice(3).trim(),
+  }));
+}
+
+function parseNumstat(raw: string): GitDiffFileStat[] {
+  if (!raw.trim()) return [];
+  const lines = raw.replace(/\r\n/g, "\n").split("\n").filter(Boolean);
+  return lines.slice(0, 120).map((line) => {
+    const parts = line.split("\t");
+    const added = parts[0] === "-" ? null : Number.parseInt(parts[0] ?? "", 10);
+    const deleted = parts[1] === "-" ? null : Number.parseInt(parts[1] ?? "", 10);
+    return {
+      added: Number.isFinite(added) ? added : null,
+      deleted: Number.isFinite(deleted) ? deleted : null,
+      path: parts.slice(2).join("\t") || "",
+    };
+  });
+}
+
+export function truncateUtf8Bytes(
+  text: string,
+  maxBytes: number
+): { text: string; truncated: boolean } {
+  if (maxBytes <= 0) {
+    return { text: "", truncated: text.length > 0 };
+  }
+  const buf = Buffer.from(text, "utf8");
+  if (buf.byteLength <= maxBytes) {
+    return { text, truncated: false };
+  }
+  // Walk back at most 3 continuation bytes (0b10xxxxxx) so UTF-8 code points are never split.
+  let end = maxBytes;
+  while (end > 0 && (buf[end]! & 0xc0) === 0x80) {
+    end -= 1;
+  }
+  return {
+    text: buf.subarray(0, end).toString("utf8"),
+    truncated: true,
+  };
+}
+
+export const DEFAULT_MAX_DIFF_BYTES = 64 * 1024;
+export const MAX_DIFF_BYTES = 128 * 1024;
+const MAX_UNTRACKED_FILES = 120;
+const MAX_UNTRACKED_FILE_BYTES = 256 * 1024;
+const MAX_UNTRACKED_TOTAL_BYTES = 2 * 1024 * 1024;
+
+export interface CombinedWorktreeDiffOptions {
+  baseCommit?: string;
+  baseRef?: string;
+  maxDiffBytes?: number;
+  env?: NodeJS.ProcessEnv;
+}
+
+export class NoCommonMergeBaseError extends Error {}
+
+function resolveDiffBase(read: (...args: string[]) => string, cwd: string, ref?: string) {
+  const head = read("rev-parse", "--verify", "HEAD").trim();
+  if (ref === undefined) return { head, base: head, mergeBase: head };
+
+  let base: string;
+  try {
+    base = read("rev-parse", "--verify", "--end-of-options", `${ref}^{commit}`).trim();
+  } catch (cause) {
+    throw new Error(`Failed to resolve Git base ref "${ref}" in "${cwd}".`, { cause });
+  }
+  try {
+    const mergeBase = base === head ? head : read("merge-base", base, head).trim();
+    return { head, base, mergeBase };
+  } catch (cause) {
+    if ((cause as { status?: number }).status !== 1) throw cause;
+    throw new NoCommonMergeBaseError(`No common merge-base was found for ${base} and ${head}.`, { cause });
+  }
+}
+
+function untrackedPatch(name: string, content: Buffer, executable: boolean) {
+  const quote = (file: string) => /["\\\x00-\x1f\x7f]/.test(file) ? JSON.stringify(file) : file;
+  const from = quote(`a/${name}`);
+  const to = quote(`b/${name}`);
+  let patch = `diff --git ${from} ${to}\nnew file mode ${executable ? "100755" : "100644"}\n`;
+  if (content.includes(0) || !isUtf8(content)) {
+    return {
+      stat: { path: name, added: null, deleted: null },
+      patch: patch + `Binary files /dev/null and ${to} differ\n`,
+    };
+  }
+  let added = 0;
+  if (content.length) {
+    const text = content.toString("utf8");
+    const lines = text.replace(/\n$/, "").split("\n");
+    added = lines.length;
+    patch += `--- /dev/null\n+++ ${to}\n@@ -0,0 +1${added === 1 ? "" : "," + added} @@\n+${lines.join("\n+")}\n`;
+    if (!text.endsWith("\n")) patch += "\\ No newline at end of file\n";
+  }
+  return { stat: { path: name, added, deleted: 0 }, patch };
+}
+
+export function computeCombinedWorktreeDiff(worktreeDir: string, options: CombinedWorktreeDiffOptions = {}) {
+  const cwd = fs.realpathSync.native(worktreeDir);
+  const env = stripGitLocationEnv(options.env ?? process.env);
+  let incomplete = false;
+  const read = (...args: string[]): string => {
+    try {
+      return execFileSync("git", ["--no-optional-locks", ...args], {
+        cwd, env, encoding: "utf8", timeout: 5000, maxBuffer: 2 * 1024 * 1024,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+    } catch (err) {
+      const failure = err as NodeJS.ErrnoException & { stdout?: string };
+      if (failure.code !== "ENOBUFS" || !failure.stdout) throw err;
+      incomplete = true;
+      return failure.stdout;
+    }
+  };
+
+  const { head, base, mergeBase } = resolveDiffBase(read, worktreeDir, options.baseRef ?? options.baseCommit);
+  const status = parseStatusPorcelain(read("status", "--porcelain=v1", "-uall"));
+  const diffArgs = ["diff", "--no-color", "--no-ext-diff", "--no-textconv"];
+  const stats = parseNumstat(read(...diffArgs, "--numstat", mergeBase, "--"));
+  let patch = read(...diffArgs, mergeBase, "--");
+
+  const raw = read("ls-files", "--others", "--exclude-standard", "-z");
+  const names = raw.slice(0, raw.lastIndexOf("\0") + 1).split("\0", MAX_UNTRACKED_FILES + 1).filter(Boolean);
+  if (names.length > MAX_UNTRACKED_FILES) incomplete = true;
+  const prefix = names.length ? read("rev-parse", "--show-prefix").replace(/\n$/, "") : "";
+  const untracked: string[] = [];
+  let remaining = MAX_UNTRACKED_TOTAL_BYTES;
+  for (const name of names.slice(0, MAX_UNTRACKED_FILES)) {
+    const file = path.resolve(cwd, name);
+    try {
+      const stat = fs.lstatSync(file);
+      if (!stat.isFile() || !isSameOrSubpath(cwd, file) || fs.realpathSync.native(file) !== file ||
+          stat.size > Math.min(MAX_UNTRACKED_FILE_BYTES, remaining)) {
+        incomplete = true;
+        continue;
+      }
+      const data = readFileByteRange(file, 0, stat.size);
+      if (!data || data.buffer.length !== data.fileSize || fs.realpathSync.native(file) !== file) {
+        incomplete = true;
+        continue;
+      }
+      remaining -= data.fileSize;
+      const entry = untrackedPatch(prefix + name, data.buffer, Boolean(stat.mode & 0o111));
+      untracked.push(entry.stat.path);
+      stats.push(entry.stat);
+      patch += entry.patch;
+    } catch {
+      // A concurrently edited or removed file must not invalidate the tracked diff.
+      incomplete = true;
+    }
+  }
+
+  const requested = options.maxDiffBytes ?? DEFAULT_MAX_DIFF_BYTES;
+  const limit = Number.isFinite(requested)
+    ? Math.max(0, Math.min(Math.floor(requested), MAX_DIFF_BYTES))
+    : DEFAULT_MAX_DIFF_BYTES;
+  const bounded = truncateUtf8Bytes(patch, limit);
+  return {
+    head_commit: head,
+    effective_base_commit: base,
+    merge_base_commit: mergeBase,
+    base_advanced: base !== mergeBase,
+    has_uncommitted_changes: status.length > 0,
+    status_files: status,
+    diff_stats: stats,
+    untracked_files: untracked,
+    diff_text: bounded.text,
+    total_diff_bytes: Buffer.byteLength(patch),
+    truncated: incomplete || bounded.truncated,
+  };
 }
 
 const SAFE_BRANCH_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9._/-]{0,119}$/;
@@ -162,10 +352,11 @@ export interface ExecutionBaseline {
   baseCommit?: string;
 }
 
-/** Captures objective pre-execution Git HEAD and canonical worktree root without strategy rules. */
+/** Resumes retain the creation commit even after the executor advances HEAD. */
 export function captureExecutionBaseline(
   targetDir: string,
-  managedWorktreePath?: string
+  managedWorktreePath?: string,
+  originalBaseCommit?: string
 ): ExecutionBaseline {
   let baselineWorktreeRoot: string | null = null;
   if (managedWorktreePath) {
@@ -178,7 +369,7 @@ export function captureExecutionBaseline(
       }
     }
   }
-  const baseCommit = tryGit(targetDir, ["rev-parse", "--verify", "HEAD"]) ?? undefined;
+  const baseCommit = originalBaseCommit ?? tryGit(targetDir, ["rev-parse", "--verify", "HEAD"]) ?? undefined;
   return { baselineWorktreeRoot, baseCommit };
 }
 

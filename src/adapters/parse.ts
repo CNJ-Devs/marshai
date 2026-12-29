@@ -1,6 +1,12 @@
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import {
+  computeCombinedWorktreeDiff,
+  NoCommonMergeBaseError,
+  stripGitLocationEnv,
+  truncateUtf8Bytes,
+} from "../worktree.js";
+import {
   ensureRuntimeSchemaFile,
   TASK_RESULT_SCHEMA_MINIFIED,
 } from "../schema.js";
@@ -406,7 +412,7 @@ function readGitSectionOutput(
 ): string | null {
   if (!cwd) return null;
   try {
-    const out = execFileSync("git", args, {
+    const out = execFileSync("git", ["--no-optional-locks", ...args], {
       cwd,
       env,
       encoding: "utf8",
@@ -442,28 +448,6 @@ function tryResolveGitReviewRef(
 
 function isGitRepository(cwd: string, env?: NodeJS.ProcessEnv): boolean {
   return Boolean(readGitOutput(cwd, ["rev-parse", "--git-dir"], env));
-}
-
-function truncateUtf8Bytes(
-  text: string,
-  maxBytes: number
-): { text: string; truncated: boolean } {
-  if (maxBytes <= 0) {
-    return { text: "", truncated: text.length > 0 };
-  }
-  const buf = Buffer.from(text, "utf8");
-  if (buf.byteLength <= maxBytes) {
-    return { text, truncated: false };
-  }
-  // Walk back at most 3 continuation bytes (0b10xxxxxx) so UTF-8 code points are never split.
-  let end = maxBytes;
-  while (end > 0 && (buf[end]! & 0xc0) === 0x80) {
-    end -= 1;
-  }
-  return {
-    text: buf.subarray(0, end).toString("utf8"),
-    truncated: true,
-  };
 }
 
 interface ReviewContextSection {
@@ -542,7 +526,7 @@ function formatBoundedReviewSections(
 function collectInlineGitReviewContext(
   cwd: string,
   mode:
-    | { kind: "base"; anchor: string }
+    | { kind: "base"; diff: ReturnType<typeof computeCombinedWorktreeDiff> }
     | { kind: "commit"; sha: string }
     | { kind: "uncommitted" },
   env: NodeJS.ProcessEnv | undefined,
@@ -562,28 +546,26 @@ function collectInlineGitReviewContext(
     pushIfPresent(`Commit stat (${mode.sha})`, ["show", "--no-color", "--stat", mode.sha], true);
     pushIfPresent(`Commit diff (${mode.sha})`, ["show", "--no-color", mode.sha], false);
   } else if (mode.kind === "base") {
-    const hasStatus = pushIfPresent(
-      "Working tree status",
-      ["status", "--short", "--untracked-files=all"],
-      true
-    );
-    pushIfPresent(
-      `Committed diff stat (${mode.anchor}..HEAD)`,
-      ["diff", "--no-color", "--stat", `${mode.anchor}..HEAD`],
-      true
-    );
-    pushIfPresent("Staged diff stat", ["diff", "--no-color", "--cached", "--stat"], true);
-    pushIfPresent("Unstaged diff stat", ["diff", "--no-color", "--stat"], true);
-    if (!hasStatus) {
-      pushIfPresent("Untracked files", ["ls-files", "--others", "--exclude-standard"], true);
+    const { diff } = mode;
+    sections.push({
+      heading: "Working tree status",
+      body: diff.status_files.map(file => `${file.status} ${file.path}`).join("\n"),
+      summary: true,
+    }, {
+      heading: "Combined diff stat",
+      body: diff.diff_stats.map(file => `${file.added ?? "-"}\t${file.deleted ?? "-"}\t${file.path}`).join("\n"),
+      summary: true,
+    }, {
+      heading: `Combined diff from ${diff.merge_base_commit}${diff.truncated ? " (truncated)" : ""}`,
+      body: diff.diff_text,
+      summary: false,
+    });
+    // A net patch can hide committed or staged lines overwritten by later local edits.
+    if (diff.has_uncommitted_changes) {
+      const args = ["diff", "--no-color", "--no-ext-diff", "--no-textconv"];
+      pushIfPresent("Staged diff", [...args, "--cached", diff.head_commit, "--"], false);
+      pushIfPresent("Unstaged diff", args, false);
     }
-    pushIfPresent(
-      `Committed diff (${mode.anchor}..HEAD)`,
-      ["diff", "--no-color", `${mode.anchor}..HEAD`],
-      false
-    );
-    pushIfPresent("Staged diff", ["diff", "--no-color", "--cached"], false);
-    pushIfPresent("Unstaged diff", ["diff", "--no-color"], false);
   } else {
     const hasStatus = pushIfPresent(
       "Working tree status",
@@ -622,7 +604,24 @@ export function buildGitReviewPrompt(
   let targetClause: string;
   let inlineContext: string | undefined;
 
-  if (req.base) {
+  if (req.base && noShell) {
+    const cleanEnv = stripGitLocationEnv(env ?? process.env);
+    if (isGitRepository(req.cwd, cleanEnv)) {
+      const options = { env: cleanEnv, maxDiffBytes: maxInlineBytes };
+      let diff;
+      try {
+        diff = computeCombinedWorktreeDiff(req.cwd, { ...options, baseRef: req.base });
+        targetClause = `Review all changes relative to merge-base ${diff.merge_base_commit} (base "${req.base}"): committed changes, staged changes, unstaged changes, and untracked files.`;
+      } catch (err) {
+        if (!(err instanceof NoCommonMergeBaseError)) throw err;
+        diff = computeCombinedWorktreeDiff(req.cwd, options);
+        targetClause = `${err.message} Review the uncommitted changes and flag the unavailable committed comparison against "${req.base}".`;
+      }
+      inlineContext = collectInlineGitReviewContext(req.cwd, { kind: "base", diff }, cleanEnv, maxInlineBytes);
+    } else {
+      targetClause = `Review all changes against base branch "${req.base}" (committed, staged, unstaged, and untracked files).`;
+    }
+  } else if (req.base) {
     const baseCommit = tryResolveGitReviewRef(req.cwd, [
       "rev-parse",
       "--verify",
@@ -633,39 +632,15 @@ export function buildGitReviewPrompt(
       ? tryResolveGitReviewRef(req.cwd, ["merge-base", baseCommit, "HEAD"], env)
       : null;
     if (mergeBase) {
-      if (noShell) {
-        targetClause = `Review all changes relative to merge-base ${mergeBase} (base "${req.base}"): committed changes, staged changes, unstaged changes, and untracked files.`;
-        inlineContext = collectInlineGitReviewContext(
-          req.cwd,
-          { kind: "base", anchor: mergeBase },
-          env,
-          maxInlineBytes
-        );
-      } else {
-        targetClause = `Review all changes relative to merge-base ${mergeBase} (base "${req.base}") by inspecting committed changes (git diff ${mergeBase}..HEAD), staged changes (git diff --cached), unstaged changes (git diff), and untracked files (git status) separately.`;
-      }
+      targetClause = `Review all changes relative to merge-base ${mergeBase} (base "${req.base}") by inspecting committed changes (git diff ${mergeBase}..HEAD), staged changes (git diff --cached), unstaged changes (git diff), and untracked files (git status) separately.`;
     } else if (baseCommit) {
-      if (noShell) {
-        targetClause = `Review all changes relative to base commit ${baseCommit} (base "${req.base}"; no common merge-base was found): committed changes, staged changes, unstaged changes, and untracked files.`;
-        inlineContext = collectInlineGitReviewContext(
-          req.cwd,
-          { kind: "base", anchor: baseCommit },
-          env,
-          maxInlineBytes
-        );
-      } else {
-        targetClause = `Review all changes relative to base commit ${baseCommit} (base "${req.base}"; no common merge-base was found — verify fetched history if shallow/diverged) by inspecting committed changes (git diff ${baseCommit}..HEAD), staged changes (git diff --cached), unstaged changes (git diff), and untracked files (git status) separately.`;
-      }
+      targetClause = `Review all changes relative to base commit ${baseCommit} (base "${req.base}"; no common merge-base was found — verify fetched history if shallow/diverged) by inspecting committed changes (git diff ${baseCommit}..HEAD), staged changes (git diff --cached), unstaged changes (git diff), and untracked files (git status) separately.`;
     } else {
       if (isGitRepository(req.cwd, env)) {
         throw new Error(`Failed to resolve Git base ref "${req.base}" in "${req.cwd}".`);
       }
-      if (noShell) {
-        targetClause = `Review all changes against base branch "${req.base}" (committed, staged, unstaged, and untracked files).`;
-      } else {
-        const quotedBase = shellSingleQuote(req.base);
-        targetClause = `Review all changes against base branch "${req.base}" by inspecting committed changes (git diff ${quotedBase}..HEAD), staged changes (git diff --cached), unstaged changes (git diff), and untracked files (git status) separately.`;
-      }
+      const quotedBase = shellSingleQuote(req.base);
+      targetClause = `Review all changes against base branch "${req.base}" by inspecting committed changes (git diff ${quotedBase}..HEAD), staged changes (git diff --cached), unstaged changes (git diff), and untracked files (git status) separately.`;
     }
   } else if (req.commit) {
     const commitSha = tryResolveGitReviewRef(req.cwd, [
