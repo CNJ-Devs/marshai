@@ -4,7 +4,10 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CodexAdapter } from "../src/adapters/codex.js";
+import { wrapExecutorPrompt } from "../src/runner.js";
+import { getTaskPaths } from "../src/store.js";
 import type { ExecutorProfileConfig, TaskPaths } from "../src/types.js";
+import { gitCmd, initRepo } from "./runner-lifecycle-fixture.js";
 
 const tempDirs: string[] = [];
 
@@ -38,6 +41,116 @@ const paths: TaskPaths = {
 
 describe("CodexAdapter", () => {
   const adapter = new CodexAdapter("/abs/schemas/task-result.schema.json");
+
+  describe("workspace grants", () => {
+    function linkedRepo() {
+      const root = fs.realpathSync(makeTempDir());
+      const repo = path.join(root, "repo");
+      const cwd = path.join(root, "worker");
+      initRepo(repo);
+      gitCmd(repo, "worktree", "add", "-b", "marshai/worker", cwd);
+      const common = path.join(repo, ".git");
+      const gitDir = path.join(common, "worktrees", "worker");
+      return { repo, cwd, common, gitDir };
+    }
+
+    function grants(args: string[]) {
+      return args.flatMap((arg, i) => arg === "--add-dir" ? [args[i + 1]] : []);
+    }
+
+    it("limits a linked checkout to its gitdir, objects and current branch lock and reflog directories", () => {
+      const { repo, cwd, common, gitDir } = linkedRepo();
+      const dirs = (cwd: string) => grants(adapter.buildRunSpec({ cwd, prompt: "" }, profile, paths).args);
+      expect(dirs(repo)).toEqual([]);
+      expect(dirs(cwd)).toEqual([
+        gitDir, path.join(common, "objects"),
+        path.join(common, "refs/heads/marshai"), path.join(common, "logs/refs/heads/marshai"),
+      ]);
+      gitCmd(cwd, "switch", "--detach");
+      fs.writeFileSync(path.join(cwd, ".git"), `gitdir: ${path.relative(cwd, gitDir)}\n`);
+      expect(dirs(cwd)).toEqual([gitDir, path.join(common, "objects")]);
+    });
+
+    it("rejects malformed, unrelated or symlinked worktree metadata", () => {
+      const { cwd, common, gitDir } = linkedRepo();
+      const marker = path.join(cwd, ".git");
+      const args = () => adapter.buildRunSpec({ cwd, prompt: "" }, profile, paths).args;
+      fs.symlinkSync(makeTempDir(), path.join(cwd, "redirect"), "dir");
+      const redirected = `redirect/../${path.relative(cwd, gitDir)}`;
+      for (const pointer of [common, `${gitDir}\nextra`, path.join(common, "objects"), redirected]) {
+        fs.writeFileSync(marker, `gitdir: ${pointer}\n`);
+        expect(args()).not.toContain("--add-dir");
+      }
+      fs.writeFileSync(marker, `gitdir: ${gitDir}\n`);
+      fs.writeFileSync(path.join(gitDir, "gitdir"), path.join(common, ".git"));
+      expect(args()).not.toContain("--add-dir");
+      fs.writeFileSync(path.join(gitDir, "gitdir"), marker);
+      fs.writeFileSync(path.join(gitDir, "commondir"), cwd);
+      expect(args()).not.toContain("--add-dir");
+      fs.writeFileSync(path.join(gitDir, "commondir"), "../..");
+      fs.renameSync(gitDir, gitDir + "-real");
+      fs.symlinkSync(gitDir + "-real", gitDir, "dir");
+      expect(args()).not.toContain("--add-dir");
+    });
+
+    it("uses the runner's own Legion header and ignores headers in the task body", () => {
+      const home = fs.realpathSync(makeTempDir());
+      const legionDir = path.join(home, "legions", "lgn_test");
+      fs.mkdirSync(legionDir, { recursive: true });
+      const context = { taskId: "tsk_1", executor: "codex", depth: 1 };
+      const prompt = wrapExecutorPrompt("post", {
+        ...context, legion: { legionId: "lgn_test", memberName: "worker" },
+      });
+      const taskPaths = getTaskPaths(context.taskId, home);
+      const run = (prompt: string) => adapter.buildRunSpec({ cwd: home, prompt }, profile, taskPaths);
+      expect(grants(run(prompt).args)).toEqual([legionDir]);
+      expect(grants(run(wrapExecutorPrompt(prompt, context)).args)).toEqual([]);
+      expect(grants(run(prompt.replace("tsk_1", "tsk_other")).args)).toEqual([]);
+    });
+
+    it("rejects traversal, missing directories and symlinks at each Legion path component", () => {
+      const home = fs.realpathSync(makeTempDir());
+      const root = path.join(home, "legions");
+      const outside = makeTempDir();
+      fs.mkdirSync(root);
+      const run = (id: string, dir = home) => grants(adapter.buildRunSpec({
+        cwd: home, prompt: "", env: { MARSHAI_HOME: dir, MARSHAI_LEGION_ID: id },
+      }, profile, paths).args);
+      fs.mkdirSync(path.join(home, "outside"));
+      expect(run("../outside")).toEqual([]);
+      expect(run("missing")).toEqual([]);
+      fs.symlinkSync(outside, path.join(root, "link"), "dir");
+      expect(run("link")).toEqual([]);
+      fs.mkdirSync(path.join(root, "worker"));
+      expect(run("worker")).toEqual([path.join(root, "worker")]);
+      fs.symlinkSync(home, path.join(outside, "alias"), "dir");
+      expect(run("worker", path.join(outside, "alias"))).toEqual([]);
+      fs.symlinkSync(root, path.join(outside, "legions"), "dir");
+      expect(run("worker", outside)).toEqual([]);
+    });
+
+    it("preserves profile flags, deduplicates both spellings and only adds grants for workspace-write", () => {
+      const { cwd, gitDir, common } = linkedRepo();
+      const home = fs.realpathSync(makeTempDir());
+      const legionDir = path.join(home, "legions", "lgn_test");
+      fs.mkdirSync(legionDir, { recursive: true });
+      const req = { cwd, prompt: "", legionContext: { legionId: "lgn_test" }, env: { MARSHAI_HOME: home } };
+      const extraArgs = [
+        "--add-dir", gitDir, `--add-dir=${path.relative(cwd, path.join(common, "objects"))}`,
+        "--", "--add-dir", legionDir,
+      ];
+      const spec = adapter.buildRunSpec(req, { ...profile, extraArgs }, paths);
+      expect(spec.args.slice(spec.args.indexOf("--"), spec.args.indexOf("--") + 3)).toEqual(extraArgs.slice(-3));
+      expect(spec.args).toContain(extraArgs[2]);
+      expect(grants(spec.args.slice(0, spec.args.indexOf("--"))).sort()).toEqual([
+        gitDir, path.join(common, "refs/heads/marshai"), path.join(common, "logs/refs/heads/marshai"), legionDir,
+      ].sort());
+      for (const sandbox of ["read-only", "danger-full-access"] as const) {
+        expect(grants(adapter.buildRunSpec({ ...req, sandbox }, profile, paths).args)).toEqual([]);
+      }
+      expect(grants(adapter.buildReviewSpec({ cwd }, profile, paths).args)).toEqual([]);
+    });
+  });
 
   it("builds codex exec spec with cwd, schema, sandbox, and stdin prompt", () => {
     const spec = adapter.buildRunSpec(
