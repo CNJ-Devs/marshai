@@ -40,7 +40,7 @@ import {
   resolveStrategyInfo,
   STRATEGY_NONE,
 } from "./strategy.js";
-import { waitForTasks } from "./wait.js";
+import { formatCompactTaskOutcome, waitForTasks } from "./wait.js";
 import {
   cleanManagedWorktrees,
   getWorktreesRoot,
@@ -82,6 +82,7 @@ Usage:
   marshai init [--force] [--executor <p>]   Create ~/.config/marshai/config.json
   marshai doctor                            Check runtime, config, and executor CLIs
   marshai wait <task_id...> [--any]         Wait without polling until task(s) finish
+  marshai steer <task_id> <instruction>    Redirect a running task in its current checkout
   marshai legion wait <legion_id> [opts]    Wait without polling until new legion board posts arrive
   marshai hook <antigravity|codex|claude|cursor>  Evaluate a host lifecycle hook payload from stdin
   marshai config show                       Print active configuration
@@ -1222,6 +1223,60 @@ Options:
   });
 }
 
+async function cmdSteer(args: string[]): Promise<void> {
+  const usage = "Usage: marshai steer <task_id> <instruction> [--wait-ms <ms>] [--timeout-ms <ms>] [--json]";
+  try {
+    const { values, positionals } = parseArgs({
+      args, allowPositionals: true,
+      options: {
+        "wait-ms": { type: "string" }, "timeout-ms": { type: "string" },
+        json: { type: "boolean" }, help: { type: "boolean", short: "h" },
+      },
+    });
+    if (values.help) {
+      console.log(`${usage}
+Send new instructions to a running task. When native steering is unavailable, interrupt it
+and resume its session or start a fresh run in the same checkout.
+
+  --wait-ms <ms>     Wait for the continuation (0 returns immediately after launch)
+  --timeout-ms <ms>  Stop the continuation after this time (0 disables the timeout)
+  --json             Print a structured result`);
+      return;
+    }
+    if (positionals.length < 2) throw new Error(usage);
+    const milliseconds = (key: "wait-ms" | "timeout-ms") => {
+      const raw = values[key];
+      if (raw === undefined) return undefined;
+      if (!/^\d+$/.test(raw)) throw new Error(`Invalid --${key}. Expected a non-negative integer.`);
+      return Number(raw);
+    };
+    const runner = new TaskRunner({ supervision: "dispatch" });
+    const result = await runner.steer({
+      taskId: positionals[0], instruction: positionals.slice(1).join(" "),
+      waitMs: milliseconds("wait-ms"), timeoutMs: milliseconds("timeout-ms"),
+    });
+    if (values.json) {
+      console.log(JSON.stringify({
+        ...result,
+        task: formatCompactTaskOutcome(result.task, 0, false),
+        previous_task: result.mode === "native" ? undefined : formatCompactTaskOutcome(result.previous_task, 0, false),
+      }, null, 2));
+    } else {
+      console.log(`${result.mode} — task ${result.task.taskId} (${result.task.status})`);
+      if (result.mode === "native" && result.message) console.log(result.message);
+      if (result.mode === "interrupt_fallback_run") console.log(result.fallback_reason);
+      if (result.warning) console.error(result.warning);
+      if (result.task.error) console.error(result.task.error);
+    }
+    if (result.task.status !== "running" && result.task.status !== "completed") process.exitCode = 1;
+  } catch (err) {
+    const error = err instanceof Error ? err.message : String(err);
+    if (args.includes("--json")) console.log(JSON.stringify({ ok: false, error }, null, 2));
+    else console.error(error);
+    process.exitCode = 1;
+  }
+}
+
 async function cmdWait(args: string[]): Promise<void> {
   if (args.includes("--help") || args.includes("-h")) {
     console.log(`Usage:
@@ -1613,6 +1668,11 @@ async function main(): Promise<void> {
 
   if (command === "wait") {
     await cmdWait(rest);
+    return;
+  }
+
+  if (command === "steer") {
+    await cmdSteer(rest);
     return;
   }
 

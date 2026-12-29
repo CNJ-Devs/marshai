@@ -4,7 +4,7 @@ import path from "node:path";
 import { z } from "zod";
 import { getMarshaiHome } from "./config.js";
 import { captureCurrentProcessIdentity, inspectRecordedProcess } from "./liveness.js";
-import { readBoundedTextFile } from "./ui/safe-fs.js";
+import { readBoundedTextFile, resolveSafeTaskFile } from "./ui/safe-fs.js";
 import { canonicalWorktreePath } from "./worktree-paths.js";
 
 const RoleSchema = z.enum(["agent", "human", "promote", "clean"]);
@@ -213,6 +213,21 @@ export function acquireTrustStoreLock(home: string): WorktreeLease {
   const root = path.join(home, "setup-locks");
   const dir = path.join(root, "trust");
   return acquireClaim({ root, dir, worktreePath: dir }, "human");
+}
+
+// Cancellation requests coalesce in a detached supervisor. Only one caller may
+// turn that cancellation into a new execution, even in an unmanaged checkout.
+export function acquireSteerLock(taskId: string, home: string): Pick<WorktreeLease, "release"> {
+  const meta = resolveSafeTaskFile(taskId, "meta.json", home);
+  if (!meta) throw new Error(`Missing or unsafe metadata for task "${taskId}".`);
+  const root = path.dirname(meta);
+  const dir = path.join(root, ".steer");
+  try {
+    return acquireClaim({ root, dir, worktreePath: dir }, "agent");
+  } catch (err) {
+    if (err instanceof WorktreeLeaseConflictError) throw new Error(`Task "${taskId}" is already being steered.`);
+    throw err;
+  }
 }
 
 function acquireClaim(paths: LeasePaths, role: WorktreeLeaseRole): WorktreeLease {
