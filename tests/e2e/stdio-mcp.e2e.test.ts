@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterAll, describe, expect, it, vi } from "vitest";
 
 const execFileAsync = promisify(execFile);
 
@@ -33,7 +33,6 @@ function makeTempDir(prefix = "marshai-e2e-"): string {
 }
 
 function createFakeBinDir(): string {
-  fs.chmodSync(FAKE_CODEX_SCRIPT, 0o755);
   const binDir = makeTempDir("marshai-e2e-bin-");
   const codexBin = path.join(binDir, "codex");
   fs.writeFileSync(
@@ -134,7 +133,8 @@ function parseToolJson<T>(res: Awaited<ReturnType<Client["callTool"]>>): T {
   return JSON.parse(text) as T;
 }
 
-afterEach(() => {
+// Each case has its own homes and processes. Only drain the shared directory list once all have closed.
+afterAll(() => {
   for (const dir of tempDirs.splice(0)) {
     const nmLink = path.join(dir, "node_modules");
     if (fs.existsSync(nmLink)) {
@@ -150,7 +150,7 @@ afterEach(() => {
   }
 });
 
-describe("MarshAI built-artifact stdio MCP & CLI E2E", () => {
+describe.concurrent("MarshAI built-artifact stdio MCP & CLI E2E", () => {
   it("runs the CLI from an offline npm pack tarball", async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "marshai-e2e-pack-"));
     try {
@@ -726,7 +726,8 @@ describe("MarshAI built-artifact stdio MCP & CLI E2E", () => {
     const marshaiHome = makeTempDir("marshai-e2e-cli-home-");
     const codexHome = makeTempDir("marshai-e2e-cli-codex-");
     const binDir = createFakeBinDir();
-    const env = buildIsolatedEnv(marshaiHome, codexHome, binDir);
+    // Doctor probes every default profile. Keep real, potentially authenticated CLIs out of this fixture.
+    const env = buildIsolatedEnv(marshaiHome, codexHome, binDir, { PATH: binDir });
 
     const initOut = await execFileAsync(process.execPath, [DIST_ENTRY, "init"], { env });
     expect(initOut.stdout).toContain("Created MarshAI config at:");
@@ -761,7 +762,7 @@ describe("MarshAI built-artifact stdio MCP & CLI E2E", () => {
     const legacyDoctor = await execFileAsync(
       process.execPath,
       [DIST_ENTRY, "doctor"],
-      { env: buildIsolatedEnv(legacyHome, codexHome, binDir) }
+      { env: { ...env, MARSHAI_HOME: legacyHome } }
     );
     expect(legacyDoctor.stdout).toContain("Default executor: codex");
     expect(legacyDoctor.stdout).toContain("health=ready");
@@ -782,28 +783,16 @@ describe("MarshAI built-artifact stdio MCP & CLI E2E", () => {
       PATH: emptyBin,
     };
 
-    const verExplicit = await execFileAsync(process.execPath, [DIST_ENTRY, "--version"], {
-      env,
-    });
-    const verExtensionless = await execFileAsync(
-      process.execPath,
-      [path.join(REPO_ROOT, "dist", "index"), "--version"],
-      { env }
-    );
-    const verDir = await execFileAsync(
-      process.execPath,
-      [path.join(REPO_ROOT, "dist"), "--version"],
-      { env }
-    );
+    const [verExplicit, verExtensionless, verDir, verV8Flag] = await Promise.all([
+      execFileAsync(process.execPath, [DIST_ENTRY, "--version"], { env }),
+      execFileAsync(process.execPath, [path.join(REPO_ROOT, "dist", "index"), "--version"], { env }),
+      execFileAsync(process.execPath, [path.join(REPO_ROOT, "dist"), "--version"], { env }),
+      execFileAsync(process.execPath, ["-max-old-space-size=512", DIST_ENTRY, "--version"], { env }),
+    ]);
     expect(verExplicit.stdout.trim().length).toBeGreaterThan(0);
     expect(verExtensionless.stdout).toBe(verExplicit.stdout);
     expect(verDir.stdout).toBe(verExplicit.stdout);
 
-    const verV8Flag = await execFileAsync(
-      process.execPath,
-      ["-max-old-space-size=512", DIST_ENTRY, "--version"],
-      { env }
-    );
     expect(verV8Flag.stdout).toBe(verExplicit.stdout);
 
     const importedViaEval = await execFileAsync(
@@ -1051,7 +1040,7 @@ describe("MarshAI built-artifact stdio MCP & CLI E2E", () => {
         name: "marshai_run",
         arguments: { cwd: repo, prompt: "# E2E UI task\nVerify dashboard.", wait_ms: 5000 },
       });
-      const runData = JSON.parse((runRes.content[0] as { text: string }).text) as {
+      const runData = JSON.parse((runRes.content as { text: string }[])[0].text) as {
         task_id: string;
         raw_last_message?: string;
         log_tail?: string;
@@ -1061,7 +1050,7 @@ describe("MarshAI built-artifact stdio MCP & CLI E2E", () => {
       expect(runData.log_tail).toBeUndefined();
 
       const dashRes = await client.callTool({ name: "marshai_dashboard", arguments: {} });
-      expect((dashRes.content[0] as { text: string }).text.length).toBeLessThan(120);
+      expect((dashRes.content as { text: string }[])[0].text.length).toBeLessThan(120);
 
       const detailRes = await client.callTool({
         name: "marshai_app_task_detail",
@@ -1079,7 +1068,7 @@ describe("MarshAI built-artifact stdio MCP & CLI E2E", () => {
   });
 });
 
-describe("detached supervision", () => {
+describe.concurrent("detached supervision", () => {
   function setup() {
     const home = makeTempDir();
     const cwd = makeTempDir();

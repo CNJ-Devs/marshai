@@ -1,8 +1,23 @@
 import os from "node:os";
+import path from "node:path";
 import { defineConfig } from "vitest/config";
+import { BaseSequencer, type TestSpecification } from "vitest/node";
 
 const cpus = os.availableParallelism();
 const workerCount = cpus <= 2 ? cpus : Math.min(Math.max(cpus - 1, 2), 8);
+
+// On a fresh checkout Vitest estimates duration by file size, which underestimates Git-heavy suites.
+const longSuites = new Set([
+  "worktree-promote.test.ts", "steer.test.ts", "wargame.test.ts", "wargame-judge.test.ts", "takeover.test.ts",
+]);
+
+class LongSuitesFirst extends BaseSequencer {
+  override async sort(files: TestSpecification[]) {
+    const ordered = await super.sort(files);
+    const priority = (file: TestSpecification) => Number(longSuites.has(path.basename(file.moduleId)));
+    return ordered.sort((a, b) => priority(b) - priority(a));
+  }
+}
 
 export default defineConfig({
   test: {
@@ -10,6 +25,7 @@ export default defineConfig({
     pool: "threads",
     minWorkers: workerCount,
     maxWorkers: workerCount,
+    sequence: { sequencer: LongSuitesFirst },
     globalSetup: ["./tests/global-setup.ts"],
     isolate: false,
     // Fixtures start independent sessions, including when CI runs inside an executor.

@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
 import { execFileSync, type ChildProcess } from "node:child_process";
-import { inject, vi } from "vitest";
+import { afterAll, beforeAll, inject, vi } from "vitest";
 import { getDefaultConfig, saveConfig } from "../src/config.js";
 import { TaskRunner } from "../src/runner.js";
 import type { SpawnFn } from "../src/types.js";
@@ -93,6 +93,22 @@ export function cleanupRepoTemplate(): void {
     fs.rmSync(repoTemplate, { recursive: true, force: true });
     repoTemplate = undefined;
   }
+}
+
+// Copy only the immutable starting commit. Linked checkouts must be created in each test's own repository.
+export function useRepoTemplate(seed: (repo: string) => string) {
+  const { makeTempDir, cleanupTempDirs } = createTempTracker();
+  let template: string;
+  let base: string;
+  beforeAll(() => {
+    template = makeTempDir("marshai-repo-template-");
+    base = seed(template);
+  });
+  afterAll(cleanupTempDirs);
+  return (repo: string) => {
+    fs.cpSync(template, repo, { recursive: true });
+    return base;
+  };
 }
 
 export function setupWorktreeRunner(

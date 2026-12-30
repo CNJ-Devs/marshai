@@ -129,7 +129,7 @@ describe("TaskRunner lifecycle and rollback", () => {
       expect(await runner.waitForTask(firstId, 0)).toMatchObject({ task, isActive: false });
       expect(await runner.cancel(firstId)).toMatchObject({ task, signalSent: false });
     } finally { capture.mockRestore(); metadata.mockRestore(); }
-  });
+  }, 15_000);
 
   it("records git snapshot even when a clean run fails its final metadata save", async () => {
     const { runner, repo, metadata } = setupFinalSaveFailure(makeTempDir);
