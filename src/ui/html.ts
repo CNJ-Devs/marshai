@@ -1,8 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-
-const MAX_HTML_BYTES = 10 * 1024 * 1024;
+import { MAX_RESOURCE_BYTES } from "endogent/contracts";
 
 function resolveCandidateHtmlPaths(): string[] {
   const override = process.env.MARSHAI_UI_HTML_PATH?.trim();
@@ -28,9 +27,9 @@ export function loadDashboardHtml(): string {
     if (!stat || stat.isSymbolicLink() || !stat.isFile()) {
       continue;
     }
-    if (stat.size === 0 || stat.size > MAX_HTML_BYTES) {
+    if (stat.size === 0 || stat.size > MAX_RESOURCE_BYTES) {
       throw new Error(
-        `Dashboard HTML at "${candidate}" has invalid size (${stat.size} bytes; expected 1..${MAX_HTML_BYTES}).`
+        `Dashboard HTML at "${candidate}" has invalid size (${stat.size} bytes; expected 1..${MAX_RESOURCE_BYTES}).`
       );
     }
     return fs.readFileSync(candidate, "utf8");

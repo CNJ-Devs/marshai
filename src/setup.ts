@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { compilePluginBundle } from "endogent/plugins";
 import { getAdapter } from "./adapters/index.js";
 import { runCliProbe } from "./adapters/healthcheck.js";
 import {
@@ -356,6 +357,12 @@ function quoteWindowsCmdArg(arg: string): string {
     .split("%")
     .map((segment) => (segment.length > 0 ? quoteCmdLiteralSegment(segment) : ""))
     .join("^%");
+}
+
+function quoteHookExecutable(executable: string): string {
+  return process.platform === "win32"
+    ? quoteWindowsCmdArg(executable)
+    : "'" + executable.replace(/'/g, "'\\''") + "'";
 }
 
 /** Builds platform-safe spawn command/args, wrapping Windows .cmd/.bat shims via cmd.exe. */
@@ -1069,7 +1076,7 @@ function configureJsonMcpHost(params: {
   };
 }
 
-async function configureCodexHost(params: {
+interface CodexSetupParams {
   codexBin: string | null;
   nodePath: string;
   entrypoint: string;
@@ -1077,7 +1084,130 @@ async function configureCodexHost(params: {
   dryRun: boolean;
   env: NodeJS.ProcessEnv;
   spawnFn?: SpawnFn;
-}): Promise<HostSetupResult> {
+  plugin?: { packageRoot: string; marshaiHome: string };
+}
+
+async function configureCodexPlugin(
+  params: CodexSetupParams,
+  codexBin: string,
+  plugin: NonNullable<CodexSetupParams["plugin"]>,
+  hadExisting: boolean
+): Promise<HostSetupResult> {
+  const { packageRoot, marshaiHome } = plugin;
+  const source = path.join(packageRoot, "plugins", "codex");
+  const marketName = "marshai-local";
+  const selector = `marshai@${marketName}`;
+  const target = path.join(marshaiHome, "codex-marketplace");
+  const index = ".agents/plugins/marketplace.json";
+  const host = { host: "codex", detected: true, target } as const;
+  const run = async (...args: string[]) => {
+    const result = await runHostCli(codexBin, ["plugin", ...args, "--json"], params.env, PROBE_TIMEOUT_MS, params.spawnFn);
+    if (result.timedOut || result.spawnError || result.exitCode !== 0) {
+      throw new Error(summarizeCliError(`codex plugin ${args.join(" ")}`, result));
+    }
+    return JSON.parse(result.stdout) as unknown;
+  };
+  let staging: string | undefined;
+  let backup: string | undefined;
+  let swapped = false;
+  let addedMarket = false;
+  try {
+    const unsafe = assertNoSymlinkAncestors(marshaiHome, ["codex-marketplace", ...index.split("/")])
+      ?? assertNoSymlinkAncestors(packageRoot, ["plugins", "codex", ".codex-plugin", "plugin.json"]);
+    if (unsafe) throw new Error(unsafe);
+    const exists = fs.existsSync(target);
+    if (exists) {
+      const marker = readOptionalJsonObject(path.join(target, index));
+      if (!marker.exists || !marker.ok || marker.data.name !== marketName) {
+        throw new Error(`Refusing to replace an unrelated directory at ${target}`);
+      }
+    }
+    const manifest = JSON.parse(fs.readFileSync(path.join(source, ".codex-plugin", "plugin.json"), "utf8"));
+    if (manifest.name !== "marshai") throw new Error("Invalid bundled Codex plugin manifest");
+    const { files } = compilePluginBundle({
+      name: manifest.name, version: manifest.version, description: manifest.description,
+      mcpServers: { marshai: {
+        command: params.nodePath,
+        args: [params.entrypoint],
+        env: mergeLaunchEnv({}, params.explicitMarshaiHome, "codex"),
+      } },
+    }, "codex", {
+      marketplace: { name: marketName, displayName: "MarshAI", sourcePath: "./plugins/marshai", category: "Developer Tools" },
+    });
+    if (params.dryRun) {
+      return { ...host, status: exists ? "would_update" : "would_create", restartRequired: true };
+    }
+
+    // Codex owns its cache and config. Keep the marketplace source at a stable path for upgrades.
+    fs.mkdirSync(marshaiHome, { recursive: true });
+    staging = fs.mkdtempSync(path.join(marshaiHome, ".codex-stage-"));
+    const stagedPlugin = path.join(staging, "plugins", "marshai");
+    fs.cpSync(source, stagedPlugin, {
+      recursive: true,
+      filter(file) {
+        const stat = fs.lstatSync(file);
+        if (!stat.isFile() && !stat.isDirectory()) throw new Error(`Refusing non-regular plugin asset at ${file}`);
+        return true;
+      },
+    });
+    writeFileAtomically(path.join(staging, index), files[index]!);
+    writeFileAtomically(path.join(stagedPlugin, ".mcp.json"), files[".mcp.json"]!);
+    writeFileAtomically(path.join(stagedPlugin, "runtime.json"), JSON.stringify({ packageRoot, marshaiHome }));
+    const hooksPath = path.join(stagedPlugin, "hooks.json");
+    const hooks = JSON.parse(fs.readFileSync(hooksPath, "utf8"), (key, value) =>
+      key === "command" && typeof value === "string" && value.startsWith("node ")
+        ? quoteHookExecutable(params.nodePath) + value.slice("node".length)
+        : value
+    );
+    writeFileAtomically(hooksPath, JSON.stringify(hooks, null, 2) + "\n");
+    if (exists) {
+      fs.renameSync(target, staging + ".previous");
+      backup = staging + ".previous";
+    }
+    fs.renameSync(staging, target);
+    swapped = true;
+    const market = await run("marketplace", "add", target);
+    if (!isPlainObject(market) || market.marketplaceName !== marketName) {
+      throw new Error("Unexpected Codex marketplace registration");
+    }
+    addedMarket = market.alreadyAdded === false;
+    const installed = await run("add", selector);
+    if (!isPlainObject(installed) || installed.pluginId !== selector) {
+      throw new Error("Unexpected Codex plugin installation result");
+    }
+  } catch (error) {
+    let message = error instanceof Error ? error.message : String(error);
+    if (addedMarket) {
+      try {
+        await run("marketplace", "remove", marketName);
+      } catch (removal) {
+        message += ` Could not unregister ${marketName}: ${String(removal)}`;
+      }
+    }
+    try {
+      if (swapped) fs.rmSync(target, { recursive: true, force: true });
+      if (backup) fs.renameSync(backup, target);
+      if (staging && !swapped) fs.rmSync(staging, { recursive: true, force: true });
+    } catch (rollback) {
+      message += ` Rollback failed: ${rollback instanceof Error ? rollback.message : String(rollback)}`;
+    }
+    return { ...host, status: "error", message };
+  }
+
+  // 'mcp get' merges standalone and plugin servers, so it cannot authorize deleting a user entry.
+  let message = `Installed ${selector}. Restart Codex to load the plugin.`;
+  if (hadExisting) message += " A standalone marshai MCP entry, if present, takes precedence.";
+  if (backup) {
+    try {
+      fs.rmSync(backup, { recursive: true, force: true });
+    } catch {
+      message += ` Could not remove the previous marketplace backup at ${backup}.`;
+    }
+  }
+  return { ...host, status: backup ? "updated" : "created", restartRequired: true, message };
+}
+
+async function configureCodexHost(params: CodexSetupParams): Promise<HostSetupResult> {
   const {
     codexBin,
     nodePath,
@@ -1129,7 +1259,7 @@ async function configureCodexHost(params: {
     }
     hadExisting = true;
     if (
-      matchesCodexMcpEntry(parsed, nodePath, entrypoint, explicitMarshaiHome)
+      !params.plugin && matchesCodexMcpEntry(parsed, nodePath, entrypoint, explicitMarshaiHome)
     ) {
       return {
         host: "codex",
@@ -1153,6 +1283,7 @@ async function configureCodexHost(params: {
     };
   }
 
+  if (params.plugin) return configureCodexPlugin(params, codexBin, params.plugin, hadExisting);
   if (dryRun) {
     return {
       host: "codex",
@@ -1979,11 +2110,7 @@ function configureAntigravityPluginHost(params: {
       const preInv = digest && Array.isArray(digest.PreInvocation) ? digest.PreInvocation : null;
       const firstHook = preInv && isPlainObject(preInv[0]) ? preInv[0] : null;
       if (firstHook && typeof firstHook.command === "string") {
-        const quotedNode =
-          process.platform === "win32"
-            ? quoteWindowsCmdArg(params.nodePath)
-            : `'${params.nodePath.replace(/'/g, "'\\''")}'`;
-        firstHook.command = `${quotedNode} ./hooks/pre-invocation.mjs`;
+        firstHook.command = `${quoteHookExecutable(params.nodePath)} ./hooks/pre-invocation.mjs`;
         writeFileAtomically(
           stagedHooksPath,
           `${JSON.stringify(hooksObj, null, 2)}\n`,
@@ -2212,6 +2339,7 @@ export async function runSetup(
         hosts.push(
           await configureCodexHost({
             codexBin: commandLookup("codex", env),
+            plugin: options.plugin ? { packageRoot, marshaiHome } : undefined,
             nodePath,
             entrypoint,
             explicitMarshaiHome,

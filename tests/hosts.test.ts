@@ -4,6 +4,8 @@ import { describe, expect, it } from "vitest";
 import {
   createDefaultHostRegistry,
   detectEnvHost,
+  genericFallbackHostAdapter,
+  HostAdapterRegistry,
   isClaudeChannelSupported,
   isElicitationSupported,
   isMcpAppsSupported,
@@ -91,18 +93,72 @@ describe("HostAdapterRegistry & 3-tier host routing", () => {
     expect(isElicitationSupported(nullCaps)).toBe(false);
   });
 
+  it("keeps MarshAI aliases and environment precedence alongside Endogent host names", () => {
+    const registry = createDefaultHostRegistry();
+    expect(registry.resolve({ explicitHost: "OpenAI Codex Desktop" }).id).toBe("codex");
+    expect(registry.resolve({ explicitHost: " agy " }).id).toBe("antigravity");
+    expect(registry.resolve({ explicitHost: "openai" }).id).toBe("codex");
+    expect(registry.resolve({ explicitHost: "copilot" }).id).toBe("vscode");
+    expect(registry.resolve({ explicitHost: "goose" }).id).toBe("mcp-apps");
+    expect(registry.resolve({ clientInfo: { name: "local-agent-mode-marshai" } }).id).toBe("claude");
+    expect(detectEnvHost({ CODEX_CLI: "1" })).toBe("codex");
+    expect(detectEnvHost({ ANTIGRAVITY_AGENTAPI_EXE: "agy", CODEX_THREAD_ID: "1" })).toBe("antigravity");
+    expect(detectEnvHost({ CLAUDECODE: "1", CURSOR_TRACE_ID: "1" })).toBe("cursor");
+    expect(detectEnvHost({ WINDSURF_PID: "1", VSCODE_PID: "2" })).toBe("windsurf");
+    expect(detectEnvHost({ TERM_PROGRAM: "zed", VSCODE_PID: "2" })).toBe("zed");
+  });
+
+  it("routes partial registries by score and registration order despite missing or failing adapters", () => {
+    const registry = new HostAdapterRegistry();
+    expect(registry.resolve({ explicitHost: "codex" })).toBe(genericFallbackHostAdapter);
+    const defaults = createDefaultHostRegistry();
+    const cursor = { ...defaults.get("cursor")!, match: () => 40 };
+    const codex = { ...defaults.get("codex")!, match: () => 40 };
+    registry.register({ ...defaults.get("claude")!, match() { throw new Error("unavailable"); } });
+    registry.register(cursor);
+    registry.register(codex);
+    expect(registry.resolve({ explicitHost: "antigravity" })).toBe(cursor);
+    registry.register(cursor);
+    expect(registry.resolve()).toBe(codex);
+    registry.register({ ...cursor, match: () => 50 });
+    expect(registry.resolve().id).toBe("cursor");
+    expect(registry.resolve({ explicitHost: "codex" })).toBe(codex);
+  });
+
+  it("honors current SEP-1865 declarations before experimental or top-level aliases", () => {
+    const legacy = { [SEP_1865_UI_EXTENSION_ID]: true };
+    expect(isMcpAppsSupported({ capabilities: legacy })).toBe(true);
+    expect(isMcpAppsSupported({ capabilities: { experimental: legacy } })).toBe(true);
+    for (const setting of [false, null, { mimeTypes: ["text/html"] }, { mimeTypes: "text/html" }]) {
+      const capabilities = { ...legacy, experimental: legacy, extensions: { [SEP_1865_UI_EXTENSION_ID]: setting } };
+      expect(isMcpAppsSupported({ capabilities })).toBe(false);
+      expect(createDefaultHostRegistry().resolve({ capabilities }).id).toBe("generic");
+    }
+  });
+
   it("scopes Antigravity private dashboard _meta cleanly while preserving pre-MARSHAI_HOST backward compatibility", () => {
     const registry = createDefaultHostRegistry();
 
     const agyMeta = registry
       .resolve({ explicitHost: "antigravity" })
       .getDashboardToolMeta({ explicitHost: "antigravity" }, DASHBOARD_RESOURCE_URI);
-    expect(agyMeta["com.google.antigravity/ui"]).toBeTruthy();
+    expect(agyMeta).toEqual({
+      ui: { resourceUri: DASHBOARD_RESOURCE_URI },
+      "com.google.antigravity/ui": {
+        entrypoints: [
+          { type: "aux_pane", title: "MarshAI", hideFloatingComposer: true },
+          { type: "global", title: "MarshAI" },
+        ],
+      },
+    });
 
     const codexMeta = registry
       .resolve({ explicitHost: "codex" })
       .getDashboardToolMeta({ explicitHost: "codex" }, DASHBOARD_RESOURCE_URI);
     expect(codexMeta.ui).toEqual({ resourceUri: DASHBOARD_RESOURCE_URI });
+    expect(codexMeta["openai/ui"]).toEqual({
+      entrypoints: [{ type: "global", greeting: expect.stringMatching(/MarshAI/) }, { type: "thread" }],
+    });
     expect(codexMeta["openai/outputTemplate"]).toBe(DASHBOARD_RESOURCE_URI);
     expect(codexMeta["openai/widgetAccessible"]).toBe(true);
     expect(codexMeta["com.google.antigravity/ui"]).toBeUndefined();
@@ -130,7 +186,7 @@ describe("HostAdapterRegistry & 3-tier host routing", () => {
     const unspecifiedMeta = registry
       .resolve({ env: {} })
       .getDashboardToolMeta({ env: {} }, DASHBOARD_RESOURCE_URI);
-    expect(unspecifiedMeta["com.google.antigravity/ui"]).toBeTruthy();
+    expect(unspecifiedMeta).toEqual(agyMeta);
   });
 
   it("probes protocol capabilities and resolves per-host editor schemes accurately", () => {

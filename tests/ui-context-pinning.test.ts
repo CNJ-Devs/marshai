@@ -1,10 +1,10 @@
 // @vitest-environment happy-dom
 import { readFileSync } from "node:fs";
-import { App } from "@modelcontextprotocol/ext-apps";
 import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { createDashboardClient, type DashboardClient } from "../ui/src/client";
+import { mockMcpHost } from "./ui-mcp-host";
 import { LegionView } from "../ui/src/components/LegionView";
 import { describeRef } from "../ui/src/context-refs";
 import type { LegionMember, LegionStallFinding } from "../ui/src/types";
@@ -463,28 +463,26 @@ it("previews board delivery and wake effects using actual mention and channel ru
 });
 
 it("syncs plain MCP text blocks and empty content while preserving labeled task attachments", async () => {
-  vi.spyOn(window, "parent", "get").mockReturnValue({} as Window);
-  vi.spyOn(App.prototype, "connect").mockResolvedValue(undefined);
-  const caps = vi.spyOn(App.prototype, "getHostCapabilities").mockReturnValue({ updateModelContext: {} });
-  const update = vi.spyOn(App.prototype, "updateModelContext").mockResolvedValue({});
+  const host = { capabilities: { updateModelContext: {} } as Record<string, unknown> };
+  const { request: update } = mockMcpHost(host);
   const client = await createDashboardClient();
   expect(await client.syncAttachedContext([workerBlock, postBlock])).toBe(true);
-  expect(update.mock.lastCall).toStrictEqual([{ content: [
+  expect(update.mock.lastCall).toStrictEqual(["ui/update-model-context", { content: [
     { type: "text", text: workerBlock },
     { type: "text", text: postBlock },
   ] }]);
   expect(await client.syncAttachedContext([])).toBe(true);
-  expect(update.mock.lastCall).toStrictEqual([{ content: [] }]);
+  expect(update.mock.lastCall).toStrictEqual(["ui/update-model-context", { content: [] }]);
   expect(await client.attachContextToChat("Label", "body")).toBe(true);
-  expect(update).toHaveBeenCalledWith({ content: [
+  expect(update).toHaveBeenCalledWith("ui/update-model-context", { content: [
     { type: "text", text: "body", _meta: { "com.google.antigravity/ui": { label: "Label" } } },
   ] });
   expect(await client.clearAttachedContext()).toBe(true);
-  expect(update).toHaveBeenLastCalledWith({ content: [] });
-  update.mockRejectedValueOnce(new Error("disconnected"));
+  expect(update).toHaveBeenLastCalledWith("ui/update-model-context", { content: [] });
+  update.mockImplementationOnce(() => { throw new Error("disconnected"); });
   expect(await client.clearAttachedContext()).toBe(false);
   client.dispose();
-  caps.mockReturnValue({});
+  host.capabilities = {};
   const unsupported = await createDashboardClient();
   expect(await unsupported.syncAttachedContext([workerBlock])).toBe(false);
   expect(await unsupported.clearAttachedContext()).toBe(false);

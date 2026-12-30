@@ -1,10 +1,10 @@
 // @vitest-environment happy-dom
 import { readFileSync } from "node:fs";
-import { App as McpApp } from "@modelcontextprotocol/ext-apps";
 import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createDashboardClient, type DashboardClient } from "../ui/src/client";
+import { mockMcpHost } from "./ui-mcp-host";
 import { LegionView } from "../ui/src/components/LegionView";
 import { TaskDetail } from "../ui/src/components/TaskDetail";
 import type {
@@ -821,9 +821,10 @@ it.each(["http", "mcp", "openai"])("forwards all control fields and raw names th
       return { structuredContent: { ok: true }, content: [] };
     };
     if (mode === "mcp") {
-      vi.spyOn(window, "parent", "get").mockReturnValue({} as Window);
-      vi.spyOn(McpApp.prototype, "connect").mockResolvedValue(undefined);
-      vi.spyOn(McpApp.prototype, "callServerTool").mockImplementation(async (req) => record(req.name, req.arguments));
+      mockMcpHost().request.mockImplementation((method, params) => {
+        expect(method).toBe("tools/call");
+        return record(String(params.name), params.arguments as Record<string, unknown>);
+      });
     } else {
       vi.stubGlobal("openai", { callTool: record });
     }

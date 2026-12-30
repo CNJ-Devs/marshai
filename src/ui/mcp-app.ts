@@ -1,11 +1,16 @@
+import { createHash } from "node:crypto";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { APP_MIME_TYPE as MCP_APP_MIME_TYPE } from "endogent/contracts";
+import { defineAppOnlyToolMeta, defineAppSurface } from "endogent/server";
 import { z } from "zod";
 import { EffortLevelSchema } from "../config.js";
+import { genericFallbackHostAdapter } from "../hosts/adapters.js";
 import {
   CANCEL_ANNOTATIONS,
   READ_ONLY_ANNOTATIONS,
   WORKSPACE_MUTATING_ANNOTATIONS,
 } from "../hosts/primitives.js";
+import { MARSHAI_VERSION } from "../runtime.js";
 import { loadDashboardHtml } from "./html.js";
 import { getMarshaiMcpIcons } from "./icons.js";
 import {
@@ -13,25 +18,8 @@ import {
 } from "./service.js";
 
 export const DASHBOARD_RESOURCE_URI = "ui://marshai/dashboard.html";
-export const MCP_APP_MIME_TYPE = "text/html;profile=mcp-app";
-
-const APP_ONLY_META = {
-  ui: {
-    visibility: ["app"],
-  },
-};
-
-const DASHBOARD_TOOL_META = {
-  ui: {
-    resourceUri: DASHBOARD_RESOURCE_URI,
-  },
-  "com.google.antigravity/ui": {
-    entrypoints: [
-      { type: "aux_pane", title: "MarshAI", hideFloatingComposer: true },
-      { type: "global", title: "MarshAI" },
-    ],
-  },
-};
+export { MCP_APP_MIME_TYPE };
+const DASHBOARD_RESOURCE_NAME = "marshai-dashboard-app";
 
 function appStructuredResult(summaryText: string, data: Record<string, unknown>, isError = false) {
   return {
@@ -61,15 +49,15 @@ export function registerDashboardMcpApp(
   options?: { dashboardToolMeta?: Record<string, unknown> }
 ): void {
   const effectiveDashboardToolMeta: Record<string, unknown> =
-    options?.dashboardToolMeta ?? DASHBOARD_TOOL_META;
+    options?.dashboardToolMeta ?? genericFallbackHostAdapter.getDashboardToolMeta({}, DASHBOARD_RESOURCE_URI);
   const isOpenAiDualMode = typeof effectiveDashboardToolMeta["openai/outputTemplate"] === "string";
-  const appOnlyMeta: Record<string, unknown> = isOpenAiDualMode
-    ? {
-        ...APP_ONLY_META,
-        "openai/widgetAccessible": true,
-        "openai/visibility": "private",
-      }
-    : APP_ONLY_META;
+  const appOnlyMeta = {
+    ...defineAppOnlyToolMeta(),
+    ...(isOpenAiDualMode && {
+      "openai/widgetAccessible": true,
+      "openai/visibility": "private",
+    }),
+  };
   const openAiWidgetCsp =
     isOpenAiDualMode &&
     effectiveDashboardToolMeta["openai/widgetCSP"] &&
@@ -84,7 +72,7 @@ export function registerDashboardMcpApp(
   };
 
   server.registerResource(
-    "marshai-dashboard-app",
+    DASHBOARD_RESOURCE_NAME,
     DASHBOARD_RESOURCE_URI,
     {
       title: "MarshAI Dashboard",
@@ -94,17 +82,20 @@ export function registerDashboardMcpApp(
       _meta: dashboardResourceMeta,
     },
     async () => {
+      // Overrides are resolved at read time and may predate the data-build HTML attribute.
       const html = loadDashboardHtml();
-      return {
-        contents: [
-          {
-            uri: DASHBOARD_RESOURCE_URI,
-            mimeType: MCP_APP_MIME_TYPE,
-            text: html,
-            _meta: dashboardResourceMeta,
-          },
-        ],
-      };
+      const surface = defineAppSurface({
+        name: DASHBOARD_RESOURCE_NAME,
+        uri: DASHBOARD_RESOURCE_URI,
+        snapshot: {
+          html,
+          build: MARSHAI_VERSION,
+          bytes: Buffer.byteLength(html),
+          uiSha256: createHash("sha256").update(html).digest("hex"),
+        },
+      });
+      const [content] = surface.read().contents;
+      return { contents: [{ ...content, _meta: dashboardResourceMeta }] };
     }
   );
 

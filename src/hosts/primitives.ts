@@ -3,13 +3,17 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { completable } from "@modelcontextprotocol/sdk/server/completable.js";
 import { ResourceTemplate, type McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import type { RequestHandlerExtra } from "@modelcontextprotocol/sdk/shared/protocol.js";
 import {
   ErrorCode,
   McpError,
   RootsListChangedNotificationSchema,
   type LoggingLevel,
+  type ServerNotification,
+  type ServerRequest,
   type ToolAnnotations,
 } from "@modelcontextprotocol/sdk/types.js";
+import { createProgressReporter, type Progress } from "endogent/server";
 import { z } from "zod";
 import { getConfigPath, getMarshaiHome, loadConfig } from "../config.js";
 import {
@@ -34,6 +38,17 @@ import type { HostSignals } from "./types.js";
 
 const MAX_SAFE_META_BYTES = 2 * 1024 * 1024;
 const ROOTS_LIST_TIMEOUT_MS = 3_000;
+
+export function toolProgressCallback(
+  extra?: Pick<RequestHandlerExtra<ServerRequest, ServerNotification>, "_meta" | "sendNotification">
+): ((event: Progress) => void) | undefined {
+  if (extra?._meta?.progressToken === undefined) return undefined;
+  // The SDK adds the JSON-RPC envelope. A disconnected listener must never interrupt a task or wait.
+  const reporter = createProgressReporter(extra._meta.progressToken, ({ method, params }) =>
+    extra.sendNotification({ method, params })
+  );
+  return (event) => { void reporter.report(event).catch(() => undefined); };
+}
 
 /** Truthful MCP tool annotations for pure read-only inspection & dashboard opening tools. */
 export const READ_ONLY_ANNOTATIONS: ToolAnnotations = {

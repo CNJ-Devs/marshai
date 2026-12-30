@@ -207,7 +207,7 @@ Options:
   --executor <profile> Set defaultExecutor profile during setup
   --strategy <name>    Set active strategy ("edd", custom slug, or "none") and sync bundle
   --dry-run            Preview planned changes without writing files or mutating host configs
-  --plugin             Install native Antigravity plugin bundle (Sidecar + hook + MCP) instead of standalone MCP entry
+  --plugin             Install the native Codex or Antigravity plugin bundle with hooks and MCP
   --json               Output structured JSON report
   --force              Overwrite existing config.json or conflicting non-symlink skill folders
   --skip-mcp           Skip host MCP server registration

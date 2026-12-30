@@ -1,44 +1,21 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import type { RequestHandlerExtra } from "@modelcontextprotocol/sdk/shared/protocol.js";
-import type { LoggingLevel, ServerNotification, ServerRequest } from "@modelcontextprotocol/sdk/types.js";
+import type { LoggingLevel } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import { EffortLevelSchema } from "../config.js";
 import {
   BOARD_ANNOTATIONS,
   type HighRiskConfirmationRequest,
   type HighRiskConfirmationResult,
+  toolProgressCallback,
   WORKSPACE_MUTATING_ANNOTATIONS,
 } from "../hosts/primitives.js";
 import type { HostDashboardContext } from "../hosts/types.js";
 import { MARSHAI_LEGION_ID_ENV, MARSHAI_MEMBER_NAME_ENV } from "../runner.js";
 import { InterventionTier } from "../takeover-store.js";
 import { DagNodeInputSchema } from "./dag.js";
-import type { BoardWaitProgressEvent, LegionEngine } from "./engine.js";
+import type { LegionEngine } from "./engine.js";
 import { formatMemberAction } from "./intervention.js";
 import { WargameConfigSchema, WargameProfileSchema } from "./wargame.js";
-
-type ToolExtra = RequestHandlerExtra<ServerRequest, ServerNotification>;
-
-function createBoardProgressReporter(
-  extra?: ToolExtra
-): ((event: BoardWaitProgressEvent) => void) | undefined {
-  const progressToken = extra?._meta?.progressToken;
-  if (progressToken === undefined) {
-    return undefined;
-  }
-  return (event) => {
-    void extra
-      ?.sendNotification({
-        method: "notifications/progress",
-        params: {
-          progressToken,
-          progress: event.progress,
-          message: event.message,
-        },
-      })
-      .catch(() => undefined);
-  };
-}
 
 function jsonResult(payload: unknown, isError = false) {
   return {
@@ -715,7 +692,7 @@ export function registerLegionTools(
                 mentionTarget: args.mention_target,
                 timeoutMs: args.timeout_ms,
                 signal: extra?.signal,
-                onProgress: createBoardProgressReporter(extra),
+                onProgress: toolProgressCallback(extra),
               })
             );
         }

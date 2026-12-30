@@ -131,6 +131,18 @@ describe("LegionView refresh", () => {
     expect(onRefreshingChange).not.toHaveBeenCalledWith(true);
   });
 
+  it("refreshes on a quick tab return within the previous focus burst", async () => {
+    const { client } = await mountLegion();
+    await focusWindow();
+    await advance(50);
+    const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+    await visibilityChange();
+    visibility.mockReturnValue("visible");
+    await visibilityChange();
+    await focusWindow();
+    expect(client.listLegions).toHaveBeenCalledTimes(2);
+  });
+
   it("refreshes silently on focus alone and serializes a slow request with later events and polls", async () => {
     const { client, onRefreshingChange } = await mountLegion();
     let finish!: () => void;

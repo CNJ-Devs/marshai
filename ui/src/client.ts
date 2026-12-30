@@ -1,9 +1,12 @@
 import {
-  App,
-  applyDocumentTheme,
-  applyHostStyleVariables,
-  type McpUiHostContext,
-} from "@modelcontextprotocol/ext-apps";
+  applyHostCssVariables,
+  createEndogentClient,
+  observeAutoResize,
+  type EndogentClient,
+  type PostMessageOptions,
+} from "endogent/client";
+import type { Metadata } from "endogent/contracts";
+import { createOpenAiWindowBridge } from "endogent/hosts/codex";
 import type {
   DashboardBootstrapPayload,
   DashboardExecutorsResponse,
@@ -114,15 +117,14 @@ function isBootstrapPayload(value: unknown): value is DashboardBootstrapPayload 
   return Boolean(candidate.snapshot && Array.isArray(candidate.snapshot.tasks));
 }
 
-function applyHostContext(ctx: McpUiHostContext | undefined): void {
-  if (!ctx) return;
-  if (ctx.theme) {
-    const resolved = syncHostTheme(ctx.theme === "light" ? "light" : "dark");
-    applyDocumentTheme(resolved);
-  }
-  if (ctx.styles?.variables) {
-    applyHostStyleVariables(ctx.styles.variables);
-  }
+function applyHostContext(ctx: Metadata): void {
+  const theme = ctx.theme === "light" || ctx.theme === "dark" ? syncHostTheme(ctx.theme) : undefined;
+  const variables = (ctx.styles as Metadata | undefined)?.variables;
+  applyHostCssVariables(
+    document.documentElement.style,
+    variables && typeof variables === "object" ? variables as Metadata : {},
+    theme
+  );
 }
 
 interface AntigravitySidecarBridge {
@@ -612,6 +614,7 @@ export function unwrapOpenAiToolResult<T>(name: string, raw: unknown, depth = 0)
 
 class OpenAiWidgetDashboardClient implements DashboardClient {
   private readonly bridge: OpenAiWidgetBridge;
+  private readonly widget: ReturnType<typeof createOpenAiWindowBridge>;
   private bootstrapCb: ((payload: DashboardBootstrapPayload) => void) | null = null;
   private pendingBootstrap: DashboardBootstrapPayload | null = null;
   private lastBootstrapRef: unknown = null;
@@ -626,8 +629,7 @@ class OpenAiWidgetDashboardClient implements DashboardClient {
     const globals = detail?.globals;
     const theme = globals?.theme ?? this.bridge.theme;
     if (theme === "light" || theme === "dark") {
-      const resolved = syncHostTheme(theme);
-      applyDocumentTheme(resolved);
+      syncHostTheme(theme);
     }
     const nextMode = normalizeDisplayMode(globals?.displayMode ?? this.bridge.displayMode);
     if (nextMode && nextMode !== this.displayMode) {
@@ -647,10 +649,10 @@ class OpenAiWidgetDashboardClient implements DashboardClient {
 
   constructor(bridge: OpenAiWidgetBridge) {
     this.bridge = bridge;
+    this.widget = createOpenAiWindowBridge({ openai: bridge });
     initThemeController();
     if (bridge.theme === "light" || bridge.theme === "dark") {
-      const resolved = syncHostTheme(bridge.theme);
-      applyDocumentTheme(resolved);
+      syncHostTheme(bridge.theme);
     }
     const initialMode = normalizeDisplayMode(bridge.displayMode);
     if (initialMode) {
@@ -695,7 +697,7 @@ class OpenAiWidgetDashboardClient implements DashboardClient {
     if (!this.bridge.callTool) {
       throw new Error("OpenAI widget bridge callTool unavailable");
     }
-    const raw = await this.bridge.callTool(name, args);
+    const raw = await this.widget.callTool(name, args);
     return unwrapOpenAiToolResult<T>(name, raw);
   }
 
@@ -808,7 +810,7 @@ class OpenAiWidgetDashboardClient implements DashboardClient {
   async startBackgroundConversation(prompt: string): Promise<boolean> {
     if (!this.bridge.sendFollowUpMessage) return false;
     try {
-      await this.bridge.sendFollowUpMessage({ prompt });
+      await this.widget.sendMessage(prompt);
       return true;
     } catch {
       return false;
@@ -819,7 +821,8 @@ class OpenAiWidgetDashboardClient implements DashboardClient {
     if (!/^https?:\/\//i.test(url) && !isAllowedEditorUri(url)) return false;
     if (!this.bridge.openExternal) return false;
     try {
-      await this.bridge.openExternal({ href: url });
+      if (isAllowedEditorUri(url)) await this.bridge.openExternal({ href: url });
+      else await this.widget.openLink(url);
       return true;
     } catch {
       return false;
@@ -867,8 +870,76 @@ class OpenAiWidgetDashboardClient implements DashboardClient {
   }
 }
 
+const AUX_PANE_METHOD = "com.google.antigravity/toggle-aux-pane";
+const EDITOR_LINK_METHOD = "ui/open-link";
+
+// Endogent restricts openLink to HTTP(S) and has no arbitrary host RPC. Translate just
+// these two calls at dispatch so its request IDs, origin pinning and cleanup still apply.
+function dashboardTransport(): Pick<PostMessageOptions, "host" | "view"> {
+  const parent = window.parent;
+  const host = {
+    postMessage(message: unknown, targetOrigin: string) {
+      const rpc = message as { method?: string; params?: Metadata };
+      const name = rpc.method === "tools/call" && rpc.params?.name;
+      if (name === AUX_PANE_METHOD || name === EDITOR_LINK_METHOD) {
+        message = { ...rpc, method: name, params: rpc.params?.arguments };
+      } else if (rpc.method === "ui/message") {
+        message = {
+          ...rpc,
+          params: {
+            ...rpc.params,
+            _meta: { "com.google.antigravity/message": { target: "new" } },
+          },
+        };
+      }
+      parent.postMessage(message, targetOrigin);
+    },
+  };
+  let receive: Parameters<PostMessageOptions["view"]["addEventListener"]>[1];
+  function forward({ origin, source, data }: MessageEvent) {
+    if (source === parent) receive({ origin, source: host, data });
+  }
+  return {
+    host,
+    view: {
+      addEventListener(type, listener) {
+        receive = listener;
+        window.addEventListener(type, forward);
+      },
+      removeEventListener(type) {
+        window.removeEventListener(type, forward);
+      },
+    },
+  };
+}
+
+function observeDashboardSize(app: EndogentClient): () => void {
+  if (typeof ResizeObserver === "undefined") return () => undefined;
+  const root = document.documentElement;
+  return observeAutoResize(
+    () => {
+      const previous = root.style.height;
+      root.style.height = "max-content";
+      const height = Math.ceil(root.getBoundingClientRect().height);
+      root.style.height = previous;
+      return { width: Math.ceil(window.innerWidth), height };
+    },
+    (size) => { void app.notifySizeChanged(size).catch(() => undefined); },
+    {
+      subscribe(schedule) {
+        const observer = new ResizeObserver(schedule);
+        observer.observe(root);
+        observer.observe(document.body);
+        return () => observer.disconnect();
+      },
+    }
+  );
+}
+
 class McpAppDashboardClient implements DashboardClient {
-  private readonly app: App;
+  private readonly app: EndogentClient;
+  private stopResize?: () => void;
+  private nextMessageId = 0;
   private bootstrapCb: ((payload: DashboardBootstrapPayload) => void) | null = null;
   private pendingBootstrap: DashboardBootstrapPayload | null = null;
   private auxPaneSupported = true;
@@ -889,7 +960,7 @@ class McpAppDashboardClient implements DashboardClient {
     canToggleFullscreen: false,
   };
 
-  private constructor(app: App) {
+  private constructor(app: EndogentClient) {
     this.app = app;
   }
 
@@ -905,8 +976,7 @@ class McpAppDashboardClient implements DashboardClient {
     }
   }
 
-  private syncHostDisplayMode(ctx: McpUiHostContext | undefined): void {
-    if (!ctx) return;
+  private syncHostDisplayMode(ctx: Metadata): void {
     let changed = false;
     const nextMode = normalizeDisplayMode(ctx.displayMode);
     if (nextMode && nextMode !== this.displayMode) {
@@ -942,14 +1012,19 @@ class McpAppDashboardClient implements DashboardClient {
     this.emitCapabilities();
   }
 
-  static async create(connectTimeoutMs?: number): Promise<McpAppDashboardClient> {
+  static async create(): Promise<McpAppDashboardClient> {
     initThemeController();
-    const app = new App({ name: "MarshAI Dashboard", version: "0.4.1" }, {});
+    const app = createEndogentClient({
+      transport: "postMessage",
+      appInfo: { name: "MarshAI Dashboard", version: "0.4.1" },
+      timeoutMs: 60_000,
+      ...dashboardTransport(),
+    });
     const client = new McpAppDashboardClient(app);
 
-    // Register handlers BEFORE connect() so initial tool input/result notifications are never missed.
-    app.ontoolresult = (result) => {
-      const sc = result.structuredContent as DashboardBootstrapPayload | undefined;
+    // Hosts can deliver the initial result as soon as they receive ui/notifications/initialized.
+    app.onToolResult((result) => {
+      const sc = result.structuredContent;
       if (isBootstrapPayload(sc)) {
         client.applyBootstrapEditorScheme(sc);
         if (client.bootstrapCb) {
@@ -958,40 +1033,35 @@ class McpAppDashboardClient implements DashboardClient {
           client.pendingBootstrap = sc;
         }
       }
-    };
+    });
 
-    app.onhostcontextchanged = (ctx) => {
+    app.onHostContext((ctx) => {
       applyHostContext(ctx);
       client.syncHostDisplayMode(ctx);
-    };
+    });
+    app.onHostRequest("ui/resource-teardown", () => {
+      client.stopResize?.();
+      return {};
+    });
 
-    await app.connect(undefined, connectTimeoutMs ? { timeout: connectTimeoutMs } : undefined);
-    const hostCtx = app.getHostContext();
-    applyHostContext(hostCtx);
-
-    const hostCaps = app.getHostCapabilities();
-    const initialCanFs = Boolean(hostCtx?.availableDisplayModes?.includes("fullscreen"));
-    const initialMode = normalizeDisplayMode(hostCtx?.displayMode) ?? "inline";
-    client.displayMode = initialMode;
-    const canOpenExternalLink = Boolean(hostCaps?.openLinks);
-    const scheme = client.capabilities.editorScheme;
-    const canOpenFileInPane =
-      scheme === "antigravity-pane"
-        ? client.auxPaneSupported
-        : scheme === "copy"
-          ? false
-          : canOpenExternalLink;
-    client.capabilities = {
-      mode: "mcp",
-      editorScheme: scheme,
-      canOpenFileInPane,
-      canUpdateModelContext: Boolean(hostCaps?.updateModelContext),
-      canSendMessage: Boolean(hostCaps?.message),
-      canOpenExternalLink,
-      canCancelTasks: true,
-      canMutateLegions: true,
-      canToggleFullscreen: initialCanFs,
-    };
+    // Limit only the handshake. Long-running dashboard actions need the normal RPC timeout.
+    const timeout = setTimeout(() => app.close(), MCP_APP_CONNECT_TIMEOUT_MS);
+    try {
+      const hostCaps = await app.initialize();
+      client.capabilities = {
+        ...client.capabilities,
+        canUpdateModelContext: Boolean(hostCaps.updateModelContext),
+        canSendMessage: Boolean(hostCaps.message),
+        canOpenExternalLink: Boolean(hostCaps.openLinks),
+      };
+      if (client.pendingBootstrap) client.applyBootstrapEditorScheme(client.pendingBootstrap);
+      client.stopResize = observeDashboardSize(app);
+    } catch (error) {
+      client.dispose();
+      throw error;
+    } finally {
+      clearTimeout(timeout);
+    }
 
     return client;
   }
@@ -1006,23 +1076,16 @@ class McpAppDashboardClient implements DashboardClient {
   }
 
   private async callAppTool<T>(name: string, args: Record<string, unknown>): Promise<T> {
-    const res = await this.app.callServerTool({ name, arguments: args });
-    const sc = res.structuredContent as (T & { error?: string }) | undefined;
-    if (res.isError) {
-      const text =
-        sc?.error ||
-        (res.content?.find((c) => c.type === "text") as { text?: string } | undefined)?.text ||
-        `Tool ${name} failed`;
-      throw new Error(text);
-    }
-    if (sc !== undefined) {
-      return sc;
-    }
-    const textBlock = res.content?.find((c) => c.type === "text") as { text?: string } | undefined;
-    if (textBlock?.text) {
-      return JSON.parse(textBlock.text) as T;
-    }
-    throw new Error(`Empty response from ${name}`);
+    const { isError, structuredContent, content } = await this.app.callTool(name, args) as Metadata;
+    return unwrapOpenAiToolResult<T>(name, { isError, structuredContent, content });
+  }
+
+  private async requestHost(
+    method: typeof AUX_PANE_METHOD | typeof EDITOR_LINK_METHOD,
+    params: Metadata
+  ): Promise<boolean> {
+    const result = await this.app.callTool(method, params) as Metadata;
+    return !result.isError;
   }
 
   async listTasks(params: ListTasksParams): Promise<DashboardTasksResponse> {
@@ -1122,35 +1185,11 @@ class McpAppDashboardClient implements DashboardClient {
     }
     if (scheme !== "antigravity-pane") {
       const deepLink = buildEditorDeepLink(scheme, absPath, line);
-      if (!deepLink || !this.capabilities.canOpenExternalLink) {
-        return false;
-      }
-      try {
-        const res = await this.app.openLink({ url: deepLink });
-        return !res.isError;
-      } catch {
-        return false;
-      }
+      return deepLink ? this.openExternalLink(deepLink) : false;
     }
     if (!this.auxPaneSupported) return false;
     try {
-      const schema = {
-        "~standard": {
-          version: 1 as const,
-          vendor: "marshai",
-          validate: (value: unknown) => ({
-            value: (value ?? {}) as { isError?: boolean },
-          }),
-        },
-      };
-      const result = (await this.app.request(
-        {
-          method: "com.google.antigravity/toggle-aux-pane",
-          params: { tabType: "fileView", uri: pathToFileUri(absPath) },
-        },
-        schema
-      )) as { isError?: boolean } | undefined;
-      return !result?.isError;
+      return await this.requestHost(AUX_PANE_METHOD, { tabType: "fileView", uri: pathToFileUri(absPath) });
     } catch {
       this.auxPaneSupported = false;
       this.capabilities = { ...this.capabilities, canOpenFileInPane: false };
@@ -1162,15 +1201,9 @@ class McpAppDashboardClient implements DashboardClient {
   async attachContextToChat(label: string, text: string): Promise<boolean> {
     if (!this.capabilities.canUpdateModelContext) return false;
     try {
-      await this.app.updateModelContext({
-        content: [
-          {
-            type: "text",
-            text,
-            _meta: { "com.google.antigravity/ui": { label } },
-          },
-        ],
-      });
+      await this.app.updateModelContext([
+        { type: "text", text, _meta: { "com.google.antigravity/ui": { label } } },
+      ]);
       return true;
     } catch {
       return false;
@@ -1180,9 +1213,7 @@ class McpAppDashboardClient implements DashboardClient {
   async syncAttachedContext(blocks: string[]): Promise<boolean> {
     if (!this.capabilities.canUpdateModelContext) return false;
     try {
-      await this.app.updateModelContext({
-        content: blocks.map((text) => ({ type: "text", text })),
-      });
+      await this.app.updateModelContext(blocks.map((text) => ({ type: "text", text })));
       return true;
     } catch {
       return false;
@@ -1196,12 +1227,8 @@ class McpAppDashboardClient implements DashboardClient {
   async startBackgroundConversation(prompt: string): Promise<boolean> {
     if (!this.capabilities.canSendMessage) return false;
     try {
-      const res = await this.app.sendMessage({
-        role: "user",
-        content: [{ type: "text", text: prompt }],
-        _meta: { "com.google.antigravity/message": { target: "new" } },
-      } as Parameters<App["sendMessage"]>[0]);
-      return !res.isError;
+      const res = await this.app.sendMessage(prompt, { idempotencyKey: String(++this.nextMessageId) });
+      return res.status === "sent";
     } catch {
       return false;
     }
@@ -1211,7 +1238,8 @@ class McpAppDashboardClient implements DashboardClient {
     if (!/^https?:\/\//i.test(url) && !isAllowedEditorUri(url)) return false;
     if (!this.capabilities.canOpenExternalLink) return false;
     try {
-      const res = await this.app.openLink({ url });
+      if (isAllowedEditorUri(url)) return await this.requestHost(EDITOR_LINK_METHOD, { url });
+      const res = await this.app.openLink(url);
       return !res.isError;
     } catch {
       return false;
@@ -1241,7 +1269,7 @@ class McpAppDashboardClient implements DashboardClient {
   async requestDisplayMode(mode: "inline" | "fullscreen"): Promise<DisplayMode | null> {
     if (!this.capabilities.canToggleFullscreen) return null;
     try {
-      const res = await this.app.requestDisplayMode({ mode });
+      const res = await this.app.requestDisplayMode(mode);
       const effective = normalizeDisplayMode(res?.mode) ?? mode;
       this.displayMode = effective;
       this.emitDisplayMode();
@@ -1254,37 +1282,29 @@ class McpAppDashboardClient implements DashboardClient {
   dispose(): void {
     this.capListeners.clear();
     this.displayModeListeners.clear();
-    void this.app.close().catch(() => undefined);
+    this.stopResize?.();
+    this.app.close();
   }
 }
 
 const MCP_APP_CONNECT_TIMEOUT_MS = 4000;
 
 export async function createDashboardClient(): Promise<DashboardClient> {
-  // 1. Antigravity Sidecar bridge (`window.sidecar`) boots directly over authenticated sidecar fetch.
   const sidecar = getAntigravitySidecar();
-  if (sidecar) {
-    return HttpDashboardClient.create({ sidecar });
-  }
-  // 2. OpenAI Apps SDK widget bridge (`window.openai`).
-  const openai = getOpenAiBridge();
-  if (openai) {
-    return new OpenAiWidgetDashboardClient(openai);
-  }
-  // 3. VS Code / Cursor / Windsurf extension Webview iframe (`?bridge=vscode&token=<hex>`) boots directly over HTTP.
+  if (sidecar) return HttpDashboardClient.create({ sidecar });
+
   const vscodeBridgeToken = getVscodeBridgeToken();
-  if (vscodeBridgeToken) {
-    return HttpDashboardClient.create({ vscodeBridgeToken });
-  }
-  // 4. Standard SEP-1865 MCP Apps iframe (`@modelcontextprotocol/ext-apps`, including local loopback sandbox proxies).
-  const isEmbedded = typeof window !== "undefined" && window.parent !== window;
-  if (isEmbedded) {
+  if (vscodeBridgeToken) return HttpDashboardClient.create({ vscodeBridgeToken });
+
+  // Codex Desktop also injects window.openai, but waits for the SEP-1865 handshake.
+  if (typeof window !== "undefined" && window.parent !== window) {
     try {
-      return await McpAppDashboardClient.create(MCP_APP_CONNECT_TIMEOUT_MS);
+      return await McpAppDashboardClient.create();
     } catch {
-      // Fallback to HTTP mode if hosted inside a non-MCP iframe preview.
+      // Legacy widgets and plain iframe previews may not implement SEP-1865.
     }
   }
-  // 5. Standalone local HTTP mode (`marshai ui`).
+  const openai = getOpenAiBridge();
+  if (openai) return new OpenAiWidgetDashboardClient(openai);
   return HttpDashboardClient.create();
 }

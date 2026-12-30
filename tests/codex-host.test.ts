@@ -60,6 +60,12 @@ describe("OpenAI / Codex Universal Dual-Mode Widget, Hooks & App Server Wakeup (
       const dashTool = tools.find((t) => t.name === "marshai_dashboard");
       expect(dashTool?._meta).toEqual({
         ui: { resourceUri: DASHBOARD_RESOURCE_URI },
+        "openai/ui": {
+          entrypoints: [
+            { type: "global", greeting: "Monitor tasks and Legions in MarshAI." },
+            { type: "thread" },
+          ],
+        },
         "openai/outputTemplate": DASHBOARD_RESOURCE_URI,
         "openai/widgetAccessible": true,
         "openai/widgetCSP": { connect_domains: [], resource_domains: [] },

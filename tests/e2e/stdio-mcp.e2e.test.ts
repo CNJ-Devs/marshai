@@ -477,6 +477,15 @@ describe.concurrent("MarshAI built-artifact stdio MCP & CLI E2E", () => {
       expect(readRes.isError).not.toBe(true);
       expect(parseToolJson<{ messages: unknown[] }>(readRes).messages).toHaveLength(1);
 
+      const heartbeats: Array<{ progress: number; message?: string }> = [];
+      const waitRes = await worker.client.callTool(
+        { name: "marshai_board", arguments: { action: "wait", since_seq: 1, timeout_ms: 100 } },
+        undefined,
+        { onprogress: (event) => heartbeats.push(event) }
+      );
+      expect(waitRes.isError).not.toBe(true);
+      expect(heartbeats[0]).toMatchObject({ progress: 1, message: expect.stringContaining(legionId) });
+
       // Worker cannot spoof author or mutate legion plan
       const spoofRes = await worker.client.callTool({
         name: "marshai_board",
@@ -997,6 +1006,41 @@ describe.concurrent("MarshAI built-artifact stdio MCP & CLI E2E", () => {
     });
   });
 
+  it("publishes Codex global and thread entrypoints with a private app backend over stdio", async () => {
+    const home = makeTempDir();
+    writeCodexOnlyConfig(home);
+    const env = buildIsolatedEnv(home, makeTempDir(), createFakeBinDir(), { MARSHAI_HOST: "codex" });
+    const conn = await connectStdioClient(DIST_ENTRY, env);
+    try {
+      const { tools } = await conn.client.listTools();
+      const dashboard = tools.find((tool) => tool.name === "marshai_dashboard")!;
+      const uri = "ui://marshai/dashboard.html";
+      expect(dashboard._meta).toMatchObject({
+        ui: { resourceUri: uri },
+        "openai/ui": {
+          entrypoints: [{ type: "global", greeting: expect.stringContaining("MarshAI") }, { type: "thread" }],
+        },
+        "openai/outputTemplate": uri,
+        "openai/widgetAccessible": true,
+      });
+      expect(dashboard._meta?.["com.google.antigravity/ui"]).toBeUndefined();
+      const appTools = tools.filter((tool) => tool.name.startsWith("marshai_app_"));
+      expect(appTools.length).toBeGreaterThan(0);
+      for (const tool of appTools) {
+        expect(tool._meta).toEqual({
+          ui: { visibility: ["app"] }, "openai/widgetAccessible": true, "openai/visibility": "private",
+        });
+      }
+      const { contents } = await conn.client.readResource({ uri });
+      expect(contents[0]).toMatchObject({
+        uri, mimeType: "text/html;profile=mcp-app",
+        _meta: { ui: { prefersBorder: false }, "openai/widgetCSP": { resource_domains: [], connect_domains: [] } },
+      });
+    } finally {
+      await conn.close();
+    }
+  });
+
   it("serves MCP App dashboard resource, entrypoint tool, and app-only tools over built stdio server", async () => {
     const marshaiHome = makeTempDir("marshai-e2e-ui-home-");
     const codexHome = makeTempDir("marshai-e2e-ui-codex-");
@@ -1004,7 +1048,7 @@ describe.concurrent("MarshAI built-artifact stdio MCP & CLI E2E", () => {
     const binDir = createFakeBinDir();
     writeCodexOnlyConfig(marshaiHome);
 
-    const env = buildIsolatedEnv(marshaiHome, codexHome, binDir);
+    const env = buildIsolatedEnv(marshaiHome, codexHome, binDir, { MARSHAI_HOST: "", CODEX_THREAD_ID: "inherited" });
     const transport = new StdioClientTransport({
       command: process.execPath,
       args: [DIST_ENTRY, "serve"],
@@ -1032,7 +1076,9 @@ describe.concurrent("MarshAI built-artifact stdio MCP & CLI E2E", () => {
       const dashTool = tools.tools.find((t) => t.name === "marshai_dashboard");
       expect(dashTool?._meta).toMatchObject({
         ui: { resourceUri: "ui://marshai/dashboard.html" },
+        "com.google.antigravity/ui": { entrypoints: [{ type: "aux_pane" }, { type: "global" }] },
       });
+      expect(dashTool?._meta?.["openai/ui"]).toBeUndefined();
       const appTasksTool = tools.tools.find((t) => t.name === "marshai_app_tasks");
       expect(appTasksTool?._meta).toMatchObject({ ui: { visibility: ["app"] } });
 

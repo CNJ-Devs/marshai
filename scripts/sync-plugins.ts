@@ -1,10 +1,12 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { isDeepStrictEqual } from "node:util";
+import { compilePluginBundle, verifyPluginLink, type PluginTarget } from "endogent/plugins";
 
 export interface PluginShellSpec {
   id: string;
-  host: "antigravity" | "codex" | "claude" | "opencode" | "cursor";
+  host: PluginTarget;
   dir: string;
   manifestRelPath: string;
   mcpConfigRelPath: string;
@@ -14,57 +16,32 @@ export interface PluginShellSpec {
   skillDirRelPath: string;
 }
 
+function pluginShell(host: PluginTarget, manifest: string, config: string): PluginShellSpec {
+  const dir = `plugins/${host}`;
+  return {
+    id: host,
+    host,
+    dir,
+    manifestRelPath: `${dir}/${manifest}`,
+    mcpConfigRelPath: `${dir}/${config}`,
+    mcpServerKey: host === "antigravity" ? "core" : "marshai",
+    logoRelPath: ["antigravity", "codex", "cursor"].includes(host)
+      ? `${dir}/assets/logo.svg`
+      : undefined,
+    extraVersionJsonRelPaths: host === "antigravity"
+      ? [`${dir}/sidecars/dashboard/package.json`]
+      : undefined,
+    skillDirRelPath: host === "opencode" ? `${dir}/.opencode/skills/marshai` : `${dir}/skills/marshai`,
+  };
+}
+
 export const PLUGIN_SHELLS: readonly PluginShellSpec[] = [
-  {
-    id: "antigravity",
-    host: "antigravity",
-    dir: "plugins/antigravity",
-    manifestRelPath: "plugins/antigravity/plugin.json",
-    mcpConfigRelPath: "plugins/antigravity/mcp_config.json",
-    mcpServerKey: "core",
-    logoRelPath: "plugins/antigravity/assets/logo.svg",
-    extraVersionJsonRelPaths: ["plugins/antigravity/sidecars/dashboard/package.json"],
-    skillDirRelPath: "plugins/antigravity/skills/marshai",
-  },
-  {
-    id: "codex",
-    host: "codex",
-    dir: "plugins/codex",
-    manifestRelPath: "plugins/codex/.codex-plugin/plugin.json",
-    mcpConfigRelPath: "plugins/codex/.mcp.json",
-    mcpServerKey: "marshai",
-    logoRelPath: "plugins/codex/assets/logo.svg",
-    skillDirRelPath: "plugins/codex/skills/marshai",
-  },
-  {
-    id: "claude",
-    host: "claude",
-    dir: "plugins/claude",
-    manifestRelPath: "plugins/claude/.claude-plugin/plugin.json",
-    mcpConfigRelPath: "plugins/claude/.mcp.json",
-    mcpServerKey: "marshai",
-    skillDirRelPath: "plugins/claude/skills/marshai",
-  },
-  {
-    id: "opencode",
-    host: "opencode",
-    dir: "plugins/opencode",
-    manifestRelPath: "plugins/opencode/package.json",
-    mcpConfigRelPath: "plugins/opencode/opencode.json",
-    mcpServerKey: "marshai",
-    skillDirRelPath: "plugins/opencode/.opencode/skills/marshai",
-  },
-  {
-    id: "cursor",
-    host: "cursor",
-    dir: "plugins/cursor",
-    manifestRelPath: "plugins/cursor/.cursor-plugin/plugin.json",
-    mcpConfigRelPath: "plugins/cursor/mcp.json",
-    mcpServerKey: "marshai",
-    logoRelPath: "plugins/cursor/assets/logo.svg",
-    skillDirRelPath: "plugins/cursor/skills/marshai",
-  },
-] as const;
+  pluginShell("antigravity", "plugin.json", "mcp_config.json"),
+  pluginShell("codex", ".codex-plugin/plugin.json", ".mcp.json"),
+  pluginShell("claude", ".claude-plugin/plugin.json", ".mcp.json"),
+  pluginShell("opencode", "package.json", "opencode.json"),
+  pluginShell("cursor", ".cursor-plugin/plugin.json", "mcp.json"),
+];
 
 export interface CompanionExtensionSpec {
   id: string;
@@ -201,48 +178,32 @@ function readRegularJsonObject(
   }
 }
 
-function validateMcpConfig(
-  shell: PluginShellSpec,
-  data: Record<string, unknown>
-): string | null {
-  if (shell.host === "opencode") {
-    const mcp = isPlainRecord(data.mcp) ? data.mcp : null;
-    const entry = mcp && isPlainRecord(mcp[shell.mcpServerKey]) ? mcp[shell.mcpServerKey] : null;
-    if (!entry) {
-      return `missing mcp.${shell.mcpServerKey} entry`;
-    }
-    const env = isPlainRecord(entry.environment) ? entry.environment : null;
-    if (env?.MARSHAI_HOST !== shell.host) {
-      return `expected mcp.${shell.mcpServerKey}.environment.MARSHAI_HOST="${shell.host}"`;
-    }
-    return null;
+function readPluginMetadata(repoRoot: string) {
+  const read = readRegularJsonObject(repoRoot, "package.json");
+  const { name, version, description } = read.data ?? {};
+  if (typeof name !== "string" || typeof version !== "string" || typeof description !== "string") {
+    throw new Error(`Root package.json invalid: ${read.error ?? "expected name, version and description"}`);
   }
-
-  const servers = isPlainRecord(data.mcpServers) ? data.mcpServers : null;
-  const entry =
-    servers && isPlainRecord(servers[shell.mcpServerKey]) ? servers[shell.mcpServerKey] : null;
-  if (!entry) {
-    return `missing mcpServers.${shell.mcpServerKey} entry`;
-  }
-  const env = isPlainRecord(entry.env) ? entry.env : null;
-  if (env?.MARSHAI_HOST !== shell.host) {
-    return `expected mcpServers.${shell.mcpServerKey}.env.MARSHAI_HOST="${shell.host}"`;
-  }
-  return null;
+  return { name, version, description };
 }
 
-function readPackageVersion(repoRoot: string): string {
-  const read = readRegularJsonObject(repoRoot, "package.json");
-  if (read.error || !read.data || typeof read.data.version !== "string" || !read.data.version) {
-    throw new Error(`Root package.json invalid: ${read.error ?? "missing version field"}`);
-  }
-  return read.data.version;
+function compileMcpConfig(shell: PluginShellSpec, metadata: ReturnType<typeof readPluginMetadata>) {
+  const env: Record<string, string> = { MARSHAI_HOST: shell.host };
+  if (shell.host === "antigravity") env.MARSHAI_ANTIGRAVITY_SIDECAR = "1";
+  const server = { command: "npx", args: ["-y", metadata.name], env };
+  const bundle = compilePluginBundle(
+    { ...metadata, mcpServers: { [shell.mcpServerKey]: server } },
+    shell.host
+  );
+  const config = bundle.files[path.posix.relative(shell.dir, shell.mcpConfigRelPath)];
+  if (!config) throw new Error(`Missing compiled MCP config for ${shell.host}`);
+  return { server, config };
 }
 
 /**
  * Syncs SSOT assets (`skills/marshai/**`, `assets/icon-dark.svg`, and `package.json` version)
  * into all thin platform plugin shells under `plugins/`, enforcing symlink containment and
- * validating every shell's manifest & MCP config.
+ * compiling each shell's MCP config. Host-specific manifest content stays hand-authored.
  * When `checkOnly` is true, returns all drift/integrity issues without modifying disk.
  */
 export function syncPluginShells(
@@ -253,7 +214,8 @@ export function syncPluginShells(
   const issues: PluginSyncIssue[] = [];
   const updatedFiles: string[] = [];
 
-  const version = readPackageVersion(repoRoot);
+  const metadata = readPluginMetadata(repoRoot);
+  const { version } = metadata;
 
   const logoSourceErr = checkContainedNoSymlinks(repoRoot, "assets/icon-dark.svg");
   if (logoSourceErr) {
@@ -277,6 +239,7 @@ export function syncPluginShells(
   const expectedSkillDirs = new Set(sourceScan.dirs);
 
   for (const shell of PLUGIN_SHELLS) {
+    const { server, config } = compileMcpConfig(shell, metadata);
     // 1. Validate & sync manifest version
     const manifestRead = readRegularJsonObject(repoRoot, shell.manifestRelPath);
     if (manifestRead.error || !manifestRead.data) {
@@ -331,7 +294,7 @@ export function syncPluginShells(
       }
     }
 
-    // 2. Validate MCP config exists, is non-symlink valid JSON, and pins MARSHAI_HOST
+    // Missing, corrupt or symlinked files remain integrity errors even in write mode.
     const mcpRead = readRegularJsonObject(repoRoot, shell.mcpConfigRelPath);
     if (mcpRead.error || !mcpRead.data) {
       issues.push({
@@ -340,13 +303,25 @@ export function syncPluginShells(
         reason: `MCP config error: ${mcpRead.error ?? "unreadable"}`,
       });
     } else {
-      const mcpErr = validateMcpConfig(shell, mcpRead.data);
-      if (mcpErr) {
-        issues.push({
-          shell: shell.id,
-          path: shell.mcpConfigRelPath,
-          reason: mcpErr,
-        });
+      const link = verifyPluginLink({
+        target: shell.host,
+        configJson: JSON.stringify(mcpRead.data),
+        serverName: shell.mcpServerKey,
+        expectedCommand: server.command,
+        expectedArgs: server.args,
+        requiredEnv: server.env,
+      });
+      if (!link.linked || !isDeepStrictEqual(mcpRead.data, JSON.parse(config))) {
+        if (checkOnly) {
+          issues.push({
+            shell: shell.id,
+            path: shell.mcpConfigRelPath,
+            reason: link.reasons.join(", ") || "MCP config drifted from compiled plugin bundle",
+          });
+        } else {
+          fs.writeFileSync(path.join(repoRoot, shell.mcpConfigRelPath), config, "utf8");
+          updatedFiles.push(shell.mcpConfigRelPath);
+        }
       }
     }
 

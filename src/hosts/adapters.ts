@@ -1,3 +1,6 @@
+import type { ResourceUri } from "endogent/contracts";
+import { defineAntigravitySurfaceMeta, defineCodexSurfaceMeta, isClaudeDesktopAgent } from "endogent/hosts";
+import { resolveRoute } from "endogent/server";
 import {
   detectEnvHost,
   isClaudeChannelSupported,
@@ -13,13 +16,7 @@ import type {
   HostDescriptor,
   HostId,
   HostSignals,
-  HostTier,
 } from "./types.js";
-
-const ANTIGRAVITY_ENTRYPOINTS = [
-  { type: "aux_pane", title: "MarshAI", hideFloatingComposer: true },
-  { type: "global", title: "MarshAI" },
-];
 
 const DEFAULT_TASK_WAIT_HINT =
   "Task is still running in the background. For zero-polling wakeup in hosts with background shell tasks, run 'marshai wait <task_id>' in the background; otherwise call marshai_status with task_id and wait_ms (e.g. 120000).";
@@ -32,12 +29,13 @@ function clientNameLower(signals: HostSignals): string {
 }
 
 function buildAntigravityMeta(resourceUri: string): Record<string, unknown> {
-  return {
-    ui: { resourceUri },
-    "com.google.antigravity/ui": {
-      entrypoints: ANTIGRAVITY_ENTRYPOINTS,
-    },
-  };
+  return defineAntigravitySurfaceMeta({
+    resourceUri: resourceUri as ResourceUri,
+    entrypoints: [
+      { type: "aux_pane", title: "MarshAI", hideFloatingComposer: true },
+      { type: "global", title: "MarshAI" },
+    ],
+  });
 }
 
 function buildStandardMcpAppMeta(resourceUri: string): Record<string, unknown> {
@@ -48,13 +46,14 @@ function buildStandardMcpAppMeta(resourceUri: string): Record<string, unknown> {
 
 function buildOpenAiDualModeMeta(resourceUri: string): Record<string, unknown> {
   return {
-    ui: { resourceUri },
-    "openai/outputTemplate": resourceUri,
-    "openai/widgetAccessible": true,
-    "openai/widgetCSP": {
-      connect_domains: [],
-      resource_domains: [],
-    },
+    ...defineCodexSurfaceMeta({
+      resourceUri: resourceUri as ResourceUri,
+      entrypoints: [
+        { type: "global", greeting: "Monitor tasks and Legions in MarshAI." },
+        { type: "thread" },
+      ],
+      widgetAccessible: true,
+    }),
     "openai/toolInvocation/invoking": "Opening MarshAI dashboard…",
     "openai/toolInvocation/invoked": "MarshAI dashboard ready",
   };
@@ -179,7 +178,7 @@ export const claudeHostAdapter: HostAdapter = {
   displayName: "Claude",
   match(signals) {
     const name = clientNameLower(signals);
-    if (name.includes("claude")) {
+    if (name.includes("claude") || isClaudeDesktopAgent(name)) {
       return 100;
     }
     return envHostOf(signals) === "claude" ? 90 : false;
@@ -426,81 +425,40 @@ export const genericFallbackHostAdapter: HostAdapter = {
   },
 };
 
-const TIER_ORDER: readonly HostTier[] = ["host", "capability", "fallback"];
-
 export class HostAdapterRegistry {
-  private readonly entries = new Map<HostId, { adapter: HostAdapter; order: number }>();
-  private nextOrder = 0;
+  private readonly entries = new Map<HostId, HostAdapter>();
 
   register(adapter: HostAdapter): void {
-    this.entries.set(adapter.id, { adapter, order: this.nextOrder++ });
+    // A replacement joins the end of the registration order for equal scores.
+    this.entries.delete(adapter.id);
+    this.entries.set(adapter.id, adapter);
   }
 
   get(id: HostId): HostAdapter | undefined {
-    return this.entries.get(id)?.adapter;
+    return this.entries.get(id);
   }
 
   list(): HostAdapter[] {
-    return [...this.entries.values()]
-      .sort((a, b) => a.order - b.order)
-      .map((entry) => entry.adapter);
+    return [...this.entries.values()];
   }
 
-  /**
-   * Deterministically resolves one HostAdapter across 3 tiers:
-   * 1. Explicit override (`signals.explicitHost` or `MARSHAI_HOST` env)
-   * 2. `host` tier (highest synchronous score from `clientInfo` / host env; earliest wins ties)
-   * 3. `capability` tier (protocol-level SEP-1865 `mcp-apps`)
-   * 4. `fallback` tier (`generic` universal baseline)
-   */
   resolve(signals: HostSignals = {}): HostAdapter {
     const explicitId = explicitHostOf(signals);
-    if (explicitId) {
-      const exact = this.entries.get(explicitId)?.adapter;
-      if (exact) {
-        return exact;
-      }
+    const candidates = this.list();
+    // Partial registries may omit both the requested adapter and a fallback.
+    if (!candidates.some((adapter) => adapter.tier === "fallback")) {
+      candidates.push(genericFallbackHostAdapter);
     }
-
-    for (const tier of TIER_ORDER) {
-      let best: HostAdapter | undefined;
-      let bestScore = 0;
-      let bestOrder = Number.POSITIVE_INFINITY;
-
-      for (const { adapter, order } of this.entries.values()) {
-        if (adapter.tier !== tier) {
-          continue;
-        }
-        if (tier === "fallback") {
-          if (order < bestOrder) {
-            best = adapter;
-            bestOrder = order;
-          }
-          continue;
-        }
-        try {
-          const raw = adapter.match?.(signals);
-          const score = raw === true ? 1 : typeof raw === "number" ? raw : 0;
-          if (
-            Number.isFinite(score) &&
-            score > 0 &&
-            (score > bestScore || (score === bestScore && order < bestOrder))
-          ) {
-            best = adapter;
-            bestScore = score;
-            bestOrder = order;
-          }
-        } catch {
-          continue;
-        }
-      }
-
-      if (best) {
-        return best;
-      }
-    }
-
-    return genericFallbackHostAdapter;
+    return resolveRoute(
+      { ...signals, capabilities: signals.capabilities ?? {} },
+      candidates.map((adapter) => ({
+        id: adapter.id,
+        tier: adapter.tier,
+        match: (hints: HostSignals) => adapter.match?.(hints) ?? false,
+        adapter,
+      })),
+      explicitId && this.entries.has(explicitId) ? explicitId : undefined
+    ).adapter;
   }
 
   describe(signals: HostSignals = {}): HostDescriptor {
