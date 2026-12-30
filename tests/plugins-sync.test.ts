@@ -19,6 +19,14 @@ function makeTempDir(prefix = "marshai-plugins-test-"): string {
   return dir;
 }
 
+function makePluginRepo(): string {
+  const sandbox = makeTempDir();
+  for (const entry of ["package.json", "assets", "skills", "plugins"]) {
+    fs.cpSync(path.join(REPO_ROOT, entry), path.join(sandbox, entry), { recursive: true });
+  }
+  return sandbox;
+}
+
 afterEach(() => {
   for (const dir of tempDirs.splice(0)) {
     fs.rmSync(dir, { recursive: true, force: true });
@@ -107,6 +115,94 @@ describe("Platform plugin thin shells & SSOT sync (PR #25)", () => {
     }
   });
 
+  it("checks launcher links and restores all five compiled MCP configs without rewriting manifests", () => {
+    const sandbox = makePluginRepo();
+    const diagnostics = {
+      antigravity: /MARSHAI_ANTIGRAVITY_SIDECAR/,
+      codex: /Codex stdio type/,
+      claude: /arguments mismatch/i,
+      opencode: /not enabled/i,
+      cursor: /command mismatch/i,
+    };
+    for (const shell of PLUGIN_SHELLS) {
+      const file = path.join(sandbox, shell.mcpConfigRelPath);
+      const config = JSON.parse(fs.readFileSync(file, "utf8"));
+      switch (shell.host) {
+        case "antigravity":
+          delete config.mcpServers.core.env.MARSHAI_ANTIGRAVITY_SIDECAR;
+          break;
+        case "codex":
+          config.mcpServers.marshai.type = "stdio";
+          break;
+        case "claude":
+          config.mcpServers.marshai.args = ["-y", "another-package"];
+          break;
+        case "opencode":
+          config.mcp.marshai.enabled = false;
+          break;
+        case "cursor":
+          config.mcpServers.marshai.command = "other";
+          break;
+      }
+      fs.writeFileSync(file, JSON.stringify(config));
+    }
+
+    const checked = syncPluginShells(sandbox, { checkOnly: true });
+    expect(checked.updatedFiles).toEqual([]);
+    expect(checked.issues).toHaveLength(PLUGIN_SHELLS.length);
+    for (const shell of PLUGIN_SHELLS) {
+      const issue = checked.issues.find((item) => item.shell === shell.id);
+      expect(issue?.reason).toMatch(diagnostics[shell.host]);
+    }
+
+    expect(syncPluginShells(sandbox)).toEqual({
+      issues: [],
+      updatedFiles: PLUGIN_SHELLS.map((shell) => shell.mcpConfigRelPath),
+    });
+    for (const shell of PLUGIN_SHELLS) {
+      const readConfig = (root: string) =>
+        JSON.parse(fs.readFileSync(path.join(root, shell.mcpConfigRelPath), "utf8"));
+      expect(readConfig(sandbox)).toEqual(readConfig(REPO_ROOT));
+      expect(fs.readFileSync(path.join(sandbox, shell.manifestRelPath), "utf8")).toBe(
+        fs.readFileSync(path.join(REPO_ROOT, shell.manifestRelPath), "utf8")
+      );
+    }
+    expect(syncPluginShells(sandbox)).toEqual({ issues: [], updatedFiles: [] });
+  });
+
+  it("detects OpenCode bundle drift even when the server link is valid", () => {
+    const sandbox = makePluginRepo();
+    const rel = "plugins/opencode/opencode.json";
+    const file = path.join(sandbox, rel);
+    const original = fs.readFileSync(file, "utf8");
+    const { mcp } = JSON.parse(original);
+    fs.writeFileSync(file, JSON.stringify({ mcp }));
+    expect(syncPluginShells(sandbox, { checkOnly: true }).issues).toEqual([
+      expect.objectContaining({ path: rel, reason: expect.stringMatching(/compiled plugin bundle/) }),
+    ]);
+    expect(syncPluginShells(sandbox)).toEqual({ issues: [], updatedFiles: [rel] });
+    expect(fs.readFileSync(file, "utf8")).toBe(original);
+  });
+
+  it("refuses to overwrite corrupt or linked MCP configs during compilation", () => {
+    const sandbox = makePluginRepo();
+    const corrupt = path.join(sandbox, "plugins/claude/.mcp.json");
+    const linked = path.join(sandbox, "plugins/codex/.mcp.json");
+    const outside = path.join(makeTempDir(), "outside.json");
+    fs.writeFileSync(corrupt, "{");
+    fs.writeFileSync(outside, "{}");
+    fs.unlinkSync(linked);
+    fs.symlinkSync(outside, linked);
+    const result = syncPluginShells(sandbox);
+    expect(result.updatedFiles).toEqual([]);
+    expect(result.issues).toEqual(expect.arrayContaining([
+      expect.objectContaining({ shell: "claude", reason: expect.stringMatching(/invalid JSON/) }),
+      expect.objectContaining({ shell: "codex", reason: expect.stringMatching(/symlink/) }),
+    ]));
+    expect(fs.readFileSync(corrupt, "utf8")).toBe("{");
+    expect(fs.readFileSync(outside, "utf8")).toBe("{}");
+  });
+
   it("keeps every live Antigravity plugin-namespaced MCP tool name <= 64 chars and schema-valid", async () => {
     const agyManifest = JSON.parse(
       fs.readFileSync(path.join(REPO_ROOT, "plugins/antigravity/plugin.json"), "utf8")
@@ -181,11 +277,7 @@ describe("Platform plugin thin shells & SSOT sync (PR #25)", () => {
   });
 
   it("detects drift, nested stale directories, symlinks, missing/corrupt configs, and rejects unknown CLI flags", () => {
-    const sandbox = makeTempDir();
-    fs.cpSync(path.join(REPO_ROOT, "package.json"), path.join(sandbox, "package.json"));
-    fs.cpSync(path.join(REPO_ROOT, "assets"), path.join(sandbox, "assets"), { recursive: true });
-    fs.cpSync(path.join(REPO_ROOT, "skills"), path.join(sandbox, "skills"), { recursive: true });
-    fs.cpSync(path.join(REPO_ROOT, "plugins"), path.join(sandbox, "plugins"), { recursive: true });
+    const sandbox = makePluginRepo();
 
     // 1. Repairable drift: version mismatch (root + nested sidecar package.json), drifted logo, modified skill, missing skill, nested stale file + dir
     const agyManifestPath = path.join(sandbox, "plugins/antigravity/plugin.json");

@@ -59,10 +59,10 @@
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.12.0",
+    "endogent": "github:CNJ-Devs/endogent#a7f1d04ae3fac488acfc522eb5a3c2c05529d5a3",
     "zod": "^3.24.0"
   },
   "devDependencies": {
-    "@modelcontextprotocol/ext-apps": "^2.2.0",
     "@types/node": "^22.0.0",
     "@types/react": "^19.3.4",
     "@types/react-dom": "^19.3.0",

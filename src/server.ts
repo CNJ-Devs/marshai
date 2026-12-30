@@ -17,7 +17,7 @@ import {
   loadConfig,
   resolveActiveStrategy,
 } from "./config.js";
-import { assertDelegationAllowed, type ProgressCallback, TaskRunner } from "./runner.js";
+import { assertDelegationAllowed, TaskRunner } from "./runner.js";
 import {
   inspectServerRuntime,
   MARSHAI_VERSION,
@@ -41,6 +41,7 @@ import {
   READ_ONLY_ANNOTATIONS,
   registerUniversalPromptsAndResources,
   REVIEW_ANNOTATIONS,
+  toolProgressCallback,
   WORKSPACE_MUTATING_ANNOTATIONS,
   WorkspaceRootsTracker,
 } from "./hosts/index.js";
@@ -57,25 +58,6 @@ import {
 } from "./wait.js";
 
 type ToolExtra = RequestHandlerExtra<ServerRequest, ServerNotification>;
-
-function createProgressReporter(extra?: ToolExtra): ProgressCallback | undefined {
-  const progressToken = extra?._meta?.progressToken;
-  if (progressToken === undefined) {
-    return undefined;
-  }
-  return (event) => {
-    void extra
-      ?.sendNotification({
-        method: "notifications/progress",
-        params: {
-          progressToken,
-          progress: event.progress,
-          message: event.message,
-        },
-      })
-      .catch(() => undefined);
-  };
-}
 
 export interface MarshaiServerOptions {
   marshaiHome?: string;
@@ -553,7 +535,7 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
         useOutputSchema: args.use_output_schema,
         waitMs: args.wait_ms,
         timeoutMs: args.timeout_ms,
-        onProgress: createProgressReporter(extra),
+        onProgress: toolProgressCallback(extra),
       });
       emitServerLog(
         server,
@@ -689,7 +671,7 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
               useOutputSchema: args.use_output_schema,
               waitMs: 0,
               timeoutMs: args.timeout_ms,
-              onProgress: createProgressReporter(extra),
+              onProgress: toolProgressCallback(extra),
             });
             spawnedRecord = record;
 
@@ -896,7 +878,7 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
           useOutputSchema: args.use_output_schema,
           waitMs: args.wait_ms,
           timeoutMs: args.timeout_ms,
-          onProgress: createProgressReporter(extra),
+          onProgress: toolProgressCallback(extra),
         });
         emitServerLog(
           server,
@@ -978,7 +960,7 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
           useOutputSchema: args.use_output_schema,
           waitMs: args.wait_ms,
           timeoutMs: args.timeout_ms,
-          onProgress: createProgressReporter(extra),
+          onProgress: toolProgressCallback(extra),
         });
         emitServerLog(
           server,
@@ -1073,7 +1055,7 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
             const waited = await runner.waitForTask(
               task_id,
               wait_ms,
-              createProgressReporter(extra)
+              toolProgressCallback(extra)
             );
             task = waited.task;
             isActive = waited.isActive;
@@ -1192,13 +1174,9 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
   });
   }
 
-  const explicitStartupHost = normalizeHostId(serverEnv[MARSHAI_HOST_ENV]);
-  const startupMetaAdapter = explicitStartupHost
-    ? hostRegistry.resolve({
-        explicitHost: explicitStartupHost,
-        env: serverEnv,
-        features: readConfigFeatures(),
-      })
+  // Ambient executor variables cannot identify the host that will consume the static tool list.
+  const startupMetaAdapter = normalizeHostId(startupSignals.explicitHost)
+    ? startupAdapter
     : genericFallbackHostAdapter;
   registerDashboardMcpApp(server, dashboardService, {
     dashboardToolMeta: startupMetaAdapter.getDashboardToolMeta(

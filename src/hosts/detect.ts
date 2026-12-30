@@ -1,8 +1,10 @@
+import { APP_EXTENSION, APP_MIME_TYPE } from "endogent/contracts";
+import { detectHost, normalizeHostId as normalizeEndogentHostId } from "endogent/hosts";
+import { supportsApps } from "endogent/server";
 import type { HostId, HostSignals } from "./types.js";
 
 export const MARSHAI_HOST_ENV = "MARSHAI_HOST";
-export const SEP_1865_UI_EXTENSION_ID = "io.modelcontextprotocol/ui";
-export const MCP_APP_MIME_TYPE = "text/html;profile=mcp-app";
+export { APP_EXTENSION as SEP_1865_UI_EXTENSION_ID, APP_MIME_TYPE as MCP_APP_MIME_TYPE };
 export const CLAUDE_CHANNEL_CAPABILITY = "claude/channel";
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -13,35 +15,16 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return proto === Object.prototype || proto === null;
 }
 
-function matchesUiCapability(candidate: unknown): boolean {
-  if (candidate === true) {
-    return true;
-  }
-  if (!isPlainRecord(candidate)) {
-    return false;
-  }
-  if ("mimeTypes" in candidate && candidate.mimeTypes !== undefined) {
-    return (
-      Array.isArray(candidate.mimeTypes) &&
-      candidate.mimeTypes.includes(MCP_APP_MIME_TYPE)
-    );
-  }
-  return true;
-}
-
 export function normalizeHostId(raw: string | undefined): HostId | undefined {
   const val = raw?.trim().toLowerCase();
   if (!val) {
     return undefined;
   }
-  if (val === "antigravity" || val === "agy") return "antigravity";
-  if (val === "codex" || val === "openai" || val === "chatgpt") return "codex";
-  if (val === "claude" || val === "claude-code" || val === "claude-desktop") return "claude";
-  if (val === "cursor") return "cursor";
-  if (val === "opencode") return "opencode";
-  if (val === "vscode" || val === "vs-code" || val === "vscode-insiders" || val === "copilot") {
-    return "vscode";
-  }
+  const host = normalizeEndogentHostId(val);
+  if (host && host !== "universal") return host;
+  if (val === "agy") return "antigravity";
+  if (val === "openai") return "codex";
+  if (val === "copilot") return "vscode";
   if (val === "windsurf" || val === "cascade") return "windsurf";
   if (val === "zed") return "zed";
   if (val === "mcp-apps" || val === "goose") return "mcp-apps";
@@ -54,7 +37,9 @@ export function detectEnvHost(env: NodeJS.ProcessEnv = process.env): HostId | un
   if (explicit) {
     return explicit;
   }
+  const { host } = detectHost({ env });
   if (
+    host === "antigravity" ||
     env.ANTIGRAVITY_CONVERSATION_ID ||
     env.ANTIGRAVITY_LS_ADDRESS ||
     env.ANTIGRAVITY_EXECUTABLE_DATA_DIR ||
@@ -62,58 +47,25 @@ export function detectEnvHost(env: NodeJS.ProcessEnv = process.env): HostId | un
   ) {
     return "antigravity";
   }
-  if (env.CODEX_THREAD_ID || env.CODEX_SANDBOX_NETWORK_DISABLED || env.CODEX_MANAGED_BY_NPM) {
+  if (host === "codex" || env.CODEX_SANDBOX_NETWORK_DISABLED || env.CODEX_MANAGED_BY_NPM) {
     return "codex";
   }
-  if (env.CURSOR_TRACE_ID || env.CURSOR_AGENT) {
+  // Keep Cursor ahead of inherited Claude signals and editor-specific terminals ahead of VS Code.
+  if (host === "claude" && (env.CURSOR_TRACE_ID || env.CURSOR_AGENT)) {
     return "cursor";
   }
-  if (env.CLAUDECODE || env.CLAUDE_CODE_ENTRYPOINT) {
-    return "claude";
-  }
-  if (env.OPENCODE || env.OPENCODE_CLIENT) {
-    return "opencode";
-  }
+  if (host !== "universal" && host !== "vscode") return host;
   if (env.WINDSURF_PID || env.TERM_PROGRAM?.toLowerCase() === "windsurf") {
     return "windsurf";
   }
   if (env.ZED_TERM || env.TERM_PROGRAM?.toLowerCase() === "zed") {
     return "zed";
   }
-  if (env.VSCODE_PID || env.TERM_PROGRAM?.toLowerCase() === "vscode") {
-    return "vscode";
-  }
-  return undefined;
+  return host === "vscode" ? host : undefined;
 }
 
 export function isMcpAppsSupported(signals: HostSignals = {}): boolean {
-  const capabilities = signals.capabilities;
-  if (!isPlainRecord(capabilities)) {
-    return false;
-  }
-  const extensions = capabilities.extensions;
-  if (
-    isPlainRecord(extensions) &&
-    SEP_1865_UI_EXTENSION_ID in extensions &&
-    matchesUiCapability(extensions[SEP_1865_UI_EXTENSION_ID])
-  ) {
-    return true;
-  }
-  const experimental = capabilities.experimental;
-  if (
-    isPlainRecord(experimental) &&
-    SEP_1865_UI_EXTENSION_ID in experimental &&
-    matchesUiCapability(experimental[SEP_1865_UI_EXTENSION_ID])
-  ) {
-    return true;
-  }
-  if (
-    SEP_1865_UI_EXTENSION_ID in capabilities &&
-    matchesUiCapability(capabilities[SEP_1865_UI_EXTENSION_ID])
-  ) {
-    return true;
-  }
-  return false;
+  return isPlainRecord(signals.capabilities) && supportsApps(signals.capabilities);
 }
 
 export function isRootsSupported(signals: HostSignals = {}): boolean {

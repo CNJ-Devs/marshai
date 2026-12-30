@@ -14,9 +14,9 @@ import {
   LoggingMessageNotificationSchema,
   McpError,
 } from "@modelcontextprotocol/sdk/types.js";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { getDefaultConfig, saveConfig } from "../src/config.js";
-import { WorkspaceRootsTracker } from "../src/hosts/primitives.js";
+import { toolProgressCallback, WorkspaceRootsTracker } from "../src/hosts/primitives.js";
 import { LegionEngine } from "../src/legion/engine.js";
 import { TaskRunner } from "../src/runner.js";
 import { createMarshaiServer } from "../src/server.js";
@@ -78,6 +78,25 @@ afterEach(() => {
 });
 
 describe("Universal MCP Spec Primitives (PR #24)", () => {
+  it("reports only increasing progress for a subscribed SDK request without forwarding task state", () => {
+    const sendNotification = vi.fn().mockRejectedValue(new Error("disconnected"));
+    expect(toolProgressCallback({ sendNotification })).toBeUndefined();
+    for (const progressToken of [0, "board"]) {
+      const report = toolProgressCallback({ _meta: { progressToken }, sendNotification })!;
+      const event = { progress: 1, message: "Working", taskId: "private", elapsedMs: 12 };
+      report(event);
+      report(event);
+      report({ progress: 0 });
+      report({ progress: Infinity });
+      report({ progress: 2, message: "Done" });
+      expect(sendNotification.mock.calls).toEqual([
+        [{ method: "notifications/progress", params: { progressToken, progress: 1, message: "Working" } }],
+        [{ method: "notifications/progress", params: { progressToken, progress: 2, message: "Done" } }],
+      ]);
+      sendNotification.mockClear();
+    }
+  });
+
   it("registers truthful Tool Annotations on all model-facing and app-only tools", async () => {
     const home = makeTempDir();
     const configPath = path.join(home, "config.json");

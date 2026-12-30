@@ -113,6 +113,8 @@ MarshAI follows a **Universal MCP + Thin Platform Plugin Shell** family model (`
 
 All shells stay single-source-of-truth synced from `skills/marshai/`, `assets/icon-dark.svg`, and `package.json` via `pnpm sync:plugins`.
 
+For the Codex Desktop sidebar, run `marshai setup --host codex --plugin` with a Codex CLI that supports `codex plugin add`, then restart Codex. Setup installs the bundled plugin through the local `marshai-local` marketplace. A standalone `marshai` entry takes precedence. If migrating from standalone setup, review it with `codex mcp get marshai --json` and remove the old entry with `codex mcp remove marshai` after installation. To switch back, run `codex plugin remove marshai@marshai-local`, `codex plugin marketplace remove marshai-local`, then `marshai setup --host codex`.
+
 ---
 
 ## Architecture & Workflow

@@ -1,3 +1,4 @@
+import { onSurfaceVisible } from "endogent/client";
 import { useEffect, useRef } from "react";
 
 const REFRESH_DEDUP_MS = 250;
@@ -14,22 +15,22 @@ export function useDashboardPolling(
       return;
     }
     const refreshIfVisible = () => {
-      if (document.visibilityState !== "visible") {
-        lastRefreshAt.current = -Infinity;
-        return;
-      }
+      if (document.visibilityState !== "visible") return;
       const now = performance.now();
       if (now - lastRefreshAt.current < REFRESH_DEDUP_MS) return;
       lastRefreshAt.current = now;
       void refresh({ silent: true });
     };
     const timer = window.setInterval(refreshIfVisible, intervalMs);
-    document.addEventListener("visibilitychange", refreshIfVisible);
-    window.addEventListener("focus", refreshIfVisible);
+    const unsubscribe = onSurfaceVisible(document, refreshIfVisible);
+    const resetOnHide = () => {
+      if (document.visibilityState === "hidden") lastRefreshAt.current = -Infinity;
+    };
+    document.addEventListener("visibilitychange", resetOnHide);
     return () => {
       window.clearInterval(timer);
-      document.removeEventListener("visibilitychange", refreshIfVisible);
-      window.removeEventListener("focus", refreshIfVisible);
+      unsubscribe();
+      document.removeEventListener("visibilitychange", resetOnHide);
     };
   }, [refresh, intervalMs]);
 }
