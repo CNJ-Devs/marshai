@@ -84,7 +84,18 @@ export const LegionOverviewTab: React.FC<LegionOverviewTabProps> = ({
   onJumpToTask,
   onToast,
 }) => {
-  const { legion, plan, view, members, counts, recentScreenshots, stalls, latestMessages } = overview;
+  const { legion, plan, view, counts, recentScreenshots, stalls, latestMessages } = overview;
+  const finished = legion.status === "finished";
+  const members = useMemo(() => {
+    if (!finished) return overview.members;
+    const held = new Set(overview.humanInterventions?.filter(item =>
+      item.tier === "deep_takeover" && item.activeTakeover
+    ).map(item => item.member));
+    return overview.members.map((member): LegionMember => {
+      if (held.has(member.name)) return { ...member, status: "waiting_for_human" };
+      return member.status === "waiting_for_human" ? { ...member, status: "waiting" } : member;
+    });
+  }, [finished, overview.members, overview.humanInterventions]);
   const refControls = useRefControls();
 
   const [filterWho, setFilterWho] = useState<string | null>(null);
@@ -117,7 +128,7 @@ export const LegionOverviewTab: React.FC<LegionOverviewTabProps> = ({
   const progress = memberProgress(selectedMember ? [selectedMember] : crew);
   const activeCount = members.length ? progress.active : counts.working;
   const stoppedCount = members.length ? progress.stopped : counts.stopped;
-  const humanCount = activeFilter ? progress.human : counts.waitingForHuman ?? progress.human;
+  const humanCount = finished || activeFilter ? progress.human : counts.waitingForHuman ?? progress.human;
 
   const lastPostByAuthor = useMemo(() => {
     const map = new Map<string, string>();
@@ -199,13 +210,13 @@ export const LegionOverviewTab: React.FC<LegionOverviewTabProps> = ({
     return activeFilter ? raw.filter((s) => s.owner === activeFilter) : raw;
   }, [activeFilter, plan]);
 
-  const doneSteps = useMemo(() => planSteps.filter(stepComplete), [planSteps]);
-  const queuedSteps = useMemo(() => planSteps.filter((s) => s.status === "pending"), [planSteps]);
+  const checklist = useMemo(() => finished ? planSteps : planSteps.filter(stepComplete), [finished, planSteps]);
+  const queuedSteps = useMemo(() => finished ? [] : planSteps.filter((s) => s.status === "pending"), [finished, planSteps]);
   const { total: totalSteps, done: doneCount, active, stopped } = planProgress(planSteps) ?? {
     ...progress, stopped: progress.stopped + progress.human,
   };
   const percent = (count: number) => (totalSteps ? Math.round((count / totalSteps) * 100) : 0);
-  const pctDone = percent(doneCount);
+  const pctDone = finished ? 100 : percent(doneCount);
   const pctRun = Math.min(100 - pctDone, percent(active));
   const pctBlk = Math.min(100 - pctDone - pctRun, percent(stopped));
 
@@ -257,7 +268,8 @@ export const LegionOverviewTab: React.FC<LegionOverviewTabProps> = ({
         const workerStats = memberProgress(gMembers);
         const group = planProgress(gSteps) ?? { ...workerStats, stopped: workerStats.stopped + workerStats.human };
         let status = g.status;
-        if (activeFilter) {
+        if (finished) status = "done";
+        else if (activeFilter) {
           if (group.active) status = "active";
           else if (group.stopped) status = "blocked";
           else status = group.done === group.total ? "done" : "pending";
@@ -270,7 +282,7 @@ export const LegionOverviewTab: React.FC<LegionOverviewTabProps> = ({
         };
       });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeFilter, crew, lastPostByAuthor, liveByTaskId, memberByName, planSteps, view]);
+  }, [activeFilter, crew, finished, lastPostByAuthor, liveByTaskId, memberByName, planSteps, view]);
 
   const milestones = useMemo(
     () =>
@@ -339,17 +351,17 @@ export const LegionOverviewTab: React.FC<LegionOverviewTabProps> = ({
               <span className="deck-horizon-stat mono">
                 <strong>{pctDone}%</strong>
                 <span className="deck-horizon-frac">
-                  {doneCount}/{totalSteps} done
+                  {finished ? "Finished" : `${doneCount}/${totalSteps} done`}
                 </span>
               </span>
               <span className="meta-spacer" />
-              {activeCount > 0 && (
+              {!finished && activeCount > 0 && (
                 <span className="deck-mini-tag is-live">{activeCount} active</span>
               )}
               {humanCount > 0 && (
                 <span className="deck-mini-tag is-warn">{humanCount} waiting for human</span>
               )}
-              {stoppedCount > 0 && (
+              {!finished && stoppedCount > 0 && (
                 <span className="deck-mini-tag is-warn">{stoppedCount} paused</span>
               )}
               <ChevronRightIcon size={12} className={`ov-chev ${doneOpen ? "open" : ""}`} />
@@ -364,13 +376,14 @@ export const LegionOverviewTab: React.FC<LegionOverviewTabProps> = ({
           <div className={`collapse-wrap ${doneOpen ? "open" : ""}`}>
             <div className="collapse-inner">
               <div className="deck-checklist">
-                {doneSteps.length === 0 ? (
-                  <div className="muted xs">No completed milestones yet.</div>
+                {checklist.length === 0 ? (
+                  <div className="muted xs">{finished ? "No recorded steps." : "No completed milestones yet."}</div>
                 ) : (
                   <ul className="ov-step-list">
-                    {doneSteps.map((step, i) => (
-                      <li key={`done-${step.title}-${i}`} className="ov-step-row is-done">
-                        {stepIndicator(step.status)}
+                    {checklist.map((step, i) => (
+                      <li key={`step-${step.title}-${i}`} className={`ov-step-row${stepComplete(step) ? " is-done" : ""}`}>
+                        {finished ? <span className="mono muted xs">{step.status.replaceAll("_", " ")}</span>
+                          : stepIndicator(step.status)}
                         <span className="ov-step-title">{step.title}</span>
                         {step.owner && (
                           <button
@@ -513,7 +526,7 @@ export const LegionOverviewTab: React.FC<LegionOverviewTabProps> = ({
         )}
 
         {/* 3. Compact Collapsible Attention Bar */}
-        {stalls.length > 0 && (
+        {!finished && stalls.length > 0 && (
           <section className={`attention-bar ${stallsOpen ? "open" : ""}`}>
             <button
               type="button"
@@ -658,16 +671,16 @@ export const LegionOverviewTab: React.FC<LegionOverviewTabProps> = ({
               {threads.map((th) => {
                 const isOpen = !!openThreads[th.id];
                 const stateLabel =
-                  th.status === "done"
+                  finished ? "Finished" : th.status === "done"
                     ? "Done"
                     : th.status === "blocked"
                       ? "Attention"
                       : th.status === "active"
                         ? "Moving"
                         : "Queued";
-                const donePct = (th.doneN / th.totN) * 100;
-                const runPct = (th.runN / th.totN) * 100;
-                const blkPct = (th.blkN / th.totN) * 100;
+                const donePct = finished ? 100 : (th.doneN / th.totN) * 100;
+                const runPct = finished ? 0 : (th.runN / th.totN) * 100;
+                const blkPct = finished ? 0 : (th.blkN / th.totN) * 100;
                 const thMembers = th.members
                   .map((n) => memberByName.get(n))
                   .filter((x): x is LegionMember => Boolean(x));
@@ -692,9 +705,7 @@ export const LegionOverviewTab: React.FC<LegionOverviewTabProps> = ({
                         {runPct > 0 && <i className="is-running" style={{ width: `${runPct}%` }} />}
                         {blkPct > 0 && <i className="is-blocked" style={{ width: `${blkPct}%` }} />}
                       </span>
-                      <span className="mono muted xs">
-                        {th.doneN}/{th.totN}
-                      </span>
+                      {!finished && <span className="mono muted xs">{th.doneN}/{th.totN}</span>}
                       <ChevronRightIcon size={12} className={`ov-chev ${isOpen ? "open" : ""}`} />
                     </button>
 

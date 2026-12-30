@@ -48,7 +48,9 @@ import {
   validateChannelName,
   validateMemberName,
 } from "./mentions.js";
-import { activeMemberTakeovers, blockedByHuman, checkoutLease, persistPromptTakeover } from "./intervention.js";
+import {
+  activeMemberTakeovers, blockedByHuman, checkoutLease, persistPromptTakeover, settleMemberPrompts,
+} from "./intervention.js";
 import { readBoardStats, readLegionOverview } from "./overview.js";
 import type { LegionStallThresholds } from "./monitor.js";
 import {
@@ -739,10 +741,9 @@ export class LegionEngine {
   } {
     const home = this.getHome();
     const legion = this.requireLegion(legionId);
-    const members = loadMembers(legionId, home);
     const plan = loadPlan(legionId, home);
     const view = loadView(legionId, home);
-    const { counts, stalls } = readBoardStats(legion, home, members, thresholds);
+    const { members, counts, stalls } = readBoardStats(legion, home, loadMembers(legionId, home), thresholds);
     return { legion, members, plan, view, counts, stalls };
   }
 
@@ -3344,6 +3345,10 @@ export class LegionEngine {
     return { stalls };
   }
 
+  checkStalls(legionId: string, thresholds?: LegionStallThresholds) {
+    return this.checkStall(legionId, thresholds);
+  }
+
   finishLegion(legionId: string, summary?: string): LegionRecord {
     this.stopStallMonitor(legionId);
     const home = this.getHome();
@@ -3352,6 +3357,12 @@ export class LegionEngine {
       () => {
         const legion = this.requireMission(legionId);
         const now = new Date().toISOString();
+        const members = loadMembers(legionId, home);
+        let membersChanged = false;
+        for (const member of members) {
+          if (settleMemberPrompts(member, home, now)) membersChanged = true;
+        }
+        if (membersChanged) saveMembers(legionId, members, home);
         const next: LegionRecord = {
           ...legion,
           status: "finished",

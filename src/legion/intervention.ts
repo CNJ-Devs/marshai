@@ -1,11 +1,12 @@
 import { loadTask } from "../store.js";
+import { saveHumanTakeover } from "../takeover-store.js";
 import {
   classifyHumanIntervention, getHumanTakeover, startHumanTakeover,
   type HumanInterventionTier, type HumanTakeoverRecord,
 } from "../takeover.js";
 import type { TaskRecord } from "../types.js";
 import { formatCompactTaskOutcome } from "../wait.js";
-import { inspectWorktreeLease } from "../worktree-lease.js";
+import { acquireSteerLock, inspectWorktreeLease } from "../worktree-lease.js";
 import { managedWorktreeForCwd } from "../worktree-paths.js";
 import type { LegionHumanIntervention, LegionMember } from "./types.js";
 
@@ -31,6 +32,30 @@ export function activeMemberTakeovers(member: LegionMember, home: string): Human
     if (record && record.status === "waiting_for_human") records.push(record);
   }
   return records;
+}
+
+export function settleMemberPrompts(member: LegionMember, home: string, now: string): boolean {
+  if (member.status !== "waiting_for_human") return false;
+  for (const record of activeMemberTakeovers(member, home)) {
+    if (record.tier === "deep_takeover") continue;
+    // A CLI takeover can upgrade a prompt without holding the Legion lock.
+    const claim = acquireSteerLock(record.taskId, home);
+    try {
+      const current = getHumanTakeover(record.taskId, home);
+      if (current?.status === "waiting_for_human" && current.tier !== "deep_takeover") {
+        saveHumanTakeover({
+          ...current, status: "resumed", updatedAt: now,
+          remediation: { message: "Legion finished. No reply required." },
+        }, home);
+      }
+    } finally {
+      claim.release();
+    }
+  }
+  if (activeMemberTakeovers(member, home).length) return false;
+  member.status = "waiting";
+  member.updatedAt = now;
+  return true;
 }
 
 export function checkoutLease(cwd: string, home: string, worktreePath?: string | null) {
@@ -84,12 +109,26 @@ export function describeTaskIntervention(
 }
 
 export function memberInterventions(
-  members: LegionMember[], home: string, editorScheme?: string
+  members: LegionMember[], home: string, editorScheme?: string, finished = false
 ): LegionHumanIntervention[] {
   const interventions: LegionHumanIntervention[] = [];
   for (const member of members) {
     if (member.role === "coordinator" || member.status === "killed") continue;
+    if (finished && member.status !== "waiting_for_human") continue;
     const active = activeMemberTakeovers(member, home);
+    if (finished) {
+      for (const record of active) {
+        if (record.tier !== "deep_takeover") continue;
+        const { taskId, tier, reasonCode, reason, remediation, cwd, worktreePath, updatedAt } = record;
+        const task = loadTask(taskId, home);
+        const editorUrl = task ? describeTaskIntervention(task, home, editorScheme)?.editorUrl : undefined;
+        interventions.push({
+          member: member.name, taskId, tier, reasonCode, reason, remediation, cwd, worktreePath, updatedAt,
+          status: "waiting_for_human", activeTakeover: true, editorUrl,
+        });
+      }
+      continue;
+    }
     const id = member.currentTaskId ?? member.lastTaskId ?? member.taskIds.at(-1);
     const taskIds = active.length ? active.map(record => record.taskId) : id ? [id] : [];
     for (const taskId of taskIds) {

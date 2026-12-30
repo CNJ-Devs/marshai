@@ -1,4 +1,4 @@
-import { memberInterventions } from "./intervention.js";
+import { activeMemberTakeovers, memberInterventions } from "./intervention.js";
 import { BoardActivity, detectLegionStall, type LegionStallThresholds } from "./monitor.js";
 import {
   createBoardIndex, loadMembers, loadPlan, loadView, loadWargame, loadWargameVerdict,
@@ -17,8 +17,15 @@ const readIndex = createBoardIndex(() => ({
 }));
 
 export function readBoardStats(
-  legion: LegionRecord, home: string, members: readonly LegionMember[], thresholds?: LegionStallThresholds
+  legion: LegionRecord, home: string, roster: readonly LegionMember[], thresholds?: LegionStallThresholds
 ) {
+  const finished = legion.status === "finished";
+  const members = roster.map((member): LegionMember => {
+    if (!finished || member.role === "coordinator") return member;
+    const held = activeMemberTakeovers(member, home).some(record => record.tier === "deep_takeover");
+    if (held) return { ...member, status: "waiting_for_human" };
+    return member.status === "waiting_for_human" ? { ...member, status: "waiting" } : member;
+  });
   // Past @all, shard and channel mentions are resolved against the current roster.
   const context = JSON.stringify([members.map(m => [m.name, m.status === "killed"]), legion.channels]);
   const board = readIndex(legion.legionId, home, context, (state, message) => {
@@ -31,7 +38,7 @@ export function readBoardStats(
     }
     state.activity.observe(message, members, legion.channels);
   });
-  const stalls = detectLegionStall({ marshaiHome: home, members, messages: board.activity, thresholds });
+  const stalls = finished ? [] : detectLegionStall({ marshaiHome: home, members, messages: board.activity, thresholds });
   const workers = members.filter(m => m.role !== "coordinator");
   const counts: LegionOverview["counts"] = {
     total: workers.length,
@@ -43,7 +50,7 @@ export function readBoardStats(
     messages: board.messages,
     doneCount: board.doneCount,
   };
-  return { counts, stalls, latestMessages: board.latestMessages, recentScreenshots: board.recentScreenshots };
+  return { members, counts, stalls, latestMessages: board.latestMessages, recentScreenshots: board.recentScreenshots };
 }
 
 export function readLegionSummary(legion: LegionRecord, home: string) {
@@ -53,16 +60,16 @@ export function readLegionSummary(legion: LegionRecord, home: string) {
   const stats = readBoardStats(legion, home, members);
   const { counts } = stats;
   let progressPct = 0;
-  if (plan && plan.steps.length > 0) {
+  if (legion.status === "finished") {
+    progressPct = 100;
+  } else if (plan && plan.steps.length > 0) {
     const done = plan.steps.filter(s => s.status === "done" || s.status === "skipped").length;
     progressPct = Math.round((done / plan.steps.length) * 100);
-  } else if (legion.status === "finished") {
-    progressPct = 100;
   } else if (counts.total > 0) {
     const inactive = counts.waiting + counts.stopped + counts.killed;
     progressPct = Math.min(99, Math.round((inactive / counts.total) * 100));
   }
-  return { legion, members, plan, ...stats, progressPct };
+  return { legion, plan, ...stats, progressPct };
 }
 
 export function readLegionOverview(legion: LegionRecord, home: string, editorScheme?: string): LegionOverview {
@@ -70,7 +77,7 @@ export function readLegionOverview(legion: LegionRecord, home: string, editorSch
   const overview: LegionOverview = {
     ...summary, view: loadView(legion.legionId, home),
     ...structuredClone({ latestMessages, recentScreenshots }),
-    humanInterventions: memberInterventions(summary.members, home, editorScheme),
+    humanInterventions: memberInterventions(summary.members, home, editorScheme, legion.status === "finished"),
   };
   if (legion.kind === "wargame") {
     const game = loadWargame(legion.legionId, home);
