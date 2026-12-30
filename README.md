@@ -246,7 +246,7 @@ Omitting `trustProfile` keeps the existing `host-workspace` behavior. To use two
 }
 ```
 
-Run `marshai doctor --sign-in codex-a` and repeat for `codex-b`. Check each profile with `marshai_list(check_health: true)`. Quota details depend on the provider. Use one account per directory. Each `profileDir` defaults to `profiles/<executor>` under `MARSHAI_HOME` and must stay inside that home without symlinks or overlap. Resume with the original `task_id`. Signing in again invalidates previous session bindings.
+Run `marshai doctor --sign-in codex-a` and repeat for `codex-b`. Check each profile with `marshai_list(check_health: true)`. Quota details depend on the provider. Use one account per directory. Each `profileDir` defaults to `profiles/<executor>` under `MARSHAI_HOME` and must stay inside that home without symlinks or overlap. Resume with the original `task_id`. Signing in blocks new tasks for that account and invalidates earlier bindings, even if login fails. If the doctor process is killed, confirm the login process has stopped, then rename `.marshai-login.pending` to `.marshai-login` inside the profile directory before retrying.
 
 Exogent replaces the host environment and disables global MCP discovery. Use `envAllowlist` for additional inherited variable names, `env` for explicit overrides and `mcpServers` for explicit stdio or HTTP mounts on supported transports. Treat these settings as grants to every task selecting that profile, including reviews. Keep credentials out of config and command arguments. Custom commands and ACP wrappers must honor the isolated environment. This isolates application state only. Use a separate sandbox for filesystem or network containment. Cursor on macOS requires a separate Keychain and fails closed.
 

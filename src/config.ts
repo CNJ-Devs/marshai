@@ -335,6 +335,13 @@ function bindProfiles(config: MarshaiConfig, home: string): MarshaiConfig {
     if (!name.trim() || /[/\\\0]/.test(name) || name === "." || name === "..") {
       throw new Error("Unsafe isolated executor name.");
     }
+    // Only MarshAI can authorize a native continuation. Operator-supplied flags apply to fresh runs too.
+    if (profile.adapter !== "custom" && [profile.extraArgs, profile.acpReadOnlyArgs].some(args => args?.some(arg =>
+      /^--(?:continue|resume|session|session-id|conversation|fork-session|last)(?:=|$)/.test(arg) ||
+      (profile.adapter !== "codex" && /^-[cr]/.test(arg)) ||
+      (profile.adapter === "opencode" && arg.startsWith("-s")) ||
+      (profile.adapter === "codex" && arg === "resume")
+    ))) throw new Error("Isolated profiles cannot specify native session selectors in arguments.");
     profile.profileDir = confinedDirectory(home, profile.profileDir ?? path.join("profiles", name));
     const root = profile.profileDir.normalize("NFC").toLowerCase() + path.sep;
     if (roots.some(previous => root.startsWith(previous) || previous.startsWith(root))) {

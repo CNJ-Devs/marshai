@@ -1,6 +1,7 @@
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { promisify } from "node:util";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { afterEach, expect, it, vi } from "vitest";
@@ -35,7 +36,16 @@ const auth = path.join(CODEX_HOME, "auth");
 if (HOST_ONLY || !HOME.startsWith(path.dirname(CODEX_HOME))) process.exit(2);
 if (args[0] === "--version") console.log("codex 1.2.3");
 else if (args[0] === "login") {
-  if (!args[1]) fs.writeFileSync(auth, ACCOUNT);
+  if (!args[1] && process.env.DELAY_LOGIN) {
+    fs.writeFileSync(auth + "-pending", "");
+    const timer = setInterval(() => {
+      if (fs.existsSync(auth + "-release")) {
+        clearInterval(timer);
+        process.exit(1);
+      }
+    }, 10);
+    setTimeout(() => process.exit(1), 10000);
+  } else if (!args[1]) fs.writeFileSync(auth, ACCOUNT);
   else console.log(JSON.stringify(fs.existsSync(auth) ? { authenticated: true, quotaSummary: "75% remaining" } : { loggedIn: false }));
 } else {
   fs.writeFileSync(path.join(CODEX_HOME, "observed"), JSON.stringify({args, ACCOUNT, ALLOWED, HOME, pid: process.pid, cwd: process.cwd()}));
@@ -110,7 +120,10 @@ it("checks each account through MCP and signs in with the actual isolated doctor
   expect(report).toContain("75% remaining");
   expect(report).toContain("marshai doctor --sign-in 'b'");
   expect(report).not.toContain("private-host-value");
-  const server = createMarshaiServer({ marshaiHome: home, runner });
+  const alternate = fs.realpathSync.native(makeTempDir());
+  const configPath = path.join(alternate, "config.json");
+  fs.copyFileSync(path.join(home, "config.json"), configPath);
+  const server = createMarshaiServer({ configPath });
   const client = new Client({ name: "isolated", version: "1" });
   const [ct, st] = InMemoryTransport.createLinkedPair();
   try {
@@ -122,6 +135,9 @@ it("checks each account through MCP and signs in with the actual isolated doctor
       { name: "b", health: { status: "needs_auth" } },
     ]);
     expect(text).not.toMatch(/private-host-value|alpha|beta/);
+    const task = await client.callTool({ name: "marshai_run", arguments: { cwd, executor: "a", prompt: "go" } });
+    expect(JSON.parse((task.content as { text: string }[])[0].text)).toMatchObject({ status: "completed" });
+    expect(fs.existsSync(path.join(alternate, "profiles"))).toBe(false);
   } finally {
     await client.close();
     await server.close();
@@ -285,4 +301,74 @@ it("launches isolated reviews without host MCP or plugin flags and rejects task 
   expect(JSON.parse(spec.args[spec.args.indexOf("--mcp-config") + 1])).toEqual({
     mcpServers: { mounted: { type: "stdio", command: "only" } },
   });
+});
+
+it("blocks tasks throughout interactive sign-in and rotates bindings even on login failure", async () => {
+  const { home, cfg, save, cwd, runner, dir } = fixture();
+  cfg.executors.a.env!.DELAY_LOGIN = "1";
+  save();
+  const parent = await runner.run({ cwd, prompt: "before" });
+  const login = promisify(execFile)(process.execPath, ["--import", "tsx", "src/index.ts", "doctor", "--sign-in", "a"],
+    { env: { ...process.env, MARSHAI_HOME: home } });
+  try {
+    await vi.waitFor(() => expect(fs.existsSync(path.join(dir("a"), "auth-pending"))).toBe(true), { timeout: 5000 });
+    await expect(runner.run({ cwd, prompt: "during" })).rejects.toThrow(/sign-in is pending/);
+    await expect(runner.resume({ taskId: parent.taskId, prompt: "during" })).rejects.toThrow(/sign-in is pending/);
+  } finally {
+    fs.writeFileSync(path.join(dir("a"), "auth-release"), "");
+    await expect(login).rejects.toThrow(/sign-in failed/);
+  }
+  await expect(runner.resume({ taskId: parent.taskId, prompt: "after" })).rejects.toThrow(/isolated account/);
+  expect((await runner.run({ cwd, prompt: "new" })).status).toBe("completed");
+}, 15000);
+
+it("rejects unbound native session selectors on built-in isolated profiles", () => {
+  const { cfg, save } = fixture();
+  for (const [adapter, flag] of [
+    ["codex", "resume"], ["claude", "--continue"], ["claude", "-r123"], ["cursor", "--resume=x"],
+    ["antigravity", "--conversation"], ["opencode", "-s"], ["opencode", "--session=x"],
+  ] as const) {
+    Object.assign(cfg.executors.a, { adapter, extraArgs: [flag] });
+    expect(save).toThrow(/session selectors/);
+  }
+});
+
+it("rejects a deferred Mission failover after changing the selected account's grants", async () => {
+  const { home, cfg, save, cwd, runner, dir } = fixture();
+  cfg.executors.a.env!.FAIL_QUOTA = "1";
+  save();
+  const engine = new LegionEngine({ marshaiHome: home, runner });
+  const { legion: { legionId } } = engine.createLegion({ title: "accounts", cwd });
+  await engine.addWorker({ legionId, name: "builder", brief: "build", waitMs: 5000 });
+  fs.mkdirSync(dir("b"), { recursive: true });
+  fs.writeFileSync(path.join(dir("b"), "auth"), "beta");
+  await engine.switchModel({ legionId, name: "builder", failover: true });
+  cfg.executors.b.mcpServers = [{ type: "stdio", name: "unexpected", command: "other" }];
+  save();
+  const wake = () => engine.postMessage({ legionId, author: "coordinator", text: "@builder continue", wake: true });
+  expect((await wake()).woken).toEqual([]);
+  cfg.executors.b.trustProfile = undefined;
+  cfg.executors.b.mcpServers = undefined;
+  save();
+  expect((await wake()).woken).toEqual([]);
+  expect(fs.existsSync(path.join(dir("b"), "observed"))).toBe(false);
+  engine.dispose();
+});
+
+it("pins Wargame revision grants while waiting for dispatch", async () => {
+  const { home, cfg, save, cwd, runner, dir } = fixture();
+  initRepo(cwd);
+  const engine = new LegionEngine({ marshaiHome: home, runner });
+  const { legion: { legionId }, wargame } = await engine.createWargame({ goal: "go", cwd, candidates: ["a"] });
+  await runner.awaitCompletion(wargame.candidates[0].taskId!);
+  await engine.reconcileWargame(legionId);
+  const dispatch = vi.spyOn(engine, "reconcileWargame").mockImplementationOnce(async () => engine.getWargameStatus(legionId));
+  await engine.reviseWargameCandidate({ legionId, candidate: "cand-1", feedback: "finish", executor: "b" });
+  dispatch.mockRestore();
+  cfg.executors.b.mcpServers = [{ type: "stdio", name: "unexpected", command: "other" }];
+  save();
+  const result = await engine.reconcileWargame(legionId);
+  expect(result.wargame.candidates[0]).toMatchObject({ status: "failed", launchFailed: true });
+  expect(fs.existsSync(path.join(dir("b"), "observed"))).toBe(false);
+  engine.dispose();
 });

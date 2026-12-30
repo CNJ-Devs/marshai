@@ -1,5 +1,5 @@
 import fs from "node:fs";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
 import path from "node:path";
 import { getBuiltinAdapter } from "exogent/adapters";
 import { createIsolatedSignInSpec, prepareIsolatedProfile } from "exogent/isolation";
@@ -17,29 +17,40 @@ export function isolationKind(profile: ExecutorProfileConfig) {
 }
 
 const loginMarker = ".marshai-login";
+const loginPending = loginMarker + ".pending";
 
 export function prepareIsolatedSignIn(profile: ExecutorProfileConfig) {
   const kind = isolationKind(profile);
   const config = isolationConfig(profile);
   prepareIsolatedProfile(config, kind, profile.env);
   const spec = createIsolatedSignInSpec(kind, config, { command: profile.command, env: profile.env });
-  // A login can replace the account even if the command later exits unsuccessfully.
-  const temp = path.join(config.profileDir, randomUUID());
-  fs.writeFileSync(temp, "", { flag: "wx", mode: 0o600 });
-  fs.renameSync(temp, path.join(config.profileDir, loginMarker));
-  return spec;
+  const pending = path.join(config.profileDir, loginPending);
+  fs.writeFileSync(pending, "", { flag: "wx", mode: 0o600 });
+  return {
+    ...spec,
+    finish() {
+      // A login can replace the account even if the command later exits unsuccessfully.
+      const root = isolationConfig(profile).profileDir;
+      fs.renameSync(pending, path.join(root, loginMarker));
+    },
+  };
 }
 
-export function accountScope(profile: ExecutorProfileConfig): string | undefined {
+export function accountScope(profile: ExecutorProfileConfig, purpose: "session" | "assignment" = "session"): string | undefined {
   if (profile.trustProfile !== "isolated-app") return undefined;
   const isolation = isolationConfig(profile);
+  if (fs.lstatSync(path.join(isolation.profileDir, loginPending), { throwIfNoEntry: false })) {
+    throw new Error("Isolated profile sign-in is pending. Finish signing in before dispatch.");
+  }
   const identity = (file: string) => {
     const stat = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
     return stat && [String(stat.dev), String(stat.ino), String(stat.birthtimeNs)];
   };
   const inherited = profile.envAllowlist?.map(key => [key, process.env[key]]);
   return createHash("sha256").update(JSON.stringify([
-    profile.adapter, profile.command, profile.executionMode, isolation, identity(isolation.profileDir),
+    profile.adapter, profile.command, profile.executionMode, isolation, profile.sandbox,
+    // A queued assignment may precede first use. Once launched, pin the directory identity too.
+    purpose === "session" ? identity(isolation.profileDir) : null,
     identity(path.join(isolation.profileDir, loginMarker)), inherited, profile.env, profile.mcpServers, profile.extraArgs,
     profile.acpReadOnlyArgs, profile.runArgs, profile.resumeArgs, profile.reviewArgs,
   ])).digest("hex");

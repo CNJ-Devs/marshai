@@ -206,6 +206,9 @@ export interface AddWorkerParams {
   timeoutMs?: number;
 }
 
+// Both deferred Mission handoffs and queued Wargame launches must retain the selected account grants.
+type ScopedAssignment = { expectedProfileScope?: string };
+
 type WorkerLaunchOutcome =
   | { name: string; status: "launched" | "killed"; taskId: string }
   | { name: string; status: "failed"; error: string };
@@ -1002,7 +1005,8 @@ export class LegionEngine {
     const candidates = newCandidates(this.resolveWargameProfiles(params.candidates, params.sandbox));
     const cfg = loadConfig(this.getConfigPath(), this.getHome());
     for (const item of candidates) {
-      if (cfg.executors[item.executor]?.trustProfile === "isolated-app") Object.assign(item, { requireIsolated: true });
+      const scope = accountScope(cfg.executors[item.executor], "assignment");
+      if (scope) (item as ScopedAssignment).expectedProfileScope = scope;
     }
     const config = WargameConfigSchema.parse(params);
     const { legion } = this.initializeLegion({
@@ -1057,7 +1061,7 @@ export class LegionEngine {
       return { executor: item.executor, adapter: task?.adapter, model: task?.model ?? item.model };
     });
     const cfg = loadConfig(this.getConfigPath(), this.getHome());
-    const isolated = wargame.candidates.some(item => "requireIsolated" in item && item.requireIsolated);
+    const isolated = wargame.candidates.some(item => (item as ScopedAssignment).expectedProfileScope);
     if (isolated) {
       cfg.executors = Object.fromEntries(Object.entries(cfg.executors).filter(([, p]) => p.trustProfile === "isolated-app"));
     }
@@ -1068,7 +1072,8 @@ export class LegionEngine {
     const passes = await Promise.all(judges.map(async judge => {
       const { entries, orderMap } = shuffleBlindEntries(frozen.snapshots, params.randomInt);
       const task = await this.runner.run({
-        cwd: legion.cwd, requireIsolated: isolated, executor: judge.executor, model: judge.model, effort: judge.effort,
+        cwd: legion.cwd, executor: judge.executor, model: judge.model, effort: judge.effort,
+        expectedProfileScope: accountScope(cfg.executors[judge.executor], "assignment"),
         sandbox: "read-only", worktree: false, waitMs: params.waitMs, timeoutMs: params.timeoutMs ?? wargame.config.timeoutMs,
         prompt: buildBlindJudgePrompt(frozen.goal, entries, frozen.instructions),
       });
@@ -1263,6 +1268,7 @@ export class LegionEngine {
     };
     const common = {
       ...context, executor, model, effort, waitMs: 0, timeoutMs: game.config.timeoutMs,
+      expectedProfileScope: (candidate as ScopedAssignment).expectedProfileScope,
       extraEnv: { [MARSHAI_LEGION_ID_ENV]: legionId, [MARSHAI_MEMBER_NAME_ENV]: name },
       prompt: [
         `${revision ? revisionMarker(claimId) : "[MarshAI Wargame:"} legion_id=${legionId}, member=@${name}, branch=${worktreeBranch}]`,
@@ -1289,7 +1295,6 @@ export class LegionEngine {
       } else {
         task = await this.runner.run({
           ...common, taskId: candidate.taskId, cwd: legion.cwd, sandbox,
-          requireIsolated: "requireIsolated" in candidate && candidate.requireIsolated === true,
           worktree: true, worktreeBranch, baseRef: game.baseCommit,
         });
         if (task.taskId !== candidate.taskId) throw new Error("Unexpected Wargame task ID.");
@@ -1372,7 +1377,7 @@ export class LegionEngine {
           throw new Error("Wargame handoff requires isolated profiles of the same family.");
         }
         const assignment = { executor, model: profile.model, effort: profile.effort };
-        Object.assign(item, assignment);
+        Object.assign(item, assignment, { expectedProfileScope: accountScope(profile, "assignment") });
         Object.assign(member, assignment, { sessionId: undefined });
       } else {
         if (!task.sessionId) throw new Error("Candidate has no recorded session to resume.");
@@ -2655,6 +2660,9 @@ export class LegionEngine {
         pendingHandoff: handoff,
         updatedAt: now,
       };
+      if (switchedCrossExecutor && nextProfile) {
+        (updated as ScopedAssignment).expectedProfileScope = accountScope(nextProfile, "assignment");
+      }
       members[idx] = updated;
       saveMembers(params.legionId, members, home);
       postChannel = this.resolveMemberPostChannel(legion, updated);
@@ -3101,6 +3109,7 @@ export class LegionEngine {
           consumedHandoff = true;
           task = await this.runner.run({
             cwd: member.worktreePath ?? member.cwd,
+            expectedProfileScope: (member as ScopedAssignment).expectedProfileScope,
             prompt: this.buildWorkerPrompt({
               legion,
               member,

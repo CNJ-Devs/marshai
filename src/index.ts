@@ -455,12 +455,16 @@ async function cmdDoctor(args: string[]): Promise<void> {
   if (args[0] === "--sign-in") {
     if (args.length !== 2 || !args[1]) throw new Error("Usage: marshai doctor --sign-in <isolated-profile>");
     const { profile } = resolveExecutorProfile(cfg, args[1]);
-    const { command, args: loginArgs, cwd, env } = prepareIsolatedSignIn(profile);
-    await new Promise<void>((resolve, reject) => {
-      const login = spawn(command, loginArgs, { cwd, env, stdio: "inherit", shell: false });
-      login.once("error", reject);
-      login.once("close", code => code === 0 ? resolve() : reject(new Error("Isolated sign-in failed.")));
-    });
+    const { command, args: loginArgs, cwd, env, finish } = prepareIsolatedSignIn(profile);
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const login = spawn(command, loginArgs, { cwd, env, stdio: "inherit", shell: false });
+        login.once("error", reject);
+        login.once("close", code => code === 0 ? resolve() : reject(new Error("Isolated sign-in failed.")));
+      });
+    } finally {
+      finish();
+    }
     return;
   }
 

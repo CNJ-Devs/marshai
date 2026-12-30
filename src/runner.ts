@@ -199,7 +199,7 @@ export interface RunTaskParams {
   steerFromTaskId?: string;
   /** A new Wargame turn in a settled candidate checkout, without replaying the native session. */
   handoffFromTaskId?: string;
-  requireIsolated?: boolean;
+  expectedProfileScope?: string;
   resumedTakeoverAt?: string;
   cwd: string;
   prompt: string;
@@ -258,6 +258,7 @@ export interface ResumeTaskParams {
 }
 
 export interface ReviewTaskParams {
+  expectedProfileScope?: string;
   cwd: string;
   executor?: string;
   base?: string;
@@ -753,10 +754,16 @@ export class TaskRunner {
     const nextDepth = session.depth + 1;
     const cfg = this.loadCfg();
     const { name: executorName, profile } = resolveExecutorProfile(cfg, params.executor);
-    if (params.requireIsolated && profile.trustProfile !== "isolated-app") throw new Error("Expected an isolated executor.");
+    const expectedProfileScope = accountScope(profile, "assignment");
+    if (params.expectedProfileScope && params.expectedProfileScope !== expectedProfileScope) {
+      throw new Error("Isolated executor configuration changed before dispatch.");
+    }
     const requestedCwd = this.preflight(params.cwd, profile, params.skipGitRepoCheck);
     if (this.shouldDispatch(profile)) {
-      const task = await this.dispatch({ kind: "run", params, home: this.home(), configPath: this.configPath });
+      const task = await this.dispatch({
+        kind: "run", home: this.home(), configPath: this.configPath,
+        params: { ...params, expectedProfileScope },
+      });
       if (task) return task;
     }
     let interrupted: TaskRecord | undefined;
@@ -815,6 +822,7 @@ export class TaskRunner {
         useOutputSchema: params.useOutputSchema,
       }, profile, paths);
 
+      const sessionOwner = extractSessionOwner(profile);
       const warm = allocation && await allocation.warmUp(profile.trustProfile === "isolated-app" ? spec.env : {
         ...this.currentEnv(),
         ...params.extraEnv,
@@ -839,7 +847,7 @@ export class TaskRunner {
         skipGitRepoCheck: params.skipGitRepoCheck,
         useOutputSchema,
         prompt: params.prompt,
-        sessionOwner: extractSessionOwner(profile),
+        sessionOwner,
         cwd,
         parentTaskId: interrupted?.taskId,
         worktree: interrupted?.worktree ?? params.worktree,
@@ -983,7 +991,8 @@ export class TaskRunner {
         skipGitRepoCheck: params.skipGitRepoCheck,
         useOutputSchema,
         prompt: params.prompt,
-        sessionOwner: { ...extractSessionOwner(profile), binding: parentTask?.sessionOwner?.binding },
+        sessionOwner: parentTask?.sessionOwner?.accountScope ? { ...parentTask.sessionOwner }
+          : { ...extractSessionOwner(profile), binding: parentTask?.sessionOwner?.binding },
         cwd,
         parentTaskId: parentTask?.taskId,
         initialSessionId: sessionId,
@@ -1173,9 +1182,15 @@ export class TaskRunner {
     const nextDepth = session.depth + 1;
     const cfg = this.loadCfg();
     const { name: executorName, profile } = resolveExecutorProfile(cfg, params.executor);
+    const expectedProfileScope = accountScope(profile, "assignment");
+    if (params.expectedProfileScope && params.expectedProfileScope !== expectedProfileScope) {
+      throw new Error("Isolated executor configuration changed before review.");
+    }
     const cwd = this.preflight(params.cwd, profile, params.skipGitRepoCheck);
     if (this.shouldDispatch(profile)) {
-      const task = await this.dispatch({ kind: "review", params, home: this.home(), configPath: this.configPath });
+      const task = await this.dispatch({
+        kind: "review", params: { ...params, expectedProfileScope }, home: this.home(), configPath: this.configPath,
+      });
       if (task) return task;
     }
     const adapter = this.getAdapterFn(profile.adapter, profile.executionMode);
@@ -1891,6 +1906,9 @@ export class TaskRunner {
       if (managedWorktreeForCwd(spawnCwd, home) !== input.lease.worktreePath) {
         throw new Error("Managed worktree changed before spawn.");
       }
+    }
+    if (isolated && input.sessionOwner.accountScope !== accountScope(input.profile)) {
+      throw new Error("Isolated account changed before launch.");
     }
     checkIsolatedLaunch(input.profile, spawnCwd);
     const native = input.adapter instanceof SessionAdapter
