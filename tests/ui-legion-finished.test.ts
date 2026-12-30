@@ -33,7 +33,10 @@ const deep: LegionHumanIntervention = {
   ...prompt, member: "ops", taskId: "edit", tier: "deep_takeover", reasonCode: "human_takeover",
 };
 
-function render(items: LegionHumanIntervention[], status: "active" | "finished" = "finished") {
+function render(
+  items: LegionHumanIntervention[], status: "active" | "finished" = "finished",
+  latestMessages: LegionOverview["latestMessages"] = []
+) {
   const overview: LegionOverview = {
     legion: {
       legionId: "team", title: "Team", cwd: "/repo", status, maxAutoWakeHops: 1,
@@ -47,7 +50,7 @@ function render(items: LegionHumanIntervention[], status: "active" | "finished" 
       total: items.length, working: 0, waiting: 0, waitingForHuman: items.length,
       stopped: 0, killed: 0, messages: 0, doneCount: 0,
     },
-    humanInterventions: items, progressPct: 0, latestMessages: [], stalls: [], recentScreenshots: [],
+    humanInterventions: items, progressPct: 0, latestMessages, stalls: [], recentScreenshots: [],
     plan: {
       goal: "Release", updatedAt: now, steps: [
         { title: "Compile", status: "in_progress", owner: "dev" },
@@ -94,4 +97,24 @@ it("counts only live deep takeovers, including when filtering workers", () => {
   act(() => find('[title^="Filter by @ops"]').click());
   expect(find(".deck-mini-tag").textContent).toBe("1 waiting for human");
   expect(find(".deck-horizon-btn").textContent).toContain("100%");
+});
+
+it("skips settled notices in both workstream views without changing the Board history", () => {
+  const update = {
+    seq: 1, author: "dev", legionId: "team", channel: "main", timestamp: now, taskId: prompt.taskId,
+    mentions: [], channelMentions: [], citations: [], tags: [], screenshots: [], text: "Compiled the package",
+  };
+  const notice = {
+    ...update, seq: 2, kind: "takeover" as const, text: "@coordinator Task reply is waiting for human input (blocked).",
+  };
+  const history = [update, notice];
+  const before = structuredClone(history);
+  render([prompt], "active", history);
+  expect(find(".ov-thread-now").textContent).toContain("waiting for human input");
+  render([prompt], "finished", history);
+  expect(find(".ov-thread-now").textContent).toBe(update.text);
+  act(() => find(".ov-thread-head").click());
+  expect(find(".ov-thread-body").textContent).toContain(update.text);
+  expect(find(".ov-thread-body").textContent).not.toContain("waiting for human input");
+  expect(history).toEqual(before);
 });

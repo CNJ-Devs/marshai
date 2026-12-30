@@ -21,8 +21,8 @@ export function readBoardStats(
 ) {
   const finished = legion.status === "finished";
   const members = roster.map((member): LegionMember => {
-    if (!finished || member.role === "coordinator") return member;
-    const held = activeMemberTakeovers(member, home).some(record => record.tier === "deep_takeover");
+    if (!finished || member.role === "coordinator" || member.status === "killed") return member;
+    const held = activeMemberTakeovers(member, home, legion.status).length;
     if (held) return { ...member, status: "waiting_for_human" };
     return member.status === "waiting_for_human" ? { ...member, status: "waiting" } : member;
   });
@@ -77,7 +77,7 @@ export function readLegionOverview(legion: LegionRecord, home: string, editorSch
   const overview: LegionOverview = {
     ...summary, view: loadView(legion.legionId, home),
     ...structuredClone({ latestMessages, recentScreenshots }),
-    humanInterventions: memberInterventions(summary.members, home, editorScheme, legion.status === "finished"),
+    humanInterventions: memberInterventions(summary.members, home, editorScheme, legion.status),
   };
   if (legion.kind === "wargame") {
     const game = loadWargame(legion.legionId, home);

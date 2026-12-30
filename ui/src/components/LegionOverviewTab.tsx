@@ -92,6 +92,7 @@ export const LegionOverviewTab: React.FC<LegionOverviewTabProps> = ({
       item.tier === "deep_takeover" && item.activeTakeover
     ).map(item => item.member));
     return overview.members.map((member): LegionMember => {
+      if (member.status === "killed") return member;
       if (held.has(member.name)) return { ...member, status: "waiting_for_human" };
       return member.status === "waiting_for_human" ? { ...member, status: "waiting" } : member;
     });
@@ -133,6 +134,7 @@ export const LegionOverviewTab: React.FC<LegionOverviewTabProps> = ({
   const lastPostByAuthor = useMemo(() => {
     const map = new Map<string, string>();
     for (const msg of latestMessages) {
+      if (finished && msg.kind === "takeover") continue;
       const firstLine = (msg.text.split("\n")[0] ?? "")
         .replace(/^(@#?[a-z0-9_-]+[\s,:–—-]*)+/i, "")
         .replace(/^\[(done|checkpoint|stall|quota)\]\s*/i, "")
@@ -141,7 +143,7 @@ export const LegionOverviewTab: React.FC<LegionOverviewTabProps> = ({
       if (firstLine) map.set(msg.author, firstLine);
     }
     return map;
-  }, [latestMessages]);
+  }, [finished, latestMessages]);
 
   const liveActivityOf = (m: LegionMember | undefined): string => {
     if (!m) return "";

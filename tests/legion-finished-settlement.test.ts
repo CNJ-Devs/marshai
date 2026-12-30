@@ -1,21 +1,28 @@
 import fs from "node:fs";
-import { afterEach, describe, expect, it } from "vitest";
+import path from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { getDefaultConfig, saveConfig } from "../src/config.js";
+import { newDagNode } from "../src/legion/dag.js";
 import { LegionEngine } from "../src/legion/engine.js";
 import { readBoardStats, readLegionOverview, readLegionSummary } from "../src/legion/overview.js";
-import { loadLegion, loadMembers, saveLegion, saveMembers, savePlan } from "../src/legion/store.js";
+import { loadLegion, loadMembers, readBoardMessages, saveDag, saveLegion, saveMembers, savePlan } from "../src/legion/store.js";
 import type { LegionMember, LegionPlan } from "../src/legion/types.js";
 import { TaskRunner } from "../src/runner.js";
 import { inspectServerRuntime } from "../src/runtime.js";
-import { createTaskId, getTaskPaths, saveTask } from "../src/store.js";
+import { createTaskId, getTaskPaths, loadTask, saveTask } from "../src/store.js";
 import { getHumanTakeover, resumeHumanTakeover, startHumanTakeover } from "../src/takeover.js";
 import type { TaskRecord } from "../src/types.js";
 import { MarshaiDashboardService } from "../src/ui/service.js";
-import { inspectWorktreeLease } from "../src/worktree-lease.js";
+import { acquireSteerLock, inspectWorktreeLease } from "../src/worktree-lease.js";
 import { createManagedWorktree } from "../src/worktree.js";
-import { createTempTracker, initRepo } from "./runner-lifecycle-fixture.js";
+import { createTempTracker, gitCmd, initRepo } from "./runner-lifecycle-fixture.js";
 
 const { makeTempDir, cleanupTempDirs } = createTempTracker();
-afterEach(cleanupTempDirs);
+afterEach(() => {
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+  cleanupTempDirs();
+});
 
 const old = "2020-01-01T00:00:00Z";
 const plan: LegionPlan = {
@@ -27,7 +34,8 @@ const plan: LegionPlan = {
 function fixture() {
   const home = fs.realpathSync.native(makeTempDir());
   const cwd = fs.realpathSync.native(makeTempDir());
-  const engine = new LegionEngine({ marshaiHome: home, runner: new TaskRunner({ marshaiHome: home, env: {} }) });
+  const runner = new TaskRunner({ marshaiHome: home, env: {} });
+  const engine = new LegionEngine({ marshaiHome: home, runner });
   const service = new MarshaiDashboardService({ mode: "http", marshaiHome: home, runtimeInfoFn: inspectServerRuntime });
   const { legion, members } = engine.createLegion({ cwd, title: "Settlement" });
   const { legionId } = legion;
@@ -44,6 +52,7 @@ function fixture() {
   function worker(name: string, status: LegionMember["status"], ...taskIds: string[]) {
     members.push({
       name, status, role: "worker", cwd, workspaceMode: "inherit", taskIds, lastTaskId: taskIds.at(-1),
+      currentTaskId: status === "working" ? taskIds.at(-1) : undefined,
       createdAt: old, updatedAt: old,
     });
     saveMembers(legionId, members, home);
@@ -54,7 +63,6 @@ function fixture() {
     const stats = { stalls: [], counts: { waitingForHuman: humanCount } };
     expect(readBoardStats(finished, home, loadMembers(legionId, home))).toMatchObject(stats);
     expect(engine.checkStall(legionId).stalls).toEqual([]);
-    expect(engine.checkStalls(legionId).stalls).toEqual([]);
     expect(engine.getStatus(legionId)).toMatchObject(stats);
     const summary = { ...stats, plan, progressPct: 100 };
     expect(readLegionSummary(finished, home)).toMatchObject(summary);
@@ -65,7 +73,7 @@ function fixture() {
     expect(service.listCommanders().commanders).toMatchObject([alerts]);
     return overview;
   }
-  return { home, cwd, engine, legion, legionId, worker, task, settled };
+  return { home, cwd, engine, runner, legion, legionId, worker, task, settled };
 }
 
 describe("Finished Legion settlement", () => {
@@ -133,4 +141,134 @@ describe("Finished Legion settlement", () => {
     expect(inspectWorktreeLease(worktreePath, home).active).toBe(false);
     expect(settled(0).humanInterventions).toEqual([]);
   });
+
+  it.each(["locked", "foreign"] as const)("leaves the entire batch untouched when the last prompt is %s", async failure => {
+    const { home, engine, legionId, worker, task } = fixture();
+    const first = task({ taskId: "a-first" });
+    const last = task({ taskId: "z-last", legionId: failure === "foreign" ? "other" : legionId });
+    for (const taskId of [first, last]) {
+      await startHumanTakeover({ taskId, marshaiHome: home, tier: "inline_reply" });
+    }
+    worker("one", "waiting_for_human", first);
+    worker("two", "waiting_for_human", first, last);
+    const before = loadMembers(legionId, home);
+    const claim = failure === "locked" ? acquireSteerLock(last, home) : undefined;
+    try {
+      expect(() => engine.finishLegion(legionId)).toThrow(failure === "locked" ? /already being steered/ : /does not belong/);
+      expect(loadLegion(legionId, home)?.status).toBe("active");
+      expect(loadMembers(legionId, home)).toEqual(before);
+      expect(readBoardMessages(legionId, undefined, home)).toEqual([]);
+      for (const id of [first, last]) expect(getHumanTakeover(id, home)?.status).toBe("waiting_for_human");
+      acquireSteerLock(first, home).release();
+    } finally {
+      claim?.release();
+    }
+    if (failure === "locked") {
+      engine.finishLegion(legionId);
+      for (const id of [first, last]) expect(getHumanTakeover(id, home)?.status).toBe("resumed");
+    } else {
+      acquireSteerLock(last, home).release();
+    }
+  });
+
+  it("resumes the visible deep takeover instead of a newer hidden historical prompt", async () => {
+    const { home, cwd, engine, legion, legionId, worker, task, settled } = fixture();
+    initRepo(cwd);
+    const id = createTaskId();
+    const { worktreePath } = createManagedWorktree(cwd, id, home);
+    task({ taskId: id, worktree: true, worktreePath });
+    await startHumanTakeover({ taskId: id, marshaiHome: home });
+    const reply = task({ sessionId: "newer" });
+    await startHumanTakeover({ taskId: reply, marshaiHome: home, tier: "inline_reply" });
+    worker("builder", "waiting_for_human", id, reply);
+    saveLegion({ ...legion, status: "finished" }, home);
+    expect(settled(1).humanInterventions).toMatchObject([{ taskId: id }]);
+    const release = () => engine.resumeMemberTakeover({ legionId, name: "builder", continueRun: false });
+    expect(await release()).toMatchObject({
+      takeover: { taskId: id, status: "resumed" }, member: { lastTaskId: reply, status: "waiting" },
+    });
+    expect(inspectWorktreeLease(worktreePath, home).active).toBe(false);
+    expect(settled(0).humanInterventions).toEqual([]);
+    await expect(release()).rejects.toThrow(/No active takeover/);
+    expect(getHumanTakeover(reply, home)?.status).toBe("waiting_for_human");
+  });
+
+  it("keeps killed members out of the crew without releasing their takeovers", async () => {
+    const { engine, home, legionId, task, worker, settled } = fixture();
+    const id = task();
+    const deep = await startHumanTakeover({ taskId: id, marshaiHome: home });
+    worker("retired", "killed", id);
+    engine.finishLegion(legionId);
+    const overview = settled(0);
+    expect(overview.members[1].status).toBe("killed");
+    expect(overview.counts.killed).toBe(1);
+    expect(overview.humanInterventions).toEqual([]);
+    expect(getHumanTakeover(id, home)).toEqual(deep);
+  });
+
+  it.each([
+    ["worker", false], ["dag", false], ["worker", true], ["dag", true],
+  ] as const)("settles late %s prompts after finish (explicit deep takeover=%s)", async (kind, held) => {
+    const { engine, home, legionId, task, worker, settled } = fixture();
+    const taskId = task({ status: "running" });
+    worker("builder", "working", taskId);
+    if (kind === "dag") {
+      const node = newDagNode({ id: "builder", brief: "Build" });
+      saveDag(legionId, { legionId, updatedAt: old, nodes: [{ ...node, taskId, status: "running", attempt: 1 }] }, home);
+    }
+    engine.finishLegion(legionId);
+    task({ taskId, rawLastMessage: "Please confirm deployment.", sessionId: "session" });
+    const deep = held && await startHumanTakeover({ taskId, marshaiHome: home });
+    const finish = () => engine.completeWorkerTask(legionId, "builder", loadTask(taskId, home)!);
+    await finish();
+    const members = loadMembers(legionId, home);
+    if (deep) {
+      expect(members[1].status).toBe("waiting_for_human");
+      expect(getHumanTakeover(taskId, home)).toEqual(deep);
+      expect(settled(1).humanInterventions).toMatchObject([{ taskId, tier: "deep_takeover" }]);
+      return;
+    }
+    expect(members[1].status).toBe("waiting");
+    expect(getHumanTakeover(taskId, home)).toBeNull();
+    expect(readBoardMessages(legionId, undefined, home).map(m => m.kind)).toEqual(["system", "completion"]);
+    members[1].status = "waiting_for_human";
+    saveMembers(legionId, members, home);
+    await finish();
+    expect(getHumanTakeover(taskId, home)).toBeNull();
+    expect(settled(0).humanInterventions).toEqual([]);
+  });
+
+  it("settles candidate prompts on a real fast-forward Wargame promotion", async () => {
+    const { home, cwd, engine, runner, task } = fixture();
+    initRepo(cwd);
+    saveConfig(getDefaultConfig(), path.join(home, "config.json"));
+    vi.spyOn(runner, "run").mockImplementation(async input => {
+      const taskId = input.taskId!;
+      const { worktreePath } = createManagedWorktree(cwd, taskId, home, {
+        branchName: input.worktreeBranch, baseRef: input.baseRef,
+      });
+      task({ taskId, legionId: input.legionId, worktree: true, worktreePath, worktreePathVerified: true });
+      return loadTask(taskId, home)!;
+    });
+    const { legion: { legionId }, wargame } = await engine.createWargame({ cwd, goal: "Build", candidates: ["codex"] });
+    const { name, taskId } = wargame.candidates[0];
+    const dir = loadTask(taskId!, home)!.worktreePath!;
+    fs.writeFileSync(path.join(dir, "winner"), "chosen");
+    gitCmd(dir, "add", "winner");
+    gitCmd(dir, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "winner");
+    const head = gitCmd(dir, "rev-parse", "HEAD");
+    await startHumanTakeover({ taskId: taskId!, marshaiHome: home, tier: "inline_reply" });
+    const members = loadMembers(legionId, home);
+    members.find(member => member.name === name)!.status = "waiting_for_human";
+    saveMembers(legionId, members, home);
+    await engine.promoteWargameCandidate({
+      legionId, candidate: name, mode: "merge", strategy: "ff",
+      confirmFn: async () => ({ allowed: true, source: "elicitation" }),
+    });
+    expect(gitCmd(cwd, "rev-parse", "HEAD")).toBe(head);
+    expect(loadLegion(legionId, home)?.status).toBe("finished");
+    expect(loadMembers(legionId, home).find(member => member.name === name)?.status).toBe("waiting");
+    expect(getHumanTakeover(taskId!, home)?.status).toBe("resumed");
+    expect(engine.buildOverview(legionId)).toMatchObject({ progressPct: 100, stalls: [], humanInterventions: [] });
+  }, 15_000);
 });
