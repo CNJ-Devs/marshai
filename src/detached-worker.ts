@@ -30,7 +30,7 @@ process.once("message", async (request: WorkerRequest) => {
       const engine = new LegionEngine({
         ...options, runner: new TaskRunner({ ...options, supervision: "dispatch" }),
       });
-      await engine.completeWorkerTask(context.legionId, context.memberName, final);
+      await engine.completeWorkerTask(context.legionId, context.memberName, final, context.reservationId);
     }
   } catch (err) {
     reply({

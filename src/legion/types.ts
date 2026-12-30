@@ -202,6 +202,8 @@ export interface LegionMember {
   forkedFrom?: string;
   dagNodeId?: string;
   handoffOwner?: LegionDispatchOwner;
+  /** Identifies an add or wake even before the runner publishes its task ID. */
+  reservationId?: string;
   currentTaskId?: string;
   silentThresholdMs?: number;
   statusNote?: string;
