@@ -37,6 +37,7 @@ import {
   type HostSignals,
   MARSHAI_HOST_ENV,
   MarshaiMcpTaskStore,
+  McpTaskCapacityError,
   normalizeHostId,
   READ_ONLY_ANNOTATIONS,
   registerUniversalPromptsAndResources,
@@ -305,6 +306,8 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
     runner,
   });
 
+  const prevOnClose = server.server.onclose;
+  let unsubscribe: (() => void) | undefined;
   if (!options.dashboardOnly) {
     const eventDispatcher = new HostEventDispatcher({
       server,
@@ -319,14 +322,17 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
     const unsubBoardEvents = legionEngine.addBoardEventListener(({ legion, message }) => {
       void eventDispatcher.dispatchBoardEvent(legion, message).catch(() => undefined);
     });
-    const prevOnClose = server.server.onclose;
-    server.server.onclose = () => {
+    unsubscribe = () => {
       unsubTaskEvents();
       unsubBoardEvents();
-      mcpTaskStore?.cleanup();
-      prevOnClose?.();
     };
   }
+  server.server.onclose = () => {
+    legionEngine.dispose();
+    unsubscribe?.();
+    mcpTaskStore?.cleanup();
+    prevOnClose?.();
+  };
 
   const dashboardService = new MarshaiDashboardService({
     marshaiHome: options.marshaiHome,
@@ -618,6 +624,12 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
           const mcpTask = await extra.taskStore.createTask({
             ttl: extra.taskRequestedTtl ?? 3_600_000,
             pollInterval: 250,
+          }).catch(error => {
+            // The SDK masks creation errors when validating the task response.
+            if (error instanceof McpTaskCapacityError) {
+              emitServerLog(server, "warning", "marshai.runner", { event: "mcp_task_capacity", message: error.message });
+            }
+            throw error;
           });
           // Non-augmented callers preserve 100% identical synchronous/background behavior with 0ms polling overhead.
           if (!mcpTaskStore.isTaskAugmented(mcpTask.taskId)) {

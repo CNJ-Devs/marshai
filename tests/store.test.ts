@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   CorruptTaskMetadataError,
   createTaskDir,
@@ -100,6 +100,62 @@ describe("store", () => {
     fs.writeFileSync(logPath, "line1\nline2\nline3\nline4\n", "utf8");
     expect(readLogTail(logPath, 2)).toBe("line3\nline4");
     expect(readLogTail(path.join(home, "none.log"), 5)).toBe("");
+  });
+
+  it("reads a short tail from the end without loading the log history", () => {
+    const logPath = path.join(makeTempDir(), "output.log");
+    fs.writeFileSync(logPath, "history\n".repeat(500_000) + "one\r\n\r\n三个");
+    const whole = vi.spyOn(fs, "readFileSync");
+    const reads = vi.spyOn(fs, "readSync");
+    try {
+      expect(readLogTail(logPath, 3)).toBe("one\n\n三个");
+      expect(whole).not.toHaveBeenCalled();
+      const bytes = reads.mock.results.reduce((sum, read) => sum + read.value, 0);
+      expect(bytes).toBeGreaterThan(0);
+      expect(bytes).toBeLessThanOrEqual(64 * 1024);
+    } finally {
+      whole.mockRestore();
+      reads.mockRestore();
+    }
+  });
+
+  it("reassembles UTF-8 across chunks and counts only one trailing line terminator", () => {
+    const logPath = path.join(makeTempDir(), "output.log");
+    const longLine = "你".repeat(30_000);
+    fs.writeFileSync(logPath, `omit\n${longLine}\r\n\r\n`);
+    expect(readLogTail(logPath, 2)).toBe(`${longLine}\n`);
+    expect(readLogTail(logPath, 1)).toBe("");
+    expect(readLogTail(logPath, 0)).toBe("");
+  });
+
+  it("caps reverse reads even for a single huge line and keeps its UTF-8 suffix intact", () => {
+    const logPath = path.join(makeTempDir(), "output.log");
+    fs.writeFileSync(logPath, "你".repeat(1_000_000) + "end");
+    const reads = vi.spyOn(fs, "readSync");
+    try {
+      const result = readLogTail(logPath, 1);
+      expect(Buffer.byteLength(result)).toBeLessThanOrEqual(512 * 1024);
+      expect(result.endsWith("你end")).toBe(true);
+      expect(result.includes("\uFFFD")).toBe(false);
+      expect(reads.mock.results.reduce((sum, read) => sum + read.value, 0)).toBeLessThanOrEqual(512 * 1024);
+    } finally {
+      reads.mockRestore();
+    }
+  });
+
+  it("skips symlinks and returns an empty tail when the log shrinks while reading", () => {
+    const home = makeTempDir();
+    const logPath = path.join(home, "output.log");
+    const link = path.join(home, "link.log");
+    fs.writeFileSync(logPath, "private");
+    fs.symlinkSync(logPath, link);
+    expect(readLogTail(link, 1)).toBe("");
+    const read = vi.spyOn(fs, "readSync").mockReturnValueOnce(0);
+    try {
+      expect(readLogTail(logPath, 1)).toBe("");
+    } finally {
+      read.mockRestore();
+    }
   });
 
   it("throws CorruptTaskMetadataError on invalid JSON or missing required fields and skips corrupt tasks when listing", () => {

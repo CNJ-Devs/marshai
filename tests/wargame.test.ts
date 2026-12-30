@@ -132,6 +132,22 @@ async function connect(engine: LegionEngine, options?: RegisterLegionToolsOption
 }
 
 describe("Wargame scheduling and persistence", () => {
+  it("counts only semantic successes on the Board while retaining candidate process outcomes", async () => {
+    const { create, finish, engine, game, home } = fixture();
+    const { legion: { legionId } } = await create(3, 3);
+    const statuses = ["partial", "blocked", "completed"] as const;
+    statuses.forEach((status, index) => finish(legionId, index, {
+      result: { status, summary: "Candidate report", changed_files: [], commands_run: [], blockers: [], next_steps: [] },
+    }));
+    await engine.reconcileWargame(legionId);
+    expect(game(legionId).candidates.map(c => c.status)).toEqual(["completed", "completed", "completed"]);
+    const signals = readBoardMessages(legionId, undefined, home).filter(m => m.kind === "completion");
+    expect(signals.map(m => m.tags)).toEqual([["checkpoint"], ["checkpoint"], ["done"]]);
+    expect(signals.map(m => m.text)).toEqual(statuses.map(status =>
+      `[${status === "completed" ? "done" : "checkpoint"}] ${status} Candidate report`));
+    expect(engine.getStatus(legionId).counts.doneCount).toBe(1);
+  });
+
   it("pins one base and reserves two of four anonymous checkouts, advancing once per completion across engines", async () => {
     const { create, engine, run, home, repo, base, game, restart, finish } = fixture({ worktrees: true });
     const { legion, wargame } = await create(4, 2);

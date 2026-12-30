@@ -45,6 +45,35 @@ function silentWorkerAction(task: ReturnType<typeof readTaskActivity> | undefine
     : "Check whether the task started and ask the worker for an update.";
 }
 
+type BoardSignal = Pick<LegionBoardMessage, "author" | "seq" | "timestamp">;
+
+export class BoardActivity {
+  readonly lastPostTimeByAuthor = new Map<string, number>();
+  readonly latestUnansweredByRecipient = new Map<string, BoardSignal>();
+  latestWorkerSignal?: BoardSignal;
+
+  observe(msg: LegionBoardMessage, members: readonly LegionMember[], channels: readonly LegionChannelRecord[]) {
+    const { author, seq, timestamp } = msg;
+    if (members.some(m => m.name === author)) {
+      this.lastPostTimeByAuthor.set(author, parseTimeMs(timestamp));
+      this.latestUnansweredByRecipient.delete(author);
+    }
+    if (author === "coordinator") this.latestWorkerSignal = undefined;
+    if (author === "monitor" || msg.kind === "stall") return;
+    const signal = { author, seq, timestamp };
+    if (author !== "coordinator" && msg.tags?.some(tag =>
+      tag === "done" || tag === "checkpoint" || tag === "stall")) {
+      this.latestWorkerSignal = signal;
+    }
+    if (msg.text?.includes("@")) {
+      const parsed = parseBoardMessage(msg.text);
+      for (const target of resolveMentionRecipients(parsed, members, channels, author)) {
+        this.latestUnansweredByRecipient.set(target, signal);
+      }
+    }
+  }
+}
+
 /**
  * Deterministic 4-class legion stall detector:
  * 1. `silent_working`: neither the worker nor its current execution has reported progress
@@ -54,7 +83,7 @@ function silentWorkerAction(task: ReturnType<typeof readTaskActivity> | undefine
  */
 export function detectLegionStall(params: {
   members: readonly LegionMember[];
-  messages: readonly LegionBoardMessage[];
+  messages: readonly LegionBoardMessage[] | BoardActivity;
   channels?: readonly LegionChannelRecord[];
   marshaiHome?: string;
   nowMs?: number;
@@ -76,12 +105,11 @@ export function detectLegionStall(params: {
   const memberByName = new Map(members.map((m) => [m.name, m]));
   const findings: LegionStallFinding[] = [];
 
-  const lastPostSeqByAuthor = new Map<string, number>();
-  const lastPostTimeByAuthor = new Map<string, number>();
-  for (const msg of messages) {
-    lastPostSeqByAuthor.set(msg.author, msg.seq);
-    lastPostTimeByAuthor.set(msg.author, parseTimeMs(msg.timestamp));
+  const activity = messages instanceof BoardActivity ? messages : new BoardActivity();
+  if (!(messages instanceof BoardActivity)) {
+    for (const msg of messages) activity.observe(msg, members, channels);
   }
+  const { lastPostTimeByAuthor, latestUnansweredByRecipient, latestWorkerSignal } = activity;
 
   // 1. silent_working
   for (const member of members) {
@@ -114,19 +142,7 @@ export function detectLegionStall(params: {
     }
   }
 
-  // 2. unanswered_mention (only latest unanswered mention per recipient; ignore monitor/stall alerts to prevent feedback loops)
-  const latestUnansweredByRecipient = new Map<string, LegionBoardMessage>();
-  for (const msg of messages) {
-    if (msg.author === "monitor" || msg.kind === "stall") continue;
-    const parsed = parseBoardMessage(msg.text);
-    const recipients = resolveMentionRecipients(parsed, members, channels, msg.author);
-    for (const target of recipients) {
-      const targetLastSeq = lastPostSeqByAuthor.get(target) ?? 0;
-      if (targetLastSeq < msg.seq) {
-        latestUnansweredByRecipient.set(target, msg);
-      }
-    }
-  }
+  // 2. unanswered_mention
   for (const [target, msg] of latestUnansweredByRecipient.entries()) {
     const member = memberByName.get(target);
     if (!member || (member.status !== "waiting" && member.status !== "stopped")) continue;
@@ -146,19 +162,6 @@ export function detectLegionStall(params: {
   // 3. no_coordinator_activity
   const coordinator = memberByName.get("coordinator");
   if (coordinator && coordinator.status !== "killed") {
-    const coordLastSeq = lastPostSeqByAuthor.get("coordinator") ?? 0;
-    const latestWorkerSignal = [...messages]
-      .reverse()
-      .find(
-        (m) =>
-          m.author !== "coordinator" &&
-          m.author !== "monitor" &&
-          m.kind !== "stall" &&
-          m.seq > coordLastSeq &&
-          (m.tags.includes("done") ||
-            m.tags.includes("checkpoint") ||
-            m.tags.includes("stall"))
-      );
     if (latestWorkerSignal) {
       const ageMs = Math.max(0, nowMs - parseTimeMs(latestWorkerSignal.timestamp));
       if (ageMs >= coordinatorIdleMs) {

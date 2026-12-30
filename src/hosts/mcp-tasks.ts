@@ -12,6 +12,12 @@ const DEFAULT_POLL_INTERVAL_MS = 250;
 const MAX_STORED_TASKS = 500;
 const LIST_PAGE_SIZE = 20;
 
+export class McpTaskCapacityError extends Error {
+  constructor() {
+    super(`MCP task capacity reached (${MAX_STORED_TASKS} active tasks). Retry after a task finishes or expires.`);
+  }
+}
+
 interface StoredMcpTask {
   task: Task;
   request: Request;
@@ -21,6 +27,7 @@ interface StoredMcpTask {
   result?: Result;
   cancelHandler?: () => Promise<void> | void;
   cleanupTimer?: NodeJS.Timeout;
+  expiresAt?: number;
 }
 
 function isTerminalMcpStatus(status: Task["status"]): boolean {
@@ -74,6 +81,7 @@ export class MarshaiMcpTaskStore implements TaskStore {
     }
     const ttl = stored.task.ttl;
     if (typeof ttl !== "number" || ttl <= 0) return;
+    stored.expiresAt = Date.now() + ttl;
     const timer = setTimeout(() => {
       this.entries.delete(stored.task.taskId);
     }, ttl);
@@ -81,28 +89,24 @@ export class MarshaiMcpTaskStore implements TaskStore {
     stored.cleanupTimer = timer;
   }
 
-  private evictOverflow(): void {
-    // Only count and evict augmented entries so long-running non-augmented wait_ms calls are never evicted.
+  private ensureTaskCapacity(): void {
+    if (this.entries.size < MAX_STORED_TASKS) return;
+    const now = Date.now();
     let augmentedCount = 0;
-    for (const entry of this.entries.values()) {
-      if (entry.augmented) augmentedCount += 1;
+    let terminalId: string | undefined;
+    for (const [id, entry] of this.entries) {
+      if (!entry.augmented) continue;
+      // Cleanup timers may still be queued when a burst of requests reaches the cap.
+      if (entry.expiresAt !== undefined && entry.expiresAt <= now) {
+        this.deleteTask(id);
+        continue;
+      }
+      augmentedCount++;
+      if (isTerminalMcpStatus(entry.task.status)) terminalId ??= id;
     }
     if (augmentedCount < MAX_STORED_TASKS) return;
-
-    for (const [id, entry] of this.entries) {
-      if (entry.augmented && isTerminalMcpStatus(entry.task.status)) {
-        if (entry.cleanupTimer) clearTimeout(entry.cleanupTimer);
-        this.entries.delete(id);
-        return;
-      }
-    }
-    for (const [id, entry] of this.entries) {
-      if (entry.augmented) {
-        if (entry.cleanupTimer) clearTimeout(entry.cleanupTimer);
-        this.entries.delete(id);
-        return;
-      }
-    }
+    if (!terminalId) throw new McpTaskCapacityError();
+    this.deleteTask(terminalId);
   }
 
   isTaskAugmented(taskId: string): boolean {
@@ -175,7 +179,7 @@ export class MarshaiMcpTaskStore implements TaskStore {
   ): Promise<Task> {
     const augmented = requestHasTaskParam(request);
     if (augmented) {
-      this.evictOverflow();
+      this.ensureTaskCapacity();
     }
     const taskId = `mcp_${crypto.randomBytes(12).toString("hex")}`;
     const actualTtl = augmented ? clampTtl(taskParams.ttl) : null;

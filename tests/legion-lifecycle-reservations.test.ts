@@ -57,6 +57,55 @@ function fixture() {
 }
 
 describe("Mission lifecycle and worker reservations", () => {
+  it.each(["partial", "blocked", "failed", "completed", undefined] as const)(
+    "signals an immediate exit with structured status %s without changing the process status", async status => {
+      const { run, engine, legionId, add, task, board } = fixture();
+      run.mockResolvedValueOnce(task({
+        result: status && { status, summary: "Worker report", changed_files: [], commands_run: [], blockers: [], next_steps: [] },
+      }));
+      expect((await add()).tasks[0].status).toBe("completed");
+      const signal = board().at(-1)!;
+      const done = !status || status === "completed";
+      expect(signal.tags.includes("done")).toBe(done);
+      expect(signal.text.includes("[done]")).toBe(done);
+      expect(signal.text).toContain(status ?? "completed");
+      expect(engine.getStatus(legionId).counts.doneCount).toBe(Number(done));
+      expect(engine.buildOverview(legionId).counts.doneCount).toBe(Number(done));
+    }
+  );
+
+  it("keeps a detached partial report a checkpoint even when the summary quotes a done tag", async () => {
+    const { run, engine, target, add, task, board } = fixture();
+    const running = task({ status: "running", detached: true });
+    run.mockResolvedValueOnce(running);
+    await add();
+    await engine.completeWorkerTask(target.legionId, target.name, {
+      ...running, status: "completed", result: {
+        status: "partial", summary: "Cannot mark [done] yet.", changed_files: [], commands_run: [], blockers: [], next_steps: [],
+      },
+    });
+    expect(board().at(-1)).toMatchObject({
+      kind: "completion", tags: ["checkpoint"], text: expect.stringContaining("(partial)"),
+    });
+    expect(engine.getStatus(target.legionId).counts.doneCount).toBe(0);
+  });
+
+  it("retains quota and stall alerts in a detached report that quotes a done tag", async () => {
+    const { run, engine, target, add, task, board } = fixture();
+    const running = task({ status: "running", detached: true });
+    run.mockResolvedValueOnce(running);
+    await add();
+    await engine.completeWorkerTask(target.legionId, target.name, {
+      ...running, status: "completed", result: {
+        status: "partial", summary: "[quota] [stall] Cannot mark [done] yet.",
+        changed_files: [], commands_run: [], blockers: [], next_steps: [],
+      },
+    });
+    expect(board().at(-1)?.tags).toEqual(["checkpoint", "quota", "stall"]);
+    expect(board().at(-1)?.text).not.toContain("[done]");
+    expect(engine.getStatus(target.legionId).counts.doneCount).toBe(0);
+  });
+
   it("checks for finish inside the add lock before reserving members, channels or briefs", async () => {
     const { engine, legionId, add, run, board } = fixture();
     const pending = add();
