@@ -315,15 +315,15 @@ export function buildMcpbManifest(pkg: {
     compatibility: {
       platforms: ["darwin", "win32", "linux"],
       runtimes: {
-        node: ">=20.0.0",
+        node: ">=20.19.0",
       },
     },
   };
 }
 
 /**
- * Bundles `dist/index.js` + runtime dependencies (`@modelcontextprotocol/sdk`, `zod`) into a
- * self-contained Node ESM entrypoint so Claude Desktop can run `.mcpb` without `node_modules/`.
+ * Bundle `dist/index.js` and its runtime dependencies into a single Node ESM entrypoint
+ * so Claude Desktop can run the `.mcpb` without `node_modules/`.
  */
 async function bundleStandaloneServerEntry(repoRoot: string): Promise<Buffer> {
   const tmpOut = fs.mkdtempSync(path.join(os.tmpdir(), "marshai-mcpb-bundle-"));

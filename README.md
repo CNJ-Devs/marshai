@@ -9,7 +9,7 @@
     <strong>Command swappable CLI coding agents through one MCP server and companion Agent Skill.</strong>
   </p>
 
-![Node 20+](https://img.shields.io/badge/node-20%2B-111111?logo=nodedotjs&logoColor=white) ![TypeScript](https://img.shields.io/badge/TypeScript-111111?logo=typescript&logoColor=white) ![MCP](https://img.shields.io/badge/MCP-stdio-4338CA) ![Agent Skill](https://img.shields.io/badge/Agent_Skill-SKILL.md-111111) [![License](https://img.shields.io/badge/license-MIT-111111)](LICENSE)
+![Node 20.19+](https://img.shields.io/badge/node-20.19%2B-111111?logo=nodedotjs&logoColor=white) ![TypeScript](https://img.shields.io/badge/TypeScript-111111?logo=typescript&logoColor=white) ![MCP](https://img.shields.io/badge/MCP-stdio-4338CA) ![Agent Skill](https://img.shields.io/badge/Agent_Skill-SKILL.md-111111) [![License](https://img.shields.io/badge/license-MIT-111111)](LICENSE)
 
 **[Quick Start](#quick-start)** &nbsp;·&nbsp; **[Architecture](#architecture--workflow)** &nbsp;·&nbsp; **[MCP Tools](#mcp-tools)** &nbsp;·&nbsp; **[Adapters & Profiles](#adapters--profiles)** &nbsp;·&nbsp; **[Skill SOP](./skills/marshai/SKILL.md)**
 
@@ -51,7 +51,7 @@ Both sides are interchangeable: your **Commander** is whichever MCP host you reg
 
 ## Quick Start
 
-Prerequisites: **Node.js >= 20**, **`pnpm`**, and at least one authenticated executor CLI (e.g. `codex`).
+Prerequisites: **Node.js >= 20.19**, **`pnpm`**, and at least one authenticated executor CLI (e.g. `codex`).
 
 ### Option A: Skill-First (Recommended)
 
