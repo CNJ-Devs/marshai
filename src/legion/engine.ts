@@ -3,6 +3,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { threadId } from "node:worker_threads";
+import { accountScope, isolationKind } from "../isolation.js";
 import { getAdapter } from "../adapters/index.js";
 import type { CommanderAttribution } from "../commanders.js";
 import { getConfigPath, getMarshaiHome, loadConfig, resolveExecutorProfile } from "../config.js";
@@ -206,6 +207,9 @@ export interface AddWorkerParams {
   waitMs?: number;
   timeoutMs?: number;
 }
+
+// Both deferred Mission handoffs and queued Wargame launches must retain the selected account grants.
+type ScopedAssignment = { expectedProfileScope?: string };
 
 type WorkerLaunchOutcome =
   | { name: string; status: "launched" | "killed"; taskId: string }
@@ -781,7 +785,7 @@ export class LegionEngine {
       health?: AdapterHealth;
     }>;
   }> {
-    const cfg = loadConfig(this.getConfigPath());
+    const cfg = loadConfig(this.getConfigPath(), this.getHome());
     const entries = await Promise.all(
       Object.entries(cfg.executors).map(async ([name, profile]) => {
         const health = options?.checkHealth
@@ -959,11 +963,36 @@ export class LegionEngine {
     this.emitBoardEvent({ legion, message, recipients });
   }
 
+  private async quotaReplacement(task: TaskRecord | null) {
+    if (!task?.sessionOwner?.accountScope || !quotaHit(task)) throw new Error("Expected an isolated task with a quota failure.");
+    const { executors } = loadConfig(this.getConfigPath(), this.getHome());
+    const from = executors[task.executor];
+    if (!from || accountScope(from) !== task.sessionOwner.accountScope) {
+      throw new Error("Original isolated executor is missing or changed.");
+    }
+    for (const [name, profile] of Object.entries(executors)) {
+      if (!profile.enabled || name === task.executor || profile.trustProfile !== "isolated-app" ||
+          profile.adapter !== task.adapter || isolationKind(profile) !== isolationKind(from) ||
+          profile.command !== from.command || profile.sandbox !== from.sandbox ||
+          JSON.stringify(profile.mcpServers ?? []) !== JSON.stringify(from.mcpServers ?? [])) continue;
+      const health = await getAdapter(profile.adapter, profile.executionMode).healthcheck(profile);
+      if (health.status === "ready" && !/\b0%/.test(health.quotaSummary ?? "")) {
+        try {
+          return { name, scope: accountScope(profile) };
+        } catch {
+          // Sign-in may have begun between the probe and selection. Try the next account.
+          continue;
+        }
+      }
+    }
+    throw new Error("No ready isolated account with matching adapter, sandbox and MCP servers.");
+  }
+
   resolveWargameProfiles(
     candidates: (WargameProfile | string)[], sandbox?: SandboxMode,
     resolveSandbox?: (executor: string, sandbox?: SandboxMode) => SandboxMode | undefined
   ) {
-    const cfg = loadConfig(this.getConfigPath());
+    const cfg = loadConfig(this.getConfigPath(), this.getHome());
     return WargameProfileSchema.array().min(1).parse(candidates).map((input: WargameProfile) => {
       const { name: executor, profile } = resolveExecutorProfile(cfg, input.executor);
       const override = input.sandbox ?? sandbox;
@@ -984,6 +1013,11 @@ export class LegionEngine {
     const cwd = resolveRepoRoot(params.cwd);
     const baseCommit = worktreeGit(cwd, ["rev-parse", "--verify", "HEAD^{commit}"]);
     const candidates = newCandidates(this.resolveWargameProfiles(params.candidates, params.sandbox));
+    const cfg = loadConfig(this.getConfigPath(), this.getHome());
+    for (const item of candidates) {
+      const scope = accountScope(cfg.executors[item.executor], "assignment");
+      if (scope) (item as ScopedAssignment).expectedProfileScope = scope;
+    }
     const config = WargameConfigSchema.parse(params);
     const { legion } = this.initializeLegion({
       title: params.title?.trim() || goal.slice(0, 100), goal, cwd, maxAutoWakeHops: 0,
@@ -1036,7 +1070,12 @@ export class LegionEngine {
       const task = loadTask(item.taskId!, home);
       return { executor: item.executor, adapter: task?.adapter, model: task?.model ?? item.model };
     });
-    const judges = await selectBlindJudges(loadConfig(this.getConfigPath()), candidates, {
+    const cfg = loadConfig(this.getConfigPath(), this.getHome());
+    const isolated = wargame.candidates.some(item => (item as ScopedAssignment).expectedProfileScope);
+    if (isolated) {
+      cfg.executors = Object.fromEntries(Object.entries(cfg.executors).filter(([, p]) => p.trustProfile === "isolated-app"));
+    }
+    const judges = await selectBlindJudges(cfg, candidates, {
       ...params, configuredJudges: wargame.config.judges,
       health: params.health ?? (async (_, profile) => (await getAdapter(profile.adapter).healthcheck(profile)).status),
     });
@@ -1045,6 +1084,7 @@ export class LegionEngine {
       const task = await this.runner.run({
         legionId, commander: this.getCommander?.() ?? legion.commander,
         cwd: legion.cwd, executor: judge.executor, model: judge.model, effort: judge.effort,
+        expectedProfileScope: accountScope(cfg.executors[judge.executor], "assignment"),
         sandbox: "read-only", worktree: false, waitMs: params.waitMs, timeoutMs: params.timeoutMs ?? wargame.config.timeoutMs,
         prompt: buildBlindJudgePrompt(frozen.goal, entries, frozen.instructions),
       });
@@ -1111,7 +1151,7 @@ export class LegionEngine {
     if (item.revision) {
       const { parentTaskId } = item.revision;
       const claim = item.dispatchOwner?.claimId;
-      const matches = (task: TaskRecord) => claim && task.kind === "resume" && task.parentTaskId === parentTaskId &&
+      const matches = (task: TaskRecord) => claim && (task.kind === "resume" || task.kind === "run") && task.parentTaskId === parentTaskId &&
         task.promptPreview?.startsWith(revisionMarker(claim)) && task.worktreePath &&
         path.basename(task.worktreePath) === item.worktreeTaskId;
       if (outcome && !(outcome instanceof Error) && outcome.parentTaskId === parentTaskId &&
@@ -1240,6 +1280,7 @@ export class LegionEngine {
     const common = {
       legionId, commander: this.getCommander?.() ?? legion.commander,
       ...context, executor, model, effort, waitMs: 0, timeoutMs: game.config.timeoutMs,
+      expectedProfileScope: (candidate as ScopedAssignment).expectedProfileScope,
       extraEnv: { [MARSHAI_LEGION_ID_ENV]: legionId, [MARSHAI_MEMBER_NAME_ENV]: name },
       prompt: [
         `${revision ? revisionMarker(claimId) : "[MarshAI Wargame:"} legion_id=${legionId}, member=@${name}, branch=${worktreeBranch}]`,
@@ -1252,13 +1293,16 @@ export class LegionEngine {
       let task: TaskRecord;
       if (revision) {
         const parent = loadTask(revision.parentTaskId, this.getHome());
-        candidateWorktree(candidate, parent, legion, this.getHome());
-        if (!parent?.sessionId || parent.sandbox !== sandbox || parent.executor !== executor) {
-          throw new Error("Candidate session or sandbox changed.");
+        const cwd = candidateWorktree(candidate, parent, legion, this.getHome());
+        if (!parent || parent.sandbox !== sandbox) throw new Error("Candidate session or sandbox changed.");
+        if (parent.executor !== executor) {
+          task = await this.runner.run({ ...common, cwd, sandbox, handoffFromTaskId: parent.taskId });
+        } else {
+          if (!parent.sessionId) throw new Error("Candidate has no session.");
+          task = await this.runner.resume({
+            ...common, taskId: parent.taskId, sessionId: parent.sessionId, worktree: true,
+          });
         }
-        task = await this.runner.resume({
-          ...common, taskId: parent.taskId, sessionId: parent.sessionId, worktree: true,
-        });
         if (task.parentTaskId !== parent.taskId) throw new Error("Unexpected Wargame resume parent.");
       } else {
         task = await this.runner.run({
@@ -1325,13 +1369,32 @@ export class LegionEngine {
     return { ...state, task, worktreePath };
   }
 
-  async reviseWargameCandidate(params: CandidateTarget & { feedback: string }) {
+  async reviseWargameCandidate(params: CandidateTarget & { feedback: string; executor?: string; failover?: boolean }) {
     this.assertCommanderAllowed();
     const feedback = params.feedback.trim();
     if (!feedback) throw new Error("Revision feedback is required.");
+    if (params.failover && params.executor) throw new Error("Choose an executor or failover.");
+    const prior = params.failover ? this.settledCandidate(params).task : undefined;
+    const replacement = prior && await this.quotaReplacement(prior);
+    const executor = replacement?.name ?? params.executor;
     await this.withLegionLock(params.legionId, () => {
-      const { legion, wargame, members, item, task } = this.settledCandidate(params);
-      if (!task.sessionId) throw new Error("Candidate has no recorded session to resume.");
+      const { legion, wargame, members, item, member, task } = this.settledCandidate(params);
+      if (prior && prior.taskId !== task.taskId) throw new Error("Candidate changed during failover.");
+      if (executor && executor !== task.executor) {
+        const cfg = loadConfig(this.getConfigPath(), this.getHome());
+        const { profile } = resolveExecutorProfile(cfg, executor);
+        if (!task.sessionOwner?.accountScope || profile.trustProfile !== "isolated-app" ||
+            !cfg.executors[task.executor] || (replacement && replacement.scope !== accountScope(profile)) ||
+            task.adapter !== profile.adapter || isolationKind(profile) !== isolationKind(cfg.executors[task.executor])) {
+          throw new Error("Wargame handoff requires isolated profiles of the same family.");
+        }
+        const assignment = { executor, model: profile.model, effort: profile.effort };
+        Object.assign(item, assignment, { expectedProfileScope: accountScope(profile, "assignment") });
+        Object.assign(member, assignment, { sessionId: undefined });
+      } else {
+        if (!task.sessionId) throw new Error("Candidate has no recorded session to resume.");
+        item.executor = member.executor = task.executor;
+      }
       item.revision = { parentTaskId: task.taskId, feedback, requestedAt: new Date().toISOString() };
       item.status = "queued";
       delete item.launchFailed;
@@ -1456,7 +1519,7 @@ export class LegionEngine {
     nodes: LegionDagNodeInput[],
     resolveSandbox?: (executor: string, sandbox?: SandboxMode) => SandboxMode | undefined
   ) {
-    const cfg = loadConfig(this.getConfigPath());
+    const cfg = loadConfig(this.getConfigPath(), this.getHome());
     return nodes.map(node => {
       const executor = node.executor ?? cfg.defaultExecutor;
       const sandbox = node.sandbox ?? resolveSandbox?.(executor) ?? cfg.executors[executor]?.sandbox ?? "workspace-write";
@@ -1660,7 +1723,7 @@ export class LegionEngine {
     let posted: Set<string | undefined> | undefined;
     let profiles: Record<string, ExecutorProfileConfig> | undefined;
     const link = (node: LegionDagNode, task?: TaskRecord) => {
-      profiles ??= loadConfig(this.getConfigPath()).executors;
+      profiles ??= loadConfig(this.getConfigPath(), this.getHome()).executors;
       const brief = node.upstreamContext ? `${node.brief}\n\n${node.upstreamContext}` : node.brief;
       return this.linkDagMember(legion, members, node, brief, now, profiles[node.executor ?? ""], task);
     };
@@ -2015,7 +2078,7 @@ export class LegionEngine {
     if (role === "candidate") throw new Error("Candidates require a Wargame.");
     const workspaceMode: LegionWorkspaceMode = params.workspace ?? "inherit";
     const targetCwd = params.cwd ? path.resolve(params.cwd) : legion.cwd;
-    const cfg = loadConfig(this.getConfigPath());
+    const cfg = loadConfig(this.getConfigPath(), this.getHome());
 
     const forkContext = params.fork
       ? this.buildForkContext(params.legionId, params.fork)
@@ -2521,12 +2584,24 @@ export class LegionEngine {
     model?: string;
     effort?: EffortLevel;
     wake?: boolean;
+    failover?: boolean;
     reason?: string;
   }): Promise<{ member: LegionMember; message: LegionBoardMessage; woken: string[] }> {
     const home = this.getHome();
     let updated!: LegionMember;
     let postChannel = "main";
     let switchedCrossExecutor = false;
+    let priorId: string | undefined;
+    let replacementScope: string | undefined;
+    if (params.failover) {
+      this.assertCommanderAllowed();
+      if (params.executor) throw new Error("Choose an executor or failover.");
+      this.requireMission(params.legionId);
+      priorId = loadMembers(params.legionId, home).find(m => m.name === params.name)?.lastTaskId;
+      const replacement = await this.quotaReplacement(priorId ? loadTask(priorId, home) : null);
+      replacementScope = replacement.scope;
+      params = { ...params, executor: replacement.name };
+    }
 
     await this.withLegionLock(params.legionId, () => {
       const legion = this.requireMission(params.legionId);
@@ -2547,7 +2622,8 @@ export class LegionEngine {
           `Cannot switch model while "${params.name}" is actively working (${current.currentTaskId ?? "active task"}). Wait for it to settle or cancel/kill first.`
         );
       }
-      const cfg = loadConfig(this.getConfigPath());
+      const cfg = loadConfig(this.getConfigPath(), this.getHome());
+      if (priorId && current.lastTaskId !== priorId) throw new Error("Member changed during failover.");
       const nextExecutor = params.executor ?? current.executor;
       const nextProfile = nextExecutor ? cfg.executors[nextExecutor] : undefined;
       if (params.executor !== undefined) {
@@ -2559,6 +2635,9 @@ export class LegionEngine {
         if (!nextProfile.enabled) {
           throw new Error(`Executor "${params.executor}" is disabled in MarshAI config.`);
         }
+      }
+      if (replacementScope && (!nextProfile || accountScope(nextProfile) !== replacementScope)) {
+        throw new Error("Executor changed during failover.");
       }
       const nextAdapter = nextProfile?.adapter ?? current.adapter;
       switchedCrossExecutor =
@@ -2587,7 +2666,7 @@ export class LegionEngine {
             : switchedCrossExecutor
               ? nextProfile?.effort
               : current.effort,
-        sandbox: switchedCrossExecutor
+        sandbox: switchedCrossExecutor && !params.failover
           ? nextProfile?.sandbox ?? current.sandbox
           : current.sandbox,
         // Preserve session identity on same-executor switch; clear incompatible session & attach handoff on cross-adapter switch.
@@ -2596,6 +2675,9 @@ export class LegionEngine {
         pendingHandoff: handoff,
         updatedAt: now,
       };
+      if (switchedCrossExecutor && nextProfile) {
+        (updated as ScopedAssignment).expectedProfileScope = accountScope(nextProfile, "assignment");
+      }
       members[idx] = updated;
       saveMembers(params.legionId, members, home);
       postChannel = this.resolveMemberPostChannel(legion, updated);
@@ -3043,6 +3125,7 @@ export class LegionEngine {
           consumedHandoff = true;
           task = await this.runner.run({
             cwd: member.worktreePath ?? member.cwd,
+            expectedProfileScope: (member as ScopedAssignment).expectedProfileScope,
             prompt: this.buildWorkerPrompt({
               legion,
               member,

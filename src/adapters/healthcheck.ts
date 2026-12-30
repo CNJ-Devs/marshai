@@ -1,4 +1,6 @@
-import { customAdapter } from "exogent/adapters";
+import { isolationConfig } from "../config.js";
+import { accountScope, isolationKind, prepareAccount } from "../isolation.js";
+import { customAdapter, getBuiltinAdapter } from "exogent/adapters";
 import { parseCliEnvelope } from "exogent/core";
 import { spawnProcessGroup, stopProcessGroup } from "exogent/process";
 import { spawn, type ChildProcess, type SpawnOptions } from "node:child_process";
@@ -148,6 +150,7 @@ export async function checkCliVersion(
   args: string[] = ["--version"],
   spawnFn: SpawnFn = spawn
 ): Promise<AdapterHealth> {
+  if (profile.trustProfile === "isolated-app") return isolatedHealth(profile);
   const probe = await runCliProbe(
     profile.command,
     args,
@@ -190,6 +193,7 @@ export async function checkLoginStatus(
   profile: ExecutorProfileConfig,
   spawnFn?: SpawnFn
 ): Promise<AdapterHealth> {
+  if (profile.trustProfile === "isolated-app") return isolatedHealth(profile);
   const version = await checkCliVersion(profile, ["--version"], spawnFn);
   if (!version.available) return version;
   const claude = kind === "claude";
@@ -220,4 +224,19 @@ export async function checkLoginStatus(
     return { ...version, message: "CLI installed; auth probe inconclusive (transient network or rate-limit)" };
   }
   return needsAuth(line || loginHint);
+}
+
+export async function isolatedHealth(profile: ExecutorProfileConfig): Promise<AdapterHealth> {
+  try {
+    prepareAccount(profile);
+    const scope = accountScope(profile);
+    const adapter = getBuiltinAdapter(isolationKind(profile));
+    const health = await adapter.checkHealth({
+      command: profile.command, env: profile.env, healthcheckArgs: profile.healthcheckArgs,
+    }, { isolation: isolationConfig(profile) });
+    if (scope !== accountScope(profile)) throw new Error("Account changed during health check.");
+    return health;
+  } catch (error) {
+    return { status: "unavailable", available: false, message: error instanceof Error ? error.message : "Isolation failed." };
+  }
 }

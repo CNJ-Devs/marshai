@@ -4,6 +4,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { prepareIsolatedSignIn, isolationKind } from "./isolation.js";
 import { getAdapter } from "./adapters/index.js";
 import {
   EffortLevelSchema,
@@ -13,6 +14,7 @@ import {
   loadConfig,
   removeRoutingRule,
   resolveActiveStrategy,
+  resolveExecutorProfile,
   saveConfig,
   upsertRoutingRule,
 } from "./config.js";
@@ -83,7 +85,7 @@ Usage:
   marshai ui [--port <n>] [--open]          Start local read-only web dashboard (127.0.0.1)
   marshai setup [options]                   Init config, register host MCPs, and link skill
   marshai init [--force] [--executor <p>]   Create ~/.config/marshai/config.json
-  marshai doctor                            Check runtime, config, and executor CLIs
+  marshai doctor [--sign-in <profile>]      Check runtime and executors or sign in to an isolated profile
   marshai wait <task_id...> [--any]         Wait without polling until task(s) finish
   marshai steer <task_id> <instruction>    Redirect a running task in its current checkout
   marshai takeover <task_id> [--reason <text>]  Pause the executor for human edits
@@ -445,10 +447,26 @@ Options:
   }
 }
 
-async function cmdDoctor(): Promise<void> {
+async function cmdDoctor(args: string[]): Promise<void> {
   const configPath = getConfigPath();
   const configExists = fs.existsSync(configPath);
   const cfg = loadConfig(configPath);
+
+  if (args[0] === "--sign-in") {
+    if (args.length !== 2 || !args[1]) throw new Error("Usage: marshai doctor --sign-in <isolated-profile>");
+    const { profile } = resolveExecutorProfile(cfg, args[1]);
+    const { command, args: loginArgs, cwd, env, finish } = prepareIsolatedSignIn(profile);
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const login = spawn(command, loginArgs, { cwd, env, stdio: "inherit", shell: false });
+        login.once("error", reject);
+        login.once("close", code => code === 0 ? resolve() : reject(new Error("Isolated sign-in failed.")));
+      });
+    } finally {
+      finish();
+    }
+    return;
+  }
 
   console.log(`MarshAI v${VERSION}`);
   console.log(`Node:             ${process.version}`);
@@ -463,13 +481,18 @@ async function cmdDoctor(): Promise<void> {
     const health = await adapter.healthcheck(profile);
     const state = profile.enabled ? "enabled" : "disabled";
     const supportTag = adapter.supported ? "supported" : "stub(v2)";
-    const detailParts = [health.version, health.message].filter(Boolean);
+    const detailParts = [health.version, health.message, health.quotaSummary].filter(Boolean);
     const healthTag = `${health.status}${
       detailParts.length > 0 ? ` (${detailParts.join(" — ")})` : ""
     }`;
     console.log(
       `  - ${name}: adapter=${profile.adapter} [${supportTag}], ${state}, cmd="${profile.command}", health=${healthTag}`
     );
+    if (profile.trustProfile === "isolated-app") {
+      const hint = isolationKind(profile) === "custom" ? "Use the provider's isolated sign-in procedure."
+        : "Sign in with marshai doctor --sign-in '" + name.replaceAll("'", "'\\''") + "'";
+      process.stdout.write(`    isolated-app ${profile.profileDir}  ${hint}\n`);
+    }
   }
 }
 
@@ -1741,7 +1764,7 @@ async function main(): Promise<void> {
   }
 
   if (command === "doctor") {
-    await cmdDoctor();
+    await cmdDoctor(rest);
     return;
   }
 

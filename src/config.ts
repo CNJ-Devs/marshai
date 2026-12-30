@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { z } from "zod";
+import type { IsolatedAppConfig } from "exogent/isolation";
 import type {
   ExecutorProfileConfig,
   MarshaiConfig,
@@ -41,6 +42,19 @@ export const EffortLevelSchema = z.enum([
 
 export const ExecutorProfileConfigSchema = z.object({
   adapter: AdapterKindSchema,
+  trustProfile: z.enum(["host-workspace", "isolated-app"]).optional(),
+  profileDir: z.string().min(1).optional(),
+  envAllowlist: z.array(z.string().min(1)).optional(),
+  mcpServers: z.array(z.discriminatedUnion("type", [
+    z.object({
+      name: z.string().min(1), type: z.literal("stdio"), command: z.string().min(1),
+      args: z.array(z.string()).optional(), env: z.record(z.string(), z.string()).optional(),
+    }).strict(),
+    z.object({
+      name: z.string().min(1), type: z.literal("http"), url: z.string().url(),
+      headers: z.record(z.string(), z.string()).optional(),
+    }).strict(),
+  ])).optional(),
   executionMode: z.enum(["oneshot", "session"]).optional(),
   enabled: z.boolean(),
   command: z.string().min(1),
@@ -286,13 +300,74 @@ export function getDefaultConfig(): MarshaiConfig {
   };
 }
 
-export function loadConfig(configPath = getConfigPath()): MarshaiConfig {
+// The embedding API can supply a home different from process.env. Never accept that root from config.json.
+const homes = new WeakMap<ExecutorProfileConfig, string>();
+
+function confinedDirectory(home: string, requested: string): string {
+  const root = path.resolve(home);
+  const target = path.resolve(root, requested);
+  const rel = path.relative(root, target);
+  if (!requested.trim() || requested.includes("\0") || requested.split(/[/\\]/).includes("..") ||
+      !rel || path.isAbsolute(rel) || rel === ".." || rel.startsWith(".." + path.sep)) {
+    throw new Error("profileDir must be a dedicated directory under MARSHAI_HOME without traversal.");
+  }
+  let dir = root;
+  for (const part of ["", ...rel.split(path.sep)]) {
+    dir = path.join(dir, part);
+    const stat = fs.lstatSync(dir, { throwIfNoEntry: false });
+    if (!stat) break;
+    if (!stat.isDirectory() || fs.realpathSync.native(dir) !== dir) {
+      throw new Error("Unsafe profileDir directory or symlink under MARSHAI_HOME.");
+    }
+  }
+  return target;
+}
+
+function bindProfiles(config: MarshaiConfig, home: string): MarshaiConfig {
+  const roots: string[] = [];
+  for (const [name, profile] of Object.entries(config.executors)) {
+    if (profile.trustProfile !== "isolated-app") {
+      if (profile.profileDir !== undefined || profile.envAllowlist || profile.mcpServers) {
+        throw new Error("profileDir, envAllowlist and mcpServers require trustProfile=isolated-app.");
+      }
+      continue;
+    }
+    if (!name.trim() || /[/\\\0]/.test(name) || name === "." || name === "..") {
+      throw new Error("Unsafe isolated executor name.");
+    }
+    // Only MarshAI can authorize a native continuation. Operator-supplied flags apply to fresh runs too.
+    if (profile.adapter !== "custom" && [profile.extraArgs, profile.acpReadOnlyArgs].some(args => args?.some(arg =>
+      /^--(?:continue|resume|session|session-id|conversation|fork-session|last)(?:=|$)/.test(arg) ||
+      (profile.adapter !== "codex" && /^-[cr]/.test(arg)) ||
+      (profile.adapter === "opencode" && arg.startsWith("-s")) ||
+      (profile.adapter === "codex" && arg === "resume")
+    ))) throw new Error("Isolated profiles cannot specify native session selectors in arguments.");
+    profile.profileDir = confinedDirectory(home, profile.profileDir ?? path.join("profiles", name));
+    const root = profile.profileDir.normalize("NFC").toLowerCase() + path.sep;
+    if (roots.some(previous => root.startsWith(previous) || previous.startsWith(root))) {
+      throw new Error("Isolated executor profileDir directories must not overlap.");
+    }
+    roots.push(root);
+    homes.set(profile, home);
+  }
+  return config;
+}
+
+export function isolationConfig(profile: ExecutorProfileConfig): IsolatedAppConfig {
+  if (profile.trustProfile !== "isolated-app" || !profile.profileDir) throw new Error("Missing isolated profileDir.");
+  return {
+    profileDir: confinedDirectory(homes.get(profile) ?? getMarshaiHome(), profile.profileDir),
+    envAllowlist: profile.envAllowlist, disableGlobalMcp: true, allowHostAuthFallback: false,
+  };
+}
+
+export function loadConfig(configPath = getConfigPath(), home = getMarshaiHome()): MarshaiConfig {
   if (!fs.existsSync(configPath)) {
     return getDefaultConfig();
   }
   const raw = fs.readFileSync(configPath, "utf8");
   const parsed: unknown = JSON.parse(raw);
-  return MarshaiConfigSchema.parse(parsed);
+  return bindProfiles(MarshaiConfigSchema.parse(parsed), home);
 }
 
 export function saveConfig(
@@ -300,6 +375,7 @@ export function saveConfig(
   configPath = getConfigPath()
 ): void {
   const validated = MarshaiConfigSchema.parse(config);
+  bindProfiles(structuredClone(validated), getMarshaiHome());
   fs.mkdirSync(path.dirname(configPath), { recursive: true });
   fs.writeFileSync(configPath, `${JSON.stringify(validated, null, 2)}\n`, "utf8");
 }

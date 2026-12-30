@@ -9,6 +9,7 @@ import type {
 } from "../types.js";
 import {
   checkCliVersion,
+  isolatedHealth,
   firstNonEmptyLine,
   isTransientProbeError,
   runCliProbe,
@@ -69,6 +70,7 @@ export class OpenCodeAdapter extends CliAdapter {
   }
 
   async healthcheck(profile: ExecutorProfileConfig): Promise<AdapterHealth> {
+    if (profile.trustProfile === "isolated-app") return isolatedHealth(profile);
     const ver = await checkCliVersion(profile, ["--version"], this.spawnFn);
     if (ver.status === "unavailable") {
       return ver;

@@ -7,6 +7,7 @@ import type {
 } from "../types.js";
 import {
   checkCliVersion,
+  isolatedHealth,
   firstNonEmptyLine,
   isAuthFailureText,
   isTransientProbeError,
@@ -60,6 +61,7 @@ function summarizeAgyUsagePayload(stdout: string): {
 export class AntigravityAdapter extends CliAdapter {
   readonly kind = "antigravity" as const;
   async healthcheck(profile: ExecutorProfileConfig): Promise<AdapterHealth> {
+    if (profile.trustProfile === "isolated-app") return isolatedHealth(profile);
     const ver = await checkCliVersion(profile, ["--version"], this.spawnFn);
     if (ver.status === "unavailable") {
       return ver;

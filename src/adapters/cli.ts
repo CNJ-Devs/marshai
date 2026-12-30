@@ -1,4 +1,5 @@
 import { getBuiltinAdapter, type CliInvocation, type InvocationContext } from "exogent/adapters";
+import { prepareAccount } from "../isolation.js";
 import { composeFlags, resolveFlag } from "exogent/core";
 import { ensureRuntimeSchemaFile, TASK_RESULT_SCHEMA } from "../schema.js";
 import type {
@@ -8,6 +9,9 @@ import type {
 import { appendStructuredSuffix, buildGitReviewPrompt } from "./parse.js";
 
 export function buildEnv(profile: ExecutorProfileConfig): NodeJS.ProcessEnv {
+  if (profile.trustProfile === "isolated-app") {
+    return prepareAccount(profile).env;
+  }
   return { ...process.env, ...profile.env };
 }
 
@@ -113,8 +117,10 @@ export abstract class CliAdapter<Run extends RunRequest = RunRequest> implements
       skipGitRepoCheck: resolveFlag(req.skipGitRepoCheck, profile.skipGitRepoCheck, false),
       executorProfile: profile, extraArgs: profile.extraArgs ?? [],
       profile: { antigravityCommand: "print", outputFormat: this.kind === "cursor" ? "stream-json" : "json" },
-      paths, request: req, mcpServers: [],
-      writeJson: () => this.customSchemaPath ?? paths.schemaPath ?? ensureRuntimeSchemaFile(),
+      paths, request: req, isolated: profile.trustProfile === "isolated-app", mcpServers: profile.mcpServers ?? [],
+      // Claude accepts inline JSON for --mcp-config. Never persist a mount in the task directory.
+      writeJson: (name, value) => name === "mcp" ? JSON.stringify(value)
+        : this.customSchemaPath ?? paths.schemaPath ?? ensureRuntimeSchemaFile(),
     });
     return {
       command: profile.command, cwd: req.cwd, env: buildEnv(profile),

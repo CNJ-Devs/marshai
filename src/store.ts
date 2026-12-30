@@ -23,6 +23,7 @@ export const StructuredTaskResultSchema = z.object({
 });
 
 const SessionOwnerSchema = z.object({
+  accountScope: z.string().regex(/^[a-f0-9]{64}$/).optional(),
   executionMode: z.literal("session").optional(),
   binding: z.object({
     agentId: z.string().min(1),

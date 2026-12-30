@@ -180,6 +180,7 @@ MarshAI Core is 100% strategy-agnostic orchestration plumbing. Strategies are op
 <MARSHAI_HOME>/
 ├── config.json          # Executors, routing policy, active `strategy` ("edd" | "none" | <custom>)
 ├── tasks/               # Core task metadata & logs
+├── profiles/            # Default location for opt-in isolated executor accounts
 ├── legions/<legion_id>/ # Persistent metadata, members, board.jsonl, plans and optional DAG or Wargame state
 ├── worktrees/           # Managed detached and branch checkouts
 ├── strategies/          # Static strategy definitions (safe to overwrite on upgrade)
@@ -233,6 +234,23 @@ Set `effort` in a routing rule, profile, or task override to `low`, `medium`, `h
 | `custom` | Available | Any CLI | Declarative `runArgs`/`resumeArgs`/`reviewArgs` placeholder templates (`{{prompt}}`, `{{cwd}}`, `{{model}}`, `{{effort}}`, `{{session_id}}`) + runtime `registerAdapter()` |
 
 To configure executor profiles and routing rules in `~/.config/marshai/config.json`, see the [multi-profile configuration example](./skills/marshai/references/setup-guide.md#5-customizing-multi-executor-profiles--routing-policy-configmarshaiconfigjson).
+
+### Isolated accounts
+
+Omitting `trustProfile` keeps the existing `host-workspace` behavior. To use two Codex accounts, add these entries under `executors` in `config.json`.
+
+```json
+{
+  "codex-a": { "adapter": "codex", "command": "codex", "enabled": true, "trustProfile": "isolated-app" },
+  "codex-b": { "adapter": "codex", "command": "codex", "enabled": true, "trustProfile": "isolated-app" }
+}
+```
+
+Run `marshai doctor --sign-in codex-a` and repeat for `codex-b`. Check each profile with `marshai_list(check_health: true)`. Quota details depend on the provider. Use one account per directory. Each `profileDir` defaults to `profiles/<executor>` under `MARSHAI_HOME` and must stay inside that home without symlinks or overlap. Resume with the original `task_id`. Signing in blocks new tasks for that account and invalidates earlier bindings, even if login fails. If the doctor process is killed, confirm the login process has stopped, then rename `.marshai-login.pending` to `.marshai-login` inside the profile directory before retrying.
+
+Exogent replaces the host environment and disables global MCP discovery. Use `envAllowlist` for additional inherited variable names, `env` for explicit overrides and `mcpServers` for explicit stdio or HTTP mounts on supported transports. Treat these settings as grants to every task selecting that profile, including reviews. Keep credentials out of config and command arguments. Custom commands and ACP wrappers must honor the isolated environment. This isolates application state only. Use a separate sandbox for filesystem or network containment. Cursor on macOS requires a separate Keychain and fails closed.
+
+After a quota failure, request `failover: true` on Mission `switch_model` or Wargame `revise` to select a ready isolated sibling with matching command, adapter, sandbox and MCP mounts. Use `executor` instead to choose a specific profile. An account switch starts a fresh session. Wargame revisions retain the candidate checkout, and games with isolated candidates require isolated judges.
 
 ---
 

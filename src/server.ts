@@ -147,10 +147,11 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
   const resolvedConfigPath =
     options.configPath ??
     (options.marshaiHome ? path.join(options.marshaiHome, "config.json") : undefined);
+  const marshaiHome = options.marshaiHome ?? getMarshaiHome();
   const runner =
     options.runner ??
     new TaskRunner({
-      marshaiHome: options.marshaiHome,
+      marshaiHome,
       configPath: resolvedConfigPath,
     });
 
@@ -162,7 +163,7 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
   const readConfigFeatures = () => {
     try {
       const cfgPath = resolvedConfigPath ?? getConfigPath();
-      return loadConfig(cfgPath).hostFeatures;
+      return loadConfig(cfgPath, marshaiHome).hostFeatures;
     } catch {
       return undefined;
     }
@@ -177,7 +178,7 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
     }
     try {
       const cfgPath = resolvedConfigPath ?? getConfigPath();
-      const cfg = loadConfig(cfgPath);
+      const cfg = loadConfig(cfgPath, marshaiHome);
       const profile = cfg.executors[executorName || cfg.defaultExecutor];
       return profile?.sandbox;
     } catch {
@@ -191,10 +192,7 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
   ): "read-only" | "workspace-write" | "danger-full-access" | undefined => {
     try {
       const cfgPath = resolvedConfigPath ?? getConfigPath();
-      const cfg = loadConfig(cfgPath);
-      const marshaiHome =
-        options.marshaiHome ??
-        (resolvedConfigPath ? path.dirname(resolvedConfigPath) : getMarshaiHome());
+      const cfg = loadConfig(cfgPath, marshaiHome);
       const parentTask = taskId ? loadTask(taskId, marshaiHome) : null;
       const targetExecutor =
         (executorName || parentTask?.executor) || cfg.defaultExecutor;
@@ -308,7 +306,7 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
 
   const legionEngine = new LegionEngine({
     getCommander,
-    marshaiHome: options.marshaiHome,
+    marshaiHome,
     configPath: resolvedConfigPath,
     runner,
   });
@@ -343,7 +341,7 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
 
   const dashboardService = new MarshaiDashboardService({
     getCommander,
-    marshaiHome: options.marshaiHome,
+    marshaiHome,
     configPath: resolvedConfigPath,
     runner,
     legionEngine,
@@ -374,11 +372,8 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
     },
     async ({ check_health }) => {
       try {
-        const marshaiHome =
-          options.marshaiHome ??
-          (resolvedConfigPath ? path.dirname(resolvedConfigPath) : getMarshaiHome());
         const configPath = resolvedConfigPath ?? getConfigPath();
-        const cfg = loadConfig(configPath);
+        const cfg = loadConfig(configPath, marshaiHome);
         const strategy = resolveStrategyInfo(
           resolveActiveStrategy(cfg),
           marshaiHome
@@ -394,6 +389,7 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
               is_default: name === cfg.defaultExecutor,
               adapter: profile.adapter,
               adapter_supported: adapter.supported,
+              ...(profile.trustProfile && { trust_profile: profile.trustProfile }),
               enabled: profile.enabled,
               command: profile.command,
               sandbox: profile.sandbox,
@@ -1191,7 +1187,7 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
     onLifecycleLog: (level, data) => emitServerLog(server, level, "marshai.legion", data),
   });
   registerUniversalPromptsAndResources(server, {
-    marshaiHome: options.marshaiHome,
+    marshaiHome,
     configPath: resolvedConfigPath,
     rootsTracker,
   });
