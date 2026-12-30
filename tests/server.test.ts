@@ -6,8 +6,11 @@ import { PassThrough } from "node:stream";
 import { execFileSync, type ChildProcess } from "node:child_process";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { afterEach, describe, expect, inject, it } from "vitest";
+import { CreateTaskResultSchema, LoggingMessageNotificationSchema } from "@modelcontextprotocol/sdk/types.js";
+import { afterEach, describe, expect, inject, it, vi } from "vitest";
 import { getDefaultConfig, saveConfig } from "../src/config.js";
+import { MarshaiMcpTaskStore } from "../src/hosts/mcp-tasks.js";
+import { LegionEngine } from "../src/legion/engine.js";
 import { TaskRunner } from "../src/runner.js";
 import { createMarshaiServer } from "../src/server.js";
 import type { SpawnFn } from "../src/types.js";
@@ -37,6 +40,65 @@ afterEach(() => {
 });
 
 describe("MarshAI MCP Server", () => {
+  it("notifies the host about task capacity before starting another executor", async () => {
+    const home = makeTempDir();
+    const runner = new TaskRunner({ marshaiHome: home });
+    const run = vi.spyOn(runner, "run").mockRejectedValue(new Error("Unexpected dispatch"));
+    const server = createMarshaiServer({ marshaiHome: home, runner });
+    const client = new Client({ name: "test-client", version: "1.0.0" });
+    const logs: unknown[] = [];
+    client.setNotificationHandler(LoggingMessageNotificationSchema, n => { logs.push(n.params.data); });
+    const [ct, st] = InMemoryTransport.createLinkedPair();
+    const create = MarshaiMcpTaskStore.prototype.createTask;
+    const fill = vi.spyOn(MarshaiMcpTaskStore.prototype, "createTask").mockImplementationOnce(async function (
+      this: MarshaiMcpTaskStore, ...args
+    ) {
+      for (let i = 0; i < 500; i++) await create.call(this, {}, i, { method: "tools/call", params: { task: {} } });
+      return create.apply(this, args);
+    });
+    try {
+      await Promise.all([server.connect(st), client.connect(ct)]);
+      await expect(client.request({
+        method: "tools/call",
+        params: { name: "marshai_run", arguments: { cwd: home, prompt: "private prompt" }, task: {} },
+      }, CreateTaskResultSchema)).rejects.toThrow();
+      expect(run).not.toHaveBeenCalled();
+      expect(logs).toContainEqual({ event: "mcp_task_capacity", message: expect.stringMatching(/500.*retry/i) });
+      expect(JSON.stringify(logs)).not.toContain("private prompt");
+    } finally {
+      fill.mockRestore();
+      run.mockRestore();
+      await server.close();
+    }
+  });
+
+  it.each([false, true])("disposes Legion monitors on transport close (dashboardOnly=%s)", async dashboardOnly => {
+    const home = makeTempDir();
+    const server = createMarshaiServer({ marshaiHome: home, dashboardOnly });
+    const client = new Client({ name: "test-client", version: "1.0.0" });
+    const [ct, st] = InMemoryTransport.createLinkedPair();
+    const dispose = vi.spyOn(LegionEngine.prototype, "dispose");
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    try {
+      await Promise.all([server.connect(st), client.connect(ct)]);
+      if (!dashboardOnly) {
+        const created = await client.callTool({
+          name: "marshai_mission",
+          arguments: { action: "create", title: "Monitored", cwd: home, auto_monitor: true },
+        });
+        expect(created.isError).not.toBe(true);
+        expect(vi.getTimerCount()).toBe(1);
+      }
+      await server.close();
+      expect(vi.getTimerCount()).toBe(0);
+      expect(dispose).toHaveBeenCalled();
+    } finally {
+      await client.close();
+      dispose.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
   it("lists tools and handles marshai_list, marshai_run, marshai_status, and marshai_resume", async () => {
     const home = makeTempDir("marshai-home-");
     const repo = makeTempDir("marshai-repo-");

@@ -564,6 +564,19 @@ export function readBoardMessages(
   options?: BoardFilter & { limit?: number },
   marshaiHome = getMarshaiHome()
 ): LegionBoardMessage[] {
+  const limit = options?.limit;
+  if (limit && Number.isSafeInteger(limit) && limit > 0) {
+    return withBoardReader(legionId, marshaiHome, (fd, stat) => {
+      const recent: LegionBoardMessage[] = [];
+      for (const line of reverseBoardLines(fd, stat.size)) {
+        const parsed = parseBoardLine(line.text);
+        if (typeof parsed?.seq !== "number" || !matchesBoardMessage(parsed, options)) continue;
+        recent.push(parsed);
+        if (recent.length === limit) break;
+      }
+      return recent.reverse();
+    }) ?? [];
+  }
   const paths = assertSafeLegionDir(legionId, marshaiHome);
   if (!assertBoardFileIfExists(paths.boardPath)) return [];
   const content = fs.readFileSync(paths.boardPath, "utf8");
@@ -583,29 +596,142 @@ export function readBoardMessages(
   return messages;
 }
 
+const BOARD_BLOCK_BYTES = 64 * 1024;
+
+class ShortBoardRead extends Error {}
+
+function readBoardBlock(fd: number, start: number, length: number): Buffer {
+  const bytes = Buffer.allocUnsafe(length);
+  let offset = 0;
+  while (offset < length) {
+    const n = fs.readSync(fd, bytes, offset, length - offset, start + offset);
+    if (!n) throw new ShortBoardRead("Legion board changed while reading.");
+    offset += n;
+  }
+  return bytes;
+}
+
+function withBoardReader<T>(
+  legionId: string, home: string, read: (fd: number, stat: fs.Stats, boardPath: string) => T
+): T | undefined {
+  const { boardPath } = assertSafeLegionDir(legionId, home);
+  const before = assertBoardFileIfExists(boardPath);
+  if (!before) return;
+  const fd = fs.openSync(boardPath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) |
+    (fs.constants.O_NONBLOCK ?? 0));
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile() || stat.dev !== before.dev || stat.ino !== before.ino) {
+      throw new Error("Legion board changed while opening.");
+    }
+    try {
+      return read(fd, stat, boardPath);
+    } catch (error) {
+      // Readers run without the writer lock. A concurrent tail repair may have shortened the file.
+      if (!(error instanceof ShortBoardRead)) throw error;
+      return read(fd, fs.fstatSync(fd), boardPath);
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function* reverseBoardLines(fd: number, size: number) {
+  let parts: Buffer[] = [];
+  for (let end = size; end > 0;) {
+    const start = Math.max(0, end - BOARD_BLOCK_BYTES);
+    const block = readBoardBlock(fd, start, end - start);
+    for (let right = block.length; right > 0;) {
+      const lf = block.lastIndexOf(0x0a, right - 1);
+      parts.push(block.subarray(lf + 1, right));
+      if (lf >= 0 || start === 0) {
+        const bytes = parts.length === 1 ? parts[0] : Buffer.concat(parts.reverse());
+        yield { start: start + lf + 1, text: bytes.toString("utf8") };
+        parts = [];
+      }
+      right = lf;
+    }
+    end = start;
+  }
+}
+
+function lastBoardSeq(fd: number, size: number, repair: boolean): number {
+  for (const line of reverseBoardLines(fd, size)) {
+    const message = parseBoardLine(line.text);
+    if (repair && line.start < size) {
+      // Only the unterminated suffix may be repaired. Keep even malformed older rows byte-for-byte.
+      if (message === undefined) fs.ftruncateSync(fd, line.start);
+      else fs.writeFileSync(fd, "\n");
+    }
+    repair = false;
+    if (typeof message?.seq === "number") return message.seq;
+  }
+  return 0;
+}
+
 export function readLatestBoardSeq(
   legionId: string,
   marshaiHome = getMarshaiHome()
 ): number {
-  const all = readBoardMessages(legionId, undefined, marshaiHome);
-  return all.length > 0 ? all[all.length - 1]!.seq : 0;
+  return withBoardReader(legionId, marshaiHome, (fd, stat) => lastBoardSeq(fd, stat.size, false)) ?? 0;
 }
 
-function prepareBoardAppend(fd: number): number {
-  const bytes = fs.readFileSync(fd);
-  let end = bytes.length;
-  while (end > 0) {
-    const start = bytes.lastIndexOf("\n", end - 1) + 1;
-    const message = parseBoardLine(bytes.toString("utf8", start, end));
-    if (end === bytes.length && start < end) {
-      // A crash can leave a complete record missing only its delimiter, or split a UTF-8 character.
-      if (message === undefined) fs.ftruncateSync(fd, start);
-      else fs.writeFileSync(fd, "\n");
+function scanBoard(fd: number, start: number, size: number, visit: (message: LegionBoardMessage) => void) {
+  let parts: Buffer[] = [];
+  const accept = (bytes: Buffer) => {
+    const message = parseBoardLine(bytes.toString("utf8"));
+    if (typeof message?.seq === "number") visit(message);
+  };
+  for (let pos = start; pos < size; pos += BOARD_BLOCK_BYTES) {
+    const block = readBoardBlock(fd, pos, Math.min(BOARD_BLOCK_BYTES, size - pos));
+    let left = 0;
+    while (left < block.length) {
+      const lf = block.indexOf(0x0a, left);
+      if (lf < 0) {
+        parts.push(block.subarray(left));
+        break;
+      }
+      const tail = block.subarray(left, lf);
+      accept(parts.length ? Buffer.concat([...parts, tail]) : tail);
+      parts = [];
+      left = lf + 1;
     }
-    if (typeof message?.seq === "number") return message.seq + 1;
-    end = start - 1;
   }
-  return 1;
+  if (parts.length) accept(Buffer.concat(parts));
+}
+
+// The append-only prefix is reusable only at a complete line boundary. Probe both ends
+// on growth so replacement, truncation and tail repair can fall back to a cold scan.
+function boardBoundary(fd: number, size: number): Buffer {
+  if (size <= 2048) return readBoardBlock(fd, 0, size);
+  return Buffer.concat([readBoardBlock(fd, 0, 1024), readBoardBlock(fd, size - 1024, 1024)]);
+}
+
+export function createBoardIndex<T>(empty: () => T) {
+  const cache = new Map<string, { stat: fs.Stats; boundary: Buffer; context: string; state: T }>();
+  return (legionId: string, home: string, context: string, add: (state: T, message: LegionBoardMessage) => void): T =>
+    withBoardReader(legionId, home, (fd, stat, boardPath) => {
+      const prev = cache.get(boardPath);
+      cache.delete(boardPath);
+      const sameFile = prev && prev.context === context && prev.stat.dev === stat.dev &&
+        prev.stat.ino === stat.ino && prev.stat.birthtimeMs === stat.birthtimeMs;
+      if (sameFile && stat.size === prev.stat.size && stat.mtimeMs === prev.stat.mtimeMs &&
+          stat.ctimeMs === prev.stat.ctimeMs) {
+        cache.set(boardPath, prev);
+        return prev.state;
+      }
+      const growing = sameFile && stat.size > prev.stat.size &&
+        boardBoundary(fd, prev.stat.size).equals(prev.boundary);
+      const state = growing ? prev.state : empty();
+      scanBoard(fd, growing ? prev.stat.size : 0, stat.size, message => add(state, message));
+      const boundary = boardBoundary(fd, stat.size);
+      const after = fs.fstatSync(fd);
+      if (boundary.at(-1) === 0x0a && stat.size === after.size && stat.ctimeMs === after.ctimeMs) {
+        if (cache.size >= 100) cache.delete(cache.keys().next().value!);
+        cache.set(boardPath, { stat, boundary, context, state });
+      }
+      return state;
+    }) ?? empty();
 }
 
 /** Callers hold the legion lock across tail repair, sequence allocation and append. */
@@ -623,10 +749,11 @@ export function appendBoardMessage(
     (fs.constants.O_NOFOLLOW ?? 0);
   const fd = fs.openSync(paths.boardPath, flags, 0o600);
   try {
-    if (!fs.fstatSync(fd).isFile()) {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile()) {
       throw new Error(`Expected regular file for legion board: ${paths.boardPath}`);
     }
-    const entry: LegionBoardMessage = { ...draft, seq: prepareBoardAppend(fd), legionId };
+    const entry: LegionBoardMessage = { ...draft, seq: lastBoardSeq(fd, stat.size, true) + 1, legionId };
     fs.writeFileSync(fd, `${JSON.stringify(entry)}\n`, "utf8");
     return entry;
   } finally {

@@ -238,11 +238,18 @@ describe("waitForTasks", () => {
 
   it.each(["completion", "timeout"])("rejects log read errors during %s and releases the wait", async trigger => {
     const { home, record, wait, notify, close } = startWatchedWait(10);
-    const read = fs.readFileSync;
+    const read = fs.readSync;
+    const log = fs.statSync(record.logPath);
+    let failedFd: number | undefined;
+    const closeFile = vi.spyOn(fs, "closeSync");
     const failure = new Error("log read failed");
-    vi.spyOn(fs, "readFileSync").mockImplementation((file, options) => {
-      if (file === record.logPath) throw failure;
-      return read(file, options);
+    vi.spyOn(fs, "readSync").mockImplementation((fd, buffer, offset, length, position) => {
+      const file = fs.fstatSync(fd);
+      if (file.dev === log.dev && file.ino === log.ino) {
+        failedFd = fd;
+        throw failure;
+      }
+      return read(fd, buffer, offset, length, position);
     });
     if (trigger === "completion") {
       saveTask({ ...record, status: "failed" }, home);
@@ -251,6 +258,7 @@ describe("waitForTasks", () => {
       vi.advanceTimersByTime(10);
     }
     await expect(wait).rejects.toBe(failure);
+    expect(closeFile).toHaveBeenCalledWith(failedFd);
     expect(close).toHaveBeenCalledTimes(1);
     expect(vi.getTimerCount()).toBe(0);
   });

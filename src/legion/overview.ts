@@ -1,36 +1,57 @@
 import { memberInterventions } from "./intervention.js";
-import { detectLegionStall } from "./monitor.js";
+import { BoardActivity, detectLegionStall, type LegionStallThresholds } from "./monitor.js";
 import {
-  loadMembers, loadPlan, loadView, loadWargame, loadWargameVerdict, readBoardMessages,
+  createBoardIndex, loadMembers, loadPlan, loadView, loadWargame, loadWargameVerdict,
 } from "./store.js";
 import type {
   LegionBoardMessage, LegionMember, LegionOverview, LegionRecord, LegionScreenshotRef,
 } from "./types.js";
 import { buildMatrix, verdictSummary } from "./wargame.js";
 
-export function computeCounts(
-  members: readonly LegionMember[], messages: readonly LegionBoardMessage[]
-): LegionOverview["counts"] {
+const readIndex = createBoardIndex(() => ({
+  messages: 0,
+  doneCount: 0,
+  latestMessages: [] as LegionBoardMessage[],
+  recentScreenshots: [] as LegionScreenshotRef[],
+  activity: new BoardActivity(),
+}));
+
+export function readBoardStats(
+  legion: LegionRecord, home: string, members: readonly LegionMember[], thresholds?: LegionStallThresholds
+) {
+  // Past @all, shard and channel mentions are resolved against the current roster.
+  const context = JSON.stringify([members.map(m => [m.name, m.status === "killed"]), legion.channels]);
+  const board = readIndex(legion.legionId, home, context, (state, message) => {
+    state.messages++;
+    if (message.tags?.includes("done")) state.doneCount++;
+    state.latestMessages.push(message);
+    if (state.latestMessages.length > 20) state.latestMessages.shift();
+    if (message.screenshots?.length) {
+      state.recentScreenshots = [...message.screenshots.slice(0, 12), ...state.recentScreenshots].slice(0, 12);
+    }
+    state.activity.observe(message, members, legion.channels);
+  });
+  const stalls = detectLegionStall({ marshaiHome: home, members, messages: board.activity, thresholds });
   const workers = members.filter(m => m.role !== "coordinator");
-  return {
+  const counts: LegionOverview["counts"] = {
     total: workers.length,
     working: workers.filter(m => m.status === "working").length,
     waiting: workers.filter(m => m.status === "waiting").length,
     waitingForHuman: workers.filter(m => m.status === "waiting_for_human").length,
     stopped: workers.filter(m => m.status === "stopped").length,
     killed: workers.filter(m => m.status === "killed").length,
-    messages: messages.length,
-    doneCount: messages.filter(m => m.tags.includes("done")).length,
+    messages: board.messages,
+    doneCount: board.doneCount,
   };
+  return { counts, stalls, latestMessages: board.latestMessages, recentScreenshots: board.recentScreenshots };
 }
 
 export function readLegionSummary(legion: LegionRecord, home: string) {
   const { legionId } = legion;
   const members = loadMembers(legionId, home);
   const plan = loadPlan(legionId, home);
-  const messages = readBoardMessages(legionId, undefined, home);
-  const counts = computeCounts(members, messages);
-  const stalls = detectLegionStall({ marshaiHome: home, members, messages, channels: legion.channels });
+  const stats = readBoardStats(legion, home, members);
+  const { counts } = stats;
   let progressPct = 0;
   if (plan && plan.steps.length > 0) {
     const done = plan.steps.filter(s => s.status === "done" || s.status === "skipped").length;
@@ -41,20 +62,14 @@ export function readLegionSummary(legion: LegionRecord, home: string) {
     const inactive = counts.waiting + counts.stopped + counts.killed;
     progressPct = Math.min(99, Math.round((inactive / counts.total) * 100));
   }
-  return { legion, members, plan, messages, counts, stalls, progressPct };
+  return { legion, members, plan, ...stats, progressPct };
 }
 
 export function readLegionOverview(legion: LegionRecord, home: string, editorScheme?: string): LegionOverview {
-  const { messages, ...summary } = readLegionSummary(legion, home);
-  const recentScreenshots: LegionScreenshotRef[] = [];
-  for (let i = messages.length - 1; i >= 0 && recentScreenshots.length < 12; i--) {
-    for (const shot of messages[i].screenshots) {
-      recentScreenshots.push(shot);
-      if (recentScreenshots.length >= 12) break;
-    }
-  }
+  const { latestMessages, recentScreenshots, ...summary } = readLegionSummary(legion, home);
   const overview: LegionOverview = {
-    ...summary, view: loadView(legion.legionId, home), recentScreenshots, latestMessages: messages.slice(-20),
+    ...summary, view: loadView(legion.legionId, home),
+    ...structuredClone({ latestMessages, recentScreenshots }),
     humanInterventions: memberInterventions(summary.members, home, editorScheme),
   };
   if (legion.kind === "wargame") {

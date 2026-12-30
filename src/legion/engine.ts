@@ -47,8 +47,8 @@ import {
   validateMemberName,
 } from "./mentions.js";
 import { activeMemberTakeovers, blockedByHuman, checkoutLease, persistPromptTakeover } from "./intervention.js";
-import { computeCounts, readLegionOverview } from "./overview.js";
-import { detectLegionStall, type LegionStallThresholds } from "./monitor.js";
+import { readBoardStats, readLegionOverview } from "./overview.js";
+import type { LegionStallThresholds } from "./monitor.js";
 import {
   appendBoardMessage,
   assertSafeLegionDir,
@@ -455,12 +455,18 @@ export async function waitForLegionBoard(
 
 const MAX_INLINE_OUTCOME_CHARS = 1500;
 
+function taskOutcomeStatus(task: TaskRecord) {
+  return task.status === "completed" && task.result ? task.result.status : task.status;
+}
+
+function formatOutcomeText(tag: LegionTag, text: string): string {
+  // Board readers also recognize tags quoted inside a worker's report.
+  return `[${tag}] ${tag === "done" ? text : text.replace(/\[done\]/gi, "(done)")}`;
+}
+
 function formatTaskOutcomeSnippet(task: TaskRecord): string {
-  const tags: string[] = [];
-  if (task.status === "completed") tags.push("[done]");
-  else if (task.status === "timed_out") tags.push("[stall]");
-  else if (task.status === "failed" && isQuotaErrorText(task.error)) tags.push("[quota]");
-  else tags.push("[checkpoint]");
+  const status = taskOutcomeStatus(task);
+  const tag = taskOutcomeTag(task);
 
   const structuredSummary = task.result?.summary?.trim();
   const errorText = task.error?.trim();
@@ -480,14 +486,22 @@ function formatTaskOutcomeSnippet(task: TaskRecord): string {
       body = rawFull;
     }
   } else {
-    body = `Task finished with status=${task.status}.`;
+    body = `Task finished with status=${status}.`;
   }
 
-  const lines = [`${tags.join(" ")} Task \`${task.taskId}\` (${task.status}): ${body}`];
+  const lines = [formatOutcomeText(tag, `Task \`${task.taskId}\` (${status}): ${body}`)];
   if ((truncated || (!structuredSummary && rawFull && rawFull.length > 600)) && task.outputPath) {
     lines.push(`Full output: ${task.outputPath}`);
   }
   return lines.join("\n");
+}
+
+function taskOutcomeTag(task: TaskRecord): LegionTag {
+  const status = taskOutcomeStatus(task);
+  if (status === "completed") return "done";
+  if (status === "timed_out") return "stall";
+  if (status === "failed" && isQuotaErrorText(task.error)) return "quota";
+  return "checkpoint";
 }
 
 function buildBranchNameForMember(memberName: string): string {
@@ -503,7 +517,6 @@ export class LegionEngine {
   private readonly watchers = new Set<Promise<void>>();
   private readonly legionLocks = new Map<string, Promise<void>>();
   private readonly stallMonitors = new Map<string, NodeJS.Timeout>();
-  private readonly emittedStallKeys = new Map<string, Set<string>>();
   private readonly boardEventListeners = new Set<(event: LegionBoardEvent) => void>();
 
   constructor(options: LegionEngineOptions) {
@@ -583,7 +596,6 @@ export class LegionEngine {
       clearInterval(timer);
     }
     this.stallMonitors.clear();
-    this.emittedStallKeys.clear();
   }
 
   private getHome(): string {
@@ -721,15 +733,7 @@ export class LegionEngine {
     const members = loadMembers(legionId, home);
     const plan = loadPlan(legionId, home);
     const view = loadView(legionId, home);
-    const messages = readBoardMessages(legionId, undefined, home);
-    const stalls = detectLegionStall({
-      marshaiHome: home,
-      members,
-      messages,
-      channels: legion.channels,
-      thresholds,
-    });
-    const counts = computeCounts(members, messages);
+    const { counts, stalls } = readBoardStats(legion, home, members, thresholds);
     return { legion, members, plan, view, counts, stalls };
   }
 
@@ -925,7 +929,7 @@ export class LegionEngine {
     task: TaskRecord,
     home: string
   ): boolean {
-    if (task.status !== "completed") return false;
+    if (taskOutcomeStatus(task) !== "completed") return false;
     const taskStartMs = Date.parse(task.createdAt) || 0;
     const authored = readBoardMessages(legionId, { author: memberName, limit: 20 }, home);
     return authored.some(
@@ -1174,11 +1178,11 @@ export class LegionEngine {
       if (readBoardMessages(legionId, { author: member.name }, home).some(m =>
         m.taskId === task.taskId && (m.kind === "completion" || m.kind === "stall")
       )) continue;
-      const tag = quotaHit(task) ? "quota" : task.status === "completed" ? "done" :
-        task.status === "timed_out" ? "stall" : "checkpoint";
+      const tag = quotaHit(task) ? "quota" : taskOutcomeTag(task);
+      const summary = task.result?.summary?.trim().slice(0, MAX_INLINE_OUTCOME_CHARS);
       const message = appendBoardMessage(legionId, {
         author: member.name, channel: "main", kind: tag === "stall" ? "stall" : "completion",
-        text: `[${tag}] ${task.status} ${task.result?.summary?.trim().slice(0, 1500) ?? ""}`.trim(),
+        text: formatOutcomeText(tag, `${taskOutcomeStatus(task)} ${summary ?? ""}`.trim()),
         mentions: [], channelMentions: [], citations: [], tags: [tag], screenshots: [],
         taskId: task.taskId, timestamp: now,
       }, home);
@@ -1950,7 +1954,7 @@ export class LegionEngine {
         channel: this.resolveMemberPostChannel(legion, updated),
         kind: promptNotice ? "takeover" : task.status === "timed_out" ? "stall" : "completion",
         taskId: task.taskId,
-      });
+      }, promptNotice ? undefined : taskOutcomeTag(task));
     });
 
     if (event) await this.publishBoardEvent(event, event.message.kind !== "takeover", true);
@@ -2227,14 +2231,7 @@ export class LegionEngine {
                 mentions: [],
                 channelMentions: [],
                 citations: [],
-                tags:
-                  task.status === "completed"
-                    ? ["done"]
-                    : task.status === "timed_out"
-                      ? ["stall"]
-                      : isQuotaErrorText(task.error)
-                        ? ["quota"]
-                        : ["checkpoint"],
+                tags: [taskOutcomeTag(task)],
                 screenshots: [],
                 taskId: task.taskId,
                 timestamp: new Date().toISOString(),
@@ -2880,7 +2877,7 @@ export class LegionEngine {
     return { message: event.message, recipients: event.recipients, wakePromise };
   }
 
-  private appendMessageLocked(legion: LegionRecord, params: PostMessageParams): LegionBoardEvent {
+  private appendMessageLocked(legion: LegionRecord, params: PostMessageParams, outcomeTag?: LegionTag): LegionBoardEvent {
     const home = this.getHome();
     const channel = params.channel ? validateChannelName(params.channel) : "main";
     if (!legion.channels.some((c) => c.name === channel)) {
@@ -2902,7 +2899,7 @@ export class LegionEngine {
         mentions: parsed.mentions,
         channelMentions: parsed.channelMentions,
         citations: parsed.citations,
-        tags: parsed.tags,
+        tags: outcomeTag ? [outcomeTag] : parsed.tags,
         screenshots: parsed.screenshots,
         ...(params.taskId ? { taskId: params.taskId } : {}),
         timestamp: now,
@@ -3177,7 +3174,6 @@ export class LegionEngine {
     const seen = new Set<string>();
     const alertKey = (finding: LegionStallFinding) =>
       `${finding.kind}:${finding.member ?? ""}:${finding.seq ?? ""}`;
-    this.emittedStallKeys.set(legionId, seen);
     let inFlight = false;
     let timer!: NodeJS.Timeout;
 
@@ -3241,7 +3237,6 @@ export class LegionEngine {
       clearInterval(existing);
       this.stallMonitors.delete(legionId);
     }
-    this.emittedStallKeys.delete(legionId);
   }
 
   checkStall(
@@ -3251,16 +3246,8 @@ export class LegionEngine {
     const home = this.getHome();
     const legion = this.requireLegion(legionId);
     const members = loadMembers(legionId, home);
-    const messages = readBoardMessages(legionId, undefined, home);
-    return {
-      stalls: detectLegionStall({
-        marshaiHome: home,
-        members,
-        messages,
-        channels: legion.channels,
-        thresholds,
-      }),
-    };
+    const { stalls } = readBoardStats(legion, home, members, thresholds);
+    return { stalls };
   }
 
   finishLegion(legionId: string, summary?: string): LegionRecord {

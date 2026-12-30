@@ -279,17 +279,58 @@ export function listTasks(
   return listTasksDetailed(limit, marshaiHome).tasks;
 }
 
+const LOG_TAIL_MAX_BYTES = 512 * 1024;
+const LOG_TAIL_CHUNK_BYTES = 16 * 1024;
+
 export function readLogTail(logPath: string, lines = 40): string {
-  if (lines <= 0 || !fs.lstatSync(logPath, { throwIfNoEntry: false })?.isFile()) {
-    return "";
+  if (lines <= 0) return "";
+  let fd: number | undefined;
+  try {
+    const pre = fs.lstatSync(logPath, { throwIfNoEntry: false });
+    if (!pre?.isFile()) return "";
+    fd = fs.openSync(
+      logPath,
+      fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0)
+    );
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile() || stat.dev !== pre.dev || stat.ino !== pre.ino) return "";
+
+    const chunks: Buffer[] = [];
+    const floor = Math.max(0, stat.size - LOG_TAIL_MAX_BYTES);
+    let end = stat.size;
+    while (end > floor && lines > 0) {
+      const start = Math.max(floor, end - LOG_TAIL_CHUNK_BYTES);
+      const chunk = Buffer.allocUnsafe(end - start);
+      let offset = 0;
+      while (offset < chunk.length) {
+        const n = fs.readSync(fd, chunk, offset, chunk.length - offset, start + offset);
+        if (!n) return "";
+        offset += n;
+      }
+
+      // A final LF terminates the last line without starting another one.
+      let from = 0;
+      for (let i = chunk.length - 1; i >= 0; i--) {
+        if (chunk[i] === 0x0a && start + i !== stat.size - 1 && --lines === 0) {
+          from = i + 1;
+          break;
+        }
+      }
+      chunks.push(chunk.subarray(from));
+      end = start;
+    }
+    const tail = Buffer.concat(chunks.reverse());
+    let first = 0;
+    // An oversized line can cross the byte budget in the middle of a UTF-8 character.
+    if (end > 0 && lines > 0) {
+      while (first < tail.length && (tail[first] & 0xc0) === 0x80) first++;
+    }
+    return tail.toString("utf8", first).replace(/\r\n/g, "\n").replace(/\n$/, "");
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ELOOP") return "";
+    throw error;
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
   }
-  const content = fs.readFileSync(logPath, "utf8");
-  if (!content) {
-    return "";
-  }
-  const split = content.replace(/\r\n/g, "\n").split("\n");
-  if (split.at(-1) === "") {
-    split.pop();
-  }
-  return split.slice(-lines).join("\n");
 }
