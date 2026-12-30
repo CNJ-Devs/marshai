@@ -103,7 +103,21 @@ async function fixture(options: {
   run.mockClear();
   const tasks = wargame.candidates.map(candidate => loadTask(candidate.taskId!, home)!);
   const legionId = legion.legionId;
-  return { home, repo, base, runner, engine, run, respond, tasks, legion, wargame, legionId };
+  async function reviseFirstCandidate(revisedResult = tasks[0].result) {
+    const parent = tasks[0];
+    const taskId = createTaskId();
+    const { logPath, outputPath } = getTaskPaths(taskId, home);
+    vi.spyOn(runner, "resume").mockImplementationOnce(async () => {
+      const revised: TaskRecord = {
+        ...parent, kind: "resume", parentTaskId: parent.taskId, taskId, logPath, outputPath, result: revisedResult,
+      };
+      saveTask(revised, home);
+      return revised;
+    });
+    const state = await engine.reviseWargameCandidate({ legionId, candidate: "cand-1", feedback: "Revise." });
+    expect(state.wargame.candidates[0]).toMatchObject({ status: "completed", taskId });
+  }
+  return { home, repo, base, runner, engine, run, respond, tasks, legion, wargame, legionId, reviseFirstCandidate };
 }
 
 describe("read-only blind judge selection", () => {
@@ -421,6 +435,122 @@ describe("ballots and verification evidence", () => {
 });
 
 describe("Wargame judge lifecycle and persistence", { timeout: 15_000 }, () => {
+  it("publishes both overlapping judges when they finish in request order", async () => {
+    const { engine, home, legionId, run } = await fixture();
+    const params = { legionId, judgeExecutor: "codex-readonly" };
+    const runJudge = run.getMockImplementation()!;
+    let started!: () => void;
+    let release!: () => void;
+    const secondStarted = new Promise<void>(resolve => { started = resolve; });
+    const firstPublished = new Promise<void>(resolve => { release = resolve; });
+    run.mockImplementationOnce(async input => {
+      await secondStarted;
+      return runJudge(input);
+    }).mockImplementationOnce(async input => {
+      started();
+      await firstPublished;
+      return runJudge(input);
+    });
+    const first = engine.judgeWargame({ ...params, randomInt: () => 0 });
+    const second = engine.judgeWargame({ ...params, randomInt: () => 1 });
+    const earlier = verdictOf(await first);
+    expect(loadWargameVerdict(legionId, home)).toEqual(earlier);
+    release();
+    const later = verdictOf(await second);
+    expect(later.winner).not.toBe(earlier.winner);
+    expect(loadWargameVerdict(legionId, home)).toEqual(later);
+  });
+
+  it("allows an in-flight judge to publish when the next judge request fails", async () => {
+    const { engine, home, legionId, run, respond } = await fixture();
+    const params = { legionId, judgeExecutor: "codex-readonly" };
+    const runJudge = run.getMockImplementation()!;
+    run.mockImplementationOnce(async input => {
+      const task = await runJudge(input);
+      await expect(engine.judgeWargame({ legionId, judgeExecutor: "codex" })).rejects.toThrow(/read-only/);
+      respond.mockReturnValueOnce(result(JSON.stringify(ballot("Entry unknown"))));
+      await expect(engine.judgeWargame(params)).rejects.toThrow(/Unknown blind/);
+      return task;
+    });
+    const valid = verdictOf(await engine.judgeWargame(params));
+    expect(valid.stale_snapshot).toBeUndefined();
+    expect(loadWargameVerdict(legionId, home)).toEqual(valid);
+  });
+
+  it("rejects publication after a revision even when the new task produces identical evidence", async () => {
+    const { engine, home, legionId, run, reviseFirstCandidate } = await fixture();
+    const runJudge = run.getMockImplementation()!;
+    run.mockImplementationOnce(async input => {
+      const task = await runJudge(input);
+      await reviseFirstCandidate();
+      return task;
+    });
+    const late = verdictOf(await engine.judgeWargame({ legionId, judgeExecutor: "codex-readonly" }));
+    const { legion, wargame } = engine.getWargameStatus(legionId);
+    expect(freezeCandidateSnapshots(legion, wargame, home).digest).toBe(late.snapshot_digest);
+    expect(late.stale_snapshot).toBe(true);
+    expect(loadWargameVerdict(legionId, home)).toBeNull();
+  });
+
+  it.each(["a candidate revision", "the same snapshot"])(
+    "keeps the newer verdict for %s when an older judge finishes last", async scenario => {
+      const { engine, home, legionId, reviseFirstCandidate, runner, run } = await fixture();
+      const other = new LegionEngine({ marshaiHome: home, runner });
+      const params = { legionId, judgeExecutor: "codex-readonly" };
+      const runJudge = run.getMockImplementation()!;
+      let newer!: WargameVerdict;
+      run.mockImplementationOnce(async input => {
+        const task = await runJudge(input);
+        if (scenario === "a candidate revision") await reviseFirstCandidate(result("Revised solution."));
+        newer = verdictOf(await other.judgeWargame({ ...params, randomInt: () => 1 }));
+        expect(newer.stale_snapshot).toBeUndefined();
+        expect(loadWargameVerdict(legionId, home)).toEqual(newer);
+        return task;
+      });
+
+      const late = verdictOf(await engine.judgeWargame({ ...params, randomInt: () => 0 }));
+      expect(late).toMatchObject({ winner: "cand-2", stale_snapshot: true });
+      expect(newer.winner).toBe("cand-1");
+      expect(loadWargameVerdict(legionId, home)).toEqual(newer);
+      const summary = engine.getWargameStatus(legionId).verdict;
+      expect(summary?.verdict_id).toBe(newer.verdict_id);
+      expect(engine.buildWargameMatrix(legionId).verdict).toEqual(summary);
+      const overview = engine.buildOverview(legionId).wargame!;
+      expect(overview.verdict).toEqual(newer);
+      expect(overview.matrix.verdict).toEqual(summary);
+    }
+  );
+
+  it("keeps the previous verdict when the working tree changes during a re-judge", async () => {
+    const { engine, home, legionId, tasks, respond } = await fixture();
+    const params = { legionId, judgeExecutor: "codex-readonly" };
+    const previous = verdictOf(await engine.judgeWargame(params));
+    respond.mockImplementationOnce(() => {
+      fs.writeFileSync(path.join(tasks[0].worktreePath!, "source"), "changed during evaluation");
+      return result(JSON.stringify(ballot()));
+    });
+    const late = verdictOf(await engine.judgeWargame(params));
+    expect(late.stale_snapshot).toBe(true);
+    expect(loadWargameVerdict(legionId, home)).toEqual(previous);
+  });
+
+  it("refuses a redirected judge generation during publication and reservation", async () => {
+    const { engine, home, repo, legionId, respond } = await fixture();
+    const { judgeGenerationPath } = getLegionPaths(legionId, home);
+    const outside = path.join(repo, "sentinel");
+    fs.writeFileSync(outside, "untouched");
+    respond.mockImplementationOnce(() => {
+      fs.unlinkSync(judgeGenerationPath);
+      fs.symlinkSync(outside, judgeGenerationPath);
+      return result(JSON.stringify(ballot()));
+    });
+    const params = { legionId, judgeExecutor: "codex-readonly" };
+    await expect(engine.judgeWargame(params)).rejects.toThrow(/symlink/);
+    await expect(engine.judgeWargame(params)).rejects.toThrow(/symlink/);
+    expect(loadWargameVerdict(legionId, home)).toBeNull();
+    expect(fs.readFileSync(outside, "utf8")).toBe("untouched");
+  });
+
   it("returns running IDs on a short wait and synthesizes a real runner's structured output after completion", async () => {
     const { home, repo, legionId, tasks } = await fixture({ statuses: ["running", "completed"] });
     saveTask({ ...tasks[0], status: "completed" }, home);

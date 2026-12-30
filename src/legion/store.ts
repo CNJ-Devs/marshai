@@ -70,6 +70,7 @@ export interface LegionPaths {
   planPath: string;
   dagPath: string;
   wargamePath: string;
+  judgeGenerationPath: string;
   verdictPath: string;
   viewPath: string;
   boardPath: string;
@@ -134,6 +135,7 @@ export function getLegionPaths(
     planPath: path.join(legionDir, "plan.json"),
     dagPath: path.join(legionDir, "dag.json"),
     wargamePath: path.join(legionDir, "wargame.json"),
+    judgeGenerationPath: path.join(legionDir, ".judge-generation"),
     verdictPath: path.join(legionDir, "verdict.json"),
     viewPath: path.join(legionDir, "view.json"),
     boardPath: path.join(legionDir, "board.jsonl"),
@@ -475,6 +477,26 @@ export function loadWargame(legionId: string, marshaiHome = getMarshaiHome()): W
   return record;
 }
 
+// The dashboard exposes wargame.json and verdict.json verbatim, including during a re-judge.
+const JudgeGenerations = z.object({
+  issued: z.number().int().nonnegative().safe(),
+  closedThrough: z.number().int().nonnegative().safe(),
+  verdictId: z.string().optional(),
+}).refine(state => state.closedThrough <= state.issued);
+
+export function loadJudgeGenerations(legionId: string, marshaiHome = getMarshaiHome()): z.infer<typeof JudgeGenerations> {
+  const { judgeGenerationPath } = assertSafeLegionDir(legionId, marshaiHome);
+  return readJsonSafe(judgeGenerationPath, "Wargame judge generations", value => JudgeGenerations.parse(value))
+    ?? { issued: 0, closedThrough: 0 };
+}
+
+export function saveJudgeGenerations(
+  legionId: string, state: z.infer<typeof JudgeGenerations>, marshaiHome = getMarshaiHome()
+): void {
+  const { judgeGenerationPath } = assertSafeLegionDir(legionId, marshaiHome);
+  writeJsonAtomic(judgeGenerationPath, JudgeGenerations.parse(state), "Wargame judge generations");
+}
+
 export function saveWargameVerdict(
   legionId: string, verdict: WargameVerdict, marshaiHome = getMarshaiHome()
 ): void {
@@ -508,48 +530,51 @@ export function loadView(
   return readJsonSafe<LegionView>(paths.viewPath, "legion view");
 }
 
+function assertBoardFileIfExists(boardPath: string): fs.Stats | undefined {
+  const stat = fs.lstatSync(boardPath, { throwIfNoEntry: false });
+  if (stat?.isSymbolicLink()) throw new Error(`Refusing symlink for legion board: ${boardPath}`);
+  if (stat && !stat.isFile()) throw new Error(`Expected regular file for legion board: ${boardPath}`);
+  return stat;
+}
+
+function parseBoardLine(rawLine: string): LegionBoardMessage | undefined {
+  const line = rawLine.trim();
+  if (!line) return;
+  try {
+    return JSON.parse(line);
+  } catch {
+    return;
+  }
+}
+
+interface BoardFilter {
+  channel?: string;
+  sinceSeq?: number;
+  author?: string;
+}
+
+export function matchesBoardMessage(message: LegionBoardMessage, filter: BoardFilter): boolean {
+  return (filter.sinceSeq === undefined || message.seq > filter.sinceSeq) &&
+    (!filter.channel || message.channel === filter.channel) &&
+    (!filter.author || message.author === filter.author);
+}
+
 export function readBoardMessages(
   legionId: string,
-  options?: {
-    channel?: string;
-    sinceSeq?: number;
-    author?: string;
-    limit?: number;
-  },
+  options?: BoardFilter & { limit?: number },
   marshaiHome = getMarshaiHome()
 ): LegionBoardMessage[] {
   const paths = assertSafeLegionDir(legionId, marshaiHome);
-  assertNotSymlinkIfExists(paths.boardPath, "legion board");
-  if (!fs.existsSync(paths.boardPath)) {
-    return [];
-  }
-  const stat = fs.lstatSync(paths.boardPath);
-  if (!stat.isFile()) {
-    throw new Error(`Expected regular file for legion board: ${paths.boardPath}`);
-  }
+  if (!assertBoardFileIfExists(paths.boardPath)) return [];
   const content = fs.readFileSync(paths.boardPath, "utf8");
   if (!content) return [];
 
   const messages: LegionBoardMessage[] = [];
   for (const rawLine of content.split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (!line) continue;
-    try {
-      const parsed = JSON.parse(line) as LegionBoardMessage;
-      if (typeof parsed.seq !== "number") continue;
-      if (options?.sinceSeq !== undefined && parsed.seq <= options.sinceSeq) {
-        continue;
-      }
-      if (options?.channel && parsed.channel !== options.channel) {
-        continue;
-      }
-      if (options?.author && parsed.author !== options.author) {
-        continue;
-      }
-      messages.push(parsed);
-    } catch {
-      // Skip partial/corrupt trailing line safely.
-    }
+    const parsed = parseBoardLine(rawLine);
+    if (typeof parsed?.seq !== "number") continue;
+    if (options && !matchesBoardMessage(parsed, options)) continue;
+    messages.push(parsed);
   }
 
   if (options?.limit !== undefined && options.limit >= 0) {
@@ -566,21 +591,33 @@ export function readLatestBoardSeq(
   return all.length > 0 ? all[all.length - 1]!.seq : 0;
 }
 
+function prepareBoardAppend(fd: number): number {
+  const bytes = fs.readFileSync(fd);
+  let end = bytes.length;
+  while (end > 0) {
+    const start = bytes.lastIndexOf("\n", end - 1) + 1;
+    const message = parseBoardLine(bytes.toString("utf8", start, end));
+    if (end === bytes.length && start < end) {
+      // A crash can leave a complete record missing only its delimiter, or split a UTF-8 character.
+      if (message === undefined) fs.ftruncateSync(fd, start);
+      else fs.writeFileSync(fd, "\n");
+    }
+    if (typeof message?.seq === "number") return message.seq + 1;
+    end = start - 1;
+  }
+  return 1;
+}
+
+/** Callers hold the legion lock across tail repair, sequence allocation and append. */
 export function appendBoardMessage(
   legionId: string,
   draft: Omit<LegionBoardMessage, "seq" | "legionId">,
   marshaiHome = getMarshaiHome()
 ): LegionBoardMessage {
   const paths = ensureLegionDir(legionId, marshaiHome);
-  assertNotSymlinkIfExists(paths.boardPath, "legion board");
-  const nextSeq = readLatestBoardSeq(legionId, marshaiHome) + 1;
-  const entry: LegionBoardMessage = {
-    ...draft,
-    seq: nextSeq,
-    legionId,
-  };
+  assertBoardFileIfExists(paths.boardPath);
   const flags =
-    fs.constants.O_WRONLY |
+    fs.constants.O_RDWR |
     fs.constants.O_CREAT |
     fs.constants.O_APPEND |
     (fs.constants.O_NOFOLLOW ?? 0);
@@ -589,9 +626,10 @@ export function appendBoardMessage(
     if (!fs.fstatSync(fd).isFile()) {
       throw new Error(`Expected regular file for legion board: ${paths.boardPath}`);
     }
+    const entry: LegionBoardMessage = { ...draft, seq: prepareBoardAppend(fd), legionId };
     fs.writeFileSync(fd, `${JSON.stringify(entry)}\n`, "utf8");
+    return entry;
   } finally {
     fs.closeSync(fd);
   }
-  return entry;
 }
