@@ -22,6 +22,7 @@ import {
 
 const { makeTempDir, cleanupTempDirs } = createTempTracker();
 afterEach(() => {
+  vi.useRealTimers();
   vi.restoreAllMocks();
   cleanupTempDirs();
 });
@@ -174,6 +175,59 @@ describe("non-intrusive intervention detection", () => {
       reasonCode: "workspace_trust", remediation: { command: getCliWorkspaceTrustPolicy(adapter).trustCommand },
     });
     expect(JSON.stringify(result)).not.toContain("--skip-git-repo-check");
+    for (const direct of [blocked(question), { ...blocked(), summary: question }]) {
+      expect(classifyHumanIntervention({
+        ...task, status: "completed", result: direct,
+      }, { marshaiHome: home })).toMatchObject({ tier: "lightweight_auth_trust", reasonCode: "workspace_trust" });
+    }
+  });
+
+  it.each(["HTTP 401 Unauthorized", "Not logged in", "Auth required.", "Error: Unauthorized", "Code: 401"])(
+    "recognizes direct auth prompts in structured blocked completions: %s", prompt => {
+      const home = makeTempDir();
+      for (const result of [blocked(`Cannot proceed. ${prompt}`), { ...blocked(), summary: `Stopped.\n${prompt}` }]) {
+        expect(classifyHumanIntervention({
+          ...plainTask(home), status: "completed", result,
+        }, { marshaiHome: home })).toMatchObject({ tier: "lightweight_auth_trust", reasonCode: "needs_auth" });
+      }
+    }
+  );
+
+  it.each([
+    ["Workspace trust required", "workspace_trust"],
+    ["Not logged in", "needs_auth"],
+    ["HTTP 401 Unauthorized", "needs_auth"],
+  ])("ignores logged prompts only after a structured blocked completion: %s", (log, reasonCode) => {
+    const home = makeTempDir();
+    const result = {
+      ...blocked("tests/takeover.test.ts explicitly expects waitingForHuman: false. Should I change the test?"),
+      summary: "Stopped because an existing test rejects the behavior requested by #84.",
+    };
+    const task = { ...plainTask(home), status: "completed" as const, result };
+    const options = { marshaiHome: home };
+    saveTask(task, home);
+    fs.writeFileSync(task.logPath, `Test output:\n${log}\n`);
+    expect(classifyHumanIntervention(task, options)).toMatchObject({
+      waitingForHuman: true, tier: "inline_reply", reasonCode: "blocked",
+    });
+    expect(classifyHumanIntervention({ ...task, status: "failed" }, options)).toMatchObject({ reasonCode });
+    expect(classifyHumanIntervention({
+      ...task, result: { ...result, status: "failed" },
+    }, options)).toMatchObject({ reasonCode });
+  });
+
+  it.each([
+    { summary: "Stopped because tests/takeover.test.ts rejects the workspace trust change." },
+    { blockers: ["Blocked on reviewing the unauthorized login error test."] },
+    { summary: "Code review is blocked on the unauthorized login test." },
+    { blockers: ["Error handling for unauthorized login needs a decision."] },
+    { next_steps: ["Review the test. Workspace trust required."] },
+  ])("keeps structured blocked decisions inline despite diagnostic references in %j", fields => {
+    const home = makeTempDir();
+    const result = { ...blocked("Which behavior should we keep?"), ...fields };
+    expect(classifyHumanIntervention({
+      ...plainTask(home), status: "completed", result, rawLastMessage: JSON.stringify(result),
+    }, { marshaiHome: home })).toMatchObject({ waitingForHuman: true, tier: "inline_reply", reasonCode: "blocked" });
   });
 
   it.each([

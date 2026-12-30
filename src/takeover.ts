@@ -100,29 +100,35 @@ function deepTakeover(taskId: string, managed: boolean): Intervention {
 function detectPrompt(task: TaskRecord, home: string): Intervention | undefined {
   const { result, error, status } = task;
   const blocked = result?.status === "blocked";
+  const completedBlocked = status === "completed" && blocked;
   const clean = status === "completed" && !error && !result?.blockers?.length && (!result || result.status === "completed");
   if (clean && result) return;
   const tail = (value?: string) => value?.slice(-TAIL_BYTES);
   const diagnostics = [
     tail(error), ...((result?.blockers ?? []).slice(-16).map(tail)), blocked ? tail(result?.summary) : undefined,
-    tail(task.rawLastMessage),
+    completedBlocked ? undefined : tail(task.rawLastMessage),
   ];
-  if (status !== "completed" || blocked || result?.status === "failed") diagnostics.push(logTail(task.taskId, home));
+  if (status !== "completed" || result?.status === "failed") diagnostics.push(logTail(task.taskId, home));
   const output = stripAnsi(diagnostics.filter(Boolean).join("\n")).trim();
-  // Free-form successes can describe past errors. Require a direct prompt at a sentence or line boundary.
-  const statements = clean ? output.split(/\n|(?<=[.!?])\s+/).map(part => part.trim()) : undefined;
+  // Completed responses can discuss past errors or quote prompts from the transcript.
+  const statements = clean || completedBlocked ? output.split(/\n|(?<=[.!?])\s+/).map(part => part.trim()) : undefined;
   const matches = (pattern: RegExp) => statements
     ? statements.some(part => part.search(pattern) === 0) : pattern.test(output);
   const trustHeading = statements ? statements.some(part => /^workspace trust(?:$|[.:!?]| (?:is )?required)/i.test(part))
     : /\bworkspace trust\b/i.test(output);
   if (trustHeading ||
+      (completedBlocked && matches(/not inside a trusted directory:\s*untrusted directory\b/i)) ||
       matches(/\b(?:(?:do|can|would) you |please )?trust (?:this |the )?(?:authors of (?:the )?)?(?:(?:files in|contents of) (?:this |the )?)?(?:folder|workspace|directory|project|repository)\b/i) ||
       matches(/\b(?:untrusted (?:folder|workspace|directory|project|repository)|(?:(?:this|the) )?(?:folder|workspace|directory|project) is not trusted)\b/i)) {
     return lightweight(task.adapter, "workspace_trust");
   }
-  const authFailure = statements ? statements.some(part => isAuthFailureText(part) &&
-    /^(?:not logged in|unauthorized|unauthenticated|invalid api key|login required|please run \/login|HTTP|401|\(401\)|status|code|error)/i.test(part))
-    : isAuthFailureText(output);
+  const authFailure = statements ? statements.some(part => {
+    if (!isAuthFailureText(part)) return false;
+    if (!completedBlocked && /^(?:HTTP|status|code|error)/i.test(part)) return true;
+    // A diagnostic label like "Code" can also start prose about an unrelated test.
+    const message = part.replace(/^(?:HTTP(?:\/\d(?:\.\d)?)?|status(?:[ _]?code)?|code|error)"?[\s:=]+/i, "");
+    return /^(?:not logged in|unauthorized|unauthenticated|invalid api key|login required|please run \/login|401|\(401\))/i.test(message);
+  }) : isAuthFailureText(output);
   if (authFailure || matches(/\b(?:needs_auth|not authenticated|not signed in|(?:auth(?:entication)?|sign[ -]?in) required|please (?:log in|sign in|authenticate)|no credentials (?:found|configured)|0 credentials)\b/i)) {
     return lightweight(task.adapter, "needs_auth");
   }
