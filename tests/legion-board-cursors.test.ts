@@ -35,8 +35,8 @@ function appendAfterNextSnapshot(boardPath: string, message: LegionBoardMessage)
 }
 
 afterEach(() => {
-  vi.restoreAllMocks();
   vi.useRealTimers();
+  vi.restoreAllMocks();
 });
 
 describe("Board cursors", () => {

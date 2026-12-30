@@ -34,7 +34,7 @@ import {
   buildSteerPrompt, detectGitIndexLock, hasEphemeralFlag, loadSteerOptions, saveSteerOptions, summarizeSteerDiff,
 } from "./steer.js";
 import { assertSafeTaskId, resolveSafeTaskFile } from "./ui/safe-fs.js";
-import { createTaskDir, createTaskId, derivePromptPreview, getTaskPaths, listTasksDetailed, loadTask, readLogTail, saveTask, saveTaskPrompt, type CorruptTaskEntry } from "./store.js";
+import { createTaskDir, createTaskId, derivePromptPreview, discardUnstartedTask, getTaskPaths, listTasksDetailed, loadTask, readLogTail, saveTask, saveTaskPrompt, type CorruptTaskEntry } from "./store.js";
 import { isTerminalStatus, waitForTasks } from "./wait.js";
 import { MAX_TIMER_MS, scheduleTimeout } from "./timers.js";
 import {
@@ -129,6 +129,7 @@ export function assertDelegationAllowed(
 }
 
 export interface ExecutorLegionContext {
+  commander?: TaskRecord["commander"];
   legionId: string;
   memberName: string;
   primaryChannel?: string;
@@ -192,7 +193,12 @@ function startProgressHeartbeat(
   return () => clearInterval(timer);
 }
 
-export interface RunTaskParams {
+interface TaskOwnership {
+  commander?: TaskRecord["commander"];
+  legionId?: string;
+}
+
+export interface RunTaskParams extends TaskOwnership {
   /** Internal reservation for a persisted mission dispatch. */
   taskId?: string;
   /** A supervisor must revalidate the interrupted parent instead of allocating a checkout. */
@@ -239,7 +245,7 @@ export type SteerTaskResult = {
   | { mode: "interrupt_fallback_run"; resumed_with_session: false; previous_task: TaskRecord; fallback_reason: string }
 );
 
-export interface ResumeTaskParams {
+export interface ResumeTaskParams extends TaskOwnership {
   prompt: string;
   taskId?: string;
   sessionId?: string;
@@ -259,6 +265,7 @@ export interface ResumeTaskParams {
 
 export interface ReviewTaskParams {
   expectedProfileScope?: string;
+  commander?: TaskRecord["commander"];
   cwd: string;
   executor?: string;
   base?: string;
@@ -275,7 +282,7 @@ export interface ReviewTaskParams {
   onProgress?: ProgressCallback;
 }
 
-interface ExecutionSpec {
+interface ExecutionSpec extends TaskOwnership {
   taskId: string;
   kind: TaskKind;
   executor: string;
@@ -836,6 +843,8 @@ export class TaskRunner {
       return await this.executeSpec({
         taskId,
         kind: "run",
+        commander: params.commander ?? params.legionContext?.commander,
+        legionId: params.legionId ?? params.legionContext?.legionId,
         worktreeSetup: warm?.setup,
         executor: executorName,
         adapter,
@@ -881,7 +890,7 @@ export class TaskRunner {
           if (paths && params.taskId && params.legionContext) {
             reserved = this.failReservedStartup(taskId, err, !!allocation?.rollback);
           }
-          if (paths && !reserved) fs.rmSync(paths.taskDir, { recursive: true, force: true });
+          if (paths && !reserved) discardUnstartedTask(paths);
         } finally {
           if (allocation) {
             try { allocation.rollback?.(); } finally { allocation.lease.release(); }
@@ -982,6 +991,8 @@ export class TaskRunner {
       return await this.executeSpec({
         taskId,
         kind: "resume",
+        commander: params.commander ?? params.legionContext?.commander,
+        legionId: params.legionId ?? params.legionContext?.legionId,
         executor: executorName,
         adapter,
         profile,
@@ -1018,7 +1029,7 @@ export class TaskRunner {
         onSpawned: () => { spawned = true; },
       });
     } catch (err) {
-      if (!spawned && paths) fs.rmSync(paths.taskDir, { recursive: true, force: true });
+      if (!spawned && paths) discardUnstartedTask(paths);
       throw err;
     }
   }
@@ -1227,6 +1238,7 @@ export class TaskRunner {
       return await this.executeSpec({
         taskId,
         kind: "review",
+        commander: params.commander,
         executor: executorName,
         adapter,
         profile,
@@ -1248,7 +1260,7 @@ export class TaskRunner {
         onSpawned: () => { spawned = true; },
       });
     } catch (err) {
-      if (!spawned && paths) fs.rmSync(paths.taskDir, { recursive: true, force: true });
+      if (!spawned && paths) discardUnstartedTask(paths);
       throw err;
     }
   }
@@ -1600,6 +1612,8 @@ export class TaskRunner {
 
     let record: TaskRecord = {
       taskId: input.taskId,
+      ...(input.commander && { commander: input.commander }),
+      ...(input.legionId && { legionId: input.legionId }),
       kind: input.kind,
       executor: input.executor,
       adapter: input.adapter.kind,

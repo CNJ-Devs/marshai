@@ -343,6 +343,25 @@ export function registerDashboardMcpApp(
     }
   );
 
+  server.registerTool(
+    "marshai_app_commanders",
+    {
+      title: "Dashboard: List Commanders",
+      description: "App-only Commander summaries for missions, wargames, and standalone tasks.",
+      annotations: READ_ONLY_ANNOTATIONS,
+      inputSchema: {},
+      _meta: appOnlyMeta,
+    },
+    async () => {
+      try {
+        const data = service.listCommanders();
+        return appStructuredResult(`${data.commanders.length} Commander groups`, { ...data });
+      } catch (err) {
+        return appErrorResult(err);
+      }
+    }
+  );
+
   // App-only Legion backend tools (hidden from model context).
   server.registerTool(
     "marshai_app_legions",

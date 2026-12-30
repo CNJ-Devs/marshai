@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { z } from "zod";
+import { CommanderAttributionSchema, LegionIdSchema, updateCommanderIndex } from "../commanders.js";
 import { getMarshaiHome } from "../config.js";
 import { TaskRecordSchema } from "../store.js";
 import { readBoundedTextFile, resolveSafeTaskFile, statSafeRegularFile } from "../ui/safe-fs.js";
@@ -19,9 +20,9 @@ import type {
   WargameVerdict,
 } from "./types.js";
 
-const LEGION_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/;
-// Validate only the discriminator so legacy metadata and extension fields round-trip unchanged.
+// Leave legacy extension fields untouched when validating ownership and kind.
 const LegionRecordSchema = z.object({
+  commander: CommanderAttributionSchema.optional(),
   kind: z.enum(["mission", "wargame"]).optional(),
 });
 const MAX_ACTIVITY_META_BYTES = 64 * 1024;
@@ -87,7 +88,7 @@ export function createLegionId(): string {
 }
 
 export function assertSafeLegionId(legionId: string): string {
-  if (!legionId || !LEGION_ID_RE.test(legionId)) {
+  if (!legionId || !LegionIdSchema.safeParse(legionId).success) {
     throw new Error(`Invalid legion_id "${legionId}".`);
   }
   return legionId;
@@ -362,8 +363,10 @@ export function saveLegion(
   record: LegionRecord,
   marshaiHome = getMarshaiHome()
 ): void {
+  LegionRecordSchema.parse(record);
   const paths = ensureLegionDir(record.legionId, marshaiHome);
   writeJsonAtomic(paths.metaPath, record, "legion meta");
+  updateCommanderIndex(marshaiHome, "legions", record.legionId, loadLegion);
 }
 
 export function loadLegion(
@@ -373,6 +376,7 @@ export function loadLegion(
   const paths = assertSafeLegionDir(legionId, marshaiHome);
   const record = readJsonSafe<LegionRecord>(paths.metaPath, "legion meta");
   if (!record) return null;
+  if (record.legionId !== legionId) throw new Error("Mismatched legion ID.");
   const { kind = "mission" } = LegionRecordSchema.parse(record);
   return { ...record, kind };
 }
