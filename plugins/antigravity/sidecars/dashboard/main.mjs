@@ -241,6 +241,11 @@ export function buildRouteHandlers(service) {
         }),
     },
     {
+      path: "/api/commanders",
+      method: "GET",
+      handler: () => service.listCommanders(),
+    },
+    {
       path: "/api/legions",
       method: "GET",
       handler: (data = {}) => service.listLegions(parseOptionalInt(data.limit)),
