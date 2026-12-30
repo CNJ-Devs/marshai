@@ -1,7 +1,12 @@
+import { preflight } from "exogent/adapters";
+import { classifyCliError } from "exogent/core";
+import { spawnProcessGroup, stopProcessGroup } from "exogent/process";
+import type { SessionTransport } from "exogent/session";
 import { ChildProcess, spawn } from "node:child_process";
 import { once } from "node:events";
 import fs from "node:fs";
 import path from "node:path";
+import { readSessionTurn, SessionAdapter, type SessionHooks } from "./adapters/acp.js";
 import { getAdapter } from "./adapters/index.js";
 import { parseOutputFile } from "./adapters/parse.js";
 import { getMarshaiHome, loadConfig, resolveExecutorProfile } from "./config.js";
@@ -61,6 +66,7 @@ export interface RunnerOptions {
   marshaiHome?: string;
   configPath?: string;
   spawnFn?: SpawnFn;
+  sessionHooks?: SessionHooks;
   getAdapterFn?: typeof getAdapter;
   env?: NodeJS.ProcessEnv;
   progressIntervalMs?: number;
@@ -303,6 +309,10 @@ interface ActiveExecution {
   finalizing: boolean;
   cancelTimeout?: () => void;
   killTimer?: NodeJS.Timeout;
+  group?: ReturnType<typeof spawnProcessGroup>;
+  stopping?: Promise<void>;
+  session?: SessionTransport;
+  sessionEnded?: boolean;
   completion: Promise<TaskRecord>;
 }
 
@@ -380,7 +390,10 @@ function extractSessionOwner(profile: ExecutorProfileConfig): SessionOwner {
       env[key] = val;
     }
   }
-  return { command: profile.command, env };
+  return {
+    command: profile.command, env,
+    ...(profile.adapter === "acp" || profile.executionMode === "session" ? { executionMode: "session" } : {}),
+  };
 }
 
 function assertResumeProfileCompatible(
@@ -405,6 +418,9 @@ function assertResumeProfileCompatible(
   if (!parentOwner) return;
 
   const targetOwner = extractSessionOwner(targetProfile);
+  if (parentOwner.executionMode !== targetOwner.executionMode) {
+    throw new Error("Cannot resume a task with a different session transport.");
+  }
   if (parentOwner.command !== targetOwner.command) {
     throw new Error(
       `Cannot resume task "${parentTask.taskId}" (command "${parentOwner.command}") using executor "${targetName}" (command "${targetOwner.command}").`
@@ -438,6 +454,28 @@ function signalExecutor(child: ChildProcess, signal: NodeJS.Signals, group: bool
     process.kill(-child.pid, signal);
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code !== "ESRCH") child.kill(signal);
+  }
+}
+
+function requestStop(entry: ActiveExecution, group: boolean): void {
+  if (entry.killTimer || entry.stopping) return;
+  if (entry.session) {
+    const session = entry.session;
+    const close = () => { void session.close().catch(() => {}); };
+    // A native cancellation acknowledgement does not guarantee a terminal event.
+    entry.killTimer = setTimeout(close, 5000);
+    entry.killTimer.unref();
+    void session.cancel().catch(close);
+  } else if (entry.group) {
+    entry.stopping = stopProcessGroup(entry.group, 5000).catch(() => {
+      if (entry.child.exitCode === null && entry.child.signalCode === null) entry.child.kill("SIGKILL");
+    });
+  } else {
+    signalExecutor(entry.child, "SIGTERM", group);
+    entry.killTimer = setTimeout(() => {
+      if (!entry.finalizing) signalExecutor(entry.child, "SIGKILL", group);
+    }, 5000);
+    entry.killTimer.unref();
   }
 }
 
@@ -486,6 +524,7 @@ export class TaskRunner {
   private readonly marshaiHome?: string;
   private readonly configPath?: string;
   private readonly spawnFn: SpawnFn;
+  private readonly sessionHooks?: SessionHooks;
   private readonly processGroup: boolean;
   private readonly getAdapterFn: typeof getAdapter;
   private readonly envOverride?: NodeJS.ProcessEnv;
@@ -575,6 +614,7 @@ export class TaskRunner {
     this.marshaiHome = options.marshaiHome;
     this.configPath = options.configPath;
     this.spawnFn = options.spawnFn ?? spawn;
+    this.sessionHooks = options.sessionHooks;
     // A local POSIX executor can also leave descendants editing the checkout. Only a
     // dedicated supervisor owns a detached task record. Preserve the dispatch fallback
     // on hosts that prohibit starting detached processes.
@@ -648,6 +688,26 @@ export class TaskRunner {
     return resolvedConfigPath ? loadConfig(resolvedConfigPath) : loadConfig();
   }
 
+  private preflight(cwd: string, profile: ExecutorProfileConfig, skipGitRepoCheck?: boolean): string {
+    // An injected spawn implementation owns its own CLI contract. Its cwd must still be usable.
+    const kind = profile.adapter === "acp" || this.spawnFn !== spawn ? "custom" : profile.adapter;
+    const extraArgs = (skipGitRepoCheck ?? profile.skipGitRepoCheck)
+      ? ["--skip-git-repo-check", ...(profile.extraArgs ?? [])] : profile.extraArgs;
+    const result = preflight(kind, { cwd, profile: { extraArgs } });
+    if (!result.ok) {
+      const hint = kind === "codex" && result.error.code === "permission_denied"
+        ? " For an intentional non-Git run, set skip_git_repo_check or configure --skip-git-repo-check." : "";
+      throw new Error(`Workspace preflight failed for "${cwd}". ${result.error.message}${hint}`);
+    }
+    return path.resolve(cwd);
+  }
+
+  private shouldDispatch(profile: ExecutorProfileConfig): boolean {
+    // Callbacks and external sandboxes cannot be serialized over supervisor IPC.
+    return this.supervision === "dispatch" &&
+      !((this.sessionHooks || this.spawnFn !== spawn) && (profile.adapter === "acp" || profile.executionMode === "session"));
+  }
+
   private async dispatch(request: WorkerRequest): Promise<TaskRecord | undefined> {
     const waitMs = request.params.waitMs ?? this.loadCfg().defaultWaitMs;
     const onExit = request.kind === "review" ? undefined : request.params.legionContext?.onSupervisorExit;
@@ -679,14 +739,14 @@ export class TaskRunner {
       }
       params = { ...params, taskId };
     }
-    if (this.supervision === "dispatch") {
+    const nextDepth = session.depth + 1;
+    const cfg = this.loadCfg();
+    const { name: executorName, profile } = resolveExecutorProfile(cfg, params.executor);
+    const requestedCwd = this.preflight(params.cwd, profile, params.skipGitRepoCheck);
+    if (this.shouldDispatch(profile)) {
       const task = await this.dispatch({ kind: "run", params, home: this.home(), configPath: this.configPath });
       if (task) return task;
     }
-    const nextDepth = session.depth + 1;
-    const cfg = this.loadCfg();
-    const requestedCwd = assertValidCwd(params.cwd);
-    const { name: executorName, profile } = resolveExecutorProfile(cfg, params.executor);
     let interrupted: TaskRecord | undefined;
     if (params.steerFromTaskId !== undefined) {
       const parent = this.resolveTask(assertSafeTaskId(params.steerFromTaskId), this.home());
@@ -704,7 +764,7 @@ export class TaskRunner {
     const cwd = interrupted ? assertValidCwd(interrupted.cwd) : requestedCwd;
     if (params.baseRef !== undefined && !params.worktree) throw new Error("base_ref requires worktree: true.");
     if (params.worktree || interrupted?.worktree) assertWorktreeProfile(profile);
-    const adapter = this.getAdapterFn(profile.adapter);
+    const adapter = this.getAdapterFn(profile.adapter, profile.executionMode);
     const sandbox = params.sandbox ?? profile.sandbox;
     const useOutputSchema = params.useOutputSchema ?? profile.useOutputSchema ?? true;
     const schemaPath = useOutputSchema ? ensureRuntimeSchemaFile(this.home()) : undefined;
@@ -804,10 +864,6 @@ export class TaskRunner {
 
   async resume(params: ResumeTaskParams): Promise<TaskRecord> {
     const session = assertDelegationAllowed(this.currentEnv());
-    if (this.supervision === "dispatch") {
-      const task = await this.dispatch({ kind: "resume", params, home: this.home(), configPath: this.configPath });
-      if (task) return task;
-    }
     const nextDepth = session.depth + 1;
     const cfg = this.loadCfg();
     const home = this.home();
@@ -834,18 +890,23 @@ export class TaskRunner {
     }
     const rawCwd = worktreePath ? parentTask?.cwd : params.cwd ?? parentTask?.cwd;
     if (!rawCwd) throw new Error("cwd is required when resuming by session_id.");
-    const cwd = assertValidCwd(rawCwd);
 
     const { name: executorName, profile } = resolveExecutorProfile(
       cfg,
       params.executor ?? parentTask?.executor
     );
+    this.preflight(worktreePath ?? rawCwd, profile, params.skipGitRepoCheck);
+    const cwd = worktreePath ? assertValidCwd(rawCwd) : path.resolve(rawCwd);
+    if (this.shouldDispatch(profile)) {
+      const task = await this.dispatch({ kind: "resume", params, home: this.home(), configPath: this.configPath });
+      if (task) return task;
+    }
     if (worktreePath) assertWorktreeProfile(profile);
     if (parentTask) {
       assertResumeProfileCompatible(parentTask, executorName, profile, cfg);
     }
 
-    const adapter = this.getAdapterFn(profile.adapter);
+    const adapter = this.getAdapterFn(profile.adapter, profile.executionMode);
     const effectiveModel = params.model ?? parentTask?.model;
     const effectiveEffort = params.effort ?? parentTask?.effort;
     const effectiveSandbox =
@@ -889,7 +950,7 @@ export class TaskRunner {
         skipGitRepoCheck: params.skipGitRepoCheck,
         useOutputSchema,
         prompt: params.prompt,
-        sessionOwner: extractSessionOwner(profile),
+        sessionOwner: { ...extractSessionOwner(profile), binding: parentTask?.sessionOwner?.binding },
         cwd,
         parentTaskId: parentTask?.taskId,
         initialSessionId: sessionId,
@@ -932,7 +993,7 @@ export class TaskRunner {
     if (!isValidPid(group)) {
       throw new Error(`Task "${taskId}" has no recorded pid. Check its status and retry after startup.`);
     }
-    if (active ? !this.processGroup : !target.detached) {
+    if (active ? !this.processGroup && !active.group : !target.detached) {
       throw new Error(`Cannot control the process group for task "${taskId}". Wait for it to finish before continuing.`);
     }
     const claim = acquireSteerLock(taskId, home);
@@ -985,7 +1046,7 @@ export class TaskRunner {
     const cfg = this.loadCfg();
     const { name, profile } = resolveExecutorProfile(cfg, target.executor);
     assertResumeProfileCompatible(target, name, profile, cfg);
-    const adapter = this.getAdapterFn(profile.adapter);
+    const adapter = this.getAdapterFn(profile.adapter, profile.executionMode);
     if (target.worktree) assertWorktreeProfile(profile);
     const options = loadSteerOptions(target.taskId, home);
     const ephemeral = options.ephemeral || hasEphemeralFlag(adapter.kind, profile.extraArgs);
@@ -1019,6 +1080,20 @@ export class TaskRunner {
     }
     const cwd = worktreePath ?? assertValidCwd(target.cwd);
     const { adapter, profile, ephemeral, skipGitRepoCheck, fallbackReason } = this.prepareContinuation(target, home);
+    const nativeSession = this.active.get(taskId)?.session;
+    if (nativeSession?.steer) {
+      try {
+        await nativeSession.steer(instruction);
+        return {
+          mode: "native", resumed_with_session: false, git_index_lock_detected: false,
+          task: this.resolveTask(taskId, home) ?? target,
+        };
+      } catch (reason) {
+        // Claude only accepts extra user frames during tool use. Never replay an ambiguous delivery.
+        const error = classifyCliError(reason);
+        if (error.code !== "unsupported_capability") throw new Error(`Native steering failed. ${error.message}`);
+      }
+    }
     if (adapter.steerNative) {
       const native = await adapter.steerNative({
         taskId, instruction, cwd, sessionId: target.sessionId, pid: target.pid,
@@ -1062,18 +1137,15 @@ export class TaskRunner {
 
   async review(params: ReviewTaskParams): Promise<TaskRecord> {
     const session = assertDelegationAllowed(this.currentEnv());
-    if (this.supervision === "dispatch") {
+    const nextDepth = session.depth + 1;
+    const cfg = this.loadCfg();
+    const { name: executorName, profile } = resolveExecutorProfile(cfg, params.executor);
+    const cwd = this.preflight(params.cwd, profile, params.skipGitRepoCheck);
+    if (this.shouldDispatch(profile)) {
       const task = await this.dispatch({ kind: "review", params, home: this.home(), configPath: this.configPath });
       if (task) return task;
     }
-    const nextDepth = session.depth + 1;
-    const cfg = this.loadCfg();
-    const cwd = assertValidCwd(params.cwd);
-    const { name: executorName, profile } = resolveExecutorProfile(
-      cfg,
-      params.executor
-    );
-    const adapter = this.getAdapterFn(profile.adapter);
+    const adapter = this.getAdapterFn(profile.adapter, profile.executionMode);
     const useOutputSchema = params.useOutputSchema ?? profile.useOutputSchema ?? true;
     const schemaPath = useOutputSchema ? ensureRuntimeSchemaFile(this.home()) : undefined;
     const taskId = createTaskId();
@@ -1428,20 +1500,12 @@ export class TaskRunner {
     }
 
     const waitForExit = () => waitWithRace(entry.completion, 2000, () => this.requireTask(taskId, home));
-    if (entry.finalizing || (!this.processGroup && (entry.child.exitCode !== null || entry.child.signalCode !== null))) {
+    if (entry.finalizing || entry.sessionEnded || (!this.processGroup && !entry.group && (entry.child.exitCode !== null || entry.child.signalCode !== null))) {
       const task = await entry.completion;
       return { task, signalSent: false, message: `Task "${taskId}" is already finishing (status: ${task.status}).` };
     }
     entry.cancelled = true;
-    signalExecutor(entry.child, "SIGTERM", this.processGroup);
-    if (!entry.killTimer) {
-      entry.killTimer = setTimeout(() => {
-        if (this.active.has(taskId)) {
-          signalExecutor(entry.child, "SIGKILL", this.processGroup);
-        }
-      }, 5000);
-      entry.killTimer.unref();
-    }
+    requestStop(entry, this.processGroup);
 
     const finalRecord = await waitForExit();
 
@@ -1630,6 +1694,7 @@ export class TaskRunner {
 
     let resolveCompletion!: (record: TaskRecord) => void;
     const completion = new Promise<TaskRecord>((resolve) => { resolveCompletion = resolve; });
+    let sessionResult: ParsedFinalOutput | undefined;
     const finishRecord = (exitCode: number | null, spawnError?: Error) => {
       this.active.delete(input.taskId);
       ioError ??= logStream.errored ?? undefined;
@@ -1647,7 +1712,7 @@ export class TaskRunner {
       let parsedFinal: ParsedFinalOutput;
       try {
         const outputPath = resolveSafeTaskFile(input.taskId, "last-message.txt", home) ?? "";
-        parsedFinal = input.adapter.parseFinalOutput
+        parsedFinal = sessionResult ?? (input.adapter.parseFinalOutput
           ? input.adapter.parseFinalOutput({
               stdout: fullStdout,
               stderr: fullStderr,
@@ -1655,7 +1720,7 @@ export class TaskRunner {
               logPath: resolveSafeTaskFile(input.taskId, "output.log", home) ?? undefined,
               stdoutTruncated,
             })
-          : parseOutputFile(outputPath);
+          : parseOutputFile(outputPath));
       } catch (err) {
         parsedFinal = { error: err instanceof Error ? err.message : String(err) };
       }
@@ -1696,7 +1761,7 @@ export class TaskRunner {
       record = {
         ...record,
         status,
-        ...(status === "failed" && execution.child.signalCode && record.sessionId && !ioError
+        ...(status === "failed" && !execution.session && execution.child.signalCode && record.sessionId && !ioError
           ? { recoverable: true } : {}),
         updatedAt: completedIso,
         completedAt: completedIso,
@@ -1752,7 +1817,7 @@ export class TaskRunner {
       execution.cancelTimeout?.();
       if (execution.killTimer) clearTimeout(execution.killTimer);
       // A descendant can ignore TERM and close its pipes before the group leader exits.
-      if (this.processGroup && (execution.cancelled || execution.timedOut)) {
+      if (!execution.group && this.processGroup && (execution.cancelled || execution.timedOut)) {
         signalExecutor(execution.child, "SIGKILL", true);
       }
       const done = () => {
@@ -1768,9 +1833,11 @@ export class TaskRunner {
         this.emitTaskTerminal(record);
         resolveCompletion(record);
       };
-      if (logStream.destroyed || logStream.writableFinished) done();
+      // A surviving descendant may outlive both the group leader and the final pipe.
+      const drained = () => execution.stopping ? void execution.stopping.then(done) : done();
+      if (logStream.destroyed || logStream.writableFinished) drained();
       else {
-        logStream.once("close", done);
+        logStream.once("close", drained);
         logStream.end();
       }
     };
@@ -1782,18 +1849,30 @@ export class TaskRunner {
         throw new Error("Managed worktree changed before spawn.");
       }
     }
-    const child = this.spawnFn(input.spec.command, input.spec.args, {
+    const native = input.adapter instanceof SessionAdapter
+      ? await input.adapter.start({ ...input, spec: { ...input.spec, cwd: spawnCwd, env: childEnv } },
+          this.sessionHooks ?? {}, pid => input.lease?.trackChild(pid), this.spawnFn === spawn ? undefined : this.spawnFn)
+      : undefined;
+    const group = native?.child ?? (this.processGroup && this.spawnFn === spawn
+      ? spawnProcessGroup({
+          command: input.spec.command, args: input.spec.args, cwd: spawnCwd, clearEnv: true, envOverrides: childEnv,
+        })
+      : undefined);
+    const child = group ?? this.spawnFn(input.spec.command, input.spec.args, {
       cwd: spawnCwd,
       env: childEnv,
       stdio: ["pipe", "pipe", "pipe"],
       ...(this.processGroup ? { detached: true } : {}),
     });
-    const execution: ActiveExecution = { child, cancelled: false, timedOut: false, finalizing: false, completion };
+    const execution: ActiveExecution = {
+      child, group, session: native?.session, cancelled: false, timedOut: false, finalizing: false, completion,
+    };
     const failRuntimeIo = (err: Error) => {
       ioError ??= err;
       if (logStream && !logStream.destroyed) logStream.destroy();
       if (execution.finalizing || !this.active.has(input.taskId)) return;
-      if (child.exitCode !== null || child.signalCode !== null) finalize(child.exitCode, err);
+      if (native) void native.session.close().catch(() => {});
+      else if (child.exitCode !== null || child.signalCode !== null) finalize(child.exitCode, err);
       else if (!ioKilled) {
         ioKilled = true;
         signalExecutor(child, "SIGKILL", this.processGroup);
@@ -1804,12 +1883,12 @@ export class TaskRunner {
     let childError: Error | undefined;
     let logFd: number | undefined;
     try {
-      child.on("close", (code) => {
+      if (!native) child.on("close", (code) => {
         if (activeReady) finalize(code, childError);
         else earlyClose = { code };
       });
       const initialPid = child.pid;
-      if (child instanceof ChildProcess) {
+      if (!native && child instanceof ChildProcess) {
         // Record the PID before yielding or probing OS start time. A live, unverified child still blocks recovery.
         if (isValidPid(initialPid)) input.lease?.trackChild(initialPid);
         await new Promise<void>((resolve, reject) => {
@@ -1841,30 +1920,43 @@ export class TaskRunner {
       logStream = fs.createWriteStream(input.logPath, { flags: "a", fd: logFd });
       logStream.on("error", failRuntimeIo);
       logFd = undefined; // The stream owns the descriptor now.
-      child.stdout?.on("data", onStdout);
-      child.stderr?.on("data", onStderr);
-      child.on("error", (err) => {
-        if (!logStream.destroyed) logStream.write(`\n[marshai] spawn error: ${err.message}\n`);
-        // A failed signal can emit error while the executor is still writing.
-        if (input.lease && child.exitCode === null && child.signalCode === null) childError = err;
-        else finalize(null, err);
-      });
+      if (native) {
+        void readSessionTurn(native, binding => {
+          record.sessionOwner!.binding = binding;
+          applyParsedEvent({ sessionId: binding.sessionId });
+        }, event => {
+          if (event.type === "turn_completed" || event.type === "error") {
+            execution.sessionEnded = true;
+            execution.cancelTimeout?.();
+          }
+          if (!logStream.destroyed && !ioError) logStream.write(JSON.stringify(event) + "\n");
+        }).then(result => {
+          sessionResult = result;
+          finalize(result.error ? null : 0);
+        }, () => {
+          sessionResult = { error: "Session transport failed." };
+          finalize(null);
+        });
+      } else {
+        child.stdout?.on("data", onStdout);
+        child.stderr?.on("data", onStderr);
+        child.on("error", (err) => {
+          if (!logStream.destroyed) logStream.write(`\n[marshai] spawn error: ${err.message}\n`);
+          // A failed signal can emit error while the executor is still writing.
+          if (input.lease && child.exitCode === null && child.signalCode === null) childError = err;
+          else finalize(null, err);
+        });
+        // Ignore EPIPE when the executor exits before consuming stdin.
+        child.stdin?.on("error", () => {});
+        child.stdin?.end(input.spec.stdin);
+      }
       if (input.timeoutMs > 0) {
         execution.cancelTimeout = scheduleTimeout(() => {
           if (execution.finalizing) return;
           execution.timedOut = true;
-          signalExecutor(child, "SIGTERM", this.processGroup);
-          execution.killTimer = setTimeout(() => {
-            if (!execution.finalizing && this.active.has(input.taskId)) {
-              signalExecutor(child, "SIGKILL", this.processGroup);
-            }
-          }, 5000);
-          execution.killTimer.unref();
+          requestStop(execution, this.processGroup);
         }, input.timeoutMs, { ref: false });
       }
-      // Ignore EPIPE when the executor exits before consuming stdin.
-      child.stdin?.on("error", () => {});
-      child.stdin?.end(input.spec.stdin);
       this.active.set(input.taskId, execution);
       activeReady = true;
       input.onSpawned?.();
@@ -1874,7 +1966,9 @@ export class TaskRunner {
       execution.cancelTimeout?.();
       logStream?.destroy();
       if (logFd !== undefined) fs.closeSync(logFd);
-      await terminateAndReap(child, this.processGroup);
+      if (native) await native.session.close();
+      else if (group) await stopProcessGroup(group, 0);
+      else await terminateAndReap(child, this.processGroup);
       throw err;
     }
 

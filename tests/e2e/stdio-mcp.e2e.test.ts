@@ -210,6 +210,7 @@ describe.concurrent("MarshAI built-artifact stdio MCP & CLI E2E", () => {
     const marshaiHome = makeTempDir("marshai-e2e-home-");
     const codexHome = makeTempDir("marshai-e2e-codex-");
     const targetRepo = makeTempDir("marshai-e2e-repo-");
+    await execFileAsync("git", ["init"], { cwd: targetRepo });
     const binDir = createFakeBinDir();
     writeCodexOnlyConfig(marshaiHome);
 
@@ -300,6 +301,7 @@ describe.concurrent("MarshAI built-artifact stdio MCP & CLI E2E", () => {
     const marshaiHome = makeTempDir("marshai-e2e-wait-home-");
     const codexHome = makeTempDir("marshai-e2e-wait-codex-");
     const targetRepo = makeTempDir("marshai-e2e-wait-repo-");
+    await execFileAsync("git", ["init"], { cwd: targetRepo });
     const binDir = createFakeBinDir();
     writeCodexOnlyConfig(marshaiHome);
 
@@ -639,6 +641,7 @@ describe.concurrent("MarshAI built-artifact stdio MCP & CLI E2E", () => {
     const codexHome = makeTempDir("marshai-e2e-review-codex-");
     const repo = makeTempDir("marshai-e2e-review-repo-");
     const cwd = makeTempDir("marshai-e2e-review-cwd-");
+    await execFileAsync("git", ["init"], { cwd });
     await execFileAsync("git", ["init"], { cwd: repo });
     await execFileAsync("git", [
       "-c", "user.name=Test", "-c", "user.email=test@example.com",
@@ -691,6 +694,7 @@ describe.concurrent("MarshAI built-artifact stdio MCP & CLI E2E", () => {
     const marshaiHome = makeTempDir("marshai-e2e-moved-home-");
     const codexHome = makeTempDir("marshai-e2e-moved-codex-");
     const targetRepo = makeTempDir("marshai-e2e-moved-repo-");
+    await execFileAsync("git", ["init"], { cwd: targetRepo });
     const binDir = createFakeBinDir();
     writeCodexOnlyConfig(marshaiHome);
 
@@ -1045,6 +1049,7 @@ describe.concurrent("MarshAI built-artifact stdio MCP & CLI E2E", () => {
     const marshaiHome = makeTempDir("marshai-e2e-ui-home-");
     const codexHome = makeTempDir("marshai-e2e-ui-codex-");
     const repo = makeTempDir("marshai-e2e-ui-repo-");
+    await execFileAsync("git", ["init"], { cwd: repo });
     const binDir = createFakeBinDir();
     writeCodexOnlyConfig(marshaiHome);
 
@@ -1208,6 +1213,7 @@ describe.concurrent("detached supervision", () => {
 
   it("cancels the executor group from a new server after stdin closes without affecting a sibling", async () => {
     const { cwd, env, dir, release, meta, wait } = setup();
+    await execFileAsync("git", ["init"], { cwd });
     const original = await connectStdioClient(DIST_ENTRY, env);
     const run = async (prompt: string) => parseToolJson<{ task_id: string }>(await original.client.callTool({
       name: "marshai_run", arguments: { cwd, prompt, wait_ms: 0 },
@@ -1240,6 +1246,7 @@ describe.concurrent("detached supervision", () => {
 
   it("reconciles a hard-killed session promptly and resumes only on request", async () => {
     const { cwd, env, meta, wait } = setup();
+    await execFileAsync("git", ["init"], { cwd });
     const original = await connectStdioClient(DIST_ENTRY, env);
     const { task_id: id } = parseToolJson<{ task_id: string }>(await original.client.callTool({
       name: "marshai_run", arguments: { cwd, prompt: "WAIT_FOR_RELEASE", wait_ms: 0 },

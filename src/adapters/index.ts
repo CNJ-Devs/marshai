@@ -1,4 +1,5 @@
 import type { AdapterKind, ExecutorAdapter } from "../types.js";
+import { AcpAdapter, SessionAdapter } from "./acp.js";
 import { AntigravityAdapter } from "./antigravity.js";
 import { ClaudeAdapter } from "./claude.js";
 import { CodexAdapter } from "./codex.js";
@@ -13,9 +14,11 @@ const adapters = new Map<AdapterKind, ExecutorAdapter>([
   ["opencode", new OpenCodeAdapter()],
   ["cursor", new CursorAdapter()],
   ["custom", new CustomAdapter()],
+  ["acp", new AcpAdapter()],
 ]);
 
-export function getAdapter(kind: AdapterKind): ExecutorAdapter {
+export function getAdapter(kind: AdapterKind, mode?: "oneshot" | "session"): ExecutorAdapter {
+  if (mode === "session" && (kind === "codex" || kind === "claude")) return new SessionAdapter(kind);
   const adapter = adapters.get(kind);
   if (!adapter) {
     throw new Error(`Unsupported adapter kind: ${String(kind)}`);
@@ -36,6 +39,7 @@ export function listAdapterKinds(): AdapterKind[] {
 }
 
 export {
+  AcpAdapter,
   CodexAdapter,
   ClaudeAdapter,
   AntigravityAdapter,

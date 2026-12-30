@@ -1,17 +1,9 @@
-import { ensureRuntimeSchemaFile } from "../schema.js";
+import { antigravityAdapter } from "exogent/adapters";
+import { buildEnv, CliAdapter, splitExtras, takeOption, withEffort, type CliContext } from "./cli.js";
 import type {
   AdapterHealth,
-  EffortLevel,
-  ExecutorAdapter,
   ExecutorProfileConfig,
   ParsedFinalOutput,
-  ResumeRequest,
-  ReviewRequest,
-  RunRequest,
-  SandboxMode,
-  SpawnFn,
-  SpawnSpec,
-  TaskPaths,
 } from "../types.js";
 import {
   checkCliVersion,
@@ -21,56 +13,9 @@ import {
   runCliProbe,
 } from "./healthcheck.js";
 import {
-  buildGitReviewPrompt,
   parseJsonEnvelopeOutput,
-  stripFlagFromExtraArgs,
+  tryParseJsonObject,
 } from "./parse.js";
-
-const UNSUPPORTED_AGY_EFFORTS = new Set<EffortLevel>(["ultra", "persistent"]);
-
-function assertSupportedAgyEffort(effort?: EffortLevel): void {
-  if (effort && UNSUPPORTED_AGY_EFFORTS.has(effort)) {
-    throw new Error(
-      `The "antigravity" adapter does not support effort="${effort}". Supported values: low, medium, high, xhigh, max.`
-    );
-  }
-}
-
-function appendEffortAndExtraArgs(
-  args: string[],
-  profile: ExecutorProfileConfig,
-  effort?: EffortLevel
-): string[] {
-  assertSupportedAgyEffort(effort);
-  const { beforeDoubleDash, afterDoubleDash } = profile.extraArgs?.length
-    ? stripFlagFromExtraArgs(profile.extraArgs, ["--effort"], Boolean(effort))
-    : { beforeDoubleDash: [], afterDoubleDash: [] };
-  if (beforeDoubleDash.length) {
-    args.push(...beforeDoubleDash);
-  }
-  if (effort) {
-    args.push("--effort", effort);
-  }
-  return afterDoubleDash;
-}
-
-function mapSandboxToAgyMode(sandbox: SandboxMode): string {
-  switch (sandbox) {
-    case "read-only":
-      return "plan";
-    case "workspace-write":
-      return "accept-edits";
-    case "danger-full-access":
-      return "auto";
-  }
-}
-
-function buildEnv(profile: ExecutorProfileConfig): NodeJS.ProcessEnv {
-  return {
-    ...process.env,
-    ...profile.env,
-  };
-}
 
 function summarizeAgyUsagePayload(stdout: string): {
   parsed: boolean;
@@ -79,32 +24,7 @@ function summarizeAgyUsagePayload(stdout: string): {
   summary?: string;
   errorText?: string;
 } {
-  const trimmed = stdout.trim();
-  if (!trimmed) {
-    return { parsed: false, isError: false };
-  }
-  const tryObject = (raw: string): Record<string, unknown> | null => {
-    try {
-      const parsed: unknown = JSON.parse(raw);
-      return parsed && typeof parsed === "object" && !Array.isArray(parsed)
-        ? (parsed as Record<string, unknown>)
-        : null;
-    } catch {
-      return null;
-    }
-  };
-
-  let obj = tryObject(trimmed);
-  if (!obj) {
-    const lines = trimmed.split(/\r?\n/);
-    for (let i = lines.length - 1; i >= 0; i -= 1) {
-      const candidate = lines[i]?.trim();
-      if (candidate?.startsWith("{")) {
-        obj = tryObject(candidate);
-        if (obj) break;
-      }
-    }
-  }
+  const obj = tryParseJsonObject(stdout);
   if (!obj) {
     return { parsed: false, isError: false };
   }
@@ -137,21 +57,8 @@ function summarizeAgyUsagePayload(stdout: string): {
   return { parsed: true, status, isError, summary, errorText };
 }
 
-export class AntigravityAdapter implements ExecutorAdapter {
+export class AntigravityAdapter extends CliAdapter {
   readonly kind = "antigravity" as const;
-  readonly supported = true;
-  private readonly customSchemaPath?: string;
-  private readonly spawnFn?: SpawnFn;
-
-  constructor(schemaPath?: string, spawnFn?: SpawnFn) {
-    this.customSchemaPath = schemaPath;
-    this.spawnFn = spawnFn;
-  }
-
-  private resolveSchemaPath(paths: TaskPaths): string {
-    return this.customSchemaPath ?? paths.schemaPath ?? ensureRuntimeSchemaFile();
-  }
-
   async healthcheck(profile: ExecutorProfileConfig): Promise<AdapterHealth> {
     const ver = await checkCliVersion(profile, ["--version"], this.spawnFn);
     if (ver.status === "unavailable") {
@@ -217,110 +124,19 @@ export class AntigravityAdapter implements ExecutorAdapter {
     };
   }
 
-  buildRunSpec(
-    req: RunRequest,
-    profile: ExecutorProfileConfig,
-    paths: TaskPaths
-  ): SpawnSpec {
-    if (req.ephemeral) {
-      throw new Error(
-        'The "antigravity" adapter does not support "ephemeral: true" (agy CLI has no no-session-persistence flag). Omit ephemeral or use "codex" or "claude".'
-      );
-    }
-
-    const sandbox = req.sandbox ?? profile.sandbox ?? "workspace-write";
-    const useSchema = req.useOutputSchema ?? profile.useOutputSchema ?? true;
-    const model = req.model ?? profile.model;
-    const effort = req.effort ?? profile.effort;
-
-    const args: string[] = [
-      "--mode",
-      mapSandboxToAgyMode(sandbox),
-      "--output-format",
-      "json",
-    ];
-
-    if (useSchema) {
-      args.push("--json-schema", this.resolveSchemaPath(paths));
-    }
-    if (model) {
-      args.push("--model", model);
-    }
-    const afterDoubleDash = appendEffortAndExtraArgs(args, profile, effort);
-    args.push("-p", req.prompt, ...afterDoubleDash);
-
-    return {
-      command: profile.command,
-      args,
-      cwd: req.cwd,
-      env: buildEnv(profile),
-    };
-  }
-
-  buildResumeSpec(
-    req: ResumeRequest,
-    profile: ExecutorProfileConfig,
-    paths: TaskPaths
-  ): SpawnSpec {
-    const sandbox = req.sandbox ?? profile.sandbox;
-    const useSchema = req.useOutputSchema ?? profile.useOutputSchema ?? true;
-    const model = req.model ?? profile.model;
-    const effort = req.effort ?? profile.effort;
-
-    const args: string[] = [];
-    if (sandbox) {
-      args.push("--mode", mapSandboxToAgyMode(sandbox));
-    }
-    args.push("--resume", req.sessionId, "--output-format", "json");
-
-    if (useSchema) {
-      args.push("--json-schema", this.resolveSchemaPath(paths));
-    }
-    if (model) {
-      args.push("--model", model);
-    }
-    const afterDoubleDash = appendEffortAndExtraArgs(args, profile, effort);
-    args.push("-p", req.prompt, ...afterDoubleDash);
-
-    return {
-      command: profile.command,
-      args,
-      cwd: req.cwd,
-      env: buildEnv(profile),
-    };
-  }
-
-  buildReviewSpec(
-    req: ReviewRequest,
-    profile: ExecutorProfileConfig,
-    paths: TaskPaths
-  ): SpawnSpec {
-    const env = buildEnv(profile);
-    const useSchema = req.useOutputSchema ?? profile.useOutputSchema ?? true;
-    const model = req.model ?? profile.model;
-    const effort = req.effort ?? profile.effort;
-
-    const args: string[] = ["--mode", "plan", "--output-format", "json"];
-
-    if (useSchema) {
-      args.push("--json-schema", this.resolveSchemaPath(paths));
-    }
-    if (model) {
-      args.push("--model", model);
-    }
-    const afterDoubleDash = appendEffortAndExtraArgs(args, profile, effort);
-    args.push(
-      "-p",
-      buildGitReviewPrompt(req, { env, noShell: true, maxInlineBytes: 48_000 }),
-      ...afterDoubleDash
-    );
-
-    return {
-      command: profile.command,
-      args,
-      cwd: req.cwd,
-      env,
-    };
+  protected invocation(ctx: CliContext) {
+    const args = [...antigravityAdapter.buildInvocation(ctx).args];
+    // agy wrappers expect the two-token -p form before the profile terminator.
+    const prompt = args.pop()!.slice("--print=".length);
+    const resume = takeOption(args, "--resume");
+    const model = takeOption(args, "--model");
+    const effort = takeOption(args, "--effort");
+    const schema = takeOption(args, "--json-schema");
+    if (ctx.inheritSandbox) takeOption(args, "--mode");
+    args.splice(args.indexOf("--output-format"), 0, ...resume);
+    const [extra, tail] = splitExtras(withEffort(ctx.extraArgs, effort));
+    args.push(...schema, ...model, ...extra, "-p", prompt, ...tail);
+    return { args };
   }
 
   parseFinalOutput(input: {

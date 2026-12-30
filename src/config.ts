@@ -14,13 +14,14 @@ import {
   isValidStrategyName,
 } from "./strategy.js";
 
-const AdapterKindSchema = z.enum([
+export const AdapterKindSchema = z.enum([
   "codex",
   "claude",
   "antigravity",
   "opencode",
   "cursor",
   "custom",
+  "acp",
 ]);
 const CustomOutputFormatSchema = z.enum(["text", "json-envelope", "jsonl"]);
 const SandboxModeSchema = z.enum([
@@ -40,6 +41,7 @@ export const EffortLevelSchema = z.enum([
 
 export const ExecutorProfileConfigSchema = z.object({
   adapter: AdapterKindSchema,
+  executionMode: z.enum(["oneshot", "session"]).optional(),
   enabled: z.boolean(),
   command: z.string().min(1),
   model: z.string().min(1).optional(),
@@ -59,6 +61,11 @@ export const ExecutorProfileConfigSchema = z.object({
   env: z.record(z.string(), z.string()).optional(),
   description: z.string().optional(),
 });
+
+const ValidatedProfile = ExecutorProfileConfigSchema.refine(profile => {
+  if (profile.adapter === "acp") return profile.executionMode !== "oneshot";
+  return profile.executionMode !== "session" || profile.adapter === "claude" || profile.adapter === "codex";
+}, { message: "Session mode requires acp, claude or codex. ACP requires session mode.", path: ["executionMode"] });
 
 export const RoutingRuleSchema = z.object({
   id: z.string().min(1),
@@ -102,7 +109,7 @@ export const MarshaiConfigSchema = z.object({
       message: "defaultTimeoutMs must be 0 (unlimited) or >= 1000",
     }),
   strategy: StrategyNameSchema.optional(),
-  executors: z.record(z.string(), ExecutorProfileConfigSchema),
+  executors: z.record(z.string(), ValidatedProfile),
   policy: RoutingPolicyConfigSchema.optional(),
   hostFeatures: HostFeatureFlagsSchema.optional(),
 });

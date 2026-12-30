@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { z } from "zod";
-import { getMarshaiHome } from "./config.js";
+import { AdapterKindSchema, getMarshaiHome } from "./config.js";
 import { assertSafeTaskId, resolveSafeTaskFile } from "./ui/safe-fs.js";
 import type { TaskPaths, TaskRecord } from "./types.js";
 
@@ -12,7 +12,7 @@ const CommandRunResultSchema = z.object({
   notes: z.string(),
 });
 
-const StructuredTaskResultSchema = z.object({
+export const StructuredTaskResultSchema = z.object({
   status: z.enum(["completed", "partial", "blocked", "failed"]),
   summary: z.string(),
   changed_files: z.array(z.string()),
@@ -22,6 +22,14 @@ const StructuredTaskResultSchema = z.object({
 });
 
 const SessionOwnerSchema = z.object({
+  executionMode: z.literal("session").optional(),
+  binding: z.object({
+    agentId: z.string().min(1),
+    transport: z.enum(["acp-v1", "claude-stream-json", "codex-app-server", "oneshot"]),
+    source: z.enum(["profile", "launch", "acpBridge"]),
+    sessionId: z.string().min(1),
+    scope: z.string().min(1),
+  }).optional(),
   command: z.string().min(1),
   env: z.record(z.string(), z.string()),
 });
@@ -36,7 +44,7 @@ export const TaskRecordSchema = z.object({
   taskId: z.string().min(1),
   kind: z.enum(["run", "resume", "review"]),
   executor: z.string().min(1),
-  adapter: z.enum(["codex", "claude", "antigravity", "opencode", "cursor", "custom"]),
+  adapter: AdapterKindSchema,
   model: z.string().optional(),
   effort: z
     .enum(["low", "medium", "high", "xhigh", "max", "ultra", "persistent"])

@@ -1,4 +1,6 @@
 import fs from "node:fs";
+import { customAdapter } from "exogent/adapters";
+import { buildEnv } from "./cli.js";
 import { ensureRuntimeSchemaFile } from "../schema.js";
 import type {
   AdapterHealth,
@@ -17,9 +19,11 @@ import type {
 import { checkCliVersion } from "./healthcheck.js";
 import {
   buildGitReviewPrompt,
+  parseJsonRecord,
+  jsonRecords,
+  extractThreadFields,
   extractDeniedActions,
   extractExplicitEnvelopeError,
-  extractTokensUsed,
   formatDeniedActionsError,
   isStructuredTaskResult,
   parseJsonEnvelopeOutput,
@@ -45,24 +49,21 @@ export function interpolateArgTemplate(
   template: readonly string[],
   vars: CustomTemplateVars
 ): { args: string[]; usedPromptPlaceholder: boolean } {
-  let usedPromptPlaceholder = false;
-  const args = template.map((arg) =>
-    arg.replace(PLACEHOLDER_RE, (_match, key: keyof CustomTemplateVars) => {
-      if (key === "prompt") {
-        usedPromptPlaceholder = true;
-      }
-      const value = vars[key];
-      return typeof value === "string" ? value : "";
-    })
+  const native = customAdapter.buildInvocation({
+    profile: { runArgs: template }, cwd: vars.cwd,
+    turn: { turnId: vars.output_path, prompt: vars.prompt },
+    sessionId: template.some(arg => /\{\{\s*session_id\s*\}\}/.test(arg)) ? vars.session_id : undefined,
+    model: vars.model, effort: vars.effort, sandbox: "workspace-write", ephemeral: false,
+    mcpServers: [], writeJson: () => vars.schema_path ?? "",
+  });
+  // Expand extended entries from the original template. Substituted prompt
+  // text can itself contain placeholders, and schema_file remains literal.
+  const args = template.map((arg, index) =>
+    /\{\{\s*(output_path|schema_path|sandbox|schema_file)\s*\}\}/.test(arg)
+      ? arg.replace(PLACEHOLDER_RE, (_match, key: keyof CustomTemplateVars) => vars[key] ?? "")
+      : native.args[index]
   );
-  return { args, usedPromptPlaceholder };
-}
-
-function buildEnv(profile: ExecutorProfileConfig): NodeJS.ProcessEnv {
-  return {
-    ...process.env,
-    ...profile.env,
-  };
+  return { args, usedPromptPlaceholder: native.stdin === undefined };
 }
 
 function readOutputFileIfPresent(outputPath: string): string {
@@ -76,33 +77,6 @@ function readOutputFileIfPresent(outputPath: string): string {
   return "";
 }
 
-function extractLineFields(obj: Record<string, unknown>): ParsedStdoutEvent {
-  const thread =
-    obj.thread && typeof obj.thread === "object"
-      ? (obj.thread as Record<string, unknown>)
-      : undefined;
-  const rawSession =
-    obj.session_id ?? obj.thread_id ?? obj.conversation_id ?? thread?.id;
-  const sessionId =
-    typeof rawSession === "string" && rawSession.length > 0
-      ? rawSession
-      : undefined;
-
-  const worktreeObj =
-    obj.worktree && typeof obj.worktree === "object"
-      ? (obj.worktree as Record<string, unknown>)
-      : undefined;
-  const rawWorktree =
-    obj.worktree_path ?? obj.worktreePath ?? worktreeObj?.path ?? thread?.worktree_path;
-  const worktreePath =
-    typeof rawWorktree === "string" && rawWorktree.length > 0
-      ? rawWorktree
-      : undefined;
-
-  const tokensUsed = extractTokensUsed(obj.usage);
-  return { sessionId, tokensUsed, worktreePath };
-}
-
 function parseJsonlFinalOutput(rawText: string): ParsedFinalOutput {
   let sessionId: string | undefined;
   let tokensUsed: number | undefined;
@@ -113,18 +87,8 @@ function parseJsonlFinalOutput(rawText: string): ParsedFinalOutput {
   let error: string | undefined;
   let sawTerminalSuccess = false;
 
-  for (const rawLine of rawText.split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (!line.startsWith("{")) continue;
-    let obj: Record<string, unknown>;
-    try {
-      const parsed: unknown = JSON.parse(line);
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
-      obj = parsed as Record<string, unknown>;
-    } catch {
-      continue;
-    }
-    const fields = extractLineFields(obj);
+  for (const obj of jsonRecords(rawText.split(/\r?\n/))) {
+    const fields = extractThreadFields(obj, "custom");
     if (fields.sessionId) sessionId = fields.sessionId;
     if (fields.tokensUsed !== undefined) tokensUsed = fields.tokensUsed;
     if (fields.worktreePath) worktreePath = fields.worktreePath;
@@ -249,115 +213,50 @@ export class CustomAdapter implements ExecutorAdapter {
     return checkCliVersion(profile, args, this.spawnFn);
   }
 
-  buildRunSpec(
-    req: RunRequest,
-    profile: ExecutorProfileConfig,
-    paths: TaskPaths
-  ): SpawnSpec {
-    const useOutputSchema = req.useOutputSchema ?? profile.useOutputSchema ?? true;
-    const schemaPath = useOutputSchema ? this.resolveSchemaPath(paths) : undefined;
-    const template = profile.runArgs ?? profile.extraArgs ?? [];
-    const { args, usedPromptPlaceholder } = interpolateArgTemplate(template, {
-      prompt: req.prompt,
-      cwd: req.cwd,
-      model: req.model ?? profile.model,
-      effort: req.effort ?? profile.effort,
-      output_path: paths.outputPath,
-      schema_path: schemaPath,
-      sandbox: req.sandbox ?? profile.sandbox ?? "workspace-write",
-    });
-    const finalArgs =
-      profile.runArgs && profile.extraArgs?.length
-        ? [...args, ...profile.extraArgs]
-        : args;
-    const shouldPipeStdin = profile.stdinPrompt ?? !usedPromptPlaceholder;
-
-    return {
-      command: profile.command,
-      args: finalArgs,
-      cwd: req.cwd,
-      env: buildEnv(profile),
-      ...(shouldPipeStdin ? { stdin: req.prompt } : {}),
-    };
+  buildRunSpec(req: RunRequest, profile: ExecutorProfileConfig, paths: TaskPaths): SpawnSpec {
+    return this.build(req, profile, paths, profile.runArgs ?? profile.extraArgs ?? [],
+      profile.runArgs ? profile.extraArgs : undefined);
   }
 
-  buildResumeSpec(
-    req: ResumeRequest,
-    profile: ExecutorProfileConfig,
-    paths: TaskPaths
-  ): SpawnSpec {
+  buildResumeSpec(req: ResumeRequest, profile: ExecutorProfileConfig, paths: TaskPaths): SpawnSpec {
     if (!profile.resumeArgs?.length) {
       throw new Error(
         `Custom adapter profile "${profile.command}" does not define "resumeArgs"; configure resumeArgs with {{session_id}} to support session resume.`
       );
     }
-    const useOutputSchema = req.useOutputSchema ?? profile.useOutputSchema ?? true;
-    const schemaPath = useOutputSchema ? this.resolveSchemaPath(paths) : undefined;
-    const { args, usedPromptPlaceholder } = interpolateArgTemplate(profile.resumeArgs, {
+    return this.build(req, profile, paths, profile.resumeArgs);
+  }
+
+  buildReviewSpec(req: ReviewRequest, profile: ExecutorProfileConfig, paths: TaskPaths): SpawnSpec {
+    const prompt = buildGitReviewPrompt(req, { env: buildEnv(profile) });
+    return this.build({ ...req, prompt, sandbox: "read-only" }, profile, paths,
+      profile.reviewArgs ?? profile.runArgs ?? profile.extraArgs ?? []);
+  }
+
+  private build(
+    req: RunRequest | ResumeRequest, profile: ExecutorProfileConfig, paths: TaskPaths,
+    template: string[], extra: string[] = []
+  ): SpawnSpec {
+    const useSchema = req.useOutputSchema ?? profile.useOutputSchema ?? true;
+    const { args, usedPromptPlaceholder } = interpolateArgTemplate(template, {
       prompt: req.prompt,
       cwd: req.cwd,
       model: req.model ?? profile.model,
       effort: req.effort ?? profile.effort,
-      session_id: req.sessionId,
+      session_id: "sessionId" in req ? req.sessionId : undefined,
       output_path: paths.outputPath,
-      schema_path: schemaPath,
+      schema_path: useSchema ? this.resolveSchemaPath(paths) : undefined,
       sandbox: req.sandbox ?? profile.sandbox ?? "workspace-write",
     });
-    const shouldPipeStdin = profile.stdinPrompt ?? !usedPromptPlaceholder;
-
     return {
-      command: profile.command,
-      args,
-      cwd: req.cwd,
-      env: buildEnv(profile),
-      ...(shouldPipeStdin ? { stdin: req.prompt } : {}),
-    };
-  }
-
-  buildReviewSpec(
-    req: ReviewRequest,
-    profile: ExecutorProfileConfig,
-    paths: TaskPaths
-  ): SpawnSpec {
-    const env = buildEnv(profile);
-    const prompt = buildGitReviewPrompt(req, { env });
-    const useOutputSchema = req.useOutputSchema ?? profile.useOutputSchema ?? true;
-    const schemaPath = useOutputSchema ? this.resolveSchemaPath(paths) : undefined;
-    const template = profile.reviewArgs ?? profile.runArgs ?? profile.extraArgs ?? [];
-    const { args, usedPromptPlaceholder } = interpolateArgTemplate(template, {
-      prompt,
-      cwd: req.cwd,
-      model: req.model ?? profile.model,
-      effort: req.effort ?? profile.effort,
-      output_path: paths.outputPath,
-      schema_path: schemaPath,
-      sandbox: "read-only",
-    });
-    const shouldPipeStdin = profile.stdinPrompt ?? !usedPromptPlaceholder;
-
-    return {
-      command: profile.command,
-      args,
-      cwd: req.cwd,
-      env,
-      ...(shouldPipeStdin ? { stdin: prompt } : {}),
+      command: profile.command, args: [...args, ...extra], cwd: req.cwd, env: buildEnv(profile),
+      ...((profile.stdinPrompt ?? !usedPromptPlaceholder) && { stdin: req.prompt }),
     };
   }
 
   parseStdoutLine(line: string): ParsedStdoutEvent {
-    const trimmed = line.trim();
-    if (!trimmed.startsWith("{")) {
-      return {};
-    }
-    try {
-      const parsed: unknown = JSON.parse(trimmed);
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-        return {};
-      }
-      return extractLineFields(parsed as Record<string, unknown>);
-    } catch {
-      return {};
-    }
+    const obj = parseJsonRecord(line);
+    return obj ? extractThreadFields(obj, "custom") : {};
   }
 
   parseFinalOutput(input: {

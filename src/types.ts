@@ -1,4 +1,5 @@
 import type { ChildProcess, SpawnOptions } from "node:child_process";
+import type { SessionBinding } from "exogent/session";
 import type { HostFeatureFlags } from "./hosts/types.js";
 
 export type AdapterKind =
@@ -7,7 +8,8 @@ export type AdapterKind =
   | "antigravity"
   | "opencode"
   | "cursor"
-  | "custom";
+  | "custom"
+  | "acp";
 
 export type CustomOutputFormat = "text" | "json-envelope" | "jsonl";
 
@@ -24,6 +26,7 @@ export type EffortLevel =
 
 export interface ExecutorProfileConfig {
   adapter: AdapterKind;
+  executionMode?: "oneshot" | "session";
   enabled: boolean;
   command: string;
   model?: string;
@@ -96,6 +99,8 @@ export type TaskStatus =
   | "timed_out";
 
 export interface SessionOwner {
+  executionMode?: "session";
+  binding?: SessionBinding;
   command: string;
   env: Record<string, string>;
 }

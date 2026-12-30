@@ -39,7 +39,8 @@ const policies: Record<AdapterKind, CliWorkspaceTrustPolicy> = {
     trustCommand: "cursor-agent --trust --workspace .",
   },
   opencode: { nonInteractiveTrustSupported: false, authCommand: "opencode auth login", trustCommand: "opencode" },
-  // Custom profiles have no standard sign-in or trust subcommand.
+  // ACP and custom profiles have no standard sign-in or trust subcommand.
+  acp: { nonInteractiveTrustSupported: false, authCommand: "marshai doctor", trustCommand: "marshai doctor" },
   custom: { nonInteractiveTrustSupported: false, authCommand: "marshai doctor", trustCommand: "marshai doctor" },
 };
 
@@ -75,7 +76,7 @@ function lightweight(kind: AdapterKind, reasonCode: "needs_auth" | "workspace_tr
   const policy = getCliWorkspaceTrustPolicy(kind);
   const auth = reasonCode === "needs_auth";
   const command = auth ? policy.authCommand : policy.trustCommand;
-  const message = kind === "custom"
+  const message = kind === "custom" || kind === "acp"
     ? `Check the configured executor with marshai doctor, then follow its ${auth ? "sign-in" : "workspace trust"} instructions.`
     : auth ? `Run ${command} and sign in to the executor, then retry.`
     : `Review the checkout first. If you trust it, run ${command} in that directory and confirm workspace trust.`;

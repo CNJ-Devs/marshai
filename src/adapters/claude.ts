@@ -1,281 +1,38 @@
+import { claudeAdapter } from "exogent/adapters";
+import { CliAdapter, takeOption, withEffort, type CliContext } from "./cli.js";
 import type {
   AdapterHealth,
-  EffortLevel,
-  ExecutorAdapter,
   ExecutorProfileConfig,
   ParsedFinalOutput,
-  ResumeRequest,
-  ReviewRequest,
-  RunRequest,
-  SandboxMode,
-  SpawnFn,
-  SpawnSpec,
-  TaskPaths,
 } from "../types.js";
-import {
-  checkCliVersion,
-  firstNonEmptyLine,
-  isAuthFailureText,
-  isTransientProbeError,
-  runCliProbe,
-} from "./healthcheck.js";
-import {
-  buildGitReviewPrompt,
-  loadTaskResultSchemaText,
-  parseJsonEnvelopeOutput,
-  stripFlagFromExtraArgs,
-} from "./parse.js";
+import { checkLoginStatus } from "./healthcheck.js";
+import { loadTaskResultSchemaText, parseJsonEnvelopeOutput } from "./parse.js";
 
-const UNSUPPORTED_CLAUDE_EFFORTS = new Set<EffortLevel>(["ultra", "persistent"]);
-
-function assertSupportedClaudeEffort(effort?: EffortLevel): void {
-  if (effort && UNSUPPORTED_CLAUDE_EFFORTS.has(effort)) {
-    throw new Error(
-      `The "claude" adapter does not support effort="${effort}". Supported values: low, medium, high, xhigh, max.`
-    );
-  }
-}
-
-function appendEffortAndExtraArgs(
-  args: string[],
-  profile: ExecutorProfileConfig,
-  effort?: EffortLevel
-): void {
-  assertSupportedClaudeEffort(effort);
-  const { beforeDoubleDash, afterDoubleDash } = profile.extraArgs?.length
-    ? stripFlagFromExtraArgs(profile.extraArgs, ["--effort"], Boolean(effort))
-    : { beforeDoubleDash: [], afterDoubleDash: [] };
-  if (beforeDoubleDash.length) {
-    args.push(...beforeDoubleDash);
-  }
-  if (effort) {
-    args.push("--effort", effort);
-  }
-  if (afterDoubleDash.length) {
-    args.push(...afterDoubleDash);
-  }
-}
-
-function mapSandboxToPermissionMode(sandbox: SandboxMode): string {
-  switch (sandbox) {
-    case "read-only":
-      return "plan";
-    case "workspace-write":
-      return "acceptEdits";
-    case "danger-full-access":
-      return "bypassPermissions";
-  }
-}
-
-function buildEnv(profile: ExecutorProfileConfig): NodeJS.ProcessEnv {
-  return {
-    ...process.env,
-    ...profile.env,
-  };
-}
-
-export class ClaudeAdapter implements ExecutorAdapter {
+export class ClaudeAdapter extends CliAdapter {
   readonly kind = "claude" as const;
-  readonly supported = true;
-  private readonly customSchemaPath?: string;
-  private readonly spawnFn?: SpawnFn;
-  private cachedSchemaText?: string;
+  private schemaText?: string;
 
-  constructor(schemaPath?: string, spawnFn?: SpawnFn) {
-    this.customSchemaPath = schemaPath;
-    this.spawnFn = spawnFn;
+  healthcheck(profile: ExecutorProfileConfig): Promise<AdapterHealth> {
+    return checkLoginStatus(this.kind, profile, this.spawnFn);
   }
 
-  private getSchemaText(): string {
-    if (!this.cachedSchemaText) {
-      this.cachedSchemaText = loadTaskResultSchemaText(this.customSchemaPath);
+  protected invocation(ctx: CliContext) {
+    const native = claudeAdapter.buildInvocation(ctx);
+    const args = [...native.args];
+    // A custom JSON schema can be a boolean, which the native object-only
+    // outputSchema option would otherwise treat as disabled.
+    if (this.customSchemaPath !== undefined && ctx.turn.outputSchema) {
+      this.schemaText ??= loadTaskResultSchemaText(this.customSchemaPath);
+      args[args.indexOf("--json-schema") + 1] = this.schemaText;
     }
-    return this.cachedSchemaText;
-  }
-
-  async healthcheck(profile: ExecutorProfileConfig): Promise<AdapterHealth> {
-    const ver = await checkCliVersion(profile, ["--version"], this.spawnFn);
-    if (ver.status === "unavailable") {
-      return ver;
-    }
-
-    const probe = await runCliProbe(
-      profile.command,
-      ["auth", "status"],
-      buildEnv(profile),
-      5000,
-      this.spawnFn
-    );
-    const combined = `${probe.stdout}\n${probe.stderr}`.trim();
-
-    try {
-      const parsed = JSON.parse(probe.stdout.trim()) as {
-        loggedIn?: unknown;
-        authMethod?: unknown;
-      };
-      if (parsed.loggedIn === true) {
-        const method =
-          typeof parsed.authMethod === "string" && parsed.authMethod !== "none"
-            ? ` (${parsed.authMethod})`
-            : "";
-        return {
-          status: "ready",
-          available: true,
-          version: ver.version,
-          message: `Authenticated${method}`,
-        };
-      }
-      if (parsed.loggedIn === false) {
-        return {
-          status: "needs_auth",
-          available: false,
-          version: ver.version,
-          message:
-            "Not logged in; run 'claude auth login' or set ANTHROPIC_API_KEY",
-        };
-      }
-    } catch {
-      // Fall back to exit code / text heuristics if output is non-JSON.
-    }
-
-    const line = firstNonEmptyLine(combined);
-    if (probe.exitCode === 0 && !isAuthFailureText(combined)) {
-      return {
-        status: "ready",
-        available: true,
-        version: ver.version,
-        message: line || "Authenticated",
-      };
-    }
-
-    if (isTransientProbeError(combined, probe.timedOut)) {
-      return {
-        status: "ready",
-        available: true,
-        version: ver.version,
-        message:
-          "CLI installed; auth probe inconclusive (transient network or rate-limit)",
-      };
-    }
-
-    return {
-      status: "needs_auth",
-      available: false,
-      version: ver.version,
-      message:
-        line || "Not logged in; run 'claude auth login' or set ANTHROPIC_API_KEY",
-    };
-  }
-
-  buildRunSpec(
-    req: RunRequest,
-    profile: ExecutorProfileConfig,
-    _paths: TaskPaths
-  ): SpawnSpec {
-    const sandbox = req.sandbox ?? profile.sandbox ?? "workspace-write";
-    const useSchema = req.useOutputSchema ?? profile.useOutputSchema ?? true;
-    const model = req.model ?? profile.model;
-    const effort = req.effort ?? profile.effort;
-
-    const args: string[] = [
-      "-p",
-      "--output-format",
-      "json",
-      "--permission-mode",
-      mapSandboxToPermissionMode(sandbox),
-    ];
-
-    if (useSchema) {
-      args.push("--json-schema", this.getSchemaText());
-    }
-    if (model) {
-      args.push("--model", model);
-    }
-    if (req.ephemeral) {
-      args.push("--no-session-persistence");
-    }
-    appendEffortAndExtraArgs(args, profile, effort);
-
-    return {
-      command: profile.command,
-      args,
-      cwd: req.cwd,
-      env: buildEnv(profile),
-      stdin: req.prompt,
-    };
-  }
-
-  buildResumeSpec(
-    req: ResumeRequest,
-    profile: ExecutorProfileConfig,
-    _paths: TaskPaths
-  ): SpawnSpec {
-    const sandbox = req.sandbox ?? profile.sandbox;
-    const useSchema = req.useOutputSchema ?? profile.useOutputSchema ?? true;
-    const model = req.model ?? profile.model;
-    const effort = req.effort ?? profile.effort;
-
-    const args: string[] = [
-      "-p",
-      "--resume",
-      req.sessionId,
-      "--output-format",
-      "json",
-    ];
-    if (sandbox) {
-      args.push("--permission-mode", mapSandboxToPermissionMode(sandbox));
-    }
-
-    if (useSchema) {
-      args.push("--json-schema", this.getSchemaText());
-    }
-    if (model) {
-      args.push("--model", model);
-    }
-    appendEffortAndExtraArgs(args, profile, effort);
-
-    return {
-      command: profile.command,
-      args,
-      cwd: req.cwd,
-      env: buildEnv(profile),
-      stdin: req.prompt,
-    };
-  }
-
-  buildReviewSpec(
-    req: ReviewRequest,
-    profile: ExecutorProfileConfig,
-    _paths: TaskPaths
-  ): SpawnSpec {
-    const env = buildEnv(profile);
-    const useSchema = req.useOutputSchema ?? profile.useOutputSchema ?? true;
-    const model = req.model ?? profile.model;
-    const effort = req.effort ?? profile.effort;
-
-    const args: string[] = [
-      "-p",
-      "--output-format",
-      "json",
-      "--permission-mode",
-      "plan",
-    ];
-
-    if (useSchema) {
-      args.push("--json-schema", this.getSchemaText());
-    }
-    if (model) {
-      args.push("--model", model);
-    }
-    appendEffortAndExtraArgs(args, profile, effort);
-
-    return {
-      command: profile.command,
-      args,
-      cwd: req.cwd,
-      env,
-      stdin: buildGitReviewPrompt(req, { env, noShell: true, maxInlineBytes: 120_000 }),
-    };
+    const resume = takeOption(args, "--resume");
+    const model = takeOption(args, "--model");
+    const effort = takeOption(args, "--effort");
+    if (ctx.inheritSandbox) takeOption(args, "--permission-mode");
+    args.splice(1, 0, ...resume);
+    args.splice(args.length - Number(ctx.ephemeral), 0, ...model);
+    args.push(...withEffort(ctx.extraArgs, effort));
+    return { args, stdin: native.stdin };
   }
 
   parseFinalOutput(input: {
