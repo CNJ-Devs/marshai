@@ -2899,7 +2899,7 @@ export class LegionEngine {
         mentions: parsed.mentions,
         channelMentions: parsed.channelMentions,
         citations: parsed.citations,
-        tags: outcomeTag ? [outcomeTag] : parsed.tags,
+        tags: outcomeTag && outcomeTag !== "done" ? parsed.tags.filter(tag => tag !== "done") : parsed.tags,
         screenshots: parsed.screenshots,
         ...(params.taskId ? { taskId: params.taskId } : {}),
         timestamp: now,

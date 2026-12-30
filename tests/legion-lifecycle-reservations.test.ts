@@ -90,6 +90,22 @@ describe("Mission lifecycle and worker reservations", () => {
     expect(engine.getStatus(target.legionId).counts.doneCount).toBe(0);
   });
 
+  it("retains quota and stall alerts in a detached report that quotes a done tag", async () => {
+    const { run, engine, target, add, task, board } = fixture();
+    const running = task({ status: "running", detached: true });
+    run.mockResolvedValueOnce(running);
+    await add();
+    await engine.completeWorkerTask(target.legionId, target.name, {
+      ...running, status: "completed", result: {
+        status: "partial", summary: "[quota] [stall] Cannot mark [done] yet.",
+        changed_files: [], commands_run: [], blockers: [], next_steps: [],
+      },
+    });
+    expect(board().at(-1)?.tags).toEqual(["checkpoint", "quota", "stall"]);
+    expect(board().at(-1)?.text).not.toContain("[done]");
+    expect(engine.getStatus(target.legionId).counts.doneCount).toBe(0);
+  });
+
   it("checks for finish inside the add lock before reserving members, channels or briefs", async () => {
     const { engine, legionId, add, run, board } = fixture();
     const pending = add();

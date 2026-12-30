@@ -570,7 +570,9 @@ export function readBoardMessages(
       const recent: LegionBoardMessage[] = [];
       for (const line of reverseBoardLines(fd, stat.size)) {
         const parsed = parseBoardLine(line.text);
-        if (typeof parsed?.seq !== "number" || !matchesBoardMessage(parsed, options)) continue;
+        if (typeof parsed?.seq !== "number") continue;
+        if (options.sinceSeq !== undefined && parsed.seq <= options.sinceSeq) break;
+        if (!matchesBoardMessage(parsed, options)) continue;
         recent.push(parsed);
         if (recent.length === limit) break;
       }

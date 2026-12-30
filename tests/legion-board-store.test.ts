@@ -108,6 +108,12 @@ describe("Board append recovery", () => {
     expect(readBoardMessages(legionId, { author: "coordinator", sinceSeq: 1, limit: 2 }, home)
       .map(m => m.text)).toEqual(["small", "next"]);
     expect(reads.reduce((sum, n) => sum + n, 0)).toBeLessThanOrEqual(64 * 1024);
+    for (const sinceSeq of [2, 3]) {
+      reads.length = 0;
+      expect(readBoardMessages(legionId, { sinceSeq, limit: 50 }, home).map(m => m.text))
+        .toEqual(sinceSeq === 2 ? ["next"] : []);
+      expect(reads.reduce((sum, n) => sum + n, 0)).toBeLessThanOrEqual(64 * 1024);
+    }
   });
 
   it("preserves long unterminated records and repairs split UTF-8 across read chunks", () => {
