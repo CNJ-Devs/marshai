@@ -171,6 +171,7 @@ describe("MarshAI MCP Server", () => {
       .sort();
     expect(appOnlyNames).toEqual([
       "marshai_app_cancel",
+      "marshai_app_commanders",
       "marshai_app_executors",
       "marshai_app_legion_action",
       "marshai_app_legion_board",

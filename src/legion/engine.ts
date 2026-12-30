@@ -4,6 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { threadId } from "node:worker_threads";
 import { getAdapter } from "../adapters/index.js";
+import type { CommanderAttribution } from "../commanders.js";
 import { getConfigPath, getMarshaiHome, loadConfig, resolveExecutorProfile } from "../config.js";
 import type { WargameDispatchContext } from "../detached.js";
 import { captureCurrentProcessIdentity, captureProcessStartTime, inspectRecordedProcess } from "../liveness.js";
@@ -112,6 +113,7 @@ export interface LegionBoardEvent {
 }
 
 export interface LegionEngineOptions {
+  getCommander?: () => CommanderAttribution;
   marshaiHome?: string;
   configPath?: string;
   runner: TaskRunner;
@@ -510,6 +512,7 @@ function buildBranchNameForMember(memberName: string): string {
 }
 
 export class LegionEngine {
+  private readonly getCommander?: () => CommanderAttribution;
   private readonly marshaiHomeOverride?: string;
   private readonly configPathOverride?: string;
   private readonly runner: TaskRunner;
@@ -523,6 +526,7 @@ export class LegionEngine {
     this.marshaiHomeOverride = options.marshaiHome;
     this.configPathOverride = options.configPath;
     this.runner = options.runner;
+    this.getCommander = options.getCommander;
     this.defaultMaxAutoWakeHops = options.defaultMaxAutoWakeHops ?? 4;
     if (options.onBoardEvent) {
       this.boardEventListeners.add(options.onBoardEvent);
@@ -653,6 +657,7 @@ export class LegionEngine {
     const legionId = createLegionId();
     const legion: LegionRecord = {
       legionId,
+      ...(this.getCommander && { commander: this.getCommander() }),
       ...(game ? { kind: "wargame" as const } : {}),
       title: params.title.trim() || "Untitled Legion",
       ...(params.goal?.trim() ? { goal: params.goal.trim() } : {}),
@@ -1038,6 +1043,7 @@ export class LegionEngine {
     const passes = await Promise.all(judges.map(async judge => {
       const { entries, orderMap } = shuffleBlindEntries(frozen.snapshots, params.randomInt);
       const task = await this.runner.run({
+        legionId, commander: this.getCommander?.() ?? legion.commander,
         cwd: legion.cwd, executor: judge.executor, model: judge.model, effort: judge.effort,
         sandbox: "read-only", worktree: false, waitMs: params.waitMs, timeoutMs: params.timeoutMs ?? wargame.config.timeoutMs,
         prompt: buildBlindJudgePrompt(frozen.goal, entries, frozen.instructions),
@@ -1232,6 +1238,7 @@ export class LegionEngine {
       },
     };
     const common = {
+      legionId, commander: this.getCommander?.() ?? legion.commander,
       ...context, executor, model, effort, waitMs: 0, timeoutMs: game.config.timeoutMs,
       extraEnv: { [MARSHAI_LEGION_ID_ENV]: legionId, [MARSHAI_MEMBER_NAME_ENV]: name },
       prompt: [
@@ -1829,6 +1836,7 @@ export class LegionEngine {
         prompt: this.buildWorkerPrompt({ legion, member, brief: member.brief! }),
         waitMs: 0, timeoutMs: node.timeoutMs,
         legionContext: {
+          commander: this.getCommander?.() ?? legion.commander,
           legionId, memberName: member.name, primaryChannel: "main",
           recoverWorktree: !!node.worktreeBaseCommit,
           onSupervisorReady: pid => updateClaim(current => {
@@ -2167,6 +2175,7 @@ export class LegionEngine {
             },
             timeoutMs: params.timeoutMs,
             legionContext: {
+              commander: this.getCommander?.() ?? legion.commander,
               legionId: legion.legionId,
               memberName: member.name,
               primaryChannel,
@@ -2344,7 +2353,7 @@ export class LegionEngine {
     const claimId = crypto.randomUUID();
     // Interrupts drain output and continuations can wait for a full run. Reserve only
     // this member so the Legion lock stays available to other workers and supervisors.
-    const { taskId, channel } = await this.withLegionLock(legionId, () => {
+    const { taskId, channel, commander } = await this.withLegionLock(legionId, () => {
       const legion = this.requireMission(legionId);
       if (legion.status !== "active" && !(action === "resume_takeover" && params.continueRun === false)) {
         throw new Error("Cannot run workers in a finished mission.");
@@ -2377,11 +2386,12 @@ export class LegionEngine {
       member.handoffOwner = { claimId, pid, pidStartedAt: startedAt, threadId };
       saveMembers(legionId, members, home);
       activeLaunches.add(claimId);
-      return { taskId, channel: this.resolveMemberPostChannel(legion, member) };
+      return { taskId, channel: this.resolveMemberPostChannel(legion, member), commander: legion.commander };
     });
 
     try {
       const result = await execute(taskId, {
+        commander: this.getCommander?.() ?? commander,
         legionId, memberName: name, primaryChannel: channel,
         onSupervisorExit: id => this.notifySupervisorCompletion(legionId, id),
       });
@@ -2995,6 +3005,7 @@ export class LegionEngine {
 
       const wakePrompt = `[Board message #${trigger.seq} in #${trigger.channel} from @${trigger.author}]\n${trigger.text}`;
       const legionContext = {
+        commander: this.getCommander?.() ?? legion.commander,
         legionId: legion.legionId,
         memberName: member.name,
         reservationId,

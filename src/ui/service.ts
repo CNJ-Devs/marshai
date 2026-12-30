@@ -1,5 +1,7 @@
+import fs from "node:fs";
 import path from "node:path";
 import { z } from "zod";
+import { loadCommanderIndex, type CommanderAttribution } from "../commanders.js";
 import { getAdapter } from "../adapters/index.js";
 import {
   getConfigPath,
@@ -16,14 +18,15 @@ import { listTasksDetailed, loadTask } from "../store.js";
 import { resolveStrategyInfo } from "../strategy.js";
 import type { LegionEngine } from "../legion/engine.js";
 import { describeTaskIntervention, formatMemberAction } from "../legion/intervention.js";
-import { readLegionOverview, readLegionSummary } from "../legion/overview.js";
+import { readBoardStats, readLegionOverview, readLegionSummary } from "../legion/overview.js";
 import { WargameConfigSchema } from "../legion/wargame.js";
-import { InterventionTier } from "../takeover-store.js";
+import { getHumanTakeover, InterventionTier } from "../takeover-store.js";
 import {
   assertSafeLegionDir,
   assertSafeLegionId,
   listLegions as listStoredLegions,
   loadLegion,
+  loadMembers,
   readBoardMessages,
 } from "../legion/store.js";
 import type {
@@ -67,7 +70,40 @@ import {
 
 export type LivenessState = "active" | "working" | "quiet" | "orphaned" | "terminal";
 
+export interface DashboardCommander {
+  id: string;
+  host?: string;
+  client_name?: string;
+  label?: string;
+  pid?: number;
+  is_current: boolean;
+}
+
+export interface DashboardCommanderSummary extends Omit<DashboardCommander, "id"> {
+  id: string | null;
+  mission_ids: string[];
+  wargame_ids: string[];
+  standalone_task_ids: string[];
+  missions: number;
+  wargames: number;
+  standalone_tasks: number;
+  active_missions: number;
+  active_wargames: number;
+  active_standalone_tasks: number;
+  waiting_for_human_count: number;
+  stalls_count: number;
+}
+
+export interface DashboardCommandersResponse {
+  generated_at: string;
+  server_mode: "mcp" | "http";
+  current_commander_id?: string;
+  commanders: DashboardCommanderSummary[];
+}
+
 export interface DashboardTaskItem {
+  commander?: DashboardCommander;
+  legion_id?: string;
   task_id: string;
   kind: TaskKind;
   status: TaskStatus;
@@ -120,6 +156,7 @@ export interface DashboardTaskItem {
 }
 
 export interface DashboardTasksResponse {
+  current_commander_id?: string;
   generated_at: string;
   server_mode: "mcp" | "http";
   total_matching: number;
@@ -191,6 +228,7 @@ export const LEGION_RAW_FILES = ["meta", "members", "board", "plan", "view", "da
 export type LegionRawFileKind = typeof LEGION_RAW_FILES[number];
 
 export interface DashboardLegionListItem {
+  commander?: DashboardCommander;
   legion_id: string;
   kind?: LegionRecord["kind"];
   title: string;
@@ -210,6 +248,7 @@ export interface DashboardLegionListItem {
 }
 
 export interface DashboardLegionsResponse {
+  current_commander_id?: string;
   generated_at: string;
   server_mode: "mcp" | "http";
   editor_scheme: EditorScheme;
@@ -322,6 +361,7 @@ export type LegionActionRequest =
     };
 
 export interface DashboardBootstrapPayload {
+  current_commander_id?: string;
   initial_view: DashboardMainView;
   initial_task_id: string | null;
   initial_legion_id: string | null;
@@ -390,6 +430,7 @@ function computeLiveness(input: {
 }
 
 export interface MarshaiDashboardServiceOptions {
+  getCommander?: () => CommanderAttribution;
   marshaiHome?: string;
   configPath?: string;
   runner?: TaskRunner;
@@ -402,6 +443,7 @@ export interface MarshaiDashboardServiceOptions {
 
 /** Shared backend service backing both the native MCP App tools and `marshai ui` HTTP API. */
 export class MarshaiDashboardService {
+  private readonly getCommander?: () => CommanderAttribution;
   private readonly marshaiHome?: string;
   private readonly configPath?: string;
   private readonly runner?: TaskRunner;
@@ -412,8 +454,10 @@ export class MarshaiDashboardService {
   private readonly editorSchemeFn?: () => EditorScheme;
   private healthCache: { atMs: number; byName: Map<string, AdapterHealth> } | null = null;
   private healthCheckSeq = 0;
+  private terminalAlerts = new Map<string, { version: string; waiting: boolean }>();
 
   constructor(options: MarshaiDashboardServiceOptions) {
+    this.getCommander = options.getCommander;
     this.marshaiHome = options.marshaiHome;
     this.configPath = options.configPath;
     this.runner = options.runner;
@@ -424,6 +468,10 @@ export class MarshaiDashboardService {
     );
     this.runtimeInfoFn = options.runtimeInfoFn;
     this.editorSchemeFn = options.editorSchemeFn;
+  }
+
+  private commanderItem({ id, host, clientName, label, pid }: CommanderAttribution): DashboardCommander {
+    return { id, host, client_name: clientName, label, pid, is_current: id === this.getCommander?.().id };
   }
 
   getEditorScheme(): EditorScheme {
@@ -517,6 +565,8 @@ export class MarshaiDashboardService {
 
     return {
       task_id: record.taskId,
+      ...(record.commander && { commander: this.commanderItem(record.commander) }),
+      ...(record.legionId && { legion_id: record.legionId }),
       kind: record.kind,
       status: record.status,
       executor: record.executor,
@@ -675,6 +725,7 @@ export class MarshaiDashboardService {
     return {
       generated_at: new Date(nowMs).toISOString(),
       server_mode: this.mode,
+      current_commander_id: this.getCommander?.().id,
       total_matching: filtered.length,
       status_counts: statusCounts,
       facets: {
@@ -945,6 +996,70 @@ export class MarshaiDashboardService {
     return readLegionOverview(legion, home, this.getEditorScheme());
   }
 
+  listCommanders(): DashboardCommandersResponse {
+    const home = this.resolveHome();
+    const { commanders: groups, stamps } = loadCommanderIndex(home, { tasks: loadTask, legions: loadLegion });
+    const alerts = new Map<string, { version: string; waiting: boolean }>();
+    const commanders = groups.map(group => {
+      const summary: DashboardCommanderSummary = {
+        ...(group.commander ? this.commanderItem(group.commander)
+          : { id: null, label: "Legacy / Unassigned", is_current: false }),
+        mission_ids: [], wargame_ids: [], standalone_task_ids: group.standaloneTaskIds,
+        missions: 0, wargames: 0, standalone_tasks: group.standaloneTaskIds.length,
+        active_missions: 0, active_wargames: 0, active_standalone_tasks: 0,
+        waiting_for_human_count: 0, stalls_count: 0,
+      };
+      for (const id of group.legionIds) {
+        const legion = loadLegion(id, home);
+        if (!legion || legion.commander?.id !== group.commander?.id) continue;
+        if (legion.kind === "wargame") {
+          summary.wargame_ids.push(id);
+          if (legion.status === "active") summary.active_wargames++;
+        } else {
+          summary.mission_ids.push(id);
+          if (legion.status === "active") summary.active_missions++;
+        }
+        const { counts, stalls } = readBoardStats(legion, home, loadMembers(id, home));
+        summary.waiting_for_human_count += counts.waitingForHuman ?? 0;
+        summary.stalls_count += stalls.length;
+      }
+      summary.missions = summary.mission_ids.length;
+      summary.wargames = summary.wargame_ids.length;
+      const attention = new Set(group.attentionTaskIds);
+      for (const id of group.standaloneTaskIds) {
+        const takeover = getHumanTakeover(id, home);
+        if (!attention.has(id)) {
+          if (takeover?.status === "waiting_for_human") summary.waiting_for_human_count++;
+          continue;
+        }
+        // A terminal prompt can come from free-form output or a log tail. Never cache live tasks.
+        const file = this.safeLogFile(id, home);
+        const log = file && fs.lstatSync(file, { throwIfNoEntry: false });
+        const version = JSON.stringify([home, stamps[`tasks/${id}`], takeover?.status,
+          log && [log.dev, log.ino, log.ctimeMs, log.size]]);
+        const cached = this.terminalAlerts.get(id);
+        if (cached?.version === version) {
+          if (cached.waiting) summary.waiting_for_human_count++;
+          alerts.set(id, cached);
+          continue;
+        }
+        const record = loadTask(id, home);
+        if (!record || record.legionId || record.commander?.id !== group.commander?.id) continue;
+        const task = this.maybeReconcileTask(record);
+        if (task.status === "running") summary.active_standalone_tasks++;
+        const waiting = !!describeTaskIntervention(task, home);
+        if (waiting) summary.waiting_for_human_count++;
+        if (record.status !== "running") alerts.set(id, { version, waiting });
+      }
+      return summary;
+    });
+    this.terminalAlerts = alerts;
+    return {
+      generated_at: new Date().toISOString(), server_mode: this.mode,
+      current_commander_id: this.getCommander?.().id, commanders,
+    };
+  }
+
   listLegions(limit = 50): DashboardLegionsResponse {
     const home = this.resolveHome();
     const bounded = Math.max(1, Math.min(limit, 100));
@@ -953,6 +1068,7 @@ export class MarshaiDashboardService {
       const overview = readLegionSummary(rec, home);
       return {
         legion_id: rec.legionId,
+        ...(rec.commander && { commander: this.commanderItem(rec.commander) }),
         kind: rec.kind,
         title: rec.title,
         ...(rec.goal ? { goal: rec.goal } : {}),
@@ -977,6 +1093,7 @@ export class MarshaiDashboardService {
       server_mode: this.mode,
       editor_scheme: this.getEditorScheme(),
       can_mutate_legions: this.canMutateLegions,
+      current_commander_id: this.getCommander?.().id,
       legions: items,
     };
   }
@@ -1252,6 +1369,7 @@ export class MarshaiDashboardService {
       server_mode: this.mode,
       editor_scheme: this.getEditorScheme(),
       can_mutate_legions: this.canMutateLegions,
+      current_commander_id: this.getCommander?.().id,
       legions_summary: legionsSummary,
       snapshot,
     };
