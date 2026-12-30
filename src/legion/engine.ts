@@ -55,15 +55,17 @@ import {
   createLegionId,
   listLegions as listStoredLegions,
   loadDag,
+  loadJudgeGenerations,
   loadMembers,
   loadPlan,
   loadLegion,
   loadView,
   loadWargame,
   loadWargameVerdict,
+  matchesBoardMessage,
   readBoardMessages,
-  readLatestBoardSeq,
   saveDag,
+  saveJudgeGenerations,
   saveMembers,
   savePlan,
   saveLegion,
@@ -289,9 +291,10 @@ function boardViewer(legion: LegionRecord, viewer?: string): string | undefined 
     ? process.env[MARSHAI_MEMBER_NAME_ENV] : undefined);
 }
 
-function latestVisibleSeq(legionId: string, home: string, viewer?: string): number {
-  if (!viewer) return readLatestBoardSeq(legionId, home);
-  return visibleWargameMessages(readBoardMessages(legionId, undefined, home), viewer).at(-1)?.seq ?? 0;
+function readVisibleBoard(legionId: string, home: string, viewer?: string) {
+  const messages = visibleWargameMessages(readBoardMessages(legionId, undefined, home), viewer);
+  // A second read could advance the cursor past a post that was never evaluated.
+  return { messages, latestSeq: messages.at(-1)?.seq ?? 0 };
 }
 
 /**
@@ -309,8 +312,9 @@ export async function waitForLegionBoard(
   }
   const paths = assertSafeLegionDir(params.legionId, home);
   const viewer = boardViewer(legion, params.viewer);
-  const latestSeq = () => latestVisibleSeq(params.legionId, home, viewer);
-  const baseline = params.sinceSeq ?? latestSeq();
+  const snapshot = () => readVisibleBoard(params.legionId, home, viewer);
+  const initial = snapshot();
+  const baseline = params.sinceSeq ?? initial.latestSeq;
   const timeoutMs =
     params.timeoutMs === undefined
       ? 60_000
@@ -323,56 +327,29 @@ export async function waitForLegionBoard(
   const deadline = timeoutMs === 0 ? Number.POSITIVE_INFINITY : startedAt + timeoutMs;
 
   const normalizedTarget = params.mentionTarget?.trim().replace(/^@/, "").toLowerCase();
-
-  const check = (): WaitLegionBoardResult | null => {
-    let messages = visibleWargameMessages(readBoardMessages(
-      params.legionId,
-      { sinceSeq: baseline, channel: params.channel },
-      home
-    ), viewer);
-    if (normalizedTarget) {
+  const filter = { sinceSeq: baseline, channel: params.channel };
+  const check = (board: ReturnType<typeof snapshot>): WaitLegionBoardResult => {
+    let messages = board.messages.filter(message => matchesBoardMessage(message, filter));
+    if (normalizedTarget && messages.length) {
       const latestLegion = loadLegion(params.legionId, home) ?? legion;
-      const targetChannels = new Set(
-        latestLegion.channels
-          .filter(
-            (c) =>
-              !c.archived &&
-              c.members.some((mem) => mem.toLowerCase() === normalizedTarget)
-          )
-          .map((c) => c.name.toLowerCase())
-      );
-      messages = messages.filter(
-        (m) =>
-          m.mentions.some(
-            (target) =>
-              target.toLowerCase() === normalizedTarget || target.toLowerCase() === "all"
-          ) ||
-          m.channelMentions.some((ch) => targetChannels.has(ch.toLowerCase()))
+      const members = loadMembers(params.legionId, home);
+      messages = messages.filter(message =>
+        resolveMentionRecipients(message, members, latestLegion.channels, message.author).includes(normalizedTarget)
       );
     } else if (params.mentionsOnly) {
       messages = messages.filter(
         (m) => m.mentions.length > 0 || m.channelMentions.length > 0
       );
     }
-    if (messages.length > 0) {
-      return {
-        messages,
-        latestSeq: messages[messages.length - 1]!.seq,
-        timedOut: false,
-      };
-    }
-    return null;
+    return {
+      messages,
+      latestSeq: messages.at(-1)?.seq ?? board.latestSeq,
+      timedOut: messages.length === 0,
+    };
   };
 
-  const immediate = check();
-  if (immediate) return immediate;
-  if (params.signal?.aborted || (timeoutMs > 0 && Date.now() >= deadline)) {
-    return {
-      messages: [],
-      latestSeq: latestSeq(),
-      timedOut: true,
-    };
-  }
+  let checked = check(initial);
+  if (!checked.timedOut || params.signal?.aborted || Date.now() >= deadline) return checked;
 
   return new Promise<WaitLegionBoardResult>((resolve, reject) => {
     let settled = false;
@@ -382,19 +359,7 @@ export async function waitForLegionBoard(
     let progressTimer: NodeJS.Timeout | null = null;
     let progressCount = 0;
 
-    const onAbort = () => {
-      finish({
-        messages: [],
-        latestSeq: (() => {
-          try {
-            return latestSeq();
-          } catch {
-            return baseline;
-          }
-        })(),
-        timedOut: true,
-      });
-    };
+    const onAbort = () => finish(checked);
 
     const cleanup = () => {
       if (params.signal) {
@@ -433,18 +398,8 @@ export async function waitForLegionBoard(
     const evaluate = () => {
       if (settled) return;
       try {
-        const hit = check();
-        if (hit) {
-          finish(hit);
-          return;
-        }
-        if (Date.now() >= deadline) {
-          finish({
-            messages: [],
-            latestSeq: latestSeq(),
-            timedOut: true,
-          });
-        }
+        checked = check(snapshot());
+        if (!checked.timedOut || Date.now() >= deadline) finish(checked);
       } catch (err) {
         fail(err);
       }
@@ -1053,10 +1008,19 @@ export class LegionEngine {
     this.assertCommanderAllowed();
     const { legionId } = params;
     const home = this.getHome();
-    const { legion, wargame } = this.getWargameStatus(legionId);
-    if (!wargame.config.judge && !params.judgeExecutor && !params.judges?.length) {
+    const prepared = await this.withLegionLock(legionId, () => {
+      const { legion, wargame, verdict } = this.getWargameStatus(legionId);
+      if (!wargame.config.judge && !params.judgeExecutor && !params.judges?.length) return;
+      // A rejected judge or malformed ballot must leave earlier in-flight judges eligible to publish.
+      const generations = loadJudgeGenerations(legionId, home);
+      const generation = ++generations.issued;
+      saveJudgeGenerations(legionId, generations, home);
+      return { legion, wargame, generation, previousVerdictId: verdict?.verdict_id };
+    });
+    if (!prepared) {
       return { skipped: true, reason: "Blind judging is disabled for this Wargame." };
     }
+    const { legion, wargame, generation, previousVerdictId } = prepared;
     const frozen = freezeCandidateSnapshots(legion, wargame, home, params);
     const names = new Set(frozen.snapshots.map(item => item.candidate));
     const candidates = wargame.candidates.filter(item => names.has(item.name)).map(item => {
@@ -1086,6 +1050,13 @@ export class LegionEngine {
       const verdict = synthesizeVerdict(wargame, frozen.digest, runs);
       return this.withLegionLock(legionId, () => {
         const current = this.getWargameStatus(legionId);
+        const generations = loadJudgeGenerations(legionId, home);
+        const currentId = current.verdict?.verdict_id;
+        // A revision or re-judge can yield the same digest, even across separate hosts.
+        const replacedOutsideGeneration = currentId !== previousVerdictId && currentId !== generations.verdictId;
+        if (generation <= generations.closedThrough || generation > generations.issued || replacedOutsideGeneration) {
+          return { ...verdict, stale_snapshot: true };
+        }
         try {
           const refreshed = freezeCandidateSnapshots(current.legion, current.wargame, home, params);
           if (!frozen.complete || !refreshed.complete || frozen.digest !== refreshed.digest) verdict.stale_snapshot = true;
@@ -1093,7 +1064,13 @@ export class LegionEngine {
           // A dismissed, replaced or no longer verifiable checkout invalidates the comparison.
           verdict.stale_snapshot = true;
         }
-        saveWargameVerdict(legionId, verdict, home);
+        if (!verdict.stale_snapshot || !current.verdict) {
+          // Close older generations first so an interrupted publication cannot let one overwrite this verdict.
+          saveJudgeGenerations(legionId, {
+            ...generations, closedThrough: generation, verdictId: verdict.verdict_id,
+          }, home);
+          saveWargameVerdict(legionId, verdict, home);
+        }
         return verdict;
       });
     };
@@ -1347,6 +1324,11 @@ export class LegionEngine {
       item.revision = { parentTaskId: task.taskId, feedback, requestedAt: new Date().toISOString() };
       item.status = "queued";
       delete item.launchFailed;
+      const home = this.getHome();
+      const generations = loadJudgeGenerations(params.legionId, home);
+      if (generations.closedThrough < generations.issued) {
+        saveJudgeGenerations(params.legionId, { ...generations, closedThrough: generations.issued }, home);
+      }
       this.saveWargameState(legion, wargame, members);
     });
     return this.reconcileWargame(params.legionId);
@@ -3155,18 +3137,11 @@ export class LegionEngine {
     limit?: number;
   }): { messages: LegionBoardMessage[]; latestSeq: number } {
     const viewer = boardViewer(this.requireLegion(params.legionId), params.viewer);
-    const home = this.getHome();
-    const messages = visibleWargameMessages(readBoardMessages(
-      params.legionId,
-      {
-        channel: params.channel,
-        sinceSeq: params.sinceSeq,
-        author: params.author,
-      },
-      home
-    ), viewer).slice(-(params.limit ?? 50));
-    const latestSeq = latestVisibleSeq(params.legionId, home, viewer);
-    return { messages, latestSeq };
+    const { messages, latestSeq } = readVisibleBoard(params.legionId, this.getHome(), viewer);
+    return {
+      messages: messages.filter(message => matchesBoardMessage(message, params)).slice(-(params.limit ?? 50)),
+      latestSeq,
+    };
   }
 
   async waitBoard(params: {
