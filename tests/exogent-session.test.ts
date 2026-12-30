@@ -125,7 +125,7 @@ function fixture(kind: "antigravity" | "custom", scenario: string, onPermissionR
   } });
   cleanups.push(async () => {
     await runner.shutdownAll();
-    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   });
   return { home, cwd, runner, launches, extraArgs, configPath };
 }
@@ -286,6 +286,7 @@ describe("optional ACP bridge", () => {
       expect(fs.readFileSync(path.join(cwd, "cancelled"), "utf8")).toBe("native");
     } finally {
       await runner.cancel(task.taskId);
+      await runner.shutdownAll();
     }
   }, 10000);
 
