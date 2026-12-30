@@ -1,13 +1,14 @@
 import { loadTask } from "../store.js";
+import { saveHumanTakeover } from "../takeover-store.js";
 import {
   classifyHumanIntervention, getHumanTakeover, startHumanTakeover,
   type HumanInterventionTier, type HumanTakeoverRecord,
 } from "../takeover.js";
 import type { TaskRecord } from "../types.js";
 import { formatCompactTaskOutcome } from "../wait.js";
-import { inspectWorktreeLease } from "../worktree-lease.js";
+import { acquireSteerLock, inspectWorktreeLease } from "../worktree-lease.js";
 import { managedWorktreeForCwd } from "../worktree-paths.js";
-import type { LegionHumanIntervention, LegionMember } from "./types.js";
+import type { LegionHumanIntervention, LegionMember, LegionRecord } from "./types.js";
 
 /** Keep raw task output and lease ownership tokens out of MCP and Dashboard responses. */
 export function formatMemberAction<T extends {
@@ -23,14 +24,94 @@ export function formatMemberAction<T extends {
   };
 }
 
-export function activeMemberTakeovers(member: LegionMember, home: string): HumanTakeoverRecord[] {
+type TakeoverScope = Pick<LegionRecord, "legionId" | "status">;
+
+export function ownsMemberTask(task: TaskRecord, legion: TakeoverScope): boolean {
+  // Active missions can predate task attribution. Finished releases need positive ownership.
+  return task.legionId === legion.legionId || (legion.status === "active" && task.legionId === undefined);
+}
+
+export function activeMemberTakeovers(
+  member: LegionMember, home: string, legion?: TakeoverScope
+): HumanTakeoverRecord[] {
   const ids = new Set([member.currentTaskId, member.lastTaskId, ...member.taskIds.slice().reverse()]);
   const records: HumanTakeoverRecord[] = [];
   for (const id of ids) {
     const record = id && getHumanTakeover(id, home);
-    if (record && record.status === "waiting_for_human") records.push(record);
+    if (!record || record.status !== "waiting_for_human") continue;
+    if (legion?.status === "finished" && record.tier !== "deep_takeover") continue;
+    if (legion) {
+      const task = loadTask(record.taskId, home);
+      if (!task || !ownsMemberTask(task, legion)) continue;
+    }
+    records.push(record);
   }
   return records;
+}
+
+export function withSettledMemberPrompts(
+  legionId: string, members: LegionMember[], home: string, now: string, persist: (membersChanged: boolean) => void,
+  mode: "strict" | "best-effort" = "strict"
+): void {
+  const ids = new Set<string>();
+  for (const member of members) {
+    for (const record of activeMemberTakeovers(member, home)) {
+      if (record.tier !== "deep_takeover") ids.add(record.taskId);
+    }
+  }
+
+  // CLI handoffs can upgrade a prompt outside the Legion lock. Claim and validate
+  // the entire batch before resolving any prompt, including those on older tasks.
+  const claims: { id: string; claim: ReturnType<typeof acquireSteerLock> }[] = [];
+  let completed = false;
+  try {
+    for (const id of [...ids].sort()) {
+      if (mode === "best-effort" && loadTask(id, home)?.legionId !== legionId) continue;
+      try {
+        claims.push({ id, claim: acquireSteerLock(id, home) });
+      } catch (error) {
+        if (mode === "strict") throw error;
+      }
+    }
+    const prompts: HumanTakeoverRecord[] = [];
+    for (const { id } of claims) {
+      const record = getHumanTakeover(id, home);
+      if (loadTask(id, home)?.legionId !== legionId) {
+        if (mode === "best-effort") continue;
+        throw new Error(`Task "${id}" does not belong to Legion "${legionId}".`);
+      }
+      if (record?.status === "waiting_for_human" && record.tier !== "deep_takeover") prompts.push(record);
+    }
+    const waiting = members.filter(member => member.status === "waiting_for_human" &&
+      !activeMemberTakeovers(member, home, { legionId, status: "finished" }).length);
+    for (const record of prompts) {
+      saveHumanTakeover({
+        ...record, status: "resumed", updatedAt: now,
+        remediation: { message: "Legion finished. No reply required." },
+      }, home);
+    }
+    for (const member of waiting) {
+      member.status = "waiting";
+      member.updatedAt = now;
+    }
+    persist(waiting.length > 0);
+    completed = true;
+  } finally {
+    const failures: unknown[] = [];
+    for (const { claim } of claims.reverse()) {
+      try { claim.release(); } catch (error) { failures.push(error); }
+    }
+    if (completed && failures.length) throw failures[0];
+  }
+}
+
+export function completionIntervention(task: TaskRecord, home: string, status: LegionRecord["status"]) {
+  if (status === "finished") {
+    const record = getHumanTakeover(task.taskId, home);
+    return record?.status === "waiting_for_human" && record.tier === "deep_takeover" ? record : undefined;
+  }
+  const prompt = classifyHumanIntervention(task, { marshaiHome: home });
+  return prompt.waitingForHuman ? prompt : undefined;
 }
 
 export function checkoutLease(cwd: string, home: string, worktreePath?: string | null) {
@@ -84,17 +165,31 @@ export function describeTaskIntervention(
 }
 
 export function memberInterventions(
-  members: LegionMember[], home: string, editorScheme?: string
+  members: LegionMember[], home: string, editorScheme?: string, legion?: TakeoverScope
 ): LegionHumanIntervention[] {
   const interventions: LegionHumanIntervention[] = [];
   for (const member of members) {
     if (member.role === "coordinator" || member.status === "killed") continue;
-    const active = activeMemberTakeovers(member, home);
+    if (legion?.status === "finished" && member.status !== "waiting_for_human") continue;
+    const active = activeMemberTakeovers(member, home, legion);
+    if (legion?.status === "finished") {
+      for (const record of active) {
+        const { taskId, tier, reasonCode, reason, remediation, cwd, worktreePath, updatedAt } = record;
+        const task = loadTask(taskId, home);
+        const editorUrl = task ? describeTaskIntervention(task, home, editorScheme)?.editorUrl : undefined;
+        interventions.push({
+          member: member.name, taskId, tier, reasonCode, reason, remediation, cwd, worktreePath, updatedAt,
+          status: "waiting_for_human", activeTakeover: true, editorUrl,
+        });
+      }
+      continue;
+    }
     const id = member.currentTaskId ?? member.lastTaskId ?? member.taskIds.at(-1);
     const taskIds = active.length ? active.map(record => record.taskId) : id ? [id] : [];
     for (const taskId of taskIds) {
       const task = loadTask(taskId, home);
-      const detail = task && describeTaskIntervention(task, home, editorScheme);
+      if (!task || (legion && !ownsMemberTask(task, legion))) continue;
+      const detail = describeTaskIntervention(task, home, editorScheme);
       if (detail) interventions.push({ member: member.name, ...detail });
     }
   }
