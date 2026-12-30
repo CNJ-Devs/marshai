@@ -118,3 +118,30 @@ it("skips settled notices in both workstream views without changing the Board hi
   expect(find(".ov-thread-body").textContent).not.toContain("waiting for human input");
   expect(history).toEqual(before);
 });
+
+it.each([
+  "Waiting for human input",
+  "Reply here with the requested answer or confirmation.",
+  "Review the checkout first and confirm workspace trust.",
+  "Run codex login and sign in to the executor, then retry.",
+  "Check the configured executor with marshai doctor.",
+])("hides historical DAG prompt activity after finish — %s", text => {
+  const update = {
+    seq: 1, author: "dev", legionId: "team", channel: "main", timestamp: now, taskId: prompt.taskId,
+    mentions: [], channelMentions: [], citations: [], tags: [], screenshots: [], kind: "completion" as const,
+    text: "[done] DAG node compile (completed) — Compiled the package",
+  };
+  const notice = {
+    ...update, seq: 2, text: `[checkpoint] @coordinator DAG node deploy (blocked) — ${text}`,
+    ...(text.includes("marshai doctor") && { dagEventKey: "completion:reply", mentions: ["coordinator"] }),
+  };
+  const history = [update, notice];
+  const before = structuredClone(history);
+  render([prompt], "active", history);
+  expect(find(".ov-thread-now").textContent).toContain(text);
+  render([prompt], "finished", history);
+  expect(find(".ov-thread-now").textContent).toContain("Compiled the package");
+  act(() => find(".ov-thread-head").click());
+  expect(find(".ov-thread-body").textContent).not.toContain(text);
+  expect(history).toEqual(before);
+});

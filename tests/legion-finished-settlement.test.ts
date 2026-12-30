@@ -13,6 +13,7 @@ import { createTaskId, getTaskPaths, loadTask, saveTask } from "../src/store.js"
 import { getHumanTakeover, resumeHumanTakeover, startHumanTakeover } from "../src/takeover.js";
 import type { TaskRecord } from "../src/types.js";
 import { MarshaiDashboardService } from "../src/ui/service.js";
+import * as leases from "../src/worktree-lease.js";
 import { acquireSteerLock, inspectWorktreeLease } from "../src/worktree-lease.js";
 import { createManagedWorktree } from "../src/worktree.js";
 import { createTempTracker, gitCmd, initRepo } from "./runner-lifecycle-fixture.js";
@@ -171,6 +172,52 @@ describe("Finished Legion settlement", () => {
     }
   });
 
+  it.each([false, true])("attempts every release and preserves the first error (invalid owner=%s)", async invalid => {
+    const { home, engine, legionId, task, worker } = fixture();
+    const ids = ["a", "b", "c"];
+    for (const id of ids) {
+      task({ taskId: id, legionId: invalid && id === "c" ? "foreign" : legionId });
+      await startHumanTakeover({ taskId: id, marshaiHome: home, tier: "inline_reply" });
+    }
+    worker("builder", "waiting_for_human", ...ids);
+    const released: string[] = [];
+    const acquire = leases.acquireSteerLock;
+    vi.spyOn(leases, "acquireSteerLock").mockImplementation((id, dir) => {
+      const claim = acquire(id, dir);
+      return { release() {
+        claim.release();
+        released.push(id);
+        if (id !== "a") throw new Error(`release failed for ${id}`);
+      } };
+    });
+    expect(() => engine.finishLegion(legionId)).toThrow(invalid ? /does not belong/ : /release failed for c/);
+    expect(released).toEqual(["c", "b", "a"]);
+    for (const id of ids) {
+      acquire(id, home).release();
+      expect(getHumanTakeover(id, home)?.status).toBe(invalid ? "waiting_for_human" : "resumed");
+    }
+  });
+
+  it.each(["active", "finished"] as const)("rejects foreign deep takeovers when mission status is %s", async status => {
+    const { home, cwd, engine, legion, legionId, worker, task } = fixture();
+    initRepo(cwd);
+    const taskId = createTaskId();
+    const { worktreePath } = createManagedWorktree(cwd, taskId, home);
+    task({ taskId, legionId: "another-legion", worktree: true, worktreePath });
+    const foreign = await startHumanTakeover({ taskId, marshaiHome: home });
+    worker("builder", "waiting_for_human", taskId);
+    saveLegion({ ...legion, status }, home);
+    const before = loadMembers(legionId, home);
+    const overview = engine.buildOverview(legionId);
+    expect(overview.humanInterventions).toEqual([]);
+    if (status === "finished") expect(overview.counts.waitingForHuman).toBe(0);
+    await expect(engine.resumeMemberTakeover({ legionId, name: "builder", continueRun: false }))
+      .rejects.toThrow(/no active takeover|does not belong/i);
+    expect(loadMembers(legionId, home)).toEqual(before);
+    expect(getHumanTakeover(taskId, home)).toEqual(foreign);
+    expect(inspectWorktreeLease(worktreePath, home)).toMatchObject({ persistent: true, token: foreign.leaseToken });
+  });
+
   it("resumes the visible deep takeover instead of a newer hidden historical prompt", async () => {
     const { home, cwd, engine, legion, legionId, worker, task, settled } = fixture();
     initRepo(cwd);
@@ -238,7 +285,7 @@ describe("Finished Legion settlement", () => {
     expect(settled(0).humanInterventions).toEqual([]);
   });
 
-  it("settles candidate prompts on a real fast-forward Wargame promotion", async () => {
+  it.each(["available", "busy", "foreign"])("records a real Wargame promotion when a prompt is %s", async state => {
     const { home, cwd, engine, runner, task } = fixture();
     initRepo(cwd);
     saveConfig(getDefaultConfig(), path.join(home, "config.json"));
@@ -259,16 +306,30 @@ describe("Finished Legion settlement", () => {
     const head = gitCmd(dir, "rev-parse", "HEAD");
     await startHumanTakeover({ taskId: taskId!, marshaiHome: home, tier: "inline_reply" });
     const members = loadMembers(legionId, home);
-    members.find(member => member.name === name)!.status = "waiting_for_human";
+    const candidate = members.find(member => member.name === name)!;
+    candidate.status = "waiting_for_human";
+    const other = task({ legionId: state === "foreign" ? "another-legion" : legionId });
+    candidate.taskIds.push(other);
+    const prompt = await startHumanTakeover({ taskId: other, marshaiHome: home, tier: "inline_reply" });
     saveMembers(legionId, members, home);
-    await engine.promoteWargameCandidate({
-      legionId, candidate: name, mode: "merge", strategy: "ff",
-      confirmFn: async () => ({ allowed: true, source: "elicitation" }),
-    });
+    const claim = state === "busy" ? acquireSteerLock(other, home) : undefined;
+    try {
+      await engine.promoteWargameCandidate({
+        legionId, candidate: name, mode: "merge", strategy: "ff",
+        confirmFn: async () => ({ allowed: true, source: "elicitation" }),
+      });
+    } finally {
+      claim?.release();
+    }
     expect(gitCmd(cwd, "rev-parse", "HEAD")).toBe(head);
+    expect(engine.getWargameStatus(legionId).wargame.candidates[0].status).toBe("promoted");
+    if (state === "available") expect(getHumanTakeover(other, home)?.status).toBe("resumed");
+    else expect(getHumanTakeover(other, home)).toEqual(prompt);
     expect(loadLegion(legionId, home)?.status).toBe("finished");
     expect(loadMembers(legionId, home).find(member => member.name === name)?.status).toBe("waiting");
     expect(getHumanTakeover(taskId!, home)?.status).toBe("resumed");
-    expect(engine.buildOverview(legionId)).toMatchObject({ progressPct: 100, stalls: [], humanInterventions: [] });
+    expect(engine.buildOverview(legionId)).toMatchObject({
+      progressPct: 100, stalls: [], humanInterventions: [], counts: { waitingForHuman: 0 },
+    });
   }, 15_000);
 });

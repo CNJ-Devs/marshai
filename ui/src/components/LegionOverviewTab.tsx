@@ -22,6 +22,15 @@ const STALL_TITLES: Record<LegionStallFinding["kind"], string> = {
   stuck_wait: "Team waiting for assignments",
 };
 
+function isPromptNotice(message: LegionOverview["latestMessages"][number]) {
+  if (message.kind === "takeover") return true;
+  if (message.kind !== "completion") return false;
+  if (message.dagEventKey?.startsWith("completion:") && message.mentions.includes("coordinator")) return true;
+  // Older completion notices may lack a DAG event key.
+  return /waiting[ _-]for[ _-]human|reply here with the requested answer|confirm workspace trust|sign in to the executor/i
+    .test(message.text);
+}
+
 interface LegionOverviewTabProps extends LegionActionProps {
   overview: LegionOverview;
   nowMs: number;
@@ -134,7 +143,7 @@ export const LegionOverviewTab: React.FC<LegionOverviewTabProps> = ({
   const lastPostByAuthor = useMemo(() => {
     const map = new Map<string, string>();
     for (const msg of latestMessages) {
-      if (finished && msg.kind === "takeover") continue;
+      if (finished && isPromptNotice(msg)) continue;
       const firstLine = (msg.text.split("\n")[0] ?? "")
         .replace(/^(@#?[a-z0-9_-]+[\s,:–—-]*)+/i, "")
         .replace(/^\[(done|checkpoint|stall|quota)\]\s*/i, "")
