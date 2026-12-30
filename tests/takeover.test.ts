@@ -185,6 +185,8 @@ describe("non-intrusive intervention detection", () => {
   it.each([
     "Error: Workspace trust required", "Error: Do you trust the files in this folder?",
     "Workspace Trust", "Workspace trust.", "Workspace trust is required",
+    "Workspace trust is required to continue.", "Workspace trust required to proceed.",
+    "Workspace trust required for this project.", "Workspace trust is required before editing.",
     "Workspace trust: required", "Workspace trust: untrusted directory", "Workspace trust: Do you trust this folder?",
   ])("recognizes direct workspace trust diagnostics in blocked completions: %s", prompt => {
     const home = makeTempDir();
@@ -218,6 +220,10 @@ describe("non-intrusive intervention detection", () => {
     "HTTP 401", "Code: 401", "(401)", "401",
     "401.", "401!", "401?", "Error: Invalid API key (401)", "Not logged in (401)",
     "HTTP 401 (Unauthorized)", "401 (Unauthenticated)", "Warning: Unauthorized request.",
+    "HTTP 401 - Unauthorized", "Error: 401 Invalid API key", "Login required to continue.",
+    "401 – Unauthenticated", "401—Not logged in", "(401) - Login required",
+    "Authentication required.", "Error: Authentication required", "Sign-in required to continue.",
+    "Auth required for this account.", "Sign in required before continuing.",
     "- ~~~text\n  Workspace trust required\n  ~~~\nError: Not logged in",
   ])("recognizes adapter auth diagnostics in both completion formats: %s", diagnostic => {
     const home = makeTempDir();
@@ -233,6 +239,8 @@ describe("non-intrusive intervention detection", () => {
     "401:1 compression ratio.", "Code: 401:1 compression ratio.", "401: compression measurements.",
     "Warning: Unauthorized request tests differ.", "Error: Unauthenticated request tests differ.",
     "Error: Workspace trust required tests differ.", "Workspace trust is required tests differ.",
+    "Error: Authentication required message differs from the expected text.",
+    "Sign-in required tests differ.", "HTTP 401 - Unauthorized responses differ.",
     "Not inside a trusted directory and --skip-git-repo-check was not specified.",
     "Invalid API key tests differ.", "401 Unauthorized responses differ.", "Login required tests differ.",
   ])("ignores measurements and auth references in completed prose: %s", prose => {

@@ -141,12 +141,12 @@ function isDirectAuthFailure({ raw, message }: PromptStatement): boolean {
     // Keep HTTP/status labels as evidence, but exclude decimal measurements and ratios.
     if (/^401[:.]\d/.test(message) || !isAuthFailureText(raw)) return false;
     if (/^(?:401|\(401\))(?:$|[.:!?])/.test(message)) return true;
-    message = message.replace(/^(?:401|\(401\))\s+(?=\(?un(?:authorized|authenticated)\b)/i, "");
+    message = message.replace(/^(?:401|\(401\))(?:\s*[-–—]\s*|\s+)(?=\(?un(?:authorized|authenticated)\b|invalid api key\b|not logged in\b|login required\b)/i, "");
     if (/^\(un(?:authorized|authenticated)\)(?:$|\s*[.:!?,;—·(-])/i.test(message)) return true;
   }
   if (/(?:^|[·—:;,-]\s*)please run \/login\b/i.test(message)) return true;
   if (/^un(?:authorized|authenticated)\s+request(?:$|\s*[.:!?,;—·(-])/i.test(message)) return true;
-  return /^(?:not logged in|unauthorized|unauthenticated|invalid api key|login required)(?:$|\s*[.:!?,;—·(-]|\s+(?:provided|rejected|found|error|for)\b)/i.test(message);
+  return /^(?:not logged in|unauthorized|unauthenticated|invalid api key|login required)(?:$|\s*[.:!?,;—·(-]|\s+(?:provided|rejected|found|error|for|to)\b)/i.test(message);
 }
 
 function detectPrompt(task: TaskRecord, home: string): Intervention | undefined {
@@ -168,7 +168,7 @@ function detectPrompt(task: TaskRecord, home: string): Intervention | undefined 
   const matches = (pattern: RegExp, parts = messages) => parts
     ? parts.some(part => part.search(pattern) === 0) : pattern.test(output);
   const trustHeading = messages ? messages.some(part =>
-    /^workspace trust(?:[.!?]?$|(?:\s*:\s*|\s+)(?:is )?required(?:$|\s*[.:!?,;—·(-]))/i.test(part))
+    /^workspace trust(?:[.!?]?$|(?:\s*:\s*|\s+)(?:is )?required(?:$|\s*[.:!?,;—·(-]|\s+(?:to|for|before)\b))/i.test(part))
     : /\bworkspace trust\b/i.test(output);
   const trustPrompts = messages?.map(part => part.replace(/^workspace trust\s*:\s*/i, ""));
   if (trustHeading ||
@@ -178,7 +178,10 @@ function detectPrompt(task: TaskRecord, home: string): Intervention | undefined 
     return lightweight(task.adapter, "workspace_trust");
   }
   const authFailure = statements ? statements.some(isDirectAuthFailure) : isAuthFailureText(output);
-  if (authFailure || matches(/\b(?:needs_auth|not authenticated|not signed in|(?:auth(?:entication)?|sign[ -]?in) required|please (?:log in|sign in|authenticate)|no credentials (?:found|configured)|0 credentials)\b/i)) {
+  const authRequired = directOnly
+    ? /^(?:auth(?:entication)?|sign[ -]?in) required(?:$|\s*[.:!?,;—·(-]|\s+(?:to|for|before)\b)/i
+    : /\b(?:auth(?:entication)?|sign[ -]?in) required\b/i;
+  if (authFailure || matches(authRequired) || matches(/\b(?:needs_auth|not authenticated|not signed in|please (?:log in|sign in|authenticate)|no credentials (?:found|configured)|0 credentials)\b/i)) {
     return lightweight(task.adapter, "needs_auth");
   }
   if (blocked || matches(/\b(?:please (?:confirm|approve|clarify)|(?:confirmation|approval|user input|human input) (?:required|needed)|waiting for (?:your |user )?(?:confirmation|approval|input))\b/i) ||
