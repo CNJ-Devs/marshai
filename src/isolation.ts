@@ -16,13 +16,25 @@ export function isolationKind(profile: ExecutorProfileConfig) {
   return "custom";
 }
 
+export function prepareAccount(profile: ExecutorProfileConfig) {
+  const prepare = () => prepareIsolatedProfile(isolationConfig(profile), isolationKind(profile), profile.env);
+  try {
+    return prepare();
+  } catch (error) {
+    // Two detached supervisors can race to create a shared ancestor on first use.
+    // Repeat all containment and Exogent checks before accepting the winner's directory.
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    return prepare();
+  }
+}
+
 const loginMarker = ".marshai-login";
 const loginPending = loginMarker + ".pending";
 
 export function prepareIsolatedSignIn(profile: ExecutorProfileConfig) {
   const kind = isolationKind(profile);
   const config = isolationConfig(profile);
-  prepareIsolatedProfile(config, kind, profile.env);
+  prepareAccount(profile);
   const spec = createIsolatedSignInSpec(kind, config, { command: profile.command, env: profile.env });
   const pending = path.join(config.profileDir, loginPending);
   fs.writeFileSync(pending, "", { flag: "wx", mode: 0o600 });

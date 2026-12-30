@@ -1,7 +1,5 @@
 import { getBuiltinAdapter, type CliInvocation, type InvocationContext } from "exogent/adapters";
-import { prepareIsolatedProfile } from "exogent/isolation";
-import { isolationConfig } from "../config.js";
-import { isolationKind } from "../isolation.js";
+import { prepareAccount } from "../isolation.js";
 import { composeFlags, resolveFlag } from "exogent/core";
 import { ensureRuntimeSchemaFile, TASK_RESULT_SCHEMA } from "../schema.js";
 import type {
@@ -12,7 +10,7 @@ import { appendStructuredSuffix, buildGitReviewPrompt } from "./parse.js";
 
 export function buildEnv(profile: ExecutorProfileConfig): NodeJS.ProcessEnv {
   if (profile.trustProfile === "isolated-app") {
-    return prepareIsolatedProfile(isolationConfig(profile), isolationKind(profile), profile.env).env;
+    return prepareAccount(profile).env;
   }
   return { ...process.env, ...profile.env };
 }

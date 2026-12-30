@@ -1,5 +1,5 @@
 import { isolationConfig } from "../config.js";
-import { isolationKind } from "../isolation.js";
+import { isolationKind, prepareAccount } from "../isolation.js";
 import { customAdapter, getBuiltinAdapter } from "exogent/adapters";
 import { parseCliEnvelope } from "exogent/core";
 import { spawnProcessGroup, stopProcessGroup } from "exogent/process";
@@ -228,6 +228,7 @@ export async function checkLoginStatus(
 
 export async function isolatedHealth(profile: ExecutorProfileConfig): Promise<AdapterHealth> {
   try {
+    prepareAccount(profile);
     const adapter = getBuiltinAdapter(isolationKind(profile));
     return await adapter.checkHealth({
       command: profile.command, env: profile.env, healthcheckArgs: profile.healthcheckArgs,

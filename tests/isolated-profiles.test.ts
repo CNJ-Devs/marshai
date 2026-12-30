@@ -372,3 +372,13 @@ it("pins Wargame revision grants while waiting for dispatch", async () => {
   expect(fs.existsSync(path.join(dir("b"), "observed"))).toBe(false);
   engine.dispose();
 });
+
+it("initializes sibling accounts concurrently in detached supervisors on first use", async () => {
+  const { home, cwd, observed } = fixture();
+  const runner = new TaskRunner({ marshaiHome: home, supervision: "dispatch", env: {} });
+  const tasks = await Promise.all(["a", "b"].map(executor =>
+    runner.run({ cwd, executor, prompt: "first use", waitMs: 10000 })));
+  expect(tasks.map(task => task.status)).toEqual(["completed", "completed"]);
+  expect(observed("a").HOME).not.toBe(observed("b").HOME);
+  if (process.platform !== "win32") expect(tasks.every(task => task.detached)).toBe(true);
+}, 15000);
