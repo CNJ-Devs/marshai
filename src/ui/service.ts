@@ -50,6 +50,7 @@ import type {
 import { formatWorktreeVisibility } from "../wait.js";
 import { parseDurationMs } from "../worktree.js";
 import { inspectTaskGitDiff, type TaskGitDiffReport } from "./git-diff.js";
+import { initialDashboardView, type DashboardMainView } from "./initial-view.js";
 import { extractLiveActivity } from "./log-parser.js";
 import {
   readTaskLogWindow,
@@ -184,7 +185,7 @@ export interface DashboardExecutorsResponse {
   executors: DashboardExecutorEntry[];
 }
 
-export type DashboardMainView = "legions" | "tasks" | "stats";
+export type { DashboardMainView };
 
 export const LEGION_RAW_FILES = ["meta", "members", "board", "plan", "view", "dag", "wargame", "verdict"] as const;
 export type LegionRawFileKind = typeof LEGION_RAW_FILES[number];
@@ -1236,17 +1237,14 @@ export class MarshaiDashboardService {
     } catch {
       // Keep bootstrap resilient even if legions dir cannot be inspected.
     }
-    const initialView: DashboardMainView =
-      args?.view ??
-      (initialTaskId
-        ? "tasks"
-        : initialLegionId || legionsSummary.active > 0
-          ? "legions"
-          : snapshot.tasks.length > 0
-            ? "tasks"
-            : "legions");
     return {
-      initial_view: initialView,
+      initial_view: initialDashboardView({
+        view: args?.view,
+        taskId: initialTaskId,
+        legionId: initialLegionId,
+        activeLegions: legionsSummary.active,
+        taskCount: snapshot.tasks.length,
+      }),
       initial_task_id: initialTaskId,
       initial_legion_id: initialLegionId,
       initial_cwd: initialCwd,

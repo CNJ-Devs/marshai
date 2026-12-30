@@ -51,6 +51,7 @@ interface LegionViewProps {
   onRefreshingChange?: (refreshing: boolean) => void;
   onJumpToTask: (taskId: string) => void;
   onLegionsMeta?: (activeCount: number, workingCount: number) => void;
+  onLoadError?: () => void;
   onToast: (msg: string, tone?: "info" | "success" | "error") => void;
 }
 
@@ -64,6 +65,7 @@ export const LegionView: React.FC<LegionViewProps> = ({
   onRefreshingChange,
   onJumpToTask,
   onLegionsMeta,
+  onLoadError,
   onToast,
 }) => {
   const [legions, setLegions] = useState<DashboardLegionListItem[]>([]);
@@ -117,8 +119,8 @@ export const LegionView: React.FC<LegionViewProps> = ({
   const inFlightRef = useRef(false);
   const mountedRef = useRef(true);
   // Parent clock ticks can replace callbacks faster than the polling interval.
-  const callbacksRef = useRef({ onLegionsMeta, onRefreshingChange });
-  callbacksRef.current = { onLegionsMeta, onRefreshingChange };
+  const callbacksRef = useRef({ onLegionsMeta, onRefreshingChange, onLoadError });
+  callbacksRef.current = { onLegionsMeta, onRefreshingChange, onLoadError };
   const selectedIdRef = useRef<string | null>(selectedId);
   const explicitFocusRef = useRef(false);
   const pendingForceRef = useRef<{ silent?: boolean; forceLegionId?: string } | null>(null);
@@ -188,6 +190,7 @@ export const LegionView: React.FC<LegionViewProps> = ({
         setError(null);
       } catch (err) {
         if (!mountedRef.current || pendingForceRef.current?.forceLegionId) return;
+        callbacksRef.current.onLoadError?.();
         const message = err instanceof Error ? err.message : String(err);
         if (message.startsWith("Legion not found:")) explicitFocusRef.current = false;
         setError(message);

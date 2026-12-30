@@ -9,6 +9,10 @@ import { getDefaultConfig, saveConfig } from "../src/config.js";
 import { TaskRunner } from "../src/runner.js";
 import type { SpawnFn } from "../src/types.js";
 
+function removeTempDir(dir: string): void {
+  fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+}
+
 export function createTempTracker() {
   const dirs: string[] = [];
   const makeTempDir = (prefix = "marshai-runner-"): string => {
@@ -18,7 +22,7 @@ export function createTempTracker() {
   };
   const cleanupTempDirs = (): void => {
     for (const dir of dirs.splice(0)) {
-      fs.rmSync(dir, { recursive: true, force: true });
+      removeTempDir(dir);
     }
   };
   return { makeTempDir, cleanupTempDirs };
@@ -90,7 +94,7 @@ export function initRepo(repo: string): void {
 
 export function cleanupRepoTemplate(): void {
   if (repoTemplate) {
-    fs.rmSync(repoTemplate, { recursive: true, force: true });
+    removeTempDir(repoTemplate);
     repoTemplate = undefined;
   }
 }

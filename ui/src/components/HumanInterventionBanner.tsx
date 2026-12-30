@@ -1,4 +1,4 @@
-import React, { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import type { DashboardClient } from "../client";
 import type { DashboardTaskItem, HumanInterventionTier, LegionHumanIntervention } from "../types";
 import { useLegionAction, type LegionActionProps } from "../useLegionAction";

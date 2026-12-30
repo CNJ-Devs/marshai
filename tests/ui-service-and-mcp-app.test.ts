@@ -54,6 +54,16 @@ afterEach(() => {
 });
 
 describe("MCP App dashboard & UI backend service", () => {
+  it("opens Legions in a fresh workspace and prioritizes explicit view and focus requests", () => {
+    const service = new MarshaiDashboardService({
+      mode: "mcp", marshaiHome: makeTempDir(), runtimeInfoFn: inspectServerRuntime,
+    });
+    expect(service.getBootstrapPayload().initial_view).toBe("legions");
+    const focus = { task_id: "task", legion_id: "team" };
+    expect(service.getBootstrapPayload(focus).initial_view).toBe("tasks");
+    expect(service.getBootstrapPayload({ ...focus, view: "stats" }).initial_view).toBe("stats");
+  });
+
   it("passes model-switch wake through the app and bypasses cached probes only for forced checks", async () => {
     const configPath = path.join(makeTempDir(), "config.json");
     const config = getDefaultConfig();
@@ -227,6 +237,7 @@ describe("MCP App dashboard & UI backend service", () => {
     const dashEmpty = await client.callTool({ name: "marshai_dashboard", arguments: {} });
     expect((dashEmpty.content[0] as { text: string }).text.length).toBeLessThan(120);
     const dashSc = dashEmpty.structuredContent as { snapshot: { tasks: Array<{ task_id: string }> } };
+    expect(dashEmpty.structuredContent?.initial_view).toBe("tasks");
     expect(dashSc.snapshot.tasks.some((t) => t.task_id === legacyId)).toBe(true);
 
     // 3. App-only task detail renders legacy Markdown cleanly
@@ -359,6 +370,10 @@ describe("MCP App dashboard & UI backend service", () => {
       arguments: { action: "finish", legion_id: legionId, summary: "Done" },
     });
     expect(finishRes.isError).toBeUndefined();
+    const afterFinish = await client.callTool({ name: "marshai_dashboard", arguments: {} });
+    expect(afterFinish.structuredContent?.initial_view).toBe("tasks");
+    const focused = await client.callTool({ name: "marshai_dashboard", arguments: { legion_id: legionId } });
+    expect(focused.structuredContent?.initial_view).toBe("legions");
   });
 
   it("blocks path traversal and symlink escapes in safe-fs helpers", () => {

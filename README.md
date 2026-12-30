@@ -17,9 +17,9 @@
 
 ---
 
-**MarshAI** (*Marshal* + *AI*) turns any coding agent into a **Commander** that plans, writes deterministic specs, and audits diffs while delegating implementation, tests, and reviews to swappable CLI **Executors** (**Codex CLI**, **Claude Code**, **Antigravity CLI**) — symmetric in both directions.
+**MarshAI** (*Marshal* + *AI*) turns any coding agent into a **Commander** that plans, writes deterministic specs, and audits diffs while delegating implementation, tests, and reviews to swappable CLI **Executors**.
 
-Both sides are interchangeable: your **Commander** is whichever MCP host you register MarshAI into (`marshai setup --host <antigravity|codex|claude|cursor|opencode>`), and your **Executor** is whichever CLI profile you select via `defaultExecutor`, routing `policy.rules`, or per-call `executor` in `~/.config/marshai/config.json` — for example, running **Antigravity** as Commander while delegating implementation and tests to **Codex**, **OpenCode**, **Cursor Agent**, or any custom CLI plugin.
+Choose a Commander host with `marshai setup --host <antigravity|codex|claude|cursor|opencode>`. Select an executor through `defaultExecutor` or `policy.rules` in `~/.config/marshai/config.json`, or pass `executor` on a single call. For example, an Antigravity Commander can delegate implementation and tests to Codex, OpenCode, Cursor Agent, or a custom CLI.
 
 > [!TIP]
 > **Fastest way to install — copy and paste this prompt directly to your AI coding agent:**
@@ -128,13 +128,16 @@ For the Codex Desktop sidebar, run `marshai setup --host codex --plugin` with a 
         ├── marshai_list / marshai_run / marshai_status
         ├── marshai_resume / marshai_review / marshai_cancel
         └── Swappable Adapter Layer (config.json)
-              ├── codex        codex exec / resume / review
+              ├── codex        codex exec / exec resume / read-only exec
               ├── claude       claude -p / --resume / --json-schema
-              └── antigravity  agy -p / --resume / --json-schema
+              ├── antigravity  agy -p / --resume / --json-schema
+              ├── opencode     opencode run
+              ├── cursor       cursor-agent -p
+              └── custom       configured CLI templates
 ```
 
 1. **Spec**: Commander inspects the repository and uses the five headings in the [task spec template](./skills/marshai/references/task-spec.md) — **Goal**, **Target Files & References**, **Constraints & Non-goals**, **Verification**, and **Escalation Rule**.
-2. **Dispatch**: Calls `marshai_run`. With `worktree: true`, MarshAI creates a detached Git checkout of `base_ref` (defaulting to the caller’s HEAD) under `<MARSHAI_HOME>/worktrees/<task_id>` for Codex, Claude Code, or Antigravity. Resume reuses the recorded checkout.
+2. **Dispatch**: Calls `marshai_run`. With `worktree: true`, MarshAI creates a detached Git checkout of `base_ref` (defaulting to the caller’s HEAD) under `<MARSHAI_HOME>/worktrees/<task_id>` and passes it as `cwd` to any adapter, including custom ones. Leave Git location overrides such as `GIT_DIR` out of the profile’s `env`. Resuming by task ID reuses the verified checkout.
 3. **Audit**: Commander inspects `git status`, `git diff`, and objective `git_snapshot` facts in the verified `worktree_path` for isolated tasks and in `cwd` for ordinary tasks (applying the active strategy's checks such as `edd` + `CNJ-Devs/trust-gates` when enabled). A `worktree_path_verified: false` signal requires locating the execution checkout manually before accepting edits.
 4. **Iterate / Review**: Calls `marshai_resume` with `task_id` for targeted fixes, and `marshai_review` for a second-pass diff check.
 
@@ -177,7 +180,8 @@ MarshAI Core is 100% strategy-agnostic orchestration plumbing. Strategies are op
 <MARSHAI_HOME>/
 ├── config.json          # Executors, routing policy, active `strategy` ("edd" | "none" | <custom>)
 ├── tasks/               # Core task metadata & logs
-├── worktrees/           # Core managed detached git checkouts
+├── legions/<legion_id>/ # Persistent metadata, members, board.jsonl, plans and optional DAG or Wargame state
+├── worktrees/           # Managed detached and branch checkouts
 ├── strategies/          # Static strategy definitions (safe to overwrite on upgrade)
 │   └── edd/             # Bundled Evaluation-Driven Development strategy (`STRATEGY.md`)
 └── workspaces/          # Dynamic, isolated per-strategy writable directories (never touched by upgrades)
@@ -201,7 +205,7 @@ node dist/index.js strategy use none
 
 MarshAI lets you persist your team/personal orchestration preferences in `~/.config/marshai/config.json` under `policy` and inspect them via `marshai_list`:
 
-- **`policy.strategy` & `policy.rules`**: Declare which executor profile, `model`, `effort` (`low` | `medium` | `high` | `xhigh` | `max`), and `worktree` setting fits each task kind (for example, `deep-implementation` → `codex` `high` with `worktree: true`; `exploration-and-audit` → `antigravity-readonly`).
+- **`policy.strategy` & `policy.rules`**: Declare which executor profile, `model`, `effort`, and `worktree` setting fits each task kind. For example, route `deep-implementation` to `codex` with `effort: "high"` and `worktree: true`. Check the [adapter limits](#adapters--profiles) before switching profiles.
 - **`policy.allowSelfDelegation`**: When `true`, a Commander can also dispatch to a fresh, isolated session of its *own* backing CLI (e.g. Antigravity Commander spawning `agy -p`, or Codex Commander spawning `codex exec`) rather than mutating code inside its planning conversation.
 - **Worker Identity & Recursion Guard**: Every dispatched task injects `MARSHAI_ROLE=executor`, `MARSHAI_TASK_ID`, `MARSHAI_DEPTH`, and a `[MarshAI Executor Context: ...]` prompt header, and `marshai_list` surfaces the caller's `session` (`role`, `depth`, `max_depth`, `task_id`). Nested `marshai_run` / `marshai_resume` / `marshai_review` calls are blocked at `MARSHAI_MAX_DEPTH` (default `1`) to prevent self-delegation loops.
 
@@ -217,13 +221,15 @@ node dist/index.js policy self-delegation on
 
 ## Adapters & Profiles
 
+Set `effort` in a routing rule, profile, or task override to `low`, `medium`, `high`, `xhigh`, `max`, `ultra`, or `persistent`. Codex, Claude Code, and Antigravity share the first four levels. Codex accepts `ultra` and `persistent` and rejects `max`. Claude Code and Antigravity accept `max` and reject `ultra` and `persistent`.
+
 | Adapter | Status | Backing CLI | Notes |
 | :--- | :--- | :--- | :--- |
-| `codex` | Available | `codex` | `exec`, `resume`, `review` (`exec -s read-only`), `--output-schema`, `effort` (`low`–`xhigh`) ([`schemas/task-result.schema.json`](./schemas/task-result.schema.json)). `worktree: true` uses the orchestrator-managed checkout |
-| `claude` | Available | `claude` | `-p`, `--resume`, `--no-session-persistence`, `--permission-mode`, `--effort` (`low`–`max`), `--json-schema`; `review` uses a read-only `plan` prompt; `skip_git_repo_check` is a no-op |
-| `antigravity` | Available | `agy` | `-p`, `--resume`, `--mode`, `--effort` (`low`–`max`), `--json-schema`, `--model`; `review` uses a read-only `plan` prompt; `worktree: true` uses the orchestrator-managed checkout. The adapter rejects `ephemeral: true` |
-| `opencode` | Available | `opencode` | `run --format json`, `--agent build/plan`, `-s` resume, `-m` model, `--variant` effort; parses JSONL events & structured output |
-| `cursor` | Available | `cursor-agent` | `-p --output-format stream-json --trust --workspace`, `--mode plan` / `--sandbox`, `--resume`, `--model`; parses NDJSON & structured output |
+| `codex` | Available | `codex` | `exec`, `resume`, read-only review, [structured output](./schemas/task-result.schema.json) via `--output-schema`, effort via `model_reasoning_effort` |
+| `claude` | Available | `claude` | `-p`, `--resume`, `--no-session-persistence`, `--permission-mode`, `--effort`, `--json-schema`. Reviews use plan mode. `skip_git_repo_check` has no effect. |
+| `antigravity` | Available | `agy` | `-p`, `--resume`, `--mode`, `--effort`, `--json-schema`, `--model`. Reviews use plan mode. The adapter rejects `ephemeral: true`. |
+| `opencode` | Available | `opencode` | `run --format json`, `--agent build/plan`, `-s` resume, `-m` model. Effort is forwarded as `--variant`, so check the selected model’s variants. |
+| `cursor` | Available | `cursor-agent` | `-p --output-format stream-json --trust --workspace`, `--mode plan` / `--sandbox`, `--resume`, `--model`. The adapter ignores `effort`. |
 | `custom` | Available | Any CLI | Declarative `runArgs`/`resumeArgs`/`reviewArgs` placeholder templates (`{{prompt}}`, `{{cwd}}`, `{{model}}`, `{{effort}}`, `{{session_id}}`) + runtime `registerAdapter()` |
 
 To configure executor profiles and routing rules in `~/.config/marshai/config.json`, see the [multi-profile configuration example](./skills/marshai/references/setup-guide.md#5-customizing-multi-executor-profiles--routing-policy-configmarshaiconfigjson).
@@ -236,11 +242,16 @@ Run via `node dist/index.js <command>` (or `marshai <command>` after `pnpm link 
 
 ```bash
 marshai [serve] [--dashboard-only]        # Start stdio MCP server (default)
-marshai ui [--port <n>] [--open]          # Start local read-only web dashboard on 127.0.0.1
+marshai ui [--port <n>] [--open] [--interactive]  # Loopback dashboard, read-only by default. --interactive enables Legion actions.
 marshai setup [options]                  # Init config, register host MCPs, link skill, and run doctor
 marshai init [--force] [--executor <p>]  # Create ~/.config/marshai/config.json
 marshai doctor                           # Check runtime, config, and executor CLI auth/install status (`ready` / `needs_auth` / `unavailable`)
 marshai wait <task_id...> [--any]        # Wait without polling via fs.watch and print compact JSON on completion (unlimited by default; pass --timeout-ms to cap)
+marshai steer <task_id> <instruction> [--wait-ms <ms>] [--timeout-ms <ms>]  # Redirect a running task in its checkout
+marshai takeover <task_id> [--reason <text>]  # Pause for human edits and reserve the managed checkout
+marshai takeover status [task_id]         # Inspect one takeover or list active holds
+marshai takeover resume <task_id> [instruction] [--no-continue]  # Use --no-continue to release without relaunching
+marshai legion wait <legion_id> [--since <seq>] [--channel <name>] [--mentions-only] [--mention <member>] [--timeout-ms <ms>]
 marshai config show                      # Print active configuration
 marshai config set-default <profile>     # Switch defaultExecutor profile
 marshai config set-timeout <ms>          # Set defaultTimeoutMs (0 = unlimited, or >= 1000)
@@ -261,6 +272,10 @@ marshai worktree promote <task_id> --mode <merge|pr> --preview-hash <sha256> --y
 marshai worktree clean [options]         # Safely remove completed/stale managed worktrees
 marshai stats [options]                  # Summarize local task success rate, duration, tokens, and review blockers
 ```
+
+If native steering is unavailable, MarshAI interrupts the task and resumes its session or starts a fresh run in the same checkout. Follow the task ID returned by `marshai steer`.
+
+For Board notifications, use `marshai legion wait <legion_id> --since <seq>` with the last seen sequence to include posts that arrived between waits. Without a sequence it waits for new posts from now on.
 
 ---
 
