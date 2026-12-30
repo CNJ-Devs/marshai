@@ -81,6 +81,62 @@ describe("legion mentions & message parser", () => {
     expect(() => assertNoMainChannelMention(["backend"])).not.toThrow();
   });
 
+  it.each([
+    ["inline code", "Do not wake `@all` or `@worker-a @#ops`."],
+    ["multi-backtick spans", "Example: ``@all `@worker-a` @#ops`` and ```@worker-b```."],
+    ["multiline spans", "Use `@all\n@worker-a @#ops` as an example."],
+    ["backtick fences", "```text\n@worker-b @#ops\n@all\n```"],
+    ["tilde fences", "  ~~~sh\r\n@all @worker-a @#ops\r\n  ~~~"],
+    ["unclosed fences", "```\n@all @worker-a @#ops"],
+  ])("ignores mentions in %s", (_, text) => {
+    expect(parseBoardMessage(text)).toMatchObject({ mentions: [], channelMentions: [] });
+  });
+
+  it("resolves only prose recipients across code examples and matching fences", () => {
+    const parsed = parseBoardMessage([
+      "@Alpha please check `@all` and ``use `@#main` for @beta``.",
+      "````js",
+      "```",
+      "~~~",
+      "```` not a closing fence",
+      "@all @beta @#ops",
+      "`````  ",
+      "@#QA @alpha and email@example.com",
+    ].join("\n"));
+    expect(parsed.mentions).toEqual(["alpha"]);
+    expect(parsed.channelMentions).toEqual(["qa"]);
+    const members = ["alpha", "beta", "reviewer"].map((name) => makeMember({ name }));
+    const channels = [{ name: "qa", createdAt: members[0]!.createdAt, members: ["reviewer"] }];
+    expect(resolveMentionRecipients(parsed, members, channels, "coordinator")).toEqual(["alpha", "reviewer"]);
+  });
+
+  it.each([
+    "> ~~~sh\n> @all @#ops\n> ~~~",
+    "> ```\n> @all @#ops\n> ````",
+    "- ~~~\n  @all @#ops\n  ~~~",
+    "1. ```md\n   @all @#ops\n   ```",
+    "> ~~~\n> @all @#ops",
+    "- ```\n  @all @#ops",
+  ])("keeps mentions live after a quoted or listed fence in %j", (example) => {
+    expect(parseBoardMessage(example + "\n@alpha")).toMatchObject({
+      mentions: ["alpha"], channelMentions: [],
+    });
+  });
+
+  it("keeps prose after unmatched or escaped backticks and still recognizes later spans", () => {
+    expect(parseBoardMessage("Stray ` @alpha ``@all`` @beta").mentions).toEqual(["alpha", "beta"]);
+    expect(parseBoardMessage("Escaped \\` @alpha `@all` @beta").mentions).toEqual(["alpha", "beta"]);
+    expect(parseBoardMessage("`@alpha\n\n@beta`").mentions).toEqual(["alpha", "beta"]);
+  });
+
+  it("leaves citations, tags, and screenshots independent of mention filtering", () => {
+    const parsed = parseBoardMessage("```\n@all #42 [done]\nScreenshot: /tmp/demo.png\n```");
+    expect(parsed).toEqual({
+      mentions: [], channelMentions: [], citations: [42], tags: ["done"],
+      screenshots: [{ path: "/tmp/demo.png" }],
+    });
+  });
+
   it("expands @all, numbered shard groups, and @#channel while skipping author & killed", () => {
     const members: LegionMember[] = [
       makeMember({ name: "coordinator", role: "coordinator" }),
@@ -114,6 +170,15 @@ describe("legion mentions & message parser", () => {
 
 describe("detectLegionStall (4 deterministic classes)", () => {
   const baseMs = Date.parse("2026-01-01T00:00:00.000Z");
+
+  it("reports unanswered prose mentions without alerting workers named in code", () => {
+    const findings = detectLegionStall({
+      members: [makeMember({ name: "alpha" }), makeMember({ name: "beta" })],
+      messages: [makeMsg({ seq: 45, author: "coordinator", text: "@alpha review `@all`\n~~~\n@beta\n~~~" })],
+      nowMs: baseMs + 5 * 60_000,
+    });
+    expect(findings).toMatchObject([{ kind: "unanswered_mention", member: "alpha", seq: 45 }]);
+  });
 
   it("detects silent_working, unanswered_mention, no_coordinator_activity, and stuck_wait", () => {
     // Case 1: silent_working + unanswered_mention + no_coordinator_activity
