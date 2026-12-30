@@ -124,6 +124,7 @@ export interface ExecutorLegionContext {
   legionId: string;
   memberName: string;
   primaryChannel?: string;
+  reservationId?: string;
   recoverWorktree?: boolean;
   onSupervisorReady?: (pid: number) => Promise<void>;
   onSupervisorExit?: (taskId: string) => void;
