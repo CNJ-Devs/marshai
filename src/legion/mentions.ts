@@ -11,6 +11,8 @@ const CHANNEL_MENTION_RE = /@#([a-z0-9][a-z0-9_-]*)/gi;
 const MENTION_RE = /(^|[^a-zA-Z0-9_@])@([a-z0-9][a-z0-9_-]*)/gi;
 const CITATION_RE = /(^|[^a-zA-Z0-9_@#])#(\d+)\b/g;
 const TAG_RE = /\[(done|checkpoint|stall|quota)\]/gi;
+const QUOTE_PREFIX_RE = /^ {0,3}>[ \t]?/;
+const LIST_PREFIX_RE = /^ {0,3}(?:[-+*]|\d{1,9}[.)]) {1,4}/;
 const SCREENSHOT_RE = /^\s*Screenshot:\s*((?:\/|[A-Za-z]:\\)[^\r\n|]+?)(?:\s*\|\s*([^\r\n]+))?\s*$/gim;
 
 export interface ParsedBoardText {
@@ -53,16 +55,109 @@ export function assertNoMainChannelMention(channelMentions: readonly string[]): 
   }
 }
 
+function withoutInlineCode(paragraph: string): string {
+  if (!paragraph.includes("`")) return paragraph;
+
+  // Only equal-length runs pair. Index possible closers so unmatched runs stay
+  // literal without scanning the rest of the paragraph for each opener.
+  const lastRun = new Map<number, number>();
+  for (const run of paragraph.matchAll(/`+/g)) {
+    lastRun.set(run[0].length, run.index);
+  }
+
+  const prose: string[] = [];
+  let start = 0;
+  let openWidth = 0;
+  for (const { 0: ticks, index } of paragraph.matchAll(/`+/g)) {
+    if (openWidth) {
+      if (ticks.length === openWidth) {
+        start = index + openWidth;
+        openWidth = 0;
+      }
+      continue;
+    }
+    // A backslash can escape the first backtick only outside a code span.
+    let preceding = index;
+    while (paragraph[preceding - 1] === "\\") preceding--;
+    const width = ticks.length - ((index - preceding) % 2);
+    if ((lastRun.get(width) ?? -1) > index) {
+      prose.push(paragraph.slice(start, index));
+      openWidth = width;
+    }
+  }
+  prose.push(paragraph.slice(start));
+  return prose.join(" ");
+}
+
+interface CodeFence {
+  marker: string;
+  containers: ("quote" | number)[];
+}
+
+function openingFence(line: string): CodeFence | undefined {
+  if (!/`{3}|~{3}/.test(line)) return;
+
+  // A fence ends with its enclosing quote or list item. List continuations
+  // replace the marker with the same width of indentation.
+  const containers: CodeFence["containers"] = [];
+  for (;;) {
+    const quote = QUOTE_PREFIX_RE.exec(line);
+    const prefix = quote ?? LIST_PREFIX_RE.exec(line);
+    if (!prefix) break;
+    containers.push(quote ? "quote" : prefix[0].length);
+    line = line.slice(prefix[0].length);
+  }
+  const match = /^ {0,3}(`{3,}|~{3,})(.*)$/s.exec(line);
+  if (!match || (match[1][0] === "`" && match[2].includes("`"))) return;
+  return { marker: match[1], containers };
+}
+
+function fenceContent(line: string, fence: CodeFence): string | undefined {
+  for (const container of fence.containers) {
+    if (container === "quote") {
+      const quote = QUOTE_PREFIX_RE.exec(line);
+      if (!quote) return;
+      line = line.slice(quote[0].length);
+    } else {
+      if (!line.startsWith(" ".repeat(container))) return /^[ \t]*$/.test(line) ? "" : undefined;
+      line = line.slice(container);
+    }
+  }
+  return line;
+}
+
+function mentionProse(text: string): string {
+  if (!text.includes("@") || !/`|~{3}/.test(text)) return text;
+
+  let fence: CodeFence | undefined;
+  const lines = text.split(/\r\n?|\n/).map((line) => {
+    if (fence) {
+      const content = fenceContent(line, fence);
+      if (content !== undefined) {
+        const close = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(content);
+        if (close?.[1].startsWith(fence.marker)) fence = undefined;
+        return "";
+      }
+    }
+    fence = openingFence(line);
+    return fence ? "" : line;
+  });
+
+  // Code spans may cross soft line breaks, but never a blank line or a fence.
+  return lines.join("\n").split(/\n[ \t]*\n/).map(withoutInlineCode).join("\n");
+}
+
 export function parseBoardMessage(text: string): ParsedBoardText {
+  const prose = mentionProse(text);
   const channelSet = new Set<string>();
-  for (const match of text.matchAll(CHANNEL_MENTION_RE)) {
+  for (const match of prose.matchAll(CHANNEL_MENTION_RE)) {
     if (match[1]) {
       channelSet.add(match[1].toLowerCase());
     }
   }
 
   const mentionSet = new Set<string>();
-  for (const match of text.matchAll(MENTION_RE)) {
+  for (const match of prose.matchAll(MENTION_RE)) {
     const token = match[2]?.toLowerCase();
     if (token) {
       mentionSet.add(token);
