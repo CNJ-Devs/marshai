@@ -139,7 +139,7 @@ export interface ExecutorLegionContext {
 
 export type LegionRunContext = ExecutorLegionContext;
 
-const NO_SHELL_PLAN_ADAPTERS = new Set(["antigravity", "claude", "cursor", "opencode"]);
+const NO_SHELL_PLAN_ADAPTERS = new Set(["acp", "antigravity", "claude", "cursor", "opencode"]);
 
 /** Prepends an explicit worker-identity header so dispatched sessions recognize they are Executors, not the Commander. */
 export function wrapExecutorPrompt(
@@ -275,6 +275,7 @@ interface ExecutionSpec {
   kind: TaskKind;
   executor: string;
   adapter: ExecutorAdapter;
+  profile: ExecutorProfileConfig;
   model?: string;
   effort?: EffortLevel;
   sandbox?: SandboxMode;
@@ -806,6 +807,7 @@ export class TaskRunner {
         worktreeSetup: warm?.setup,
         executor: executorName,
         adapter,
+        profile,
         model: params.model ?? profile.model,
         effort: params.effort ?? profile.effort,
         sandbox,
@@ -944,6 +946,7 @@ export class TaskRunner {
         kind: "resume",
         executor: executorName,
         adapter,
+        profile,
         model: effectiveModel ?? profile.model,
         effort: effectiveEffort ?? profile.effort,
         sandbox: effectiveSandbox,
@@ -1181,6 +1184,7 @@ export class TaskRunner {
         kind: "review",
         executor: executorName,
         adapter,
+        profile,
         model: params.model ?? profile.model,
         effort: params.effort ?? profile.effort,
         sandbox: "read-only",

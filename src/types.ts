@@ -37,6 +37,8 @@ export interface ExecutorProfileConfig {
   useOutputSchema?: boolean;
   skipGitRepoCheck?: boolean;
   extraArgs?: string[];
+  /** Complete argv for an ACP command configured by the operator to enforce read-only access. */
+  acpReadOnlyArgs?: string[];
   runArgs?: string[];
   resumeArgs?: string[];
   reviewArgs?: string[];

@@ -27,6 +27,7 @@ const update = (sessionUpdate, body) => send({
   method: "session/update", params: { sessionId, update: { sessionUpdate, ...body } },
 });
 const action = process.env.SCENARIO;
+if (process.env.MARSHAI_TEST_DIRECT_ACP) assert.equal(process.argv.at(-1), "--read-only");
 let promptId, loaded = false, model;
 require("node:readline").createInterface({ input: process.stdin }).on("line", line => {
   const { jsonrpc, id, method, params, result } = JSON.parse(line);
@@ -129,7 +130,35 @@ function fixture(kind: "antigravity" | "custom", scenario: string, onPermissionR
   return { home, cwd, runner, launches, extraArgs, configPath };
 }
 
+function directFixture(scenario: string) {
+  const peer = fixture("custom", scenario);
+  const config = loadConfig(peer.configPath);
+  config.executors.peer.acpReadOnlyArgs = [...peer.extraArgs!, "--read-only"];
+  config.executors.peer.env!.MARSHAI_TEST_DIRECT_ACP = "1";
+  saveConfig(config, peer.configPath);
+  return peer;
+}
+
 describe("optional ACP bridge", () => {
+  it.each(["run", "review"] as const)("fails closed on an unrestricted read-only ACP %s", async kind => {
+    const { home, cwd } = fixture("custom", "success");
+    const spawnFn = vi.fn(spawn);
+    const runner = new TaskRunner({ marshaiHome: home, spawnFn });
+    await expect(runner[kind]({ cwd, prompt: "test", uncommitted: true })).rejects.toThrow(/acpReadOnlyArgs/);
+    expect(spawnFn).not.toHaveBeenCalled();
+    expect(fs.readdirSync(path.join(home, "tasks"))).toEqual([]);
+  });
+
+  it.each([0, 3_600_000])("does not impose a 30-minute prompt timeout on a %ims run", async timeoutMs => {
+    const { runner, cwd } = fixture("custom", "success", () => "allow_once");
+    const timers = vi.spyOn(globalThis, "setTimeout");
+    const task = await runner.run({ cwd, prompt: "test", waitMs: 5000, timeoutMs });
+    expect(task.status).toBe("completed");
+    const delays = timers.mock.calls.map(([, delay]) => delay);
+    expect(delays).not.toContain(1_800_000);
+    expect(delays.filter(delay => delay === 0x7fffffff).length).toBeGreaterThanOrEqual(2);
+  });
+
   it("reviews with the requested model and captures the native session ID", async () => {
     const peer = fixture("custom", "review");
     const task = await peer.runner.review({ cwd: peer.cwd, uncommitted: true, model: "review-model", waitMs: 5000 });
@@ -193,8 +222,22 @@ describe("optional ACP bridge", () => {
     expect(launches).toHaveLength(1);
   });
 
+  it("binds the configured environment without storing private selector values", async () => {
+    const { runner, cwd, configPath, launches } = fixture("custom", "success", () => "allow_once");
+    const config = loadConfig(configPath);
+    config.executors.peer.env!.AGENT_ACCOUNT = "private-selector-a";
+    saveConfig(config, configPath);
+    const parent = await runner.run({ cwd, prompt: "start", waitMs: 5000 });
+    expect(parent.status).toBe("completed");
+    expect(JSON.stringify(parent)).not.toContain("private-selector-a");
+    config.executors.peer.env!.AGENT_ACCOUNT = "private-selector-b";
+    saveConfig(config, configPath);
+    await expect(runner.resume({ taskId: parent.taskId, prompt: "continue" })).rejects.toThrow(/resume/);
+    expect(launches).toHaveLength(1);
+  });
+
   it("dispatches an ordinary configured ACP profile with fail-closed permissions", async () => {
-    const { home, cwd } = fixture("custom", "deny");
+    const { home, cwd } = directFixture("deny");
     const runner = new TaskRunner({ marshaiHome: home });
     const task = await runner.run({ cwd, prompt: "test", waitMs: 5000 });
     expect(task).toMatchObject({ adapter: "acp", status: "failed", error: expect.stringContaining("permission_denied") });
@@ -202,7 +245,7 @@ describe("optional ACP bridge", () => {
   });
 
   it("keeps incomplete task envelopes out of stored structured results", async () => {
-    const { home, cwd } = fixture("custom", "malformed");
+    const { home, cwd } = directFixture("malformed");
     const spawnFn = vi.fn(spawn);
     const runner = new TaskRunner({ marshaiHome: home, spawnFn });
     const task = await runner.run({ cwd, prompt: "test", waitMs: 5000 });
@@ -212,7 +255,7 @@ describe("optional ACP bridge", () => {
   });
 
   it("rolls back a failed launch before publishing a running task", async () => {
-    const { home, cwd, configPath } = fixture("custom", "success");
+    const { home, cwd, configPath } = directFixture("success");
     const config = loadConfig(configPath);
     config.executors.peer.command = path.join(home, "missing");
     saveConfig(config, configPath);
@@ -222,7 +265,7 @@ describe("optional ACP bridge", () => {
   });
 
   it("cancels a supervised native turn through the persisted task", async () => {
-    const { home, cwd } = fixture("custom", "wait");
+    const { home, cwd } = directFixture("wait");
     const runner = new TaskRunner({ marshaiHome: home, supervision: "dispatch" });
     const task = await runner.run({ cwd, prompt: "test", waitMs: 0 });
     try {

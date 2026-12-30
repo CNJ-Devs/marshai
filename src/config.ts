@@ -52,6 +52,7 @@ export const ExecutorProfileConfigSchema = z.object({
   useOutputSchema: z.boolean().optional(),
   skipGitRepoCheck: z.boolean().optional(),
   extraArgs: z.array(z.string()).optional(),
+  acpReadOnlyArgs: z.array(z.string()).min(1).optional(),
   runArgs: z.array(z.string()).optional(),
   resumeArgs: z.array(z.string()).optional(),
   reviewArgs: z.array(z.string()).optional(),

@@ -195,6 +195,17 @@ describe.each(["claude", "codex"] as const)("%s bidirectional sessions", adapter
   });
 });
 
+it("consumes the Git exception before launching Codex App Server and keeps opaque arguments", async () => {
+  const { home, runner, configPath, launches } = nativeFixture("codex", false);
+  const cwd = fs.mkdtempSync(path.join(home, "non-git-"));
+  const config = loadConfig(configPath);
+  const skip = "--skip-git-repo-check";
+  config.executors.peer.extraArgs = ["-c", skip, skip, "--", skip];
+  saveConfig(config, configPath);
+  expect((await runner.run({ cwd, prompt: "test", waitMs: 5000 })).status).toBe("completed");
+  expect(launches).toEqual([["app-server", "--stdio", "-c", skip, "--", skip]]);
+});
+
 it("steers an ephemeral Codex turn without persisting a resumable identity", async () => {
   const { runner, start, frames } = nativeFixture("codex");
   const taskId = await start(true);
