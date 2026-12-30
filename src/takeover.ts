@@ -106,7 +106,7 @@ function proseTail(text: string): string {
     const chunk = text.slice(Math.max(start, end - TAIL_BYTES), end);
     prose = (prose + chunk).slice(-TAIL_BYTES);
   };
-  for (const match of text.matchAll(/^[ \t]*(`{3,}|~{3,})([^\r\n]*)/gm)) {
+  for (const match of text.matchAll(/^[ \t]*(?:(?:>|[-*+]|\d+[.)])[ \t]+)*(`{3,}|~{3,})([^\r\n]*)/gm)) {
     const [, marker, info] = match;
     if (fence) {
       if (marker.startsWith(fence) && !info.trim()) {
@@ -122,17 +122,31 @@ function proseTail(text: string): string {
   return prose;
 }
 
-function promptStatements(prose: string): string[] {
-  const prefixes = /^(?:(?:error|fatal|warning|status(?:[ _]?code)?|code)"?\s*[:=]\s*|HTTP(?:\/\d(?:\.\d)?)?\s+)+/i;
-  return prose.split(/\n|(?<=[.!?])\s+/).map(part => part.trim().replace(prefixes, ""));
+interface PromptStatement {
+  raw: string;
+  message: string;
 }
 
-function isDirectAuthFailure(part: string): boolean {
-  if (/^(?:401|\(401\))(?:$|[:!?]|\.(?!\d))/.test(part)) return true;
-  if (/(?:^|[·—:;,-]\s*)please run \/login\b/i.test(part)) return true;
-  const message = part.replace(/^(?:401|\(401\))\s+(?=unauthorized\b|unauthenticated\b)/i, "");
-  if (/^(?:unauthorized|unauthenticated)(?:\s+request\b|\s*\(401\))/i.test(message)) return true;
-  return /^(?:not logged in|unauthorized|unauthenticated|invalid api key|login required)(?:$|\s*[.:!?,;—·-]|\s+(?:provided|rejected|found|error|for)\b)/i.test(message);
+function promptStatements(prose: string): PromptStatement[] {
+  const prefixes = /^(?:(?:error|fatal|warning|status(?:[ _]?code)?|code)"?\s*[:=]\s*|HTTP(?:\/\d(?:\.\d)?)?\s+)+/i;
+  return prose.split(/\n|(?<=[.!?])\s+/).map(part => {
+    const raw = part.trim();
+    return { raw, message: raw.replace(prefixes, "") };
+  });
+}
+
+function isDirectAuthFailure({ raw, message }: PromptStatement): boolean {
+  if (/^401[.!?]?$/.test(raw)) return true;
+  if (/^(?:401\b|\(401\))/.test(message)) {
+    // Keep HTTP/status labels as evidence, but exclude decimal measurements and ratios.
+    if (/^401[:.]\d/.test(message) || !isAuthFailureText(raw)) return false;
+    if (/^(?:401|\(401\))(?:$|[.:!?])/.test(message)) return true;
+    message = message.replace(/^(?:401|\(401\))\s+(?=\(?un(?:authorized|authenticated)\b)/i, "");
+    if (/^\(un(?:authorized|authenticated)\)(?:$|\s*[.:!?,;—·(-])/i.test(message)) return true;
+  }
+  if (/(?:^|[·—:;,-]\s*)please run \/login\b/i.test(message)) return true;
+  if (/^un(?:authorized|authenticated)\s+request(?:$|\s*[.:!?,;—·(-])/i.test(message)) return true;
+  return /^(?:not logged in|unauthorized|unauthenticated|invalid api key|login required)(?:$|\s*[.:!?,;—·(-]|\s+(?:provided|rejected|found|error|for)\b)/i.test(message);
 }
 
 function detectPrompt(task: TaskRecord, home: string): Intervention | undefined {
@@ -150,14 +164,15 @@ function detectPrompt(task: TaskRecord, home: string): Intervention | undefined 
   if (status !== "completed" || result?.status === "failed") diagnostics.push(logTail(task.taskId, home));
   const output = stripAnsi(diagnostics.filter(Boolean).join("\n")).trim();
   const statements = directOnly ? promptStatements(output) : undefined;
-  const matches = (pattern: RegExp, parts = statements) => parts
+  const messages = statements?.map(part => part.message);
+  const matches = (pattern: RegExp, parts = messages) => parts
     ? parts.some(part => part.search(pattern) === 0) : pattern.test(output);
-  const trustHeading = statements ? statements.some(part =>
-    /^workspace trust(?:[.!?]?$|(?:\s*:\s*|\s+)(?:is )?required\b)/i.test(part))
+  const trustHeading = messages ? messages.some(part =>
+    /^workspace trust(?:[.!?]?$|(?:\s*:\s*|\s+)(?:is )?required(?:$|\s*[.:!?,;—·(-]))/i.test(part))
     : /\bworkspace trust\b/i.test(output);
-  const trustPrompts = statements?.map(part => part.replace(/^workspace trust\s*:\s*/i, ""));
+  const trustPrompts = messages?.map(part => part.replace(/^workspace trust\s*:\s*/i, ""));
   if (trustHeading ||
-      (completedBlocked && matches(/not inside a trusted directory:\s*untrusted directory\b/i, trustPrompts)) ||
+      matches(/not inside a trusted directory:\s*untrusted directory\b/i, trustPrompts) ||
       matches(/\b(?:(?:do|can|would) you |please )?trust (?:this |the )?(?:authors of (?:the )?)?(?:(?:files in|contents of) (?:this |the )?)?(?:folder|workspace|directory|project|repository)\b/i, trustPrompts) ||
       matches(/\b(?:untrusted (?:folder|workspace|directory|project|repository)|(?:(?:this|the) )?(?:folder|workspace|directory|project) is not trusted)\b/i, trustPrompts)) {
     return lightweight(task.adapter, "workspace_trust");

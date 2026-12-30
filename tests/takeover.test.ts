@@ -216,6 +216,9 @@ describe("non-intrusive intervention detection", () => {
     "Sign-in failed - Please run /login", "Unauthorized (401)", "401 Unauthenticated",
     "Invalid API key provided", "Login required for this account", "401 Unauthorized: access denied",
     "HTTP 401", "Code: 401", "(401)", "401",
+    "401.", "401!", "401?", "Error: Invalid API key (401)", "Not logged in (401)",
+    "HTTP 401 (Unauthorized)", "401 (Unauthenticated)", "Warning: Unauthorized request.",
+    "- ~~~text\n  Workspace trust required\n  ~~~\nError: Not logged in",
   ])("recognizes adapter auth diagnostics in both completion formats: %s", diagnostic => {
     const home = makeTempDir();
     for (const fields of [{ rawLastMessage: diagnostic }, { result: blocked(diagnostic) }]) {
@@ -227,6 +230,10 @@ describe("non-intrusive intervention detection", () => {
 
   it.each([
     "401.5 ms elapsed. All tests passed.", "401 files checked.", "HTTP 401.5 ms elapsed.",
+    "401:1 compression ratio.", "Code: 401:1 compression ratio.", "401: compression measurements.",
+    "Warning: Unauthorized request tests differ.", "Error: Unauthenticated request tests differ.",
+    "Error: Workspace trust required tests differ.", "Workspace trust is required tests differ.",
+    "Not inside a trusted directory and --skip-git-repo-check was not specified.",
     "Invalid API key tests differ.", "401 Unauthorized responses differ.", "Login required tests differ.",
   ])("ignores measurements and auth references in completed prose: %s", prose => {
     const home = makeTempDir();
@@ -239,6 +246,9 @@ describe("non-intrusive intervention detection", () => {
   });
 
   it.each([
+    ["list item", "- ~~~text\n  Workspace trust required\n  ~~~"],
+    ["quoted list", "> 1. ```text\n  Not logged in\n>    ```"],
+    ["numbered list", "2) ~~~\n  Error: Authentication required\n  ~~~"],
     ["four backticks", "````text\n```\nWorkspace trust required\n````"],
     ["tildes", "~~~\n```\nNot logged in\n~~~~"],
     ["unclosed fence", "~~~~text\n~~~\nHTTP 401 Unauthorized"],
@@ -251,6 +261,16 @@ describe("non-intrusive intervention detection", () => {
     for (const fields of [{ error: fixture }, { result: blocked(fixture) }, { result: { ...blocked(), summary: fixture } }]) {
       expect(classifyHumanIntervention({ ...task, result: blocked(), ...fields }, options))
         .toMatchObject({ tier: "inline_reply", reasonCode: "blocked" });
+    }
+  });
+
+  it("recognizes the explicit untrusted-directory diagnostic in both completion formats", () => {
+    const home = makeTempDir();
+    const diagnostic = "Error: Not inside a trusted directory: untrusted directory";
+    for (const fields of [{ rawLastMessage: diagnostic }, { result: blocked(diagnostic) }]) {
+      expect(classifyHumanIntervention({
+        ...plainTask(home), status: "completed", ...fields,
+      }, { marshaiHome: home })).toMatchObject({ tier: "lightweight_auth_trust", reasonCode: "workspace_trust" });
     }
   });
 
