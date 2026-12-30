@@ -1982,8 +1982,8 @@ export class LegionEngine {
   ): void {
     const promise = (async () => {
       try {
-        const waited = await this.runner.waitForTask(taskId, 3_600_000 * 24);
-        const task = waited.task;
+        const task = await this.runner.awaitCompletion(taskId);
+        if (!task) throw new Error(`Task not found: ${taskId}`);
         await this.completeWorkerTask(legionId, memberName, task, reservationId);
       } catch (err) {
         console.error(
