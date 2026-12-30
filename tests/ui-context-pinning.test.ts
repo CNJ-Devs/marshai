@@ -27,9 +27,9 @@ afterEach(() => {
   act(() => root.unmount());
   window.getSelection()?.removeAllRanges();
   container.remove();
+  vi.useRealTimers();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
-  vi.useRealTimers();
 });
 
 async function tab(title: string) {
