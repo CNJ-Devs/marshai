@@ -3,152 +3,51 @@ import os from "node:os";
 import path from "node:path";
 import { getMarshaiHome } from "../config.js";
 import { assertSafeLegionDir } from "../legion/store.js";
-import { ensureRuntimeSchemaFile } from "../schema.js";
+import { codexAdapter } from "exogent/adapters";
+import { CliAdapter, splitExtras, takeOption, type CliContext } from "./cli.js";
 import { readBoundedTextFile } from "../ui/safe-fs.js";
 import type {
   AdapterHealth,
-  EffortLevel,
-  ExecutorAdapter,
   ExecutorProfileConfig,
   ParsedFinalOutput,
   ParsedStdoutEvent,
-  ResumeRequest,
-  ReviewRequest,
   RunRequest,
-  SpawnFn,
-  SpawnSpec,
   TaskPaths,
 } from "../types.js";
+import { checkLoginStatus } from "./healthcheck.js";
 import {
-  checkCliVersion,
-  firstNonEmptyLine,
-  isAuthFailureText,
-  isTransientProbeError,
-  runCliProbe,
-} from "./healthcheck.js";
-import {
-  buildGitReviewPrompt,
+  parseJsonRecord,
+  jsonRecords,
+  extractThreadFields,
   parseOutputFile,
   readErrorString,
 } from "./parse.js";
-
-const MODEL_REASONING_EFFORT_ASSIGN_RE =
-  /^(?:"model_reasoning_effort"|'model_reasoning_effort'|model_reasoning_effort)\s*=/;
-
-function isModelReasoningEffortConfigArg(value: string): boolean {
-  return MODEL_REASONING_EFFORT_ASSIGN_RE.test(value.trim());
-}
-
-/**
- * Splits `profile.extraArgs` around the first option-terminating `--` (if present),
- * optionally removing static `model_reasoning_effort` config overrides before `--`
- * while preserving all trailing arguments after `--` verbatim.
- */
-function splitAndFilterExtraArgs(
-  extraArgs: readonly string[],
-  stripEffort: boolean
-): { beforeDoubleDash: string[]; afterDoubleDash: string[] } {
-  const beforeDoubleDash: string[] = [];
-  let afterDoubleDash: string[] = [];
-  for (let i = 0; i < extraArgs.length; i += 1) {
-    const arg = extraArgs[i]!;
-    if (arg === "--") {
-      afterDoubleDash = extraArgs.slice(i);
-      break;
-    }
-    if (stripEffort) {
-      if ((arg === "-c" || arg === "--config") && i + 1 < extraArgs.length) {
-        if (isModelReasoningEffortConfigArg(extraArgs[i + 1]!)) {
-          i += 1;
-          continue;
-        }
-        beforeDoubleDash.push(arg, extraArgs[i + 1]!);
-        i += 1;
-        continue;
-      }
-      if (
-        arg.startsWith("--config=") &&
-        isModelReasoningEffortConfigArg(arg.slice("--config=".length))
-      ) {
-        continue;
-      }
-      if (arg.startsWith("-c=") && isModelReasoningEffortConfigArg(arg.slice(3))) {
-        continue;
-      }
-      if (
-        arg.startsWith("-c") &&
-        arg.length > 2 &&
-        !arg.startsWith("-c=") &&
-        isModelReasoningEffortConfigArg(arg.slice(2))
-      ) {
-        continue;
-      }
-    }
-    beforeDoubleDash.push(arg);
-  }
-  return { beforeDoubleDash, afterDoubleDash };
-}
-
-function buildCommonFlags(
-  options: {
-    model?: string;
-    effort?: EffortLevel;
-    ephemeral?: boolean;
-    skipGitRepoCheck?: boolean;
-    useOutputSchema?: boolean;
-  },
-  profile: ExecutorProfileConfig,
-  outputPath: string,
-  schemaPath: string
-): string[] {
-  const args: string[] = ["--json", "-o", outputPath];
-  const useSchema = options.useOutputSchema ?? profile.useOutputSchema ?? true;
-  if (useSchema) {
-    args.push("--output-schema", schemaPath);
-  }
-  const model = options.model ?? profile.model;
-  if (model) {
-    args.push("-m", model);
-  }
-  const effort = options.effort ?? profile.effort;
-  if (effort === "max") {
-    throw new Error(
-      'The "codex" adapter does not support effort="max". Supported values: low, medium, high, xhigh, ultra, persistent.'
-    );
-  }
-  if (options.ephemeral) {
-    args.push("--ephemeral");
-  }
-  const skipGitCheck = options.skipGitRepoCheck ?? profile.skipGitRepoCheck;
-  if (skipGitCheck) {
-    args.push("--skip-git-repo-check");
-  }
-  const { beforeDoubleDash, afterDoubleDash } = profile.extraArgs?.length
-    ? splitAndFilterExtraArgs(profile.extraArgs, Boolean(effort))
-    : { beforeDoubleDash: [], afterDoubleDash: [] };
-  if (beforeDoubleDash.length) {
-    args.push(...beforeDoubleDash);
-  }
-  if (effort) {
-    args.push("-c", `model_reasoning_effort="${effort}"`);
-  }
-  if (afterDoubleDash.length) {
-    args.push(...afterDoubleDash);
-  }
-  return args;
-}
-
-function buildEnv(profile: ExecutorProfileConfig): NodeJS.ProcessEnv {
-  return {
-    ...process.env,
-    ...profile.env,
-  };
-}
 
 type CodexRunRequest = RunRequest & {
   env?: NodeJS.ProcessEnv;
   legionContext?: { legionId: string };
 };
+
+// Passing raw extras to Exogent would also strip unrelated model and sandbox
+// settings. Only model_reasoning_effort is a singleton in MarshAI's -c options.
+function codexExtras(extra: readonly string[], effort?: string): [string[], string[]] {
+  if (!effort) return splitExtras(extra);
+  const kept: string[] = [];
+  for (let i = 0; i < extra.length; i++) {
+    const arg = extra[i];
+    // A paired -c consumes even a flag-like value before looking for the tail.
+    if (arg === "--") return [kept, extra.slice(i)];
+    const pair = arg === "-c" || arg === "--config";
+    const value = pair ? extra[i + 1] : /^(?:--config=|-c=?)(.+)$/.exec(arg)?.[1];
+    if (value && /^\s*(?:"model_reasoning_effort"|'model_reasoning_effort'|model_reasoning_effort)\s*=/.test(value)) {
+      if (pair) i++;
+      continue;
+    }
+    kept.push(arg);
+    if (pair && i + 1 < extra.length) kept.push(extra[++i]);
+  }
+  return [kept, []];
+}
 
 function gitLine(file: string): string {
   const data = readBoundedTextFile(file, 8192);
@@ -260,50 +159,6 @@ function readReviewModel(env: NodeJS.ProcessEnv): string | undefined {
   return undefined;
 }
 
-function extractCodexLineFields(obj: Record<string, unknown>): ParsedStdoutEvent {
-  const thread =
-    obj.thread && typeof obj.thread === "object"
-      ? (obj.thread as Record<string, unknown>)
-      : undefined;
-  const rawSession =
-    obj.thread_id ?? obj.session_id ?? thread?.id ?? undefined;
-  const sessionId = typeof rawSession === "string" ? rawSession : undefined;
-
-  const worktreeObj =
-    obj.worktree && typeof obj.worktree === "object"
-      ? (obj.worktree as Record<string, unknown>)
-      : undefined;
-  const rawWorktree =
-    obj.worktree_path ??
-    obj.worktreePath ??
-    worktreeObj?.path ??
-    thread?.worktree_path ??
-    undefined;
-  const worktreePath =
-    typeof rawWorktree === "string" && rawWorktree.length > 0
-      ? rawWorktree
-      : undefined;
-
-  let tokensUsed: number | undefined;
-  if (obj.usage && typeof obj.usage === "object") {
-    const usage = obj.usage as Record<string, unknown>;
-    if (typeof usage.total_tokens === "number") {
-      tokensUsed = usage.total_tokens;
-    } else if (
-      typeof usage.input_tokens === "number" ||
-      typeof usage.output_tokens === "number"
-    ) {
-      const input =
-        typeof usage.input_tokens === "number" ? usage.input_tokens : 0;
-      const output =
-        typeof usage.output_tokens === "number" ? usage.output_tokens : 0;
-      tokensUsed = input + output;
-    }
-  }
-
-  return { sessionId, tokensUsed, worktreePath };
-}
-
 const CODEX_LOG_TAIL_BYTES = 512 * 1024;
 
 function readLogTailText(logPath: string, maxBytes = CODEX_LOG_TAIL_BYTES): string | null {
@@ -332,169 +187,43 @@ function readLogTailText(logPath: string, maxBytes = CODEX_LOG_TAIL_BYTES): stri
   }
 }
 
-export class CodexAdapter implements ExecutorAdapter {
+export class CodexAdapter extends CliAdapter<CodexRunRequest> {
   readonly kind = "codex" as const;
-  readonly supported = true;
-  private readonly customSchemaPath?: string;
-  private readonly spawnFn?: SpawnFn;
 
-  constructor(schemaPath?: string, spawnFn?: SpawnFn) {
-    this.customSchemaPath = schemaPath;
-    this.spawnFn = spawnFn;
+  healthcheck(profile: ExecutorProfileConfig): Promise<AdapterHealth> {
+    return checkLoginStatus(this.kind, profile, this.spawnFn);
   }
 
-  private resolveSchemaPath(paths: TaskPaths): string {
-    return this.customSchemaPath ?? paths.schemaPath ?? ensureRuntimeSchemaFile();
-  }
+  protected reviewModel = readReviewModel;
 
-  async healthcheck(profile: ExecutorProfileConfig): Promise<AdapterHealth> {
-    const ver = await checkCliVersion(profile, ["--version"], this.spawnFn);
-    if (ver.status === "unavailable") {
-      return ver;
+  protected invocation(ctx: CliContext) {
+    const native = codexAdapter.buildInvocation(ctx);
+    const args = [...native.args];
+    const suffix = args.splice(ctx.sessionId ? -2 : -1);
+    // The native builder guards a dash-prefixed resume ID with its own terminator.
+    if (ctx.sessionId?.startsWith("-")) args.pop();
+    const sandbox = takeOption(args, "-s");
+    const schema = takeOption(args, "--output-schema");
+    const model = takeOption(args, "-m");
+    const effort = ctx.effort ? takeOption(args, "-c") : [];
+    const [extra, tail] = codexExtras(ctx.extraArgs, ctx.effort);
+    args.splice(args.indexOf("--json") + 1, 0, "-o", ctx.paths.outputPath, ...schema, ...model);
+    if (ctx.skipGitRepoCheck) args.push("--skip-git-repo-check");
+    args.push(...extra, ...effort, ...tail);
+    // Resume inherits its sandbox. Review wrappers expect -s immediately before stdin.
+    if (ctx.review) args.push(...sandbox);
+    else if (!ctx.sessionId) {
+      const grants = ctx.sandbox === "workspace-write"
+        ? workspaceFlags(ctx.request, ctx.executorProfile, ctx.paths) : [];
+      const end = args.indexOf("--");
+      args.splice(end < 0 ? args.length : end, 0, ...grants, ...sandbox);
     }
-
-    const probe = await runCliProbe(
-      profile.command,
-      ["login", "status"],
-      buildEnv(profile),
-      5000,
-      this.spawnFn
-    );
-    const combined = `${probe.stdout}\n${probe.stderr}`.trim();
-    const line = firstNonEmptyLine(combined);
-
-    if (probe.exitCode === 0 && !isAuthFailureText(combined)) {
-      return {
-        status: "ready",
-        available: true,
-        version: ver.version,
-        message: line || "Authenticated",
-      };
-    }
-
-    if (isTransientProbeError(combined, probe.timedOut)) {
-      return {
-        status: "ready",
-        available: true,
-        version: ver.version,
-        message:
-          "CLI installed; auth probe inconclusive (transient network or rate-limit)",
-      };
-    }
-
-    return {
-      status: "needs_auth",
-      available: false,
-      version: ver.version,
-      message:
-        line || "Not authenticated; run 'codex login' or verify CODEX_HOME",
-    };
-  }
-
-  buildRunSpec(
-    req: CodexRunRequest,
-    profile: ExecutorProfileConfig,
-    paths: TaskPaths
-  ): SpawnSpec {
-    const sandbox = req.sandbox ?? profile.sandbox ?? "workspace-write";
-    const useOutputSchema =
-      req.useOutputSchema ?? profile.useOutputSchema ?? true;
-    const schemaPath = useOutputSchema ? this.resolveSchemaPath(paths) : "";
-    const common = buildCommonFlags(
-      {
-        model: req.model,
-        effort: req.effort,
-        ephemeral: req.ephemeral,
-        skipGitRepoCheck: req.skipGitRepoCheck,
-        useOutputSchema,
-      },
-      profile,
-      paths.outputPath,
-      schemaPath
-    );
-    const grants = sandbox === "workspace-write" ? workspaceFlags(req, profile, paths) : [];
-    const end = common.indexOf("--");
-    common.splice(end < 0 ? common.length : end, 0, ...grants, "-s", sandbox);
-    return {
-      command: profile.command,
-      args: ["exec", ...common, "-"],
-      cwd: req.cwd,
-      env: buildEnv(profile),
-      stdin: req.prompt,
-    };
-  }
-
-  buildResumeSpec(
-    req: ResumeRequest,
-    profile: ExecutorProfileConfig,
-    paths: TaskPaths
-  ): SpawnSpec {
-    // `codex exec resume` does not accept `-s` or `-C`; working dir comes from spawn cwd.
-    const useOutputSchema =
-      req.useOutputSchema ?? profile.useOutputSchema ?? true;
-    const schemaPath = useOutputSchema ? this.resolveSchemaPath(paths) : "";
-    const common = buildCommonFlags(
-      {
-        model: req.model,
-        effort: req.effort,
-        skipGitRepoCheck: req.skipGitRepoCheck,
-        useOutputSchema,
-      },
-      profile,
-      paths.outputPath,
-      schemaPath
-    );
-    return {
-      command: profile.command,
-      args: ["exec", "resume", ...common, req.sessionId, "-"],
-      cwd: req.cwd,
-      env: buildEnv(profile),
-      stdin: req.prompt,
-    };
-  }
-
-  buildReviewSpec(
-    req: ReviewRequest,
-    profile: ExecutorProfileConfig,
-    paths: TaskPaths
-  ): SpawnSpec {
-    // Run reviews via read-only `codex exec` so `--output-schema` is honored
-    // and configured `developer_instructions` are never overwritten.
-    const useOutputSchema =
-      req.useOutputSchema ?? profile.useOutputSchema ?? true;
-    const schemaPath = useOutputSchema ? this.resolveSchemaPath(paths) : "";
-    const env = buildEnv(profile);
-    const common = buildCommonFlags(
-      {
-        model: req.model ?? profile.model ?? readReviewModel(env),
-        effort: req.effort,
-        skipGitRepoCheck: req.skipGitRepoCheck,
-        useOutputSchema,
-      },
-      profile,
-      paths.outputPath,
-      schemaPath
-    );
-    return {
-      command: profile.command,
-      args: ["exec", ...common, "-s", "read-only", "-"],
-      cwd: req.cwd,
-      env,
-      stdin: buildGitReviewPrompt(req, { env }),
-    };
+    return { args: [...args, ...suffix], stdin: native.stdin };
   }
 
   parseStdoutLine(line: string): ParsedStdoutEvent {
-    const trimmed = line.trim();
-    if (!trimmed.startsWith("{")) {
-      return {};
-    }
-    try {
-      const obj = JSON.parse(trimmed) as Record<string, unknown>;
-      return extractCodexLineFields(obj);
-    } catch {
-      return {};
-    }
+    const obj = parseJsonRecord(line);
+    return obj ? extractThreadFields(obj, "codex") : {};
   }
 
   parseFinalOutput(input: {
@@ -519,21 +248,8 @@ export class CodexAdapter implements ExecutorAdapter {
     const scanText = tailText ?? input.stdout;
     const scanningTruncatedHeadOnly = Boolean(input.stdoutTruncated && tailText === null);
 
-    for (const rawLine of scanText.split(/\r?\n/)) {
-      const line = rawLine.trim();
-      if (!line.startsWith("{")) continue;
-      let obj: Record<string, unknown>;
-      try {
-        const parsed: unknown = JSON.parse(line);
-        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-          continue;
-        }
-        obj = parsed as Record<string, unknown>;
-      } catch {
-        continue;
-      }
-
-      const lineEv = extractCodexLineFields(obj);
+    for (const obj of jsonRecords(scanText.split(/\r?\n/))) {
+      const lineEv = extractThreadFields(obj, "codex");
       if (lineEv.sessionId) sessionId = lineEv.sessionId;
       if (lineEv.tokensUsed !== undefined) tokensUsed = lineEv.tokensUsed;
       if (lineEv.worktreePath) worktreePath = lineEv.worktreePath;

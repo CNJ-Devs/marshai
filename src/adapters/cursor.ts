@@ -1,17 +1,12 @@
+import { cursorAdapter } from "exogent/adapters";
+import { buildEnv, CliAdapter, takeOption, type CliContext } from "./cli.js";
 import type {
   AdapterHealth,
-  ExecutorAdapter,
   ExecutorProfileConfig,
   ParsedFinalOutput,
   ParsedStdoutEvent,
-  ResumeRequest,
-  ReviewRequest,
-  RunRequest,
-  SandboxMode,
   SpawnFn,
-  SpawnSpec,
   StructuredTaskResult,
-  TaskPaths,
 } from "../types.js";
 import {
   checkCliVersion,
@@ -22,46 +17,17 @@ import {
   stripAnsi,
 } from "./healthcheck.js";
 import {
-  buildGitReviewPrompt,
+  parseJsonRecord,
+  jsonRecords,
+  nativeAnswer,
   extractDeniedActions,
   extractExplicitEnvelopeError,
   extractTokensUsed,
   formatDeniedActionsError,
   isStructuredTaskResult,
+  tryParseStructuredFromText,
   parseJsonEnvelopeOutput,
 } from "./parse.js";
-
-const STRUCTURED_OUTPUT_MARKER = "[MarshAI Output Format:";
-const STRUCTURED_OUTPUT_SUFFIX =
-  '\n\n[MarshAI Output Format: Reply with a single raw JSON object (no markdown fences) matching {"status":"completed"|"partial"|"blocked"|"failed","summary":string,"changed_files":string[],"commands_run":[{"command":string,"passed":boolean,"notes":string}],"blockers":string[],"next_steps":string[]}.]';
-
-function buildEnv(profile: ExecutorProfileConfig): NodeJS.ProcessEnv {
-  return {
-    ...process.env,
-    ...profile.env,
-  };
-}
-
-function appendStructuredSuffix(prompt: string, useOutputSchema: boolean): string {
-  if (!useOutputSchema || prompt.includes(STRUCTURED_OUTPUT_MARKER)) {
-    return prompt;
-  }
-  return `${prompt}${STRUCTURED_OUTPUT_SUFFIX}`;
-}
-
-function pushSandboxArgs(args: string[], sandbox: SandboxMode): void {
-  switch (sandbox) {
-    case "read-only":
-      args.push("--mode", "plan", "--sandbox", "enabled");
-      return;
-    case "workspace-write":
-      args.push("--sandbox", "enabled", "-f");
-      return;
-    case "danger-full-access":
-      args.push("--sandbox", "disabled", "-f");
-      return;
-  }
-}
 
 function extractCursorSessionId(obj: Record<string, unknown>): string | undefined {
   const raw = obj.session_id ?? obj.chat_id ?? obj.conversation_id;
@@ -69,60 +35,18 @@ function extractCursorSessionId(obj: Record<string, unknown>): string | undefine
 }
 
 function extractAssistantMessageText(obj: Record<string, unknown>): string | undefined {
-  const msg =
-    obj.message && typeof obj.message === "object" && !Array.isArray(obj.message)
-      ? (obj.message as Record<string, unknown>)
-      : undefined;
-  if (!msg) return undefined;
-  if (typeof msg.content === "string" && msg.content.trim()) {
-    return msg.content.trim();
-  }
-  if (Array.isArray(msg.content)) {
-    const parts: string[] = [];
-    for (const block of msg.content) {
-      if (block && typeof block === "object" && !Array.isArray(block)) {
-        const b = block as Record<string, unknown>;
-        if (b.type === "text" && typeof b.text === "string" && b.text.trim()) {
-          parts.push(b.text.trim());
-        }
-      }
-    }
-    if (parts.length > 0) {
-      return parts.join("\n");
-    }
-  }
-  return undefined;
+  const content = (obj.message as { content?: unknown } | undefined)?.content;
+  if (!Array.isArray(content)) return nativeAnswer(cursorAdapter, obj);
+  // Preserve legacy per-block whitespace trimming before joining text blocks.
+  return content.map(block => nativeAnswer(cursorAdapter, {
+    type: "assistant", message: { content: [block] },
+  })).filter(Boolean).join("\n") || undefined;
 }
 
-function tryParseStructuredFromText(text: string): StructuredTaskResult | undefined {
-  const trimmed = text.trim();
-  if (!trimmed) return undefined;
-  const candidates = [trimmed];
-  const fenced = /^```(?:json)?\s*\r?\n([\s\S]*?)\r?\n```\s*$/i.exec(trimmed);
-  if (fenced?.[1]) {
-    candidates.push(fenced[1].trim());
-  }
-  for (const candidate of candidates) {
-    if (!candidate.startsWith("{")) continue;
-    try {
-      const parsed: unknown = JSON.parse(candidate);
-      if (isStructuredTaskResult(parsed)) {
-        return parsed;
-      }
-    } catch {
-      // Keep scanning.
-    }
-  }
-  return undefined;
-}
-
-export class CursorAdapter implements ExecutorAdapter {
+export class CursorAdapter extends CliAdapter {
   readonly kind = "cursor" as const;
-  readonly supported = true;
-  private readonly spawnFn?: SpawnFn;
-
   constructor(spawnFn?: SpawnFn) {
-    this.spawnFn = spawnFn;
+    super(undefined, spawnFn);
   }
 
   async healthcheck(profile: ExecutorProfileConfig): Promise<AdapterHealth> {
@@ -196,149 +120,21 @@ export class CursorAdapter implements ExecutorAdapter {
     };
   }
 
-  buildRunSpec(
-    req: RunRequest,
-    profile: ExecutorProfileConfig,
-    _paths: TaskPaths
-  ): SpawnSpec {
-    if (req.ephemeral) {
-      throw new Error(
-        'The "cursor" adapter does not support "ephemeral: true" (cursor-agent CLI has no no-session-persistence flag). Omit ephemeral or use "codex" or "claude".'
-      );
-    }
-
-    const sandbox = req.sandbox ?? profile.sandbox ?? "workspace-write";
-    const useSchema = req.useOutputSchema ?? profile.useOutputSchema ?? true;
-    const model = req.model ?? profile.model;
-
-    const args: string[] = [
-      "-p",
-      "--output-format",
-      "stream-json",
-      "--trust",
-      "--workspace",
-      req.cwd,
-    ];
-    pushSandboxArgs(args, sandbox);
-
-    if (model) {
-      args.push("--model", model);
-    }
-    if (profile.extraArgs?.length) {
-      args.push(...profile.extraArgs);
-    }
-
-    const finalPrompt = appendStructuredSuffix(req.prompt, useSchema);
-    args.push("--", finalPrompt);
-
-    return {
-      command: profile.command,
-      args,
-      cwd: req.cwd,
-      env: buildEnv(profile),
-    };
-  }
-
-  buildResumeSpec(
-    req: ResumeRequest,
-    profile: ExecutorProfileConfig,
-    _paths: TaskPaths
-  ): SpawnSpec {
-    const useSchema = req.useOutputSchema ?? profile.useOutputSchema ?? true;
-    const model = req.model ?? profile.model;
-    const sandbox = req.sandbox ?? profile.sandbox ?? "workspace-write";
-
-    const args: string[] = [
-      "-p",
-      "--output-format",
-      "stream-json",
-      "--trust",
-      "--workspace",
-      req.cwd,
-      "--resume",
-      req.sessionId,
-    ];
-    pushSandboxArgs(args, sandbox);
-
-    if (model) {
-      args.push("--model", model);
-    }
-    if (profile.extraArgs?.length) {
-      args.push(...profile.extraArgs);
-    }
-
-    const finalPrompt = appendStructuredSuffix(req.prompt, useSchema);
-    args.push("--", finalPrompt);
-
-    return {
-      command: profile.command,
-      args,
-      cwd: req.cwd,
-      env: buildEnv(profile),
-    };
-  }
-
-  buildReviewSpec(
-    req: ReviewRequest,
-    profile: ExecutorProfileConfig,
-    _paths: TaskPaths
-  ): SpawnSpec {
-    const env = buildEnv(profile);
-    const useSchema = req.useOutputSchema ?? profile.useOutputSchema ?? true;
-    const model = req.model ?? profile.model;
-
-    const args: string[] = [
-      "-p",
-      "--output-format",
-      "stream-json",
-      "--trust",
-      "--workspace",
-      req.cwd,
-      "--mode",
-      "plan",
-      "--sandbox",
-      "enabled",
-    ];
-
-    if (model) {
-      args.push("--model", model);
-    }
-    if (profile.extraArgs?.length) {
-      args.push(...profile.extraArgs);
-    }
-
-    const reviewPrompt = appendStructuredSuffix(
-      buildGitReviewPrompt(req, { env, noShell: true, maxInlineBytes: 48_000 }),
-      useSchema
-    );
-    args.push("--", reviewPrompt);
-
-    return {
-      command: profile.command,
-      args,
-      cwd: req.cwd,
-      env,
-    };
+  protected invocation(ctx: CliContext) {
+    const native = cursorAdapter.buildInvocation(ctx);
+    const args = native.args.slice(0, -2);
+    const workspace = takeOption(args, "--workspace");
+    const resume = takeOption(args, "--resume");
+    const model = takeOption(args, "--model");
+    args.splice(args.indexOf("--output-format") + 2, 0, "--trust", ...workspace, ...resume);
+    if (ctx.sandbox !== "read-only") args.push("-f");
+    args.push(...model, ...ctx.extraArgs, ...native.args.slice(-2));
+    return { args };
   }
 
   parseStdoutLine(line: string): ParsedStdoutEvent {
-    const trimmed = line.trim();
-    if (!trimmed.startsWith("{")) {
-      return {};
-    }
-    try {
-      const parsed: unknown = JSON.parse(trimmed);
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-        return {};
-      }
-      const obj = parsed as Record<string, unknown>;
-      return {
-        sessionId: extractCursorSessionId(obj),
-        tokensUsed: extractTokensUsed(obj.usage),
-      };
-    } catch {
-      return {};
-    }
+    const obj = parseJsonRecord(line);
+    return obj ? { sessionId: extractCursorSessionId(obj), tokensUsed: extractTokensUsed(obj.usage) } : {};
   }
 
   parseFinalOutput(input: {
@@ -364,18 +160,7 @@ export class CursorAdapter implements ExecutorAdapter {
     let error: string | undefined;
     let sawSuccessResult = false;
 
-    for (const line of jsonLines) {
-      let obj: Record<string, unknown>;
-      try {
-        const parsed: unknown = JSON.parse(line);
-        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-          continue;
-        }
-        obj = parsed as Record<string, unknown>;
-      } catch {
-        continue;
-      }
-
+    for (const obj of jsonRecords(jsonLines)) {
       const sid = extractCursorSessionId(obj);
       if (sid) sessionId = sid;
 

@@ -1,3 +1,5 @@
+import { extractUsage, type OneshotCliAdapter } from "exogent/adapters";
+import { parseCliEnvelope } from "exogent/core";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import {
@@ -12,9 +14,21 @@ import {
 } from "../schema.js";
 import type {
   ParsedFinalOutput,
+  ParsedStdoutEvent,
   ReviewRequest,
   StructuredTaskResult,
 } from "../types.js";
+
+const STRUCTURED_OUTPUT_MARKER = "[MarshAI Output Format:";
+const STRUCTURED_OUTPUT_SUFFIX =
+  '\n\n[MarshAI Output Format: Reply with a single raw JSON object (no markdown fences) matching {"status":"completed"|"partial"|"blocked"|"failed","summary":string,"changed_files":string[],"commands_run":[{"command":string,"passed":boolean,"notes":string}],"blockers":string[],"next_steps":string[]}.]';
+
+export function appendStructuredSuffix(prompt: string, useOutputSchema: boolean): string {
+  if (!useOutputSchema || prompt.includes(STRUCTURED_OUTPUT_MARKER)) {
+    return prompt;
+  }
+  return `${prompt}${STRUCTURED_OUTPUT_SUFFIX}`;
+}
 
 const DEFAULT_MAX_INLINE_REVIEW_BYTES = 48_000;
 const MAX_INLINE_SUMMARY_BYTES = 6_000;
@@ -61,40 +75,49 @@ export function parseOutputFile(outputPath: string): ParsedFinalOutput {
   if (!raw) {
     return {};
   }
-  try {
-    const parsed: unknown = JSON.parse(raw);
-    if (isStructuredTaskResult(parsed)) {
-      return { result: parsed, rawLastMessage: raw };
-    }
-  } catch {
-    // Fall back to returning the plain text message.
-  }
-  return { rawLastMessage: raw };
+  const parsed = parseCliEnvelope(raw);
+  return isStructuredTaskResult(parsed)
+    ? { result: parsed, rawLastMessage: raw }
+    : { rawLastMessage: raw };
 }
 
-export function extractTokensUsed(usage: unknown): number | undefined {
-  if (!usage || typeof usage !== "object") {
-    return undefined;
+export function tryParseStructuredFromText(text: string): StructuredTaskResult | undefined {
+  const trimmed = text.trim();
+  const fenced = /^```(?:json)?\s*\r?\n([\s\S]*?)\r?\n```\s*$/i.exec(trimmed);
+  const parsed = parseCliEnvelope(fenced?.[1]?.trim() ?? trimmed);
+  return isStructuredTaskResult(parsed) ? parsed : undefined;
+}
+
+function sumCounters(...values: unknown[]): number | undefined {
+  const counters = values.filter((value): value is number => typeof value === "number");
+  return counters.length ? counters.reduce((a, b) => a + b, 0) : undefined;
+}
+
+// MarshAI counts cache writes and respects native totals, including zero.
+// Exogent's normalized metrics omit both, so retain the original counters.
+export function extractTokensUsed(usage: unknown, includeCache = true): number | undefined {
+  if (!usage || typeof usage !== "object") return undefined;
+  const { raw } = extractUsage({ usage });
+  if (typeof raw.total_tokens === "number") return raw.total_tokens;
+  return sumCounters(
+    raw.input_tokens, raw.output_tokens,
+    includeCache && raw.cache_creation_input_tokens,
+    includeCache && raw.cache_read_input_tokens,
+  );
+}
+
+export function extractOpenCodeTokens(obj: Record<string, unknown>): number | undefined {
+  // MarshAI also accepts step counters without an explicit event type.
+  const part = obj.part as Record<string, unknown> | undefined;
+  const usage = extractUsage({ type: "step_finish", tokens: part?.tokens ?? obj.tokens });
+  if (usage.kind === "step") {
+    const { raw } = usage;
+    if (typeof raw.total === "number" && raw.total > 0) return raw.total;
+    const cache = raw.cache as Record<string, unknown> | undefined;
+    const total = sumCounters(raw.input, raw.output, raw.reasoning, cache?.read, cache?.write);
+    if (total !== undefined) return total;
   }
-  const u = usage as Record<string, unknown>;
-  if (typeof u.total_tokens === "number") {
-    return u.total_tokens;
-  }
-  const fields = [
-    u.input_tokens,
-    u.output_tokens,
-    u.cache_creation_input_tokens,
-    u.cache_read_input_tokens,
-  ];
-  let sum = 0;
-  let sawNumber = false;
-  for (const val of fields) {
-    if (typeof val === "number") {
-      sum += val;
-      sawNumber = true;
-    }
-  }
-  return sawNumber ? sum : undefined;
+  return extractTokensUsed(obj.usage);
 }
 
 /** Extracts a non-empty error string from string or object-shaped CLI error payloads. */
@@ -235,73 +258,48 @@ export function extractExplicitEnvelopeError(
   return "Executor returned an error envelope.";
 }
 
-/**
- * Splits `profile.extraArgs` around the first `--` terminator, optionally removing
- * static option overrides (both `--flag value` and `--flag=value`) before `--` so
- * explicit per-call options always win while preserving trailing arguments verbatim.
- */
-export function stripFlagFromExtraArgs(
-  extraArgs: readonly string[],
-  flagNames: readonly string[],
-  strip: boolean
-): { beforeDoubleDash: string[]; afterDoubleDash: string[] } {
-  const beforeDoubleDash: string[] = [];
-  let afterDoubleDash: string[] = [];
-  const exactFlags = new Set(flagNames);
-  const prefixes = flagNames.map((f) => `${f}=`);
-
-  for (let i = 0; i < extraArgs.length; i += 1) {
-    const arg = extraArgs[i]!;
-    if (arg === "--") {
-      afterDoubleDash = extraArgs.slice(i);
-      break;
-    }
-    if (strip) {
-      if (exactFlags.has(arg)) {
-        if (i + 1 < extraArgs.length && extraArgs[i + 1] !== "--") {
-          i += 1;
-        }
-        continue;
-      }
-      if (prefixes.some((prefix) => arg.startsWith(prefix))) {
-        continue;
-      }
-    }
-    beforeDoubleDash.push(arg);
-  }
-  return { beforeDoubleDash, afterDoubleDash };
+export function parseJsonRecord(text: string): Record<string, unknown> | undefined {
+  return parseCliEnvelope(text.trim());
 }
 
-function tryParseJsonObject(text: string): Record<string, unknown> | null {
-  const trimmed = text.trim();
-  if (!trimmed) {
-    return null;
+export function* jsonRecords(lines: readonly string[]) {
+  for (const line of lines) {
+    const record = parseJsonRecord(line);
+    if (record) yield record;
   }
-  try {
-    const parsed: unknown = JSON.parse(trimmed);
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-      return parsed as Record<string, unknown>;
-    }
-  } catch {
-    // Try scanning lines from the bottom in case warnings preceded the JSON line.
-  }
+}
 
-  const lines = trimmed.split(/\r?\n/);
-  for (let i = lines.length - 1; i >= 0; i -= 1) {
-    const line = lines[i]?.trim();
-    if (!line || !line.startsWith("{")) {
-      continue;
-    }
-    try {
-      const parsed: unknown = JSON.parse(line);
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        return parsed as Record<string, unknown>;
-      }
-    } catch {
-      // Keep scanning upward.
-    }
-  }
-  return null;
+export function tryParseJsonObject(text: string): Record<string, unknown> | undefined {
+  // Some releases write a warning banner before the final JSON envelope.
+  const whole = parseJsonRecord(text);
+  if (whole) return whole;
+  for (const record of jsonRecords(text.split(/\r?\n/).reverse())) return record;
+}
+
+export function extractThreadFields(obj: Record<string, unknown>, dialect: "codex" | "custom"): ParsedStdoutEvent {
+  const thread = obj.thread as Record<string, unknown> | undefined;
+  const worktree = obj.worktree as Record<string, unknown> | undefined;
+  const codex = dialect === "codex";
+  const id = codex ? obj.thread_id ?? obj.session_id ?? thread?.id
+    : obj.session_id ?? obj.thread_id ?? obj.conversation_id ?? thread?.id;
+  const dir = obj.worktree_path ?? obj.worktreePath ?? worktree?.path ?? thread?.worktree_path;
+  return {
+    sessionId: typeof id === "string" && (codex || id.length > 0) ? id : undefined,
+    tokensUsed: extractTokensUsed(obj.usage, !codex),
+    worktreePath: typeof dir === "string" && dir.length > 0 ? dir : undefined,
+  };
+}
+
+// Read native answer parts without treating tool failures or a failed task
+// verdict as a failed transport. MarshAI reconciles terminal records separately.
+export function nativeAnswer(adapter: OneshotCliAdapter, record: Record<string, unknown>): string | undefined {
+  let text: string | undefined;
+  const accept = (value: string) => { text = value.trim() || undefined; };
+  adapter.readEvent?.(record, {
+    message: accept, resultPart: accept,
+    delta() {}, progress() {}, fail() {}, tool() {}, addUsage() {},
+  });
+  return text;
 }
 
 /** Parses JSON envelope stdout from CLIs such as Claude Code and Antigravity (`agy`). */
@@ -339,14 +337,8 @@ export function parseJsonEnvelopeOutput(stdout: string): ParsedFinalOutput {
   const rawLastMessage = textCandidates[0]?.trim();
 
   if (!result && rawLastMessage) {
-    try {
-      const inner: unknown = JSON.parse(rawLastMessage);
-      if (isStructuredTaskResult(inner)) {
-        result = inner;
-      }
-    } catch {
-      // Keep plain text rawLastMessage.
-    }
+    const inner = parseCliEnvelope(rawLastMessage);
+    if (isStructuredTaskResult(inner)) result = inner;
   }
 
   const rawWorktree =

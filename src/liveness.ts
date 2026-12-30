@@ -1,3 +1,8 @@
+import {
+  captureProcessStartTime as captureFingerprint,
+  inspectProcessLiveness,
+  parseProcessStartFingerprint,
+} from "exogent/process";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
@@ -17,7 +22,7 @@ const LOCK_RETRY_DELAY_MS = 25;
 const LEGACY_START_BEFORE_MS = 5_000;
 const LEGACY_START_AFTER_MS = 120_000;
 const MAX_PARTIAL_RAW_BYTES = 256 * 1024;
-const PS_TIMEOUT_MS = 1_000;
+const GETCONF_TIMEOUT_MS = 1_000;
 const DEAD_SEEN_FILENAME = ".dead-seen";
 const RECONCILE_LOCK_FILENAME = ".reconcile.lock";
 
@@ -77,7 +82,7 @@ function sleepSync(ms: number): void {
 }
 
 export function isValidPid(pid: unknown): pid is number {
-  return typeof pid === "number" && Number.isInteger(pid) && pid > 1;
+  return typeof pid === "number" && Number.isInteger(pid) && pid > 1 && pid <= 0x7fffffff;
 }
 
 function getLinuxBootTimeSec(): number | null {
@@ -101,7 +106,7 @@ function getLinuxClkTck(): number {
   try {
     const out = execFileSync("getconf", ["CLK_TCK"], {
       encoding: "utf8",
-      timeout: PS_TIMEOUT_MS,
+      timeout: GETCONF_TIMEOUT_MS,
       stdio: ["ignore", "pipe", "ignore"],
     }).trim();
     const parsed = Number.parseInt(out, 10);
@@ -112,128 +117,77 @@ function getLinuxClkTck(): number {
   return cachedLinuxClkTck;
 }
 
-function readLinuxProcIdentity(pid: number, canSignal: boolean): ProcessIdentity {
+// Some Linux sandboxes expose the process stat but hide the boot ID required by Exogent.
+function readRestrictedLinuxStart(pid: number): string | undefined {
+  if (process.platform !== "linux") return undefined;
   try {
-    const raw = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
-    const lastParen = raw.lastIndexOf(")");
-    if (lastParen === -1) {
-      return { alive: true, state: "running", canSignal };
+    const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
+    const end = stat.lastIndexOf(")");
+    if (end < 0) return undefined;
+    const fields = stat.slice(end + 1).trim().split(/\s+/);
+    const ticks = fields[19];
+    if (fields[0] !== "Z" && fields[0] !== "X" && ticks && /^\d+$/.test(ticks)) {
+      return `linux:${ticks}`;
     }
-    const fields = raw.slice(lastParen + 1).trim().split(/\s+/);
-    const state = fields[0];
-    const startTicksStr = fields[19];
-    if (state === "Z" || state === "X") {
-      return { alive: false, state: "zombie", canSignal: false };
-    }
-    if (startTicksStr && /^\d+$/.test(startTicksStr)) {
-      const btimeSec = getLinuxBootTimeSec();
-      const clkTck = getLinuxClkTck();
-      const startMs =
-        btimeSec !== null
-          ? Math.round((btimeSec + Number(startTicksStr) / clkTck) * 1000)
-          : undefined;
-      return {
-        alive: true,
-        state: "running",
-        startedAt: `linux:${startTicksStr}`,
-        ...(startMs !== undefined && Number.isFinite(startMs) ? { startMs } : {}),
-        canSignal,
-      };
-    }
-    return { alive: true, state: "running", canSignal };
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException).code;
-    if (code === "ENOENT" || code === "ESRCH") {
-      return { alive: false, state: "exited", canSignal: false };
-    }
-    return { alive: true, state: "running", canSignal };
-  }
-}
-
-function readDarwinProcIdentity(pid: number, canSignal: boolean): ProcessIdentity {
-  try {
-    // Pin TZ=UTC alongside LC_ALL=C so lstart is deterministic across ambient TZ and DST transitions.
-    const out = execFileSync("ps", ["-p", String(pid), "-o", "stat=,lstart="], {
-      encoding: "utf8",
-      timeout: PS_TIMEOUT_MS,
-      stdio: ["ignore", "pipe", "ignore"],
-      env: { ...process.env, LC_ALL: "C", LANG: "C", TZ: "UTC" },
-    });
-    const line = out
-      .split(/\r?\n/)
-      .map((l) => l.trim())
-      .find((l) => l.length > 0);
-    if (!line) {
-      return { alive: false, state: "exited", canSignal: false };
-    }
-    const match = /^(\S+)\s+(.+)$/.exec(line);
-    if (!match) {
-      return { alive: true, state: "running", canSignal };
-    }
-    const stat = match[1]!;
-    const lstart = match[2]!.trim();
-    if (stat.startsWith("Z")) {
-      return { alive: false, state: "zombie", canSignal: false };
-    }
-    const startMs = Date.parse(`${lstart} UTC`);
-    return {
-      alive: true,
-      state: "running",
-      startedAt: `darwin-utc:${lstart}`,
-      ...(Number.isFinite(startMs) ? { startMs } : {}),
-      canSignal,
-    };
   } catch {
-    // Re-check whether the process disappeared between kill(0) and ps.
-    try {
-      process.kill(pid, 0);
-      return { alive: true, state: "running", canSignal };
-    } catch (killErr) {
-      const code = (killErr as NodeJS.ErrnoException).code;
-      if (code === "ESRCH") {
-        return { alive: false, state: "exited", canSignal: false };
-      }
-      return { alive: true, state: "running", canSignal: code !== "EPERM" && canSignal };
-    }
+    // Missing procfs metadata alone cannot prove exit.
   }
+  return undefined;
 }
 
-/** Probes local OS liveness, zombie state, and immutable start-time fingerprint for a PID. */
-export function probeLocalProcess(pid: number): ProcessIdentity {
-  if (!isValidPid(pid)) {
-    return { alive: false, state: "exited", canSignal: false };
+function processStartMs(startedAt: string): number | undefined {
+  const token = parseProcessStartFingerprint(startedAt);
+  if (!token) return undefined;
+  if (token.platform === "darwin") return Date.parse(`${token.utc} UTC`);
+  const boot = getLinuxBootTimeSec();
+  if (boot === null) return undefined;
+  return Math.round((boot + Number(token.ticks) / getLinuxClkTck()) * 1000);
+}
+
+// Existing MarshAI readers compare persisted task and lease fingerprints byte for byte.
+function marshaiFingerprint(value: string): string {
+  const token = parseProcessStartFingerprint(value);
+  return token?.platform === "linux" ? `linux:${token.ticks}` : value;
+}
+
+export function probeLocalProcess(pid: number, pidStartedAt?: string): ProcessIdentity {
+  if (!isValidPid(pid)) return { alive: false, state: "exited", canSignal: false };
+
+  // An empty token skips the OS probe. A non-comparable token still yields exit and zombie evidence.
+  const observed = inspectProcessLiveness(pid, pidStartedAt || "unrecorded");
+  if (observed.status === "exited" || observed.status === "zombie") {
+    return { alive: false, state: observed.status, canSignal: false };
   }
-  let canSignal = true;
+
+  // A readable fingerprint does not imply permission to signal the process.
+  let canSignal = false;
   try {
-    process.kill(pid, 0);
+    canSignal = process.kill(pid, 0);
   } catch (err) {
-    const code = (err as NodeJS.ErrnoException).code;
-    if (code === "ESRCH") {
+    if ((err as NodeJS.ErrnoException).code === "ESRCH") {
       return { alive: false, state: "exited", canSignal: false };
     }
-    if (code === "EPERM") {
-      canSignal = false;
-    } else {
-      return { alive: true, state: "running", canSignal: false };
-    }
   }
 
-  if (process.platform === "linux") {
-    return readLinuxProcIdentity(pid, canSignal);
-  }
-  if (process.platform === "darwin") {
-    return readDarwinProcIdentity(pid, canSignal);
-  }
-  return { alive: true, state: "running", canSignal };
+  const fingerprint = observed.observedStartedAt ?? readRestrictedLinuxStart(pid);
+  if (!fingerprint) return { alive: true, state: "running", canSignal };
+  const saved = pidStartedAt ? parseProcessStartFingerprint(pidStartedAt) : undefined;
+  const bootScoped = saved?.platform === "linux" && saved.bootId;
+  const startedAt = bootScoped ? observed.observedStartedAt : marshaiFingerprint(fingerprint);
+  const startMs = pidStartedAt ? undefined : processStartMs(fingerprint);
+  return {
+    alive: true,
+    state: "running",
+    canSignal,
+    ...(startedAt && { startedAt }),
+    ...(Number.isFinite(startMs) && { startMs }),
+  };
 }
 
-/** Captures an immutable start-time fingerprint for a newly spawned local process. */
 export function captureProcessStartTime(pid: number): string | undefined {
-  if (!isValidPid(pid)) {
-    return undefined;
-  }
-  const identity = probeLocalProcess(pid);
-  return identity.alive ? identity.startedAt : undefined;
+  if (!isValidPid(pid)) return undefined;
+  const token = captureFingerprint(pid);
+  return token ? marshaiFingerprint(token) : readRestrictedLinuxStart(pid);
 }
 
 /**
@@ -270,8 +224,9 @@ export function inspectRecordedProcess(input: {
   if (!isValidPid(input.pid)) {
     return { status: "unknown" };
   }
-  const probe = input.probeFn ?? probeLocalProcess;
-  const identity = probe(input.pid);
+  const identity = input.probeFn
+    ? input.probeFn(input.pid)
+    : probeLocalProcess(input.pid, input.pidStartedAt);
 
   if (!identity.alive) {
     return {
@@ -606,7 +561,7 @@ export function reconcileStaleRunningTask(
     };
   }
 
-  const probeFn = options.probeFn ?? probeLocalProcess;
+  const probeFn = options.probeFn;
   const liveness = inspectTaskProcessState(record, probeFn);
   if (liveness.status !== "dead") {
     return { record, reconciled: false, liveness };

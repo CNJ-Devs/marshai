@@ -638,6 +638,7 @@ describe("DAG storage and runner integration", () => {
   it.skipIf(process.platform === "win32")("publishes a detached executor startup failure exactly once", async () => {
     const { home, legionId, node, board, restart, run } = fixture();
     const cfg = getDefaultConfig();
+    initRepo(home);
     cfg.executors.codex.command = path.join(home, "missing-executor");
     saveConfig(cfg, path.join(home, "config.json"));
     const terminal = vi.fn();
