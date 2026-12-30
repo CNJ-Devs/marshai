@@ -151,10 +151,21 @@ describe("optional ACP bridge", () => {
 
   it.each([0, 3_600_000])("does not impose a 30-minute prompt timeout on a %ims run", async timeoutMs => {
     const { runner, cwd } = fixture("custom", "success", () => "allow_once");
-    const timers = vi.spyOn(globalThis, "setTimeout");
-    const task = await runner.run({ cwd, prompt: "test", waitMs: 5000, timeoutMs });
+    const delays: unknown[] = [];
+    const originalSetTimeout = globalThis.setTimeout;
+    // Wrap locally instead of vi.spyOn(globalThis, "setTimeout") so Vitest's shared mocks Set
+    // (isolate: false) cannot strip fake-timer metadata before vi.useRealTimers() in later files.
+    globalThis.setTimeout = ((...args: Parameters<typeof setTimeout>) => {
+      delays.push(args[1]);
+      return originalSetTimeout(...args);
+    }) as typeof setTimeout;
+    let task;
+    try {
+      task = await runner.run({ cwd, prompt: "test", waitMs: 5000, timeoutMs });
+    } finally {
+      globalThis.setTimeout = originalSetTimeout;
+    }
     expect(task.status).toBe("completed");
-    const delays = timers.mock.calls.map(([, delay]) => delay);
     expect(delays).not.toContain(1_800_000);
     expect(delays.filter(delay => delay === 0x7fffffff).length).toBeGreaterThanOrEqual(2);
   });
