@@ -8,6 +8,8 @@ import {
   createAcpSession, createSession, type CreateSessionOptions, type PermissionRequestHandler,
   type SessionBinding, type SessionTransport,
 } from "exogent/session";
+import { isolationConfig } from "../config.js";
+import { isolationKind } from "../isolation.js";
 import { TASK_RESULT_SCHEMA } from "../schema.js";
 import { StructuredTaskResultSchema } from "../store.js";
 import type {
@@ -35,7 +37,7 @@ interface SessionTurn {
   ephemeral?: boolean;
   useOutputSchema?: boolean;
   initialSessionId?: string;
-  sessionOwner: { binding?: SessionBinding };
+  sessionOwner: { binding?: SessionBinding; accountScope?: string };
 }
 
 // The Git exception is consumed by preflight. Only codex exec understands it.
@@ -104,11 +106,16 @@ export class SessionAdapter implements ExecutorAdapter {
       ready = resolve;
       failed = reject;
     });
+    const isolated = profile.trustProfile === "isolated-app";
     const options: CreateSessionOptions = {
+      ...(isolated && { isolation: isolationConfig(profile), profileId: turn.sessionOwner.accountScope }),
       cwd: spec.cwd, sessionId: turn.initialSessionId, resume: turn.sessionOwner.binding,
       // Scope resume to stable profile values, excluding per-task environment and credentials from metadata.
       profile: { command: spec.command, model, sandbox, extraArgs: spec.args, env: profile.env },
-      options: { executionMode: "session", trustProfile: transport ? "external-sandbox" : "host-workspace" },
+      options: {
+        executionMode: "session", trustProfile: isolated ? "isolated-app" : transport ? "external-sandbox" : "host-workspace",
+        attachMcpServers: profile.mcpServers,
+      },
       // ACP's prompt RPC otherwise expires after 30 minutes, and zero means immediate expiry.
       // Use the largest timeout supported by Exogent so the runner owns normal turn deadlines.
       timeoutMs: this.kind === "acp" ? 0x7fffffff : undefined,
@@ -133,8 +140,15 @@ export class SessionAdapter implements ExecutorAdapter {
         return child;
       },
     };
+    // A new transport per task also confines agents that keep mounted servers process-wide.
+    const agentId = isolated ? isolationKind(profile) : "acp";
+    if (this.kind === "acp" && isolated) {
+      // Keep native ACP routing for agy so Exogent supplies its managed --app-data-dir.
+      if (agentId === "antigravity") options.profile.extraArgs = spec.args.slice(1);
+      else options.launch = { command: spec.command, args: spec.args };
+    }
     const session = this.kind === "acp"
-      ? createAcpSession({ ...options, agentId: "acp" })
+      ? createAcpSession({ ...options, agentId })
       : createSession(this.kind, options);
     const frame = {
       turnId: turn.taskId, prompt: spec.stdin!, effort: turn.effort, ephemeral: turn.ephemeral,

@@ -171,6 +171,7 @@ export function registerLegionTools(
         view_groups: z.array(ViewGroupSchema).optional().describe("Optional UI overview groups when action='plan'."),
         summary: z.string().optional().describe("Summary message for finish or view."),
         force: z.boolean().optional().describe("Force kill even when managed worktree has uncommitted changes."),
+        failover: z.boolean().optional().describe("For switch_model after quota exhaustion, select a ready isolated sibling account."),
         wake: z.boolean().optional().describe("For switch_model: automatically wake the switched member with handoff context."),
         reason: z.string().optional().describe("Reason for take_over or switch_model."),
         tier: InterventionTier.optional().describe("Human intervention tier for take_over. Defaults to deep_takeover."),
@@ -338,7 +339,7 @@ export function registerLegionTools(
               executor: args.executor,
               model: args.model,
               effort: args.effort,
-              wake: args.wake,
+              wake: args.wake, failover: args.failover,
               reason: args.reason,
             });
             options?.onLifecycleLog?.("info", {
@@ -505,6 +506,8 @@ export function registerLegionTools(
         wait_ms: z.number().int().nonnegative().safe().optional()
           .describe("Wait for judge tasks in milliseconds. If still running, keep this host open and check status for the verdict."),
         candidate: z.string().min(1).optional().describe("Candidate codename, e.g. cand-1."),
+        executor: z.string().trim().min(1).optional().describe("For revise, hand off to another isolated account of the same family."),
+        failover: z.boolean().optional().describe("For revise after quota exhaustion, select a ready isolated sibling account."),
         feedback: z.string().trim().min(1).optional().describe("Private instructions for revise."),
         mode: z.enum(["merge", "pr"]).optional().describe("Merge locally or push the candidate branch for a PR."),
         target_branch: z.string().min(1).optional(),
@@ -564,7 +567,7 @@ export function registerLegionTools(
         if (args.action === "revise") {
           if (!args.feedback) throw new Error("Revise requires feedback.");
           if (expected.sandbox === "danger-full-access") await approveSandbox([candidate]);
-          return wargameResult(await engine.reviseWargameCandidate({ ...target, feedback: args.feedback }));
+          return wargameResult(await engine.reviseWargameCandidate({ ...target, feedback: args.feedback, executor: args.executor, failover: args.failover }));
         }
         if (args.action === "dismiss") {
           if (args.force) await confirm({

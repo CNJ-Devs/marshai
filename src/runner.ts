@@ -7,6 +7,7 @@ import { once } from "node:events";
 import fs from "node:fs";
 import path from "node:path";
 import { readSessionTurn, SessionAdapter, type SessionHooks } from "./adapters/acp.js";
+import { accountScope, checkIsolatedLaunch } from "./isolation.js";
 import { getAdapter } from "./adapters/index.js";
 import { parseOutputFile } from "./adapters/parse.js";
 import { getMarshaiHome, loadConfig, resolveExecutorProfile } from "./config.js";
@@ -196,6 +197,9 @@ export interface RunTaskParams {
   taskId?: string;
   /** A supervisor must revalidate the interrupted parent instead of allocating a checkout. */
   steerFromTaskId?: string;
+  /** A new Wargame turn in a settled candidate checkout, without replaying the native session. */
+  handoffFromTaskId?: string;
+  requireIsolated?: boolean;
   resumedTakeoverAt?: string;
   cwd: string;
   prompt: string;
@@ -385,14 +389,14 @@ function assertNoHumanTakeover(worktreePath: string | undefined, cwd: string, ho
 
 function extractSessionOwner(profile: ExecutorProfileConfig): SessionOwner {
   const env: Record<string, string> = {};
-  for (const key of SESSION_ISOLATION_ENV_KEYS) {
+  for (const key of profile.trustProfile === "isolated-app" ? [] : SESSION_ISOLATION_ENV_KEYS) {
     const val = profile.env?.[key];
     if (typeof val === "string" && val.length > 0) {
       env[key] = val;
     }
   }
   return {
-    command: profile.command, env,
+    command: profile.command, env, accountScope: accountScope(profile),
     ...(profile.adapter === "acp" || profile.executionMode === "session" ? { executionMode: "session" } : {}),
   };
 }
@@ -409,6 +413,13 @@ function assertResumeProfileCompatible(
     );
   }
 
+  const targetOwner = extractSessionOwner(targetProfile);
+  const scope = targetOwner.accountScope;
+  if ((scope || parentTask.sessionOwner?.accountScope) &&
+      (targetName !== parentTask.executor || scope !== parentTask.sessionOwner?.accountScope ||
+       (scope && parentTask.sessionOwner?.executionMode && !parentTask.sessionOwner.binding))) {
+    throw new Error("Cannot resume across an isolated account, transport, MCP scope or unbound session. Start a fresh task.");
+  }
   const parentProfileFromConfig = config.executors[parentTask.executor];
   const parentOwner: SessionOwner | undefined =
     parentTask.sessionOwner ??
@@ -418,7 +429,6 @@ function assertResumeProfileCompatible(
 
   if (!parentOwner) return;
 
-  const targetOwner = extractSessionOwner(targetProfile);
   if (parentOwner.executionMode !== targetOwner.executionMode) {
     throw new Error("Cannot resume a task with a different session transport.");
   }
@@ -686,7 +696,7 @@ export class TaskRunner {
     const resolvedConfigPath =
       this.configPath ??
       (this.marshaiHome ? path.join(this.marshaiHome, "config.json") : undefined);
-    return resolvedConfigPath ? loadConfig(resolvedConfigPath) : loadConfig();
+    return resolvedConfigPath ? loadConfig(resolvedConfigPath, this.home()) : loadConfig();
   }
 
   private preflight(cwd: string, profile: ExecutorProfileConfig, skipGitRepoCheck?: boolean): string {
@@ -743,12 +753,23 @@ export class TaskRunner {
     const nextDepth = session.depth + 1;
     const cfg = this.loadCfg();
     const { name: executorName, profile } = resolveExecutorProfile(cfg, params.executor);
+    if (params.requireIsolated && profile.trustProfile !== "isolated-app") throw new Error("Expected an isolated executor.");
     const requestedCwd = this.preflight(params.cwd, profile, params.skipGitRepoCheck);
     if (this.shouldDispatch(profile)) {
       const task = await this.dispatch({ kind: "run", params, home: this.home(), configPath: this.configPath });
       if (task) return task;
     }
     let interrupted: TaskRecord | undefined;
+    if (params.handoffFromTaskId !== undefined) {
+      const parent = this.resolveTask(assertSafeTaskId(params.handoffFromTaskId), this.home());
+      if (!parent?.worktree || parent.status === "running" || parent.worktreePath !== requestedCwd ||
+          !parent.sessionOwner?.accountScope || profile.trustProfile !== "isolated-app" ||
+          parent.adapter !== profile.adapter || parent.sandbox !== params.sandbox || parent.executor === executorName ||
+          params.worktree || params.taskId || params.steerFromTaskId) {
+        throw new Error("Invalid isolated candidate handoff.");
+      }
+      interrupted = parent;
+    }
     if (params.steerFromTaskId !== undefined) {
       const parent = this.resolveTask(assertSafeTaskId(params.steerFromTaskId), this.home());
       const takeover = params.resumedTakeoverAt && parent ? getHumanTakeover(parent.taskId, this.home()) : null;
@@ -794,12 +815,15 @@ export class TaskRunner {
         useOutputSchema: params.useOutputSchema,
       }, profile, paths);
 
-      const warm = allocation && await allocation.warmUp({
+      const warm = allocation && await allocation.warmUp(profile.trustProfile === "isolated-app" ? spec.env : {
         ...this.currentEnv(),
         ...params.extraEnv,
         PORT: params.extraEnv?.PORT ?? profile.env?.PORT ?? this.currentEnv().PORT ?? spec.env.PORT,
       });
-      if (warm) spec.env = { ...warm.defaults, ...spec.env, PORT: warm.dynamic.PORT };
+      if (warm) {
+        if (profile.trustProfile !== "isolated-app") spec.env = { ...warm.defaults, ...spec.env };
+        spec.env.PORT = warm.dynamic.PORT;
+      }
 
       return await this.executeSpec({
         taskId,
@@ -897,6 +921,12 @@ export class TaskRunner {
       cfg,
       params.executor ?? parentTask?.executor
     );
+    if (profile.trustProfile === "isolated-app" && (!parentTask || parentTask.sessionId !== sessionId)) {
+      throw new Error("Isolated resume requires the original task_id and matching session ID.");
+    }
+    if (parentTask?.sessionId !== sessionId && listTasksDetailed(Number.MAX_SAFE_INTEGER, home).tasks.some(
+      task => task.sessionId === sessionId && task.sessionOwner?.accountScope
+    )) throw new Error("An isolated session requires its original task_id.");
     this.preflight(worktreePath ?? rawCwd, profile, params.skipGitRepoCheck);
     const cwd = worktreePath ? assertValidCwd(rawCwd) : path.resolve(rawCwd);
     if (this.shouldDispatch(profile)) {
@@ -1589,17 +1619,26 @@ export class TaskRunner {
       record.gitSnapshot = { base_commit: executionBaseline.baseCommit };
     }
 
+    const isolated = input.profile.trustProfile === "isolated-app";
+    if (isolated && Object.keys(input.extraEnv ?? {}).some(key =>
+      ![MARSHAI_LEGION_ID_ENV, MARSHAI_MEMBER_NAME_ENV].includes(key))) {
+      throw new Error("Isolated tasks require environment overrides in the executor profile.");
+    }
     const mergedBaseEnv: NodeJS.ProcessEnv = {
       ...input.spec.env,
       ...(input.extraEnv ?? {}),
     };
-    const childEnv: NodeJS.ProcessEnv = {
+    // Keep Exogent's replacement environment, including its non-enumerable host inheritance guards.
+    const childEnv: NodeJS.ProcessEnv = Object.assign(isolated ? input.spec.env : {}, {
       ...(input.worktreePath ? stripGitLocationEnv(mergedBaseEnv) : mergedBaseEnv),
       ...(input.lease ? slotEnvironment(input.lease, input.taskId, mergedBaseEnv.PORT) : {}),
       [MARSHAI_ROLE_ENV]: "executor",
       [MARSHAI_TASK_ID_ENV]: input.taskId,
       [MARSHAI_DEPTH_ENV]: String(input.depth),
-    };
+    });
+    if (isolated && input.worktreePath) {
+      for (const key of GIT_LOCATION_ENV_KEYS) delete childEnv[key];
+    }
     saveTask(record, home);
     saveSteerOptions(input.taskId, home, {
       ephemeral: input.ephemeral || hasEphemeralFlag(input.adapter.kind, input.spec.args),
@@ -1853,6 +1892,7 @@ export class TaskRunner {
         throw new Error("Managed worktree changed before spawn.");
       }
     }
+    checkIsolatedLaunch(input.profile, spawnCwd);
     const native = input.adapter instanceof SessionAdapter
       ? await input.adapter.start({ ...input, spec: { ...input.spec, cwd: spawnCwd, env: childEnv } },
           this.sessionHooks ?? {}, pid => input.lease?.trackChild(pid), this.spawnFn === spawn ? undefined : this.spawnFn)

@@ -31,6 +31,7 @@ export const WargameConfigSchema = z.object({
 
 const taskId = z.string().refine(value => assertSafeTaskId(value) === value);
 const candidate = profile.extend({
+  requireIsolated: z.literal(true).optional(),
   executor: z.string().min(1),
   sandbox: ExecutorProfileConfigSchema.shape.sandbox.unwrap(),
   name: z.string().regex(/^cand-[1-9][0-9]*$/),

@@ -161,7 +161,7 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
   const readConfigFeatures = () => {
     try {
       const cfgPath = resolvedConfigPath ?? getConfigPath();
-      return loadConfig(cfgPath).hostFeatures;
+      return loadConfig(cfgPath, options.marshaiHome).hostFeatures;
     } catch {
       return undefined;
     }
@@ -176,7 +176,7 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
     }
     try {
       const cfgPath = resolvedConfigPath ?? getConfigPath();
-      const cfg = loadConfig(cfgPath);
+      const cfg = loadConfig(cfgPath, options.marshaiHome);
       const profile = cfg.executors[executorName || cfg.defaultExecutor];
       return profile?.sandbox;
     } catch {
@@ -190,7 +190,7 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
   ): "read-only" | "workspace-write" | "danger-full-access" | undefined => {
     try {
       const cfgPath = resolvedConfigPath ?? getConfigPath();
-      const cfg = loadConfig(cfgPath);
+      const cfg = loadConfig(cfgPath, options.marshaiHome);
       const marshaiHome =
         options.marshaiHome ??
         (resolvedConfigPath ? path.dirname(resolvedConfigPath) : getMarshaiHome());
@@ -370,7 +370,7 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
           options.marshaiHome ??
           (resolvedConfigPath ? path.dirname(resolvedConfigPath) : getMarshaiHome());
         const configPath = resolvedConfigPath ?? getConfigPath();
-        const cfg = loadConfig(configPath);
+        const cfg = loadConfig(configPath, marshaiHome);
         const strategy = resolveStrategyInfo(
           resolveActiveStrategy(cfg),
           marshaiHome
@@ -386,6 +386,7 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
               is_default: name === cfg.defaultExecutor,
               adapter: profile.adapter,
               adapter_supported: adapter.supported,
+              ...(profile.trustProfile && { trust_profile: profile.trustProfile }),
               enabled: profile.enabled,
               command: profile.command,
               sandbox: profile.sandbox,

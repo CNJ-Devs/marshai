@@ -1,4 +1,5 @@
 import type { ChildProcess, SpawnOptions } from "node:child_process";
+import type { AttachMcpServerSpec } from "exogent/contracts";
 import type { SessionBinding } from "exogent/session";
 import type { HostFeatureFlags } from "./hosts/types.js";
 
@@ -27,6 +28,10 @@ export type EffortLevel =
 export interface ExecutorProfileConfig {
   adapter: AdapterKind;
   executionMode?: "oneshot" | "session";
+  trustProfile?: "host-workspace" | "isolated-app";
+  profileDir?: string;
+  envAllowlist?: string[];
+  mcpServers?: AttachMcpServerSpec[];
   enabled: boolean;
   command: string;
   model?: string;
@@ -101,6 +106,7 @@ export type TaskStatus =
   | "timed_out";
 
 export interface SessionOwner {
+  accountScope?: string;
   executionMode?: "session";
   binding?: SessionBinding;
   command: string;
@@ -225,6 +231,7 @@ export interface AdapterHealth {
   status: AdapterHealthStatus;
   available: boolean;
   version?: string;
+  quotaSummary?: string;
   message?: string;
 }
 
