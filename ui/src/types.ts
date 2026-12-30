@@ -298,6 +298,9 @@ export type {
 } from "../../src/legion/types";
 export type { DashboardLegionListItem };
 export type {
+  DashboardCommander,
+  DashboardCommanderSummary,
+  DashboardCommandersResponse,
   DashboardLegionBoardResponse,
   DashboardLegionRawResponse,
   LegionActionRequest,

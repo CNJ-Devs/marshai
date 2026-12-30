@@ -10,6 +10,7 @@ import { createOpenAiWindowBridge } from "endogent/hosts/codex";
 import { version } from "../../package.json";
 import type {
   DashboardBootstrapPayload,
+  DashboardCommandersResponse,
   DashboardExecutorsResponse,
   DashboardLegionBoardResponse,
   DashboardLegionRawResponse,
@@ -85,6 +86,7 @@ export interface DashboardClient {
   cancelTask(
     taskId: string
   ): Promise<{ ok: boolean; signal_sent: boolean; message: string; task: DashboardTaskItem }>;
+  listCommanders(): Promise<DashboardCommandersResponse>;
   listLegions(limit?: number): Promise<DashboardLegionsResponse>;
   getLegionOverview(legionId: string): Promise<LegionOverview>;
   getLegionBoard(params: GetLegionBoardParams): Promise<DashboardLegionBoardResponse>;
@@ -362,6 +364,10 @@ class HttpDashboardClient implements DashboardClient {
     throw new Error(
       "Cancel is disabled in standalone read-only HTTP mode. Use marshai_cancel in your Commander host."
     );
+  }
+
+  async listCommanders(): Promise<DashboardCommandersResponse> {
+    return this.getJson<DashboardCommandersResponse>("/api/commanders");
   }
 
   async listLegions(limit = 50): Promise<DashboardLegionsResponse> {
@@ -709,6 +715,10 @@ abstract class AppToolDashboardClient {
       task_id: taskId,
       confirm: true,
     });
+  }
+
+  async listCommanders(): Promise<DashboardCommandersResponse> {
+    return this.callAppTool<DashboardCommandersResponse>("marshai_app_commanders", {});
   }
 
   async listLegions(limit = 50): Promise<DashboardLegionsResponse> {

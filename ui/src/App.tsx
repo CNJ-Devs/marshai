@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { initialDashboardView } from "../../src/ui/initial-view";
 import { createDashboardClient, type DashboardClient } from "./client";
+import { CommandersView, useCommanders } from "./components/CommandersView";
 import { DropdownSelect } from "./components/DropdownSelect";
 import {
   AlertIcon,
@@ -17,6 +18,7 @@ import {
   RefreshIcon,
   SearchIcon,
   SunIcon,
+  UsersIcon,
 } from "./components/Icons";
 import { StatsHealthView } from "./components/StatsHealthView";
 import { LegionView } from "./components/LegionView";
@@ -317,11 +319,11 @@ export const App: React.FC<{ client?: DashboardClient }> = ({ client: injectedCl
     if (selection && selection.source !== "list") setSelection(null);
   };
 
-  const returnToLegion = () => {
+  const returnToLegion = useCallback(() => {
     setView("legions");
     setMobileShowDetail(false);
     setSelection(null);
-  };
+  }, []);
 
   const selectTask = useCallback((taskId: string, source: TaskSource = "list") => {
     setSelection({ id: taskId, source });
@@ -333,20 +335,29 @@ export const App: React.FC<{ client?: DashboardClient }> = ({ client: injectedCl
     setLegionWorkingCount(working);
   }, []);
 
+  const commanders = useCommanders(view === "commanders" ? client : null);
+
+  const handleJumpToLegion = useCallback((legionId: string) => {
+    setFocusLegionRequest({ legionId, nonce: ++focusNonceRef.current });
+    returnToLegion();
+  }, [returnToLegion]);
+
   const handleJumpToTask = useCallback((taskId: string) => {
     setFocusLegionRequest(null);
     setView("tasks");
-    selectTask(taskId, "legion");
+    selectTask(taskId, view === "commanders" ? "direct" : "legion");
     const knownMatch = appliedFiltersRef.current === filters && tasks.some((task) => task.task_id === taskId);
     if (hasActiveFilters && !knownMatch) {
       resetTaskFilters();
     } else {
       void fetchTasks({ silent: true });
     }
-  }, [fetchTasks, filters, hasActiveFilters, resetTaskFilters, selectTask, tasks]);
+  }, [fetchTasks, filters, hasActiveFilters, resetTaskFilters, selectTask, tasks, view]);
 
   const handleRefresh = useCallback(() => {
-    if (view === "legions") {
+    if (view === "commanders") {
+      void commanders.refresh();
+    } else if (view === "legions") {
       setLegionRefreshTick((n) => n + 1);
       if (watchWorkers) void refreshWorkers();
       else void fetchTasks({ silent: true });
@@ -356,7 +367,7 @@ export const App: React.FC<{ client?: DashboardClient }> = ({ client: injectedCl
     } else {
       void fetchTasks();
     }
-  }, [fetchTasks, refreshWorkers, view, watchWorkers]);
+  }, [commanders.refresh, fetchTasks, refreshWorkers, view, watchWorkers]);
 
   const handleToggleFullscreen = useCallback(async () => {
     if (!client || !canToggleFullscreen) return;
@@ -368,6 +379,7 @@ export const App: React.FC<{ client?: DashboardClient }> = ({ client: injectedCl
   }, [canToggleFullscreen, client, displayMode, showToast]);
 
   const isActiveViewRefreshing =
+    view === "commanders" ? commanders.refreshing :
     view === "legions" ? legionRefreshing : view === "stats" ? statsRefreshing : listRefreshing;
 
   // Keyboard navigation (`j`/`k`/`r`/`Esc`)
@@ -513,12 +525,13 @@ export const App: React.FC<{ client?: DashboardClient }> = ({ client: injectedCl
     return map;
   }, [tasks, workerTasks]);
 
+  const liveCount = view === "commanders" ? commanders.active : legionWorkingCount || counts.running;
+  const liveLabel = view === "commanders" ? "active items" : legionWorkingCount ? "active workers" : "running tasks";
   const showListColumn = !isNarrow || !mobileShowDetail || view !== "tasks";
   const showDetailColumn = view === "tasks" && (!isNarrow || mobileShowDetail);
 
   return (
     <div className="app-shell">
-      {/* Compact Top Global Bar (38px — fixed-position tabs, unified refresh) */}
       <header className="topbar">
         <div className="topbar-left">
           <div className="topbar-brand">
@@ -561,29 +574,33 @@ export const App: React.FC<{ client?: DashboardClient }> = ({ client: injectedCl
                 <BarChartIcon size={11} />
                 <span>Stats</span>
               </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={view === "commanders"}
+                className={view === "commanders" ? "active" : ""}
+                onClick={() => {
+                  if (fromLegion) {
+                    setSelection(null);
+                    setMobileShowDetail(false);
+                  }
+                  setView("commanders");
+                }}
+              >
+                <UsersIcon size={11} />
+                <span>Commanders</span>
+              </button>
             </div>
           </nav>
         </div>
 
         <div className="topbar-actions">
           <span
-            className={`live-ping-pill ${hasRunning || legionWorkingCount > 0 ? "is-live" : "is-idle"}`}
-            title={
-              legionWorkingCount > 0
-                ? `${legionWorkingCount} active workers`
-                : hasRunning
-                  ? `${counts.running} running tasks`
-                  : "Idle — watching automatically"
-            }
+            className={`live-ping-pill ${liveCount ? "is-live" : "is-idle"}`}
+            title={liveCount === undefined ? "Activity unknown" : liveCount ? `${liveCount} ${liveLabel}` : "Idle — watching automatically"}
           >
             <span className="ping-dot" aria-hidden="true" />
-            <span className="ping-text">
-              {legionWorkingCount > 0
-                ? `${legionWorkingCount} live`
-                : hasRunning
-                  ? `${counts.running} live`
-                  : "Idle"}
-            </span>
+            <span className="ping-text">{liveCount === undefined ? "—" : liveCount ? `${liveCount} live` : "Idle"}</span>
           </span>
           <div className="theme-switcher" role="group" aria-label="Color theme">
             {isNarrow ? (
@@ -687,7 +704,17 @@ export const App: React.FC<{ client?: DashboardClient }> = ({ client: injectedCl
           </div>
         </React.Activity>
       )}
-      {view === "stats" && client ? (
+      {view === "commanders" && client ? (
+        <div key="view-commanders" className="view-stage">
+          <CommandersView
+            data={commanders.data}
+            error={commanders.error}
+            tasks={tasks}
+            onLegion={handleJumpToLegion}
+            onTask={handleJumpToTask}
+          />
+        </div>
+      ) : view === "stats" && client ? (
         <div key="view-stats" className="view-stage">
           <StatsHealthView
             client={client}

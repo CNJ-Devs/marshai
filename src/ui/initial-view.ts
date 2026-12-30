@@ -1,4 +1,4 @@
-export type DashboardMainView = "legions" | "tasks" | "stats";
+export type DashboardMainView = "legions" | "tasks" | "stats" | "commanders";
 
 export function initialDashboardView(options: {
   view?: DashboardMainView;

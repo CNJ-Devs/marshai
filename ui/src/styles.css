@@ -6601,3 +6601,158 @@ body,
     grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr);
   }
 }
+
+/* Commander sessions */
+.commanders-scroll {
+  overflow: auto;
+  padding: 14px;
+  overflow-wrap: anywhere;
+}
+
+.commanders-list {
+  display: grid;
+  gap: 12px;
+  max-width: 1160px;
+  margin: 0 auto;
+}
+
+.commander-card {
+  min-width: 0;
+  border: 1px solid var(--marsh-border-strong);
+  border-radius: var(--marsh-radius);
+  background: var(--marsh-surface);
+  box-shadow: var(--marsh-card-shadow);
+}
+
+.commander-card.is-current {
+  border-color: var(--marsh-accent);
+}
+
+.commander-card header,
+.commander-identity,
+.commander-alerts,
+.commander-card h2,
+.commander-work h3,
+.commander-jump {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.commander-card header,
+.commander-identity,
+.commander-alerts,
+.commander-work h3 {
+  flex-wrap: wrap;
+}
+
+.commander-card header {
+  padding: 11px 14px;
+  border-bottom: 1px solid var(--marsh-border);
+  justify-content: space-between;
+}
+
+.commander-card h2 {
+  margin: 0;
+  font-size: 14px;
+}
+
+.commander-card svg {
+  flex-shrink: 0;
+  color: var(--marsh-text-muted);
+}
+
+.commander-card.is-current h2 svg {
+  color: var(--marsh-accent);
+}
+
+.commander-columns {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 1px;
+  background: var(--marsh-border);
+  border-radius: 0 0 var(--marsh-radius) var(--marsh-radius);
+  overflow: hidden;
+}
+
+.commander-work {
+  padding: 10px;
+  background: var(--marsh-surface);
+}
+
+.commander-work h3 {
+  margin: 0 4px;
+  min-height: var(--marsh-ctl-xs);
+  font-size: 12px;
+  justify-content: space-between;
+}
+
+.commander-jump {
+  width: 100%;
+  min-height: var(--marsh-ctl-sm);
+  padding: 5px 4px;
+  border: 0;
+  border-radius: var(--marsh-radius-sm);
+  background: transparent;
+  text-align: left;
+  color: var(--marsh-text-secondary);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+
+.commander-jump > :first-child {
+  flex: 1;
+}
+
+.commander-jump:hover,
+.commander-jump:focus-visible {
+  background: var(--marsh-surface-hover);
+  color: var(--marsh-text-primary);
+}
+
+@media (max-width: 779px) {
+  .commanders-scroll {
+    padding: 8px;
+  }
+  .commander-columns {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .commander-work {
+    padding: 6px 10px;
+  }
+}
+
+@media (max-width: 640px) {
+  .topbar .brand-name,
+  .topbar-tabs button svg {
+    display: none;
+  }
+}
+
+@media (max-width: 460px) {
+  .topbar {
+    display: grid;
+    grid-template-columns: 1fr auto;
+    height: auto;
+    padding-block: 5px;
+  }
+  .topbar-left {
+    display: contents;
+  }
+  .topbar .brand-name,
+  .live-ping-pill .ping-text {
+    display: inline;
+  }
+  .topbar-tabs-wrap {
+    grid-area: 2 / 1 / 3 / -1;
+  }
+  .topbar-tabs {
+    width: 100%;
+  }
+  .topbar-tabs button {
+    flex: 1 0 auto;
+    justify-content: center;
+  }
+}
