@@ -97,6 +97,13 @@ function deepTakeover(taskId: string, managed: boolean): Intervention {
   return { tier: "deep_takeover", reasonCode: "human_takeover", remediation: { command, message } };
 }
 
+function promptStatements(output: string): string[] {
+  // Completed responses can quote test fixtures and stack several CLI diagnostic labels.
+  const prose = output.replace(/^[ \t]*```[^`\n]*\n[\s\S]*?^[ \t]*```[ \t]*\r?$/gm, "\n");
+  const prefixes = /^(?:(?:error|fatal|warning|status(?:[ _]?code)?|code)"?\s*[:=]\s*|HTTP(?:\/\d(?:\.\d)?)?\s+)+/i;
+  return prose.split(/\n|(?<=[.!?])\s+/).map(part => part.trim().replace(prefixes, ""));
+}
+
 function detectPrompt(task: TaskRecord, home: string): Intervention | undefined {
   const { result, error, status } = task;
   const blocked = result?.status === "blocked";
@@ -110,25 +117,23 @@ function detectPrompt(task: TaskRecord, home: string): Intervention | undefined 
   ];
   if (status !== "completed" || result?.status === "failed") diagnostics.push(logTail(task.taskId, home));
   const output = stripAnsi(diagnostics.filter(Boolean).join("\n")).trim();
-  // Completed responses can discuss past errors or quote prompts from the transcript.
-  const statements = clean || completedBlocked ? output.split(/\n|(?<=[.!?])\s+/).map(part => part.trim()) : undefined;
-  const matches = (pattern: RegExp) => statements
-    ? statements.some(part => part.search(pattern) === 0) : pattern.test(output);
-  const trustHeading = statements ? statements.some(part => /^workspace trust(?:$|[.:!?]| (?:is )?required)/i.test(part))
+  const statements = clean || completedBlocked ? promptStatements(output) : undefined;
+  const matches = (pattern: RegExp, parts = statements) => parts
+    ? parts.some(part => part.search(pattern) === 0) : pattern.test(output);
+  const trustHeading = statements ? statements.some(part =>
+    /^workspace trust(?:[.!?]?$|(?:\s*:\s*|\s+)(?:is )?required\b)/i.test(part))
     : /\bworkspace trust\b/i.test(output);
+  const trustPrompts = statements?.map(part => part.replace(/^workspace trust\s*:\s*/i, ""));
   if (trustHeading ||
-      (completedBlocked && matches(/not inside a trusted directory:\s*untrusted directory\b/i)) ||
-      matches(/\b(?:(?:do|can|would) you |please )?trust (?:this |the )?(?:authors of (?:the )?)?(?:(?:files in|contents of) (?:this |the )?)?(?:folder|workspace|directory|project|repository)\b/i) ||
-      matches(/\b(?:untrusted (?:folder|workspace|directory|project|repository)|(?:(?:this|the) )?(?:folder|workspace|directory|project) is not trusted)\b/i)) {
+      (completedBlocked && matches(/not inside a trusted directory:\s*untrusted directory\b/i, trustPrompts)) ||
+      matches(/\b(?:(?:do|can|would) you |please )?trust (?:this |the )?(?:authors of (?:the )?)?(?:(?:files in|contents of) (?:this |the )?)?(?:folder|workspace|directory|project|repository)\b/i, trustPrompts) ||
+      matches(/\b(?:untrusted (?:folder|workspace|directory|project|repository)|(?:(?:this|the) )?(?:folder|workspace|directory|project) is not trusted)\b/i, trustPrompts)) {
     return lightweight(task.adapter, "workspace_trust");
   }
-  const authFailure = statements ? statements.some(part => {
-    if (!isAuthFailureText(part)) return false;
-    if (!completedBlocked && /^(?:HTTP|status|code|error)/i.test(part)) return true;
-    // A diagnostic label like "Code" can also start prose about an unrelated test.
-    const message = part.replace(/^(?:HTTP(?:\/\d(?:\.\d)?)?|status(?:[ _]?code)?|code|error)"?[\s:=]+/i, "");
-    return /^(?:not logged in|unauthorized|unauthenticated|invalid api key|login required|please run \/login|401|\(401\))/i.test(message);
-  }) : isAuthFailureText(output);
+  const authFailure = statements ? statements.some(part =>
+    /^(?:not logged in|unauthorized|unauthenticated)(?:$|[.:!?])/i.test(part) ||
+    /^(?:invalid api key|login required|please run \/login)\b/i.test(part) ||
+    /^(?:401|\(401\))(?:$|[.:!?]|\s+unauthorized\b)/i.test(part)) : isAuthFailureText(output);
   if (authFailure || matches(/\b(?:needs_auth|not authenticated|not signed in|(?:auth(?:entication)?|sign[ -]?in) required|please (?:log in|sign in|authenticate)|no credentials (?:found|configured)|0 credentials)\b/i)) {
     return lightweight(task.adapter, "needs_auth");
   }

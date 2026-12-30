@@ -182,7 +182,24 @@ describe("non-intrusive intervention detection", () => {
     }
   });
 
-  it.each(["HTTP 401 Unauthorized", "Not logged in", "Auth required.", "Error: Unauthorized", "Code: 401"])(
+  it.each([
+    "Error: Workspace trust required", "Error: Do you trust the files in this folder?",
+    "Workspace Trust", "Workspace trust.", "Workspace trust is required",
+    "Workspace trust: required", "Workspace trust: untrusted directory", "Workspace trust: Do you trust this folder?",
+  ])("recognizes direct workspace trust diagnostics in blocked completions: %s", prompt => {
+    const home = makeTempDir();
+    expect(classifyHumanIntervention({
+      ...plainTask(home), status: "completed", result: blocked(prompt),
+    }, { marshaiHome: home })).toMatchObject({ tier: "lightweight_auth_trust", reasonCode: "workspace_trust" });
+  });
+
+  it.each([
+    "HTTP 401 Unauthorized", "Not logged in", "Auth required.", "Error: Unauthorized", "Code: 401",
+    "Error: Authentication required", "Error: HTTP 401 Unauthorized", "Fatal: Not logged in",
+    "Warning: Status code = 401", "401 Unauthorized", "Unauthorized", "Unauthorized.",
+    "Unauthorized: missing credentials", "Not logged in. Please run /login.", "Not logged in: sign in first",
+    "Fixture:\n```text\nWorkspace trust required\n```\nError: HTTP/1.1 401 Unauthorized",
+  ])(
     "recognizes direct auth prompts in structured blocked completions: %s", prompt => {
       const home = makeTempDir();
       for (const result of [blocked(`Cannot proceed. ${prompt}`), { ...blocked(), summary: `Stopped.\n${prompt}` }]) {
@@ -221,6 +238,12 @@ describe("non-intrusive intervention detection", () => {
     { blockers: ["Blocked on reviewing the unauthorized login error test."] },
     { summary: "Code review is blocked on the unauthorized login test." },
     { blockers: ["Error handling for unauthorized login needs a decision."] },
+    { summary: "Workspace trust: should we change the test?" },
+    { blockers: ["Unauthorized login tests differ. Which behavior should we keep?"] },
+    { summary: "Unauthenticated login tests differ." },
+    { blockers: ["Not logged in messages differ. Which should we use?"] },
+    { summary: "Review this fixture:\n```text\nWorkspace trust required\n```\nShould we update it?" },
+    { blockers: ["Fixture:\n```\nError: HTTP 401 Unauthorized\n```"] },
     { next_steps: ["Review the test. Workspace trust required."] },
   ])("keeps structured blocked decisions inline despite diagnostic references in %j", fields => {
     const home = makeTempDir();
@@ -235,6 +258,7 @@ describe("non-intrusive intervention detection", () => {
     "Fixed the unauthorized error in the login flow.",
     "Added coverage for the 'User input required' fallback.",
     "Workspace trust checks now pass.",
+    "Test fixture:\n```text\nWorkspace trust required\nNot logged in\n```",
   ])("does not treat a successful summary as an outstanding prompt: %s", rawLastMessage => {
     const home = makeTempDir();
     const task = { ...plainTask(home), status: "completed" as const, rawLastMessage };
@@ -253,6 +277,7 @@ describe("non-intrusive intervention detection", () => {
     ["Human input needed.", "confirmation_required"],
     ["Implemented workspace trust diagnostics.\nPlease confirm the destination.", "confirmation_required"],
     ["Fixed the unauthorized error. Shall I proceed?", "confirmation_required"],
+    ["Fixture:\n```\nWorkspace trust required\n```\nFatal: Not logged in", "needs_auth"],
   ])("recognizes an outstanding prompt in a successful free-form response: %s", (rawLastMessage, reasonCode) => {
     const home = makeTempDir();
     const task = { ...plainTask(home), status: "completed" as const, rawLastMessage };
