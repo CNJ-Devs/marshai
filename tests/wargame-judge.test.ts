@@ -17,7 +17,7 @@ import { TaskRunner, type RunTaskParams } from "../src/runner.js";
 import { createTaskId, getTaskPaths, loadTask, saveTask } from "../src/store.js";
 import type { AdapterKind, StructuredTaskResult, TaskRecord, TaskStatus } from "../src/types.js";
 import { createManagedWorktree } from "../src/worktree.js";
-import { createTempTracker, FakeChildProcess, gitCmd, initRepo } from "./runner-lifecycle-fixture.js";
+import { createTempTracker, FakeChildProcess, gitCmd, initRepo, useRepoTemplate } from "./runner-lifecycle-fixture.js";
 
 const { makeTempDir, cleanupTempDirs } = createTempTracker();
 afterEach(() => {
@@ -51,15 +51,19 @@ function verdictOf(value: Awaited<ReturnType<LegionEngine["judgeWargame"]>>): Wa
   return value;
 }
 
+const initJudgeRepo = useRepoTemplate(repo => {
+  initRepo(repo);
+  gitCmd(repo, "config", "user.name", "Test");
+  gitCmd(repo, "config", "user.email", "test@example.com");
+  return commit(repo, "source", "initial\n");
+});
+
 async function fixture(options: {
   judge?: boolean; judges?: string[]; statuses?: TaskStatus[];
 } = {}) {
   const home = fs.realpathSync.native(makeTempDir("marshai-judge-"));
   const repo = fs.realpathSync.native(makeTempDir("marshai-judge-repo-"));
-  initRepo(repo);
-  gitCmd(repo, "config", "user.name", "Test");
-  gitCmd(repo, "config", "user.email", "test@example.com");
-  const base = commit(repo, "source", "initial\n");
+  const base = initJudgeRepo(repo);
   const config = getDefaultConfig();
   config.executors["builder-1"] = { ...config.executors.codex, model: "private.model+one", effort: "xhigh" };
   config.executors["builder-2"] = { ...config.executors.claude, model: "secret-model-2" };
@@ -160,7 +164,8 @@ describe("read-only blind judge selection", () => {
   });
 });
 
-describe("frozen blind evaluation", () => {
+// Real worktree snapshots run many synchronous Git commands, sometimes twice per verdict.
+describe("frozen blind evaluation", { timeout: 15_000 }, () => {
   it("keeps attribution out of every prompt field and decodes the shuffled winner with exact Git anchors", async () => {
     const { engine, home, repo, base, run, legionId, tasks, wargame } = await fixture();
     const [first, second] = tasks;
@@ -335,7 +340,7 @@ describe("frozen blind evaluation", () => {
     expect(freeze().complete).toBe(false);
     const verdict = verdictOf(await engine.judgeWargame({ legionId, judgeExecutor: "claude-readonly" }));
     expect(verdict.stale_snapshot).toBe(true);
-  }, 15_000);
+  });
 
   it("notices an untracked script becoming executable beyond the patch preview", async () => {
     const { engine, legionId, tasks, respond } = await fixture();
@@ -415,7 +420,7 @@ describe("ballots and verification evidence", () => {
   });
 });
 
-describe("Wargame judge lifecycle and persistence", () => {
+describe("Wargame judge lifecycle and persistence", { timeout: 15_000 }, () => {
   it("returns running IDs on a short wait and synthesizes a real runner's structured output after completion", async () => {
     const { home, repo, legionId, tasks } = await fixture({ statuses: ["running", "completed"] });
     saveTask({ ...tasks[0], status: "completed" }, home);
@@ -449,7 +454,7 @@ describe("Wargame judge lifecycle and persistence", () => {
     expect(loadWargameVerdict(legionId, home)).toMatchObject({
       winner: "cand-2", verification_executed: true, judges: [{ task_id: pending.task_ids[0] }],
     });
-  }, 15_000);
+  });
 
   it("skips when disabled, honors explicit MCP overrides and exposes only the latest summary in status and matrix", async () => {
     const { engine, run, home, legionId, repo } = await fixture({ judge: false, judges: ["claude-readonly"] });
@@ -495,7 +500,7 @@ describe("Wargame judge lifecycle and persistence", () => {
       await client.close();
       await server.close();
     }
-  }, 15_000);
+  });
 
   it("keeps the previous verdict on a bad ballot and refuses traversal, mismatched IDs and symlink reads or writes", async () => {
     const { engine, home, repo, legionId, respond } = await fixture();

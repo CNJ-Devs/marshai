@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -13,9 +13,9 @@ declare module "vitest" {
 
 /** Pre-creates one committed Git repository shared read-only by unit tests to eliminate repeated git-init overhead. */
 export default function globalSetup(project: GlobalSetupContext): () => void {
-  const templateDir = fs.mkdtempSync(
-    path.join(os.tmpdir(), "marshai-git-template-")
-  );
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "marshai-git-template-"));
+  const templateDir = path.join(root, "repo");
+  fs.mkdirSync(templateDir);
   const cleanEnv = stripGitLocationEnv(process.env);
   execFileSync("git", ["init"], { cwd: templateDir, env: cleanEnv, stdio: "ignore" });
   execFileSync(
@@ -33,7 +33,20 @@ export default function globalSetup(project: GlobalSetupContext): () => void {
     { cwd: templateDir, env: cleanEnv, stdio: "ignore" }
   );
   project.provide("gitTemplateDir", templateDir);
+
+  // Resolve Apple's developer-tool shim once for the thousands of Git calls in these suites.
+  // Keep custom Git installations and every other command on the caller's PATH.
+  const originalPath = process.env.PATH;
+  if (process.platform === "darwin" && originalPath &&
+      spawnSync("/usr/bin/which", ["git"], { encoding: "utf8" }).stdout?.trim() === "/usr/bin/git") {
+    const git = spawnSync("/usr/bin/xcrun", ["--find", "git"], { encoding: "utf8" });
+    if (git.status === 0 && path.isAbsolute(git.stdout.trim())) {
+      fs.symlinkSync(git.stdout.trim(), path.join(root, "git"));
+      process.env.PATH = root + path.delimiter + originalPath;
+    }
+  }
   return () => {
-    fs.rmSync(templateDir, { recursive: true, force: true });
+    if (originalPath) process.env.PATH = originalPath;
+    fs.rmSync(root, { recursive: true, force: true });
   };
 }

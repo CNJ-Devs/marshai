@@ -1,6 +1,7 @@
-import { execFileSync } from "node:child_process";
+import { execFile } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { promisify } from "node:util";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -17,7 +18,7 @@ import { createTaskId, derivePromptPreview, getTaskPaths, listTasks, loadTask, s
 import type { TaskRecord } from "../src/types.js";
 import { acquireWorktreeLease, activeWorktreeLease } from "../src/worktree-lease.js";
 import { createManagedWorktree } from "../src/worktree.js";
-import { createTempTracker, gitCmd, initRepo, setupWorktreeRunner } from "./runner-lifecycle-fixture.js";
+import { createTempTracker, gitCmd, initRepo, setupWorktreeRunner, useRepoTemplate } from "./runner-lifecycle-fixture.js";
 
 const { makeTempDir, cleanupTempDirs } = createTempTracker();
 const clients: { client: Client; server: McpServer }[] = [];
@@ -39,13 +40,16 @@ function commit(dir: string, file: string, contents: string) {
   return gitCmd(dir, "rev-parse", "HEAD");
 }
 
-function createRepo() {
-  const repo = fs.realpathSync.native(makeTempDir("marshai-wg-repo-"));
+const initWargameRepo = useRepoTemplate(repo => {
   initRepo(repo);
   gitCmd(repo, "config", "user.name", "Test");
   gitCmd(repo, "config", "user.email", "test@example.com");
-  const base = commit(repo, "tracked", "keep\nold\n");
-  return { repo, base };
+  return commit(repo, "tracked", "keep\nold\n");
+});
+
+function createRepo() {
+  const repo = fs.realpathSync.native(makeTempDir("marshai-wg-repo-"));
+  return { repo, base: initWargameRepo(repo) };
 }
 
 function fixture({ worktrees = false, immediate = false } = {}) {
@@ -165,7 +169,7 @@ describe("Wargame scheduling and persistence", () => {
       expect(input.prompt.replace(member.name, "")).not.toMatch(/@peers|cand-\d|model-|@all/);
       expect(input.extraEnv).toMatchObject({ MARSHAI_LEGION_ID: id, MARSHAI_MEMBER_NAME: member.name });
     }
-  });
+  }, 15_000);
 
   it("counts startup claims against the default of three and recovers a failed launch without duplicate work", async () => {
     const { run, restart, create, game, finish } = fixture();
@@ -679,6 +683,8 @@ describe("Wargame decisions", () => {
   }, 15_000);
 });
 
+const startupMs = 15_000;
+
 it.runIf(process.platform !== "win32")("advances a detached Wargame after the Commander exits and omits collaborative prompt headers", async () => {
   const home = fs.realpathSync.native(makeTempDir("marshai-wg-detached-"));
   const { repo } = createRepo();
@@ -702,7 +708,8 @@ it.runIf(process.platform !== "win32")("advances a detached Wargame after the Co
     adapter: "custom", command: process.execPath, runArgs: ["-e", worker, "{{prompt}}"],
     enabled: true, useOutputSchema: false, sandbox: "workspace-write", env: { FIXTURE_ROOT: home },
   };
-  cfg.defaultTimeoutMs = 20_000;
+  // The first worker stays parked through Commander exit, both initial starts and its sibling's replacement.
+  cfg.defaultTimeoutMs = 5 * startupMs;
   saveConfig(cfg, path.join(home, "config.json"));
   const commander = `
     import { LegionEngine } from "./src/legion/engine.ts";
@@ -718,21 +725,27 @@ it.runIf(process.platform !== "win32")("advances a detached Wargame after the Co
   const release = (n: number) => fs.writeFileSync(path.join(home, "cand-" + n + ".release"), "");
   const started = (n: number) => path.join(home, "cand-" + n + ".started");
   try {
-    const id = execFileSync(process.execPath, [
+    const { stdout: id } = await promisify(execFile)(process.execPath, [
       "--import", "tsx", "--input-type=module", "-e", commander, home, repo,
-    ], { encoding: "utf8", timeout: 12_000 });
+    ], { encoding: "utf8", timeout: 2 * startupMs });
     const game = () => loadWargame(id, home)!;
     const statuses = () => game().candidates.map(c => c.status);
     expect(statuses()).toEqual(["running", "running", "queued", "queued"]);
+    // A supervisor can report running before the executor has entered its release loop.
+    await vi.waitFor(() => {
+      expect(fs.existsSync(started(1))).toBe(true);
+      expect(fs.existsSync(started(2))).toBe(true);
+    }, { timeout: startupMs });
     expect(fs.existsSync(started(3))).toBe(false);
+    expect(fs.existsSync(started(4))).toBe(false);
     release(2);
-    await vi.waitFor(() => expect(fs.existsSync(started(3))).toBe(true), { timeout: 8000 });
+    await vi.waitFor(() => expect(fs.existsSync(started(3))).toBe(true), { timeout: startupMs });
     expect(fs.existsSync(started(4))).toBe(false);
     release(1);
-    await vi.waitFor(() => expect(fs.existsSync(started(4))).toBe(true), { timeout: 8000 });
+    await vi.waitFor(() => expect(fs.existsSync(started(4))).toBe(true), { timeout: startupMs });
     release(3);
     release(4);
-    await vi.waitFor(() => expect(statuses()).toEqual(Array(4).fill("completed")), { timeout: 8000 });
+    await vi.waitFor(() => expect(statuses()).toEqual(Array(4).fill("completed")), { timeout: startupMs });
     expect(listTasks(10, home)).toHaveLength(4);
     for (const [i, candidate] of game().candidates.entries()) {
       const output = JSON.parse(fs.readFileSync(started(i + 1), "utf8"));
@@ -745,4 +758,4 @@ it.runIf(process.platform !== "win32")("advances a detached Wargame after the Co
   } finally {
     for (let i = 1; i <= 4; i++) release(i);
   }
-}, 40_000);
+}, 7 * startupMs);

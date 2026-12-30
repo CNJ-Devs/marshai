@@ -10,6 +10,7 @@ import { acquireWorktreeLease, activeWorktreeLease, WorktreeLeaseConflictError }
 import {
   materializeWorktreeBranch, previewWorktreeMerge, promoteWorktree, type PromoteWorktreeOptions,
 } from "../src/worktree-promote.js";
+import { useRepoTemplate } from "./runner-lifecycle-fixture.js";
 
 function git(cwd: string, ...args: string[]) {
   return execFileSync("git", args, {
@@ -50,14 +51,17 @@ describe("worktree preview and promotion", () => {
     return remote;
   }
 
-  beforeEach(() => {
-    home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "marshai-promote-")));
-    repo = path.join(home, "repo");
-    fs.mkdirSync(repo);
+  const initRepo = useRepoTemplate(repo => {
     git(repo, "init", "-q", "-b", "main");
     git(repo, "config", "user.name", "Test");
     git(repo, "config", "user.email", "test@example.com");
-    base = commit(repo, "shared file", "base");
+    return commit(repo, "shared file", "base");
+  });
+
+  beforeEach(() => {
+    home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "marshai-promote-")));
+    repo = path.join(home, "repo");
+    base = initRepo(repo);
     wt = createManagedWorktree(repo, taskId, home).worktreePath;
     head = commit(wt, "shared file", "worktree");
   });

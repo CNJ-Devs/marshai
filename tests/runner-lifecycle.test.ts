@@ -3,6 +3,7 @@ import path from "node:path";
 import type { ChildProcess } from "node:child_process";
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import { getDefaultConfig, saveConfig } from "../src/config.js";
+import * as liveness from "../src/liveness.js";
 import { TaskRunner } from "../src/runner.js";
 import { listTasks, loadTask } from "../src/store.js";
 import * as worktree from "../src/worktree.js";
@@ -115,21 +116,25 @@ describe("TaskRunner lifecycle and rollback", () => {
   it("retains the oldest terminal outcome after 201 final metadata saves fail", async () => {
     const { runner, repo, metadata } = setupFinalSaveFailure(makeTempDir);
     const baseline = worktree.captureExecutionBaseline(repo);
+    // All reviews have one owner. A denied ps probe otherwise gets retried for every fake child.
+    const owner = liveness.captureCurrentProcessIdentity();
+    const identity = vi.spyOn(liveness, "captureCurrentProcessIdentity").mockReturnValue(owner);
     const capture = vi
       .spyOn(worktree, "captureExecutionBaseline")
       .mockReturnValue(baseline);
     try {
       let firstId = "";
-      for (let i = 0; i < 201; i++) {
-        const task = await runner.review({ cwd: repo, uncommitted: true, waitMs: 2000 });
-        firstId ||= task.taskId;
-      }
       const task = { status: "failed", error: expect.stringMatching(/ENOSPC/) };
+      for (let i = 0; i < 201; i++) {
+        const review = await runner.review({ cwd: repo, uncommitted: true, model: "fixture", waitMs: 2000 });
+        expect(review).toMatchObject(task);
+        firstId ||= review.taskId;
+      }
       expect(runner.getStatus(firstId)).toMatchObject({ task, isActive: false });
       expect(await runner.waitForTask(firstId, 0)).toMatchObject({ task, isActive: false });
       expect(await runner.cancel(firstId)).toMatchObject({ task, signalSent: false });
-    } finally { capture.mockRestore(); metadata.mockRestore(); }
-  });
+    } finally { identity.mockRestore(); capture.mockRestore(); metadata.mockRestore(); }
+  }, 15_000);
 
   it("records git snapshot even when a clean run fails its final metadata save", async () => {
     const { runner, repo, metadata } = setupFinalSaveFailure(makeTempDir);
