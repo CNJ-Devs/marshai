@@ -396,7 +396,10 @@ export function listLegions(
       // Skip invalid or unreadable legion directories.
     }
   }
-  results.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  results.sort((a, b) => {
+    if (a.status !== b.status) return a.status === "active" ? -1 : 1;
+    return b.updatedAt.localeCompare(a.updatedAt);
+  });
   return results.slice(0, Math.max(0, limit));
 }
 

@@ -971,12 +971,6 @@ export class MarshaiDashboardService {
           .map((m) => m.name),
       };
     });
-    // Pin active legions ahead of finished ones.
-    items.sort((a, b) => {
-      if (a.status === "active" && b.status !== "active") return -1;
-      if (a.status !== "active" && b.status === "active") return 1;
-      return b.updated_at.localeCompare(a.updated_at);
-    });
     return {
       generated_at: new Date().toISOString(),
       server_mode: this.mode,

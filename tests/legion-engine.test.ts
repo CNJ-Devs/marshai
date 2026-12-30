@@ -14,7 +14,7 @@ import { getTaskPaths, listTasks } from "../src/store.js";
 import { LegionEngine } from "../src/legion/engine.js";
 import { registerLegionTools } from "../src/legion/tools.js";
 import { MarshaiDashboardService } from "../src/ui/service.js";
-import { assertSafeLegionId, getLegionPaths } from "../src/legion/store.js";
+import { assertSafeLegionId, getLegionPaths, listLegions, saveLegion } from "../src/legion/store.js";
 import { removeManagedWorktreeSafe } from "../src/worktree.js";
 import type { SpawnFn } from "../src/types.js";
 
@@ -57,6 +57,24 @@ afterEach(() => {
 });
 
 describe("LegionEngine & store safety", () => {
+  it("keeps an older active Mission ahead of 50 newer finished ones before list limits", () => {
+    const home = makeTempDir();
+    const engine = new LegionEngine({ marshaiHome: home, runner: new TaskRunner({ marshaiHome: home }) });
+    const { legion } = engine.createLegion({ title: "Live", cwd: home });
+    for (let i = 1; i <= 50; i++) {
+      const updatedAt = new Date(Date.parse(legion.updatedAt) + i * 1000).toISOString();
+      saveLegion({ ...legion, legionId: `done-${i}`, status: "finished", updatedAt, finishedAt: updatedAt }, home);
+    }
+    expect(listLegions(1, home, "mission").map((record) => record.legionId)).toEqual([legion.legionId]);
+    const dashboard = new MarshaiDashboardService({
+      marshaiHome: home, mode: "http", runtimeInfoFn: () => { throw new Error("unused"); },
+    });
+    const page = dashboard.listLegions().legions;
+    expect(page).toHaveLength(50);
+    expect(page.slice(0, 3).map((record) => record.legion_id)).toEqual([legion.legionId, "done-50", "done-49"]);
+    expect(dashboard.getBootstrapPayload().legions_summary.active).toBe(1);
+  });
+
   it("defaults legacy Legion metadata to mission on read and preserves explicit kinds in dashboard lists", () => {
     const home = makeTempDir();
     const engine = new LegionEngine({ marshaiHome: home, runner: new TaskRunner({ marshaiHome: home }) });

@@ -120,6 +120,7 @@ export const LegionView: React.FC<LegionViewProps> = ({
   const callbacksRef = useRef({ onLegionsMeta, onRefreshingChange });
   callbacksRef.current = { onLegionsMeta, onRefreshingChange };
   const selectedIdRef = useRef<string | null>(selectedId);
+  const explicitFocusRef = useRef(false);
   const pendingForceRef = useRef<{ silent?: boolean; forceLegionId?: string } | null>(null);
   const refreshAllRef = useRef<
     (opts?: { silent?: boolean; forceLegionId?: string }) => Promise<void>
@@ -143,7 +144,10 @@ export const LegionView: React.FC<LegionViewProps> = ({
   const refreshAll = useCallback(
     async (opts?: { silent?: boolean; forceLegionId?: string }) => {
       if (!mountedRef.current) return;
-      if (opts?.forceLegionId) selectLegion(opts.forceLegionId);
+      if (opts?.forceLegionId) {
+        explicitFocusRef.current = true;
+        selectLegion(opts.forceLegionId);
+      }
       if (inFlightRef.current) {
         if (opts?.forceLegionId || !opts?.silent) {
           pendingForceRef.current = {
@@ -165,11 +169,10 @@ export const LegionView: React.FC<LegionViewProps> = ({
         callbacksRef.current.onLegionsMeta?.(activeCount, workingCount);
 
         const currentSelected = selectedIdRef.current;
-        const targetId =
-          opts?.forceLegionId ??
-          (currentSelected && listRes.legions.some((s) => s.legion_id === currentSelected)
-            ? currentSelected
-            : listRes.legions[0]?.legion_id ?? null);
+        // A bounded list can omit a Legion that the overview and board still resolve.
+        const keepSelection = explicitFocusRef.current ||
+          listRes.legions.some((s) => s.legion_id === currentSelected);
+        const targetId = currentSelected && keepSelection ? currentSelected : listRes.legions[0]?.legion_id ?? null;
 
         selectLegion(targetId);
         if (targetId) {
@@ -185,7 +188,9 @@ export const LegionView: React.FC<LegionViewProps> = ({
         setError(null);
       } catch (err) {
         if (!mountedRef.current || pendingForceRef.current?.forceLegionId) return;
-        setError(err instanceof Error ? err.message : String(err));
+        const message = err instanceof Error ? err.message : String(err);
+        if (message.startsWith("Legion not found:")) explicitFocusRef.current = false;
+        setError(message);
       } finally {
         inFlightRef.current = false;
         if (mountedRef.current) {

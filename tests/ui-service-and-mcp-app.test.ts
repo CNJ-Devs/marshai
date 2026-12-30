@@ -243,6 +243,21 @@ describe("MCP App dashboard & UI backend service", () => {
     expect(detailSc.raw_output).toContain("# Audit Report");
     expect(detailSc.prompt).toBeUndefined();
 
+    const logStart = fs.statSync(legacyRecord.logPath).size;
+    fs.appendFileSync(legacyRecord.logPath, "row\n".repeat(251));
+    const logWindow = await client.callTool({
+      name: "marshai_app_task_log",
+      arguments: { task_id: legacyId, cursor_byte: logStart, mode: "both" },
+    });
+    expect(logWindow.structuredContent).toMatchObject({
+      task_id: legacyId, status: "completed", is_active: false, exists: true, mode: "both",
+      start_byte: logStart, end_byte: logStart + 1000, next_cursor_byte: logStart + 1000,
+      file_size: logStart + 1004, incremental: true, has_more_before: true,
+      events_truncated: false, raw_truncated: false,
+    });
+    expect(logWindow.structuredContent?.events).toHaveLength(250);
+    expect(logWindow.structuredContent?.raw_lines).toHaveLength(250);
+
     // 4. Spawn a real running task, verify prompt persistence + live log + git diff + confirm cancel
     const runRes = await client.callTool({
       name: "marshai_run",

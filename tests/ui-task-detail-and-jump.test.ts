@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { readTaskLogWindow } from "../src/ui/log-reader.js";
 import { App } from "../ui/src/App";
 import type { DashboardClient } from "../ui/src/client";
@@ -201,6 +201,70 @@ describe("Legion task navigation", () => {
 });
 
 describe("TaskDetail log windows", () => {
+  async function mountLiveLog(initial: string) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "marshai-drain-"));
+    onTestFinished(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const logPath = path.join(dir, "output.log");
+    fs.writeFileSync(logPath, initial);
+    const item = task("drain");
+    const client = dashboard([item]);
+    const logs = vi.mocked(client.getTaskLog).mockImplementation(async ({ cursorByte, beforeByte }) => ({
+      task_id: item.task_id, status: item.status, is_active: item.status === "running",
+      ...readTaskLogWindow({ logPath, cursorByte, beforeByte, isRunning: item.status === "running" }),
+    }));
+    await renderDetail(client, item);
+    const finish = async (backlog: string) => {
+      fs.appendFileSync(logPath, backlog);
+      item.status = "completed";
+      await renderDetail(client, { ...item });
+    };
+    return { logs, finish };
+  }
+
+  it("keeps evicted activity and raw rows reachable after draining a 600-row burst", async () => {
+    const { logs, finish } = await mountLiveLog("");
+    const rows = Array.from({ length: 600 }, (_, i) => `message ${i}`);
+    await finish(rows.join("\n") + "\n");
+    expect(logs).toHaveBeenCalledTimes(4);
+    const titles = () => Array.from(container.querySelectorAll(".tl-title"), (node) => node.textContent);
+    expect(titles().at(-1)).toBe(rows.at(-1));
+    expect(titles().length).toBeLessThanOrEqual(400);
+    await click("Load earlier events");
+    expect(titles()).toEqual(rows);
+    await click("Raw Log");
+    expect(Array.from(container.querySelectorAll(".raw-tx"), (node) => node.textContent)).toEqual(rows);
+    expect(container.querySelector(".raw-ln")?.textContent).toBe("1");
+    expect(container.querySelector(".load-earlier-row")).toBeNull();
+  });
+
+  it("drains all 335,872 terminal bytes from the last live cursor without another poll", async () => {
+    const { logs, finish } = await mountLiveLog("live\n");
+    const rows = Array.from({ length: 82 }, (_, i) => `terminal ${i}`.padEnd(i === 81 ? 4096 : 4095, "."));
+    const backlog = rows.join("\n");
+    expect(Buffer.byteLength(backlog)).toBe(335_872);
+    await finish(backlog);
+    expect(logs.mock.calls.map(([args]) => args.cursorByte)).toEqual([undefined, 5, 5 + 256 * 1024]);
+    await click("Raw Log");
+    expect(Array.from(container.querySelectorAll(".raw-tx"), (node) => node.textContent)).toEqual(["live", ...rows]);
+    await advance(5000);
+    expect(logs).toHaveBeenCalledTimes(3);
+  });
+
+  it("stops draining if a terminal window cannot advance", async () => {
+    const item = task("stalled");
+    const client = dashboard([item]);
+    const logs = vi.mocked(client.getTaskLog);
+    await renderDetail(client, item);
+    logs.mockResolvedValueOnce({
+      ...log(item.task_id, "", 10), status: "completed", start_byte: 10, file_size: 20,
+      raw_lines: [], events: [], incremental: true,
+    });
+    item.status = "completed";
+    await renderDetail(client, { ...item });
+    await advance(5000);
+    expect(logs).toHaveBeenCalledTimes(2);
+  });
+
   it("ignores stale logs and cursors after jumping backwards and forwards with j/k", async () => {
     const client = dashboard([task("a"), task("b")]);
     const logs = vi.mocked(client.getTaskLog);
