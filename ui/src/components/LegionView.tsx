@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useId, useRef, useState } from "react";
+import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import type { DashboardClient } from "../client";
 import { describeRef, LegionRefContext, type LegionRef } from "../context-refs";
 import type {
@@ -15,7 +15,9 @@ import {
   CrownIcon,
   PanelLeftOpenIcon,
   PlusIcon,
+  SearchIcon,
 } from "./Icons";
+import { DropdownSelect } from "./DropdownSelect";
 import { HumanInterventionBanner } from "./HumanInterventionBanner";
 import { LegionBoardTab } from "./LegionBoardTab";
 import { LegionGraphTab } from "./LegionGraphTab";
@@ -26,9 +28,160 @@ import { LegionRawTab } from "./LegionRawTab";
 type LegionTab = "overview" | "board" | "members" | "graph" | "raw";
 
 const LEGION_FILTERS = ["All", "Mission", "Wargame"] as const;
+const STATUS_FILTERS = ["All", "Active", "Waiting for Human", "Has Stalls", "Finished"];
+const SORT_ORDERS = ["Recently updated", "Needs attention first", "Progress", "Created time"];
+const DEFAULT_FILTERS = { commander: "", status: "All", cwd: "", sort: SORT_ORDERS[0], group: false };
+const LEGACY_COMMANDER = "Legacy / Unassigned";
 
 function kindLabel(legion: DashboardLegionListItem) {
   return legion.kind === "wargame" ? "Wargame" : "Mission";
+}
+
+function commanderOf(item: DashboardLegionListItem) {
+  const raw: unknown = "commander" in item ? item.commander : null;
+  const data = (typeof raw === "object" && raw ? raw : { id: raw }) as Record<string, unknown>;
+  const text = (...fields: unknown[]) => fields.find(
+    (value): value is string => typeof value === "string" && !!value.trim()
+  )?.trim();
+  const id = text(data.id, data.session_id, data.sessionId, data.commander_id, data.commanderId);
+  if (!id) return { key: "legacy", label: LEGACY_COMMANDER, current: false };
+  return {
+    key: `commander:${id}`,
+    label: text(data.label, data.name, data.display_name, data.displayName) ?? id,
+    current: data.is_current === true || data.isCurrent === true || data.is_current_session === true ||
+      data.isCurrentSession === true || data.current === true,
+  };
+}
+
+function waitingCount(item: DashboardLegionListItem) {
+  return item.waiting_for_human_count ?? item.counts.waitingForHuman ?? 0;
+}
+
+function matchesStatus(item: DashboardLegionListItem, status: string) {
+  switch (status) {
+    case "Active": return item.status === "active";
+    case "Finished": return item.status === "finished";
+    case "Waiting for Human": return waitingCount(item) > 0;
+    case "Has Stalls": return item.stalls_count > 0;
+    default: return true;
+  }
+}
+
+function compareLegions(a: DashboardLegionListItem, b: DashboardLegionListItem, sort: string) {
+  const attention = (item: DashboardLegionListItem) => waitingCount(item) > 0 ? 2 : item.stalls_count > 0 ? 1 : 0;
+  const time = (value: string) => Date.parse(value) || 0;
+  const recent = time(b.updated_at) - time(a.updated_at);
+  switch (sort) {
+    case "Needs attention first": return attention(b) - attention(a) || recent;
+    case "Progress": return b.progress_pct - a.progress_pct || recent;
+    case "Created time": return time(b.created_at) - time(a.created_at) || recent;
+    default: return recent;
+  }
+}
+
+function matchesSearch(item: DashboardLegionListItem, query: string, names: string[]) {
+  return [item.title, item.goal, item.legion_id, item.cwd, ...(item.active_members ?? []), ...names]
+    .some((field) => field?.toLowerCase().includes(query));
+}
+
+type Roster = { item: DashboardLegionListItem; names: string[] | null; checkedAt: number };
+const ROSTER_RETRY_MS = 30_000;
+
+function useLegionList(
+  client: DashboardClient,
+  legions: DashboardLegionListItem[],
+  overview: LegionOverview | null,
+  filters: typeof DEFAULT_FILTERS,
+  kindFilter: (typeof LEGION_FILTERS)[number],
+  query: string
+) {
+  const { owners, commanders, current, workspaces } = useMemo(() => {
+    const owners = new Map(legions.map((item) => [item, commanderOf(item)]));
+    const commanders = new Map<string, string>();
+    const current = new Set<string>();
+    for (const { key, label, current: active } of owners.values()) {
+      if (key !== "legacy") commanders.set(key, label);
+      if (active) current.add(key);
+    }
+    const labels = [...commanders.values(), "All", "Current session", LEGACY_COMMANDER];
+    for (const [key, label] of commanders) {
+      if (labels.indexOf(label) !== labels.lastIndexOf(label)) {
+        commanders.set(key, `${label} · ${key.slice("commander:".length)}`);
+      }
+    }
+    const workspaces = [...new Set(legions.map((item) => item.cwd).filter(Boolean))].sort();
+    return { owners, commanders, current, workspaces };
+  }, [legions]);
+  const candidates = useMemo(() => legions.filter((item) => {
+    const owner = owners.get(item)!.key;
+    return (kindFilter === "All" || kindLabel(item) === kindFilter) &&
+      (!filters.cwd || filters.cwd === item.cwd) &&
+      (!filters.commander || (filters.commander === "current" ? current.has(owner) : filters.commander === owner)) &&
+      matchesStatus(item, filters.status);
+  }).sort((a, b) => compareLegions(a, b, filters.sort)), [legions, kindFilter, filters, owners, current]);
+
+  // Summaries omit inactive members. Resolve missing names after typing pauses,
+  // keeping a single batch in flight across keystrokes and polling refreshes.
+  const [index, setIndex] = useState({ client, busy: false, rosters: new Map<string, Roster>() });
+  const { results, missing, incomplete } = useMemo(() => {
+    const missing: DashboardLegionListItem[] = [];
+    let incomplete = false;
+    const results = candidates.filter((item) => {
+      if (!query) return true;
+      const selected = overview?.legion.legionId === item.legion_id;
+      const entry = index.rosters.get(item.legion_id);
+      const cached = index.client === client && entry && entry.item.updated_at === item.updated_at &&
+        entry.item.counts.total === item.counts.total ? entry : undefined;
+      const names = selected ? overview.members.map((member) => member.name) : cached?.names ?? [];
+      if (matchesSearch(item, query, names)) return true;
+      // Missions can have named coordinators omitted from both counts and active_members.
+      const allCandidatesKnown = item.kind === "wargame" && item.counts.total === item.active_members?.length;
+      if (!selected && !cached?.names && (!allCandidatesKnown || "coordinator".includes(query))) {
+        if (entry?.names === null && Date.now() - entry.checkedAt < ROSTER_RETRY_MS) incomplete = true;
+        else missing.push(item);
+      }
+      return false;
+    });
+    // Polling can change the newest rows faster than a roster read completes.
+    const lastCheck = (item: DashboardLegionListItem) => index.rosters.get(item.legion_id)?.checkedAt ?? 0;
+    missing.sort((a, b) => lastCheck(a) - lastCheck(b));
+    return { results, missing, incomplete };
+  }, [candidates, overview, query, index, client]);
+
+  useEffect(() => {
+    if (index.client !== client) {
+      setIndex({ client, busy: false, rosters: new Map() });
+      return;
+    }
+    if (!missing.length || index.busy) return;
+    const timer = window.setTimeout(async () => {
+      setIndex({ ...index, busy: true });
+      const rosters = new Map(index.rosters);
+      const visibleIds = new Set(legions.map((item) => item.legion_id));
+      for (const id of rosters.keys()) {
+        if (!visibleIds.has(id)) rosters.delete(id);
+      }
+      await Promise.all(missing.slice(0, 4).map(async (item) => {
+        try {
+          const detail = await client.getLegionOverview(item.legion_id);
+          rosters.set(item.legion_id, { item, names: detail.members.map((member) => member.name), checkedAt: Date.now() });
+        } catch {
+          rosters.set(item.legion_id, { item, names: null, checkedAt: Date.now() });
+        }
+      }));
+      setIndex((previous) => previous.client === client ? { client, busy: false, rosters } : previous);
+    }, 150);
+    return () => window.clearTimeout(timer);
+  }, [client, legions, missing, index]);
+
+  const groups = new Map<string, DashboardLegionListItem[]>();
+  for (const item of results) {
+    const key = filters.group ? owners.get(item)!.key : "";
+    const group = groups.get(key);
+    if (group) group.push(item);
+    else groups.set(key, [item]);
+  }
+  return { results, searching: missing.length > 0, incomplete, commanders, current, workspaces, groups };
 }
 
 export type LiveTaskSummaryMap = Record<
@@ -70,6 +223,13 @@ export const LegionView: React.FC<LegionViewProps> = ({
 }) => {
   const [legions, setLegions] = useState<DashboardLegionListItem[]>([]);
   const [kindFilter, setKindFilter] = useState<(typeof LEGION_FILTERS)[number]>("All");
+  const [filters, setFilters] = useState(DEFAULT_FILTERS);
+  const [search, setSearch] = useState("");
+  const [popover, setPopover] = useState<"search" | "filters" | null>(null);
+  const popoverId = useId();
+  const popoverRef = useRef<HTMLDivElement>(null);
+  const searchRef = useRef<HTMLButtonElement>(null);
+  const filterRef = useRef<HTMLButtonElement>(null);
   const [canMutate, setCanMutate] = useState(client.capabilities.canMutateLegions);
   const [selectedId, setSelectedId] = useState<string | null>(focusRequest?.legionId ?? null);
   const [tab, setTab] = useState<LegionTab>("overview");
@@ -93,21 +253,52 @@ export const LegionView: React.FC<LegionViewProps> = ({
   const closeRef = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
+    if (isNarrow && !drawerOpen) setPopover(null);
     if (!drawerOpen) return;
     if (!isNarrow) {
       setDrawerOpen(false);
       return;
     }
     closeRef.current?.focus();
+    return () => { triggerRef.current?.focus(); };
+  }, [drawerOpen, isNarrow]);
+
+  useEffect(() => {
+    if (!popover && !drawerOpen) return;
+    const trigger = popover === "search" ? searchRef : filterRef;
+    const panel = popoverRef.current;
+    panel?.querySelector<HTMLElement>('input, [role="combobox"]')?.focus();
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setDrawerOpen(false);
+      if (event.key !== "Escape" || event.isComposing || event.defaultPrevented) return;
+      if (popover) {
+        event.preventDefault();
+        setPopover(null);
+        trigger.current?.focus();
+      } else setDrawerOpen(false);
+    };
+    const outside = (event: Event) => {
+      const target = event.target;
+      if (!panel || !(target instanceof Node) || panel.contains(target) ||
+          searchRef.current?.contains(target) || filterRef.current?.contains(target)) return;
+      // Keep the result under the pointer until its click is dispatched.
+      if (popover === "search" && event.type !== "click" && target instanceof Element &&
+          target.closest(".task-list-scroll")) return;
+      // DropdownSelect portals its options to document.body.
+      const listId = panel.querySelector('[role="combobox"][aria-expanded="true"]')?.getAttribute("aria-controls");
+      if (listId && document.getElementById(listId)?.contains(target)) return;
+      setPopover(null);
     };
     window.addEventListener("keydown", onKeyDown);
+    document.addEventListener("pointerdown", outside, true);
+    document.addEventListener("click", outside, true);
+    document.addEventListener("focusin", outside, true);
     return () => {
       window.removeEventListener("keydown", onKeyDown);
-      triggerRef.current?.focus();
+      document.removeEventListener("pointerdown", outside, true);
+      document.removeEventListener("click", outside, true);
+      document.removeEventListener("focusin", outside, true);
     };
-  }, [drawerOpen, isNarrow]);
+  }, [drawerOpen, popover]);
 
   // Create legion modal
   const [showCreate, setShowCreate] = useState(false);
@@ -321,9 +512,20 @@ export const LegionView: React.FC<LegionViewProps> = ({
   };
 
   const canManageMission = canMutate && overview?.legion.kind !== "wargame";
-  const visibleLegions = kindFilter === "All"
-    ? legions
-    : legions.filter((legion) => kindLabel(legion) === kindFilter);
+  const query = search.trim().toLowerCase();
+  const { results, searching, incomplete, commanders, current, workspaces, groups } =
+    useLegionList(client, legions, overview, filters, kindFilter, query);
+  const filtered = !!filters.commander || !!filters.cwd || filters.status !== "All";
+  const narrowed = !!query || filtered;
+  const filterActive = filtered || filters.sort !== DEFAULT_FILTERS.sort || filters.group;
+  const resetFilters = () => {
+    setKindFilter("All");
+    setFilters(DEFAULT_FILTERS);
+    setSearch("");
+    setPopover(null);
+    filterRef.current?.focus();
+  };
+  const options = (values: string[]) => values.map((value) => ({ value, label: value }));
 
   return (
     <main className={`workspace legion-workspace ${isNarrow ? "narrow" : "split"}`}>
@@ -343,7 +545,7 @@ export const LegionView: React.FC<LegionViewProps> = ({
         <div className="legion-sidebar-head">
           <span className="strong sm">Legions</span>
           <span className="mono muted xs">
-            {kindFilter === "All" ? legions.length : `${visibleLegions.length} / ${legions.length}`}
+            {kindFilter === "All" && !narrowed ? legions.length : `${results.length} / ${legions.length}`}
           </span>
           <span className="meta-spacer" />
           {canMutate && (
@@ -371,21 +573,147 @@ export const LegionView: React.FC<LegionViewProps> = ({
           )}
         </div>
 
-        <div className="segmented legion-kind-filter" role="group" aria-label="Filter legions by type">
-          {LEGION_FILTERS.map((filter) => (
-            <button
-              key={filter}
-              type="button"
-              aria-pressed={kindFilter === filter}
-              className={kindFilter === filter ? "active" : ""}
-              onClick={() => setKindFilter(filter)}
-            >
-              {filter}
-            </button>
-          ))}
+        <div className="legion-list-tools">
+          <div className="segmented legion-kind-filter" role="group" aria-label="Filter legions by type">
+            {LEGION_FILTERS.map((filter) => (
+              <button
+                key={filter}
+                type="button"
+                aria-pressed={kindFilter === filter}
+                className={kindFilter === filter ? "active" : ""}
+                onClick={() => setKindFilter(filter)}
+              >
+                {filter}
+              </button>
+            ))}
+          </div>
+          <button
+            type="button"
+            ref={searchRef}
+            className="icon-btn legion-list-trigger"
+            aria-label="Search legions"
+            aria-description={query ? `Searching for ${search}` : undefined}
+            title={query ? `Search legions · ${search}` : "Search legions"}
+            aria-haspopup="dialog"
+            aria-expanded={popover === "search"}
+            aria-controls={popover === "search" ? popoverId : undefined}
+            onClick={() => setPopover(popover === "search" ? null : "search")}
+          >
+            <SearchIcon />
+            {query && <span className="legion-filter-dot" />}
+          </button>
+          <button
+            type="button"
+            ref={filterRef}
+            className="icon-btn legion-list-trigger"
+            aria-label="Filter & Sort"
+            aria-description={filterActive ? "Custom filters or sorting active" : undefined}
+            title="Filter & Sort"
+            aria-haspopup="dialog"
+            aria-expanded={popover === "filters"}
+            aria-controls={popover === "filters" ? popoverId : undefined}
+            onClick={() => setPopover(popover === "filters" ? null : "filters")}
+          >
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+              strokeWidth="2" strokeLinecap="round" aria-hidden="true">
+              <path d="M3 6h4m4 0h10M3 12h10m4 0h4M3 18h4m4 0h10" />
+              <circle cx="9" cy="6" r="2" /><circle cx="15" cy="12" r="2" /><circle cx="9" cy="18" r="2" />
+            </svg>
+            {filterActive && <span className="legion-filter-dot" />}
+          </button>
         </div>
 
-        <div className="task-list-scroll">
+        {popover && (
+          <div
+            ref={popoverRef}
+            id={popoverId}
+            role="dialog"
+            aria-label={popover === "search" ? "Search legions" : "Filter & Sort"}
+            className="legion-list-popover"
+          >
+            {popover === "search" ? (
+              <div className="legion-list-search">
+                <div className="search-wrap">
+                  <SearchIcon className="search-icon" size={13} />
+                  <input
+                    className="search-input"
+                    type="search"
+                    aria-label="Search legions"
+                    placeholder="Search legions or members…"
+                    value={search}
+                    onChange={(event) => setSearch(event.target.value)}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter" && !event.nativeEvent.isComposing) {
+                        setPopover(null);
+                        searchRef.current?.focus();
+                      }
+                    }}
+                  />
+                </div>
+                <button
+                  type="button"
+                  aria-label="Clear search"
+                  title="Clear search"
+                  className="icon-btn xs ghost"
+                  onClick={() => {
+                    setSearch("");
+                    setPopover(null);
+                    searchRef.current?.focus();
+                  }}
+                >
+                  <CloseIcon size={13} />
+                </button>
+              </div>
+            ) : (
+              <>
+                <div className="legion-list-popover-head">
+                  <strong className="sm">Filter &amp; Sort</strong>
+                  <button type="button" className="btn xs ghost" onClick={resetFilters}>Reset</button>
+                </div>
+                <div className="legion-filter-fields">
+                  <span>Commander</span>
+                  <DropdownSelect
+                    className="full xs" ariaLabel="Commander" value={filters.commander}
+                    options={[
+                      { value: "", label: "All" },
+                      { value: "current", label: "Current session", disabled: !current.size },
+                      ...[...commanders].map(([value, label]) => ({ value, label })),
+                      { value: "legacy", label: LEGACY_COMMANDER },
+                    ]}
+                    onChange={(commander) => setFilters({ ...filters, commander })}
+                  />
+                  <span>Status</span>
+                  <DropdownSelect
+                    className="full xs" ariaLabel="Status" value={filters.status} options={options(STATUS_FILTERS)}
+                    onChange={(status) => setFilters({ ...filters, status })}
+                  />
+                  <span>Workspace</span>
+                  <DropdownSelect
+                    className="full xs" ariaLabel="Workspace" value={filters.cwd}
+                    options={[{ value: "", label: "All" }, ...options(workspaces)]}
+                    onChange={(cwd) => setFilters({ ...filters, cwd })}
+                  />
+                  <span>Sort</span>
+                  <DropdownSelect
+                    className="full xs" ariaLabel="Sort" value={filters.sort} options={options(SORT_ORDERS)}
+                    onChange={(sort) => setFilters({ ...filters, sort })}
+                  />
+                </div>
+                <label className="legion-group-toggle">
+                  <input
+                    type="checkbox"
+                    checked={filters.group}
+                    onChange={(event) => setFilters({ ...filters, group: event.target.checked })}
+                  />
+                  Group by Commander
+                </label>
+              </>
+            )}
+          </div>
+        )}
+
+        <div className={`task-list-scroll${popover === "search" ? " legion-search-open" : ""}`}>
+          {incomplete && <div role="status" className="muted xs">Some member names could not be searched.</div>}
           {loading && legions.length === 0 ? (
             <div className="panel-loading">
               <span className="spinner-xs" /> Loading legions…
@@ -397,63 +725,76 @@ export const LegionView: React.FC<LegionViewProps> = ({
                 Active and completed multi-agent legions appear here.
               </div>
             </div>
-          ) : visibleLegions.length === 0 ? (
+          ) : !results.length && searching ? (
+            <div className="panel-loading" role="status">Searching members…</div>
+          ) : results.length === 0 ? (
             <div className="sidebar-empty-note" role="status">
               <div className="sidebar-empty-title">
-                {kindFilter === "Wargame" ? "No wargames" : "No missions"}
+                {narrowed ? "No matching legions" : kindFilter === "Wargame" ? "No wargames" : "No missions"}
               </div>
-              <div className="muted xs">Select All to see every legion.</div>
+              {narrowed ? (
+                <button type="button" className="btn xs ghost" onClick={resetFilters}>Reset filters</button>
+              ) : <div className="muted xs">Select All to see every legion.</div>}
             </div>
           ) : (
             <div className="task-card-list">
-              {visibleLegions.map((s) => (
-                <button
-                  key={s.legion_id}
-                  type="button"
-                  className={`task-card legion-card ${selectedId === s.legion_id ? "selected" : ""}`}
-                  aria-current={selectedId === s.legion_id}
-                  onClick={() => {
-                    setDrawerOpen(false);
-                    void refreshAll({ forceLegionId: s.legion_id });
-                  }}
-                >
-                  <div className="task-card-top">
-                    <div className="task-card-title-wrap">
-                      <span
-                        className={`status-dot ${s.counts.working > 0 ? "pulse" : ""}`}
-                        style={{
-                          color:
-                            s.counts.working > 0
-                              ? "var(--marsh-info)"
-                              : s.status === "finished"
-                                ? "var(--marsh-ok)"
-                                : "var(--marsh-text-muted)",
-                        }}
-                      />
-                      <span className="task-card-title">{s.title}</span>
+              {[...groups].map(([key, items]) => (
+                <React.Fragment key={key}>
+                  {key && (
+                    <div className="task-group-header">
+                      <span className="truncate">{commanders.get(key) ?? LEGACY_COMMANDER}</span>
                     </div>
-                    <span className="chip subtle">{kindLabel(s)}</span>
-                    <span className="mono xs muted">{s.progress_pct}%</span>
-                  </div>
-                  {s.goal && <div className="task-card-snippet">{s.goal}</div>}
-                  <div className="task-card-foot">
-                    <span className="xs muted">
-                      {s.counts.working > 0 ? `${s.counts.working} active` : s.status}
-                      {" · "}
-                      {s.counts.total} members
-                    </span>
-                    {(s.waiting_for_human_count ?? s.counts.waitingForHuman ?? 0) > 0 && (
-                      <span className="chip warn">{s.waiting_for_human_count ?? s.counts.waitingForHuman} waiting for human</span>
-                    )}
-                    {s.stalls_count > 0 && (
-                      <span className="xs warn inline-flex-gap">
-                        <AlertIcon size={10} /> {s.stalls_count}
-                      </span>
-                    )}
-                    <span className="meta-spacer" />
-                    <span className="mono muted xs">{formatRelativeAge(s.updated_at, nowMs)}</span>
-                  </div>
-                </button>
+                  )}
+                  {items.map((s) => (
+                    <button
+                      key={s.legion_id}
+                      type="button"
+                      className={`task-card legion-card ${selectedId === s.legion_id ? "selected" : ""}`}
+                      aria-current={selectedId === s.legion_id}
+                      onClick={() => {
+                        setDrawerOpen(false);
+                        void refreshAll({ forceLegionId: s.legion_id });
+                      }}
+                    >
+                      <div className="task-card-top">
+                        <div className="task-card-title-wrap">
+                          <span
+                            className={`status-dot ${s.counts.working > 0 ? "pulse" : ""}`}
+                            style={{
+                              color:
+                                s.counts.working > 0
+                                  ? "var(--marsh-info)"
+                                  : s.status === "finished"
+                                    ? "var(--marsh-ok)"
+                                    : "var(--marsh-text-muted)",
+                            }}
+                          />
+                          <span className="task-card-title">{s.title}</span>
+                        </div>
+                        <span className="chip subtle">{kindLabel(s)}</span>
+                        <span className="mono xs muted">{s.progress_pct}%</span>
+                      </div>
+                      {s.goal && <div className="task-card-snippet">{s.goal}</div>}
+                      <div className="task-card-foot">
+                        <span className="xs muted">
+                          {s.counts.working > 0 ? `${s.counts.working} active` : s.status}
+                          {" · "}
+                          {s.counts.total} members
+                        </span>
+                        {waitingCount(s) > 0 && (
+                          <span className="chip warn">{waitingCount(s)} waiting for human</span>
+                        )}
+                        {s.stalls_count > 0 && (
+                          <span className="xs warn inline-flex-gap">
+                            <AlertIcon size={10} /> {s.stalls_count}
+                          </span>
+                        )}
+                        <span className="meta-spacer" />
+                        <span className="mono muted xs">{formatRelativeAge(s.updated_at, nowMs)}</span>
+                      </div>
+                    </button>
+                  ))}
+                </React.Fragment>
               ))}
             </div>
           )}

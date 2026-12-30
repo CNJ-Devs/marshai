@@ -250,7 +250,8 @@ body,
 }
 
 /* Segmented Controls & Buttons */
-.segmented {
+.segmented,
+.legion-list-trigger {
   display: inline-flex;
   align-items: stretch;
   height: var(--marsh-ctl-xs);
@@ -2252,14 +2253,107 @@ body,
   flex-shrink: 0;
 }
 
-.legion-kind-filter {
+.legion-sidebar {
+  display: grid;
+  grid-template: auto auto minmax(0, 1fr) / minmax(0, 1fr);
+}
+
+.legion-list-tools {
+  display: flex;
+  align-items: center;
+  gap: 5px;
   margin: 8px 8px 0;
-  flex-shrink: 0;
+}
+
+.legion-kind-filter {
+  flex: 1;
+  min-width: 0;
 }
 
 .legion-kind-filter button {
   flex: 1;
+  min-width: min-content;
+  padding: 0 3px;
   justify-content: center;
+}
+
+.legion-list-trigger {
+  position: relative;
+  flex: 0 0 var(--marsh-ctl-xs);
+  align-items: center;
+  padding: 0;
+  color: var(--marsh-text-secondary);
+}
+
+.legion-list-trigger:hover,
+.legion-list-trigger[aria-expanded="true"] {
+  color: var(--marsh-accent);
+  background: var(--marsh-surface-hover);
+}
+
+.legion-filter-dot {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  width: 6px;
+  height: 6px;
+  background: var(--marsh-accent);
+  border-radius: 50%;
+  box-shadow: 0 0 0 1px var(--marsh-surface-2);
+}
+
+.legion-list-popover {
+  position: absolute;
+  grid-area: 3 / 1 / 4 / 2;
+  inset: 5px 8px auto;
+  z-index: 2;
+  max-height: calc(100% - 13px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 8px;
+  border: 1px solid var(--marsh-border-strong);
+  border-radius: var(--marsh-radius);
+  background: var(--marsh-surface);
+  box-shadow: var(--marsh-card-shadow), 0 8px 24px var(--marsh-border);
+  font-size: 12px;
+}
+
+.legion-search-open {
+  padding-top: calc(var(--marsh-ctl-xs) + 30px);
+  scroll-padding-top: calc(var(--marsh-ctl-xs) + 30px);
+}
+
+.legion-list-search,
+.legion-list-popover-head,
+.legion-group-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.legion-list-search input::-webkit-search-cancel-button {
+  display: none;
+}
+
+.legion-filter-fields {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 6px 10px;
+  align-items: center;
+  margin: 8px 0;
+  color: var(--marsh-text-secondary);
+}
+
+.legion-group-toggle {
+  justify-content: flex-start;
+  min-height: var(--marsh-ctl-xs);
+  cursor: pointer;
+}
+
+.legion-group-toggle input {
+  accent-color: var(--marsh-accent);
+  margin: 0;
 }
 
 .legion-header {
@@ -3234,10 +3328,11 @@ body,
 }
 
 /* Controls: calm tonal pills instead of outlined boxes */
-.segmented {
+.segmented,
+.legion-list-trigger {
   border-color: transparent;
   background: var(--marsh-surface-2);
-  border-radius: 9px;
+  border-radius: var(--marsh-radius);
 }
 
 .segmented button.active {
