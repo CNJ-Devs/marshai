@@ -97,11 +97,42 @@ function deepTakeover(taskId: string, managed: boolean): Intervention {
   return { tier: "deep_takeover", reasonCode: "human_takeover", remediation: { command, message } };
 }
 
-function promptStatements(output: string): string[] {
-  // Completed responses can quote test fixtures and stack several CLI diagnostic labels.
-  const prose = output.replace(/^[ \t]*```[^`\n]*\n[\s\S]*?^[ \t]*```[ \t]*\r?$/gm, "\n");
+function proseTail(text: string): string {
+  // A fence may open before the tail window. Scan markers per field and retain only bounded prose.
+  let fence: string | undefined;
+  let start = 0;
+  let prose = "";
+  const append = (end: number) => {
+    const chunk = text.slice(Math.max(start, end - TAIL_BYTES), end);
+    prose = (prose + chunk).slice(-TAIL_BYTES);
+  };
+  for (const match of text.matchAll(/^[ \t]*(`{3,}|~{3,})([^\r\n]*)/gm)) {
+    const [, marker, info] = match;
+    if (fence) {
+      if (marker.startsWith(fence) && !info.trim()) {
+        fence = undefined;
+        start = match.index + match[0].length;
+      }
+    } else if (marker[0] !== "`" || !info.includes("`")) {
+      append(match.index);
+      fence = marker;
+    }
+  }
+  if (!fence) append(text.length);
+  return prose;
+}
+
+function promptStatements(prose: string): string[] {
   const prefixes = /^(?:(?:error|fatal|warning|status(?:[ _]?code)?|code)"?\s*[:=]\s*|HTTP(?:\/\d(?:\.\d)?)?\s+)+/i;
   return prose.split(/\n|(?<=[.!?])\s+/).map(part => part.trim().replace(prefixes, ""));
+}
+
+function isDirectAuthFailure(part: string): boolean {
+  if (/^(?:401|\(401\))(?:$|[:!?]|\.(?!\d))/.test(part)) return true;
+  if (/(?:^|[·—:;,-]\s*)please run \/login\b/i.test(part)) return true;
+  const message = part.replace(/^(?:401|\(401\))\s+(?=unauthorized\b|unauthenticated\b)/i, "");
+  if (/^(?:unauthorized|unauthenticated)(?:\s+request\b|\s*\(401\))/i.test(message)) return true;
+  return /^(?:not logged in|unauthorized|unauthenticated|invalid api key|login required)(?:$|\s*[.:!?,;—·-]|\s+(?:provided|rejected|found|error|for)\b)/i.test(message);
 }
 
 function detectPrompt(task: TaskRecord, home: string): Intervention | undefined {
@@ -110,14 +141,15 @@ function detectPrompt(task: TaskRecord, home: string): Intervention | undefined 
   const completedBlocked = status === "completed" && blocked;
   const clean = status === "completed" && !error && !result?.blockers?.length && (!result || result.status === "completed");
   if (clean && result) return;
-  const tail = (value?: string) => value?.slice(-TAIL_BYTES);
+  const directOnly = clean || completedBlocked;
+  const tail = (value?: string) => directOnly && value ? proseTail(value) : value?.slice(-TAIL_BYTES);
   const diagnostics = [
     tail(error), ...((result?.blockers ?? []).slice(-16).map(tail)), blocked ? tail(result?.summary) : undefined,
     completedBlocked ? undefined : tail(task.rawLastMessage),
   ];
   if (status !== "completed" || result?.status === "failed") diagnostics.push(logTail(task.taskId, home));
   const output = stripAnsi(diagnostics.filter(Boolean).join("\n")).trim();
-  const statements = clean || completedBlocked ? promptStatements(output) : undefined;
+  const statements = directOnly ? promptStatements(output) : undefined;
   const matches = (pattern: RegExp, parts = statements) => parts
     ? parts.some(part => part.search(pattern) === 0) : pattern.test(output);
   const trustHeading = statements ? statements.some(part =>
@@ -130,10 +162,7 @@ function detectPrompt(task: TaskRecord, home: string): Intervention | undefined 
       matches(/\b(?:untrusted (?:folder|workspace|directory|project|repository)|(?:(?:this|the) )?(?:folder|workspace|directory|project) is not trusted)\b/i, trustPrompts)) {
     return lightweight(task.adapter, "workspace_trust");
   }
-  const authFailure = statements ? statements.some(part =>
-    /^(?:not logged in|unauthorized|unauthenticated)(?:$|[.:!?])/i.test(part) ||
-    /^(?:invalid api key|login required|please run \/login)\b/i.test(part) ||
-    /^(?:401|\(401\))(?:$|[.:!?]|\s+unauthorized\b)/i.test(part)) : isAuthFailureText(output);
+  const authFailure = statements ? statements.some(isDirectAuthFailure) : isAuthFailureText(output);
   if (authFailure || matches(/\b(?:needs_auth|not authenticated|not signed in|(?:auth(?:entication)?|sign[ -]?in) required|please (?:log in|sign in|authenticate)|no credentials (?:found|configured)|0 credentials)\b/i)) {
     return lightweight(task.adapter, "needs_auth");
   }

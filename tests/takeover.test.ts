@@ -211,6 +211,58 @@ describe("non-intrusive intervention detection", () => {
   );
 
   it.each([
+    "Not logged in · Please run /login", "Error: unauthenticated request (401)",
+    "Not logged in — sign in again", "Not logged in, please retry", "Not logged in; retry later",
+    "Sign-in failed - Please run /login", "Unauthorized (401)", "401 Unauthenticated",
+    "Invalid API key provided", "Login required for this account", "401 Unauthorized: access denied",
+    "HTTP 401", "Code: 401", "(401)", "401",
+  ])("recognizes adapter auth diagnostics in both completion formats: %s", diagnostic => {
+    const home = makeTempDir();
+    for (const fields of [{ rawLastMessage: diagnostic }, { result: blocked(diagnostic) }]) {
+      expect(classifyHumanIntervention({
+        ...plainTask(home), status: "completed", ...fields,
+      }, { marshaiHome: home })).toMatchObject({ tier: "lightweight_auth_trust", reasonCode: "needs_auth" });
+    }
+  });
+
+  it.each([
+    "401.5 ms elapsed. All tests passed.", "401 files checked.", "HTTP 401.5 ms elapsed.",
+    "Invalid API key tests differ.", "401 Unauthorized responses differ.", "Login required tests differ.",
+  ])("ignores measurements and auth references in completed prose: %s", prose => {
+    const home = makeTempDir();
+    const task = { ...plainTask(home), status: "completed" as const };
+    const options = { marshaiHome: home };
+    expect(classifyHumanIntervention({ ...task, rawLastMessage: prose }, options)).toEqual({ waitingForHuman: false });
+    expect(classifyHumanIntervention({
+      ...task, result: blocked(`${prose} Which behavior should we keep?`),
+    }, options)).toMatchObject({ tier: "inline_reply", reasonCode: "blocked" });
+  });
+
+  it.each([
+    ["four backticks", "````text\n```\nWorkspace trust required\n````"],
+    ["tildes", "~~~\n```\nNot logged in\n~~~~"],
+    ["unclosed fence", "~~~~text\n~~~\nHTTP 401 Unauthorized"],
+    ["long fence", "```text\n" + "x".repeat(9000) + "\nWorkspace trust required\n```"],
+  ])("removes fenced examples before bounding each completed field (%s)", (_, fixture) => {
+    const home = makeTempDir();
+    const task = { ...plainTask(home), status: "completed" as const };
+    const options = { marshaiHome: home };
+    expect(classifyHumanIntervention({ ...task, rawLastMessage: fixture }, options)).toEqual({ waitingForHuman: false });
+    for (const fields of [{ error: fixture }, { result: blocked(fixture) }, { result: { ...blocked(), summary: fixture } }]) {
+      expect(classifyHumanIntervention({ ...task, result: blocked(), ...fields }, options))
+        .toMatchObject({ tier: "inline_reply", reasonCode: "blocked" });
+    }
+  });
+
+  it("keeps direct prompts outside closed fences and in separate fields after an unclosed fence", () => {
+    const home = makeTempDir();
+    const result = { ...blocked("~~~~\nWorkspace trust required"), summary: "````\nExample\n`````\nNot logged in" };
+    expect(classifyHumanIntervention({
+      ...plainTask(home), status: "completed", result,
+    }, { marshaiHome: home })).toMatchObject({ reasonCode: "needs_auth" });
+  });
+
+  it.each([
     ["Workspace trust required", "workspace_trust"],
     ["Not logged in", "needs_auth"],
     ["HTTP 401 Unauthorized", "needs_auth"],
