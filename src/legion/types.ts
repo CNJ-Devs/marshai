@@ -1,3 +1,4 @@
+import type { CommanderAttribution } from "../commanders.js";
 import type { HumanInterventionTier, HumanTakeoverRecord } from "../takeover-store.js";
 import type { AdapterKind, EffortLevel, SandboxMode, StructuredTaskResult, TaskStatus } from "../types.js";
 
@@ -281,6 +282,7 @@ export interface LegionView {
 }
 
 export interface LegionRecord {
+  commander?: CommanderAttribution;
   legionId: string;
   kind?: "mission" | "wargame";
   title: string;

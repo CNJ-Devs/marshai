@@ -187,6 +187,11 @@ export async function startDashboardHttpServer(
         return;
       }
 
+      if (method === "GET" && pathname === "/api/commanders") {
+        sendJson(res, 200, options.service.listCommanders());
+        return;
+      }
+
       if (method === "GET" && pathname === "/api/tasks") {
         const rawStatus = parsedUrl.searchParams.get("status");
         const status =

@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { z } from "zod";
+import { CommanderAttributionSchema, LegionIdSchema, updateCommanderIndex } from "./commanders.js";
 import { AdapterKindSchema, getMarshaiHome } from "./config.js";
 import { assertSafeTaskId, resolveSafeTaskFile } from "./ui/safe-fs.js";
 import type { TaskPaths, TaskRecord } from "./types.js";
@@ -40,7 +41,12 @@ const GitSnapshotSchema = z.object({
   has_uncommitted_changes: z.boolean().optional(),
 });
 
-export const TaskRecordSchema = z.object({
+const TaskOwnership = z.object({
+  commander: CommanderAttributionSchema.optional(),
+  legionId: LegionIdSchema.optional(),
+});
+
+export const TaskRecordSchema = TaskOwnership.extend({
   taskId: z.string().min(1),
   kind: z.enum(["run", "resume", "review"]),
   executor: z.string().min(1),
@@ -195,10 +201,21 @@ export function saveTask(
   record: TaskRecord,
   marshaiHome = getMarshaiHome()
 ): void {
+  TaskOwnership.parse(record);
   const paths = createTaskDir(record.taskId, marshaiHome);
   const tmpPath = `${paths.metaPath}.${process.pid}.tmp`;
   fs.writeFileSync(tmpPath, `${JSON.stringify(record, null, 2)}\n`, { flag: "wx", mode: 0o600 });
   fs.renameSync(tmpPath, paths.metaPath);
+  updateCommanderIndex(marshaiHome, "tasks", record.taskId, loadTask);
+}
+
+export function discardUnstartedTask(paths: TaskPaths): void {
+  const home = path.dirname(path.dirname(paths.taskDir));
+  const taskId = path.basename(paths.taskDir);
+  if (getTaskPaths(taskId, home).taskDir !== paths.taskDir) throw new Error("Invalid task directory.");
+  const published = resolveSafeTaskFile(taskId, "meta.json", home);
+  fs.rmSync(paths.taskDir, { recursive: true, force: true });
+  if (published) updateCommanderIndex(home, "tasks", taskId, loadTask);
 }
 
 /** Loads and validates a single task record by ID, or returns null if absent. */

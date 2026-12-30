@@ -1,5 +1,6 @@
 import type { ChildProcess, SpawnOptions } from "node:child_process";
 import type { SessionBinding } from "exogent/session";
+import type { CommanderAttribution } from "./commanders.js";
 import type { HostFeatureFlags } from "./hosts/types.js";
 
 export type AdapterKind =
@@ -114,6 +115,8 @@ export interface GitSnapshot {
 }
 
 export interface TaskRecord {
+  commander?: CommanderAttribution;
+  legionId?: string;
   taskId: string;
   kind: TaskKind;
   executor: string;

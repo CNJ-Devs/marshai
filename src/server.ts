@@ -9,6 +9,7 @@ import {
   type ServerRequest,
 } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
+import { createCommanderSession } from "./commanders.js";
 import { getAdapter } from "./adapters/index.js";
 import {
   EffortLevelSchema,
@@ -275,6 +276,11 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
     };
   };
 
+  const getCommander = createCommanderSession(() => {
+    const signals = getHostSignals();
+    return { host: hostRegistry.resolve(signals).id, clientName: signals.clientInfo?.name };
+  });
+
   const formatOutcomePayload = (record: TaskRecord) => {
     const runtime = getRuntimeInfo();
     const summary = formatTaskSummary(record);
@@ -301,6 +307,7 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
   };
 
   const legionEngine = new LegionEngine({
+    getCommander,
     marshaiHome: options.marshaiHome,
     configPath: resolvedConfigPath,
     runner,
@@ -335,6 +342,7 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
   };
 
   const dashboardService = new MarshaiDashboardService({
+    getCommander,
     marshaiHome: options.marshaiHome,
     configPath: resolvedConfigPath,
     runner,
@@ -531,6 +539,7 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
       const blocked = await guardMarshaiRunPreconditions(args, extra?.signal);
       if (blocked) return blocked;
       const record = await runner.run({
+        commander: getCommander(),
         cwd: args.cwd,
         prompt: args.prompt,
         executor: args.executor,
@@ -673,6 +682,7 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
             }
 
             const record = await runner.run({
+              commander: getCommander(),
               cwd: args.cwd,
               prompt: args.prompt,
               executor: args.executor,
@@ -879,6 +889,7 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
           }
         }
         const record = await runner.resume({
+          commander: getCommander(),
           prompt: args.prompt,
           taskId: args.task_id,
           sessionId: args.session_id,
@@ -958,6 +969,7 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
     async (args, extra) => {
       try {
         const record = await runner.review({
+          commander: getCommander(),
           cwd: args.cwd,
           executor: args.executor,
           base: args.base,
