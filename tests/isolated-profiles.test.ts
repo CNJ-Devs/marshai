@@ -7,6 +7,7 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { afterEach, expect, it, vi } from "vitest";
 import { getAdapter } from "../src/adapters/index.js";
 import { getDefaultConfig, loadConfig, saveConfig } from "../src/config.js";
+import { prepareIsolatedSignIn } from "../src/isolation.js";
 import { LegionEngine } from "../src/legion/engine.js";
 import { TaskRunner } from "../src/runner.js";
 import { createMarshaiServer } from "../src/server.js";
@@ -382,3 +383,28 @@ it("initializes sibling accounts concurrently in detached supervisors on first u
   expect(observed("a").HOME).not.toBe(observed("b").HOME);
   if (process.platform !== "win32") expect(tasks.every(task => task.detached)).toBe(true);
 }, 15000);
+
+it("skips a signed-in sibling during reauthentication and selects the next ready account", async () => {
+  const { home, cfg, cwd, runner, dir } = fixture();
+  cfg.executors.a.env!.FAIL_QUOTA = "1";
+  saveConfig({ ...cfg, executors: { ...cfg.executors, c: { ...cfg.executors.b, env: { ACCOUNT: "gamma" } } } });
+  for (const name of ["b", "c"]) {
+    fs.mkdirSync(dir(name), { recursive: true });
+    fs.writeFileSync(path.join(dir(name), "auth"), name);
+  }
+  const engine = new LegionEngine({ marshaiHome: home, runner });
+  const { legion: { legionId } } = engine.createLegion({ title: "accounts", cwd });
+  await engine.addWorker({ legionId, name: "builder", brief: "build", waitMs: 5000 });
+  const login = prepareIsolatedSignIn(loadConfig().executors.b);
+  try {
+    const list = await engine.listModels({ checkHealth: true });
+    expect(list.executors.find(entry => entry.name === "b")?.health).toMatchObject({
+      status: "unavailable", available: false, message: expect.stringContaining("sign-in is pending"),
+    });
+    const switched = await engine.switchModel({ legionId, name: "builder", failover: true });
+    expect(switched.member.executor).toBe("c");
+  } finally {
+    login.finish();
+    engine.dispose();
+  }
+});

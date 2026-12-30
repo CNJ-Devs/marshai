@@ -972,7 +972,12 @@ export class LegionEngine {
           JSON.stringify(profile.mcpServers ?? []) !== JSON.stringify(from.mcpServers ?? [])) continue;
       const health = await getAdapter(profile.adapter, profile.executionMode).healthcheck(profile);
       if (health.status === "ready" && !/\b0%/.test(health.quotaSummary ?? "")) {
-        return { name, scope: accountScope(profile) };
+        try {
+          return { name, scope: accountScope(profile) };
+        } catch {
+          // Sign-in may have begun between the probe and selection. Try the next account.
+          continue;
+        }
       }
     }
     throw new Error("No ready isolated account with matching adapter, sandbox and MCP servers.");

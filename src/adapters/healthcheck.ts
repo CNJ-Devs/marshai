@@ -1,5 +1,5 @@
 import { isolationConfig } from "../config.js";
-import { isolationKind, prepareAccount } from "../isolation.js";
+import { accountScope, isolationKind, prepareAccount } from "../isolation.js";
 import { customAdapter, getBuiltinAdapter } from "exogent/adapters";
 import { parseCliEnvelope } from "exogent/core";
 import { spawnProcessGroup, stopProcessGroup } from "exogent/process";
@@ -229,10 +229,13 @@ export async function checkLoginStatus(
 export async function isolatedHealth(profile: ExecutorProfileConfig): Promise<AdapterHealth> {
   try {
     prepareAccount(profile);
+    const scope = accountScope(profile);
     const adapter = getBuiltinAdapter(isolationKind(profile));
-    return await adapter.checkHealth({
+    const health = await adapter.checkHealth({
       command: profile.command, env: profile.env, healthcheckArgs: profile.healthcheckArgs,
     }, { isolation: isolationConfig(profile) });
+    if (scope !== accountScope(profile)) throw new Error("Account changed during health check.");
+    return health;
   } catch (error) {
     return { status: "unavailable", available: false, message: error instanceof Error ? error.message : "Isolation failed." };
   }
