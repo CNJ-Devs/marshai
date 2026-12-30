@@ -1,4 +1,4 @@
-import type { DashboardLegionListItem, DashboardTaskItem } from "../../src/ui/service";
+import type { DashboardLegionListItem, DashboardMainView, DashboardTaskItem } from "../../src/ui/service";
 
 export type AdapterKind =
   | "codex"
@@ -269,7 +269,7 @@ export interface DashboardExecutorsResponse {
   executors: DashboardExecutorEntry[];
 }
 
-export type DashboardMainView = "legions" | "tasks" | "stats";
+export type { DashboardMainView };
 
 export type { HumanInterventionTier } from "../../src/takeover-store";
 export type {

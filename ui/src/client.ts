@@ -7,6 +7,7 @@ import {
 } from "endogent/client";
 import type { Metadata } from "endogent/contracts";
 import { createOpenAiWindowBridge } from "endogent/hosts/codex";
+import { version } from "../../package.json";
 import type {
   DashboardBootstrapPayload,
   DashboardExecutorsResponse,
@@ -612,76 +613,20 @@ export function unwrapOpenAiToolResult<T>(name: string, raw: unknown, depth = 0)
   throw new Error(`Empty response from ${name}`);
 }
 
-class OpenAiWidgetDashboardClient implements DashboardClient {
-  private readonly bridge: OpenAiWidgetBridge;
-  private readonly widget: ReturnType<typeof createOpenAiWindowBridge>;
+abstract class AppToolDashboardClient {
+  abstract readonly capabilities: HostCapabilitiesSummary;
+  protected abstract callAppTool<T>(name: string, args: Record<string, unknown>): Promise<T>;
+
   private bootstrapCb: ((payload: DashboardBootstrapPayload) => void) | null = null;
-  private pendingBootstrap: DashboardBootstrapPayload | null = null;
-  private lastBootstrapRef: unknown = null;
-  private displayMode: DisplayMode = "inline";
-  private readonly displayModeListeners = new Set<
+  protected pendingBootstrap: DashboardBootstrapPayload | null = null;
+  protected displayMode: DisplayMode = "inline";
+  protected readonly displayModeListeners = new Set<
     (mode: DisplayMode, canToggleFullscreen: boolean) => void
   >();
-  capabilities: HostCapabilitiesSummary;
 
-  private readonly onGlobalsEvent = (event: Event) => {
-    const detail = (event as CustomEvent<{ globals?: Partial<OpenAiWidgetBridge> }>).detail;
-    const globals = detail?.globals;
-    const theme = globals?.theme ?? this.bridge.theme;
-    if (theme === "light" || theme === "dark") {
-      syncHostTheme(theme);
-    }
-    const nextMode = normalizeDisplayMode(globals?.displayMode ?? this.bridge.displayMode);
-    if (nextMode && nextMode !== this.displayMode) {
-      this.displayMode = nextMode;
-      this.emitDisplayMode();
-    }
-    const nextOut = globals && "toolOutput" in globals ? globals.toolOutput : this.bridge.toolOutput;
-    if (nextOut && nextOut !== this.lastBootstrapRef && isBootstrapPayload(nextOut)) {
-      this.lastBootstrapRef = nextOut;
-      if (this.bootstrapCb) {
-        this.bootstrapCb(nextOut);
-      } else {
-        this.pendingBootstrap = nextOut;
-      }
-    }
-  };
-
-  constructor(bridge: OpenAiWidgetBridge) {
-    this.bridge = bridge;
-    this.widget = createOpenAiWindowBridge({ openai: bridge });
-    initThemeController();
-    if (bridge.theme === "light" || bridge.theme === "dark") {
-      syncHostTheme(bridge.theme);
-    }
-    const initialMode = normalizeDisplayMode(bridge.displayMode);
-    if (initialMode) {
-      this.displayMode = initialMode;
-    }
-    if (isBootstrapPayload(bridge.toolOutput)) {
-      this.lastBootstrapRef = bridge.toolOutput;
-      this.pendingBootstrap = bridge.toolOutput;
-    }
-    this.capabilities = {
-      mode: "openai",
-      editorScheme: "copy",
-      canOpenFileInPane: false,
-      canUpdateModelContext: false,
-      canSendMessage: typeof bridge.sendFollowUpMessage === "function",
-      canOpenExternalLink: typeof bridge.openExternal === "function",
-      canCancelTasks: true,
-      canMutateLegions: true,
-      canToggleFullscreen: typeof bridge.requestDisplayMode === "function",
-    };
-    if (typeof window !== "undefined") {
-      window.addEventListener("openai:set_globals", this.onGlobalsEvent);
-    }
-  }
-
-  private emitDisplayMode(): void {
-    for (const cb of this.displayModeListeners) {
-      cb(this.displayMode, this.capabilities.canToggleFullscreen);
-    }
+  protected deliverBootstrap(payload: DashboardBootstrapPayload): void {
+    if (this.bootstrapCb) this.bootstrapCb(payload);
+    else this.pendingBootstrap = payload;
   }
 
   onBootstrap(cb: (payload: DashboardBootstrapPayload) => void): void {
@@ -693,12 +638,23 @@ class OpenAiWidgetDashboardClient implements DashboardClient {
     }
   }
 
-  private async callAppTool<T>(name: string, args: Record<string, unknown>): Promise<T> {
-    if (!this.bridge.callTool) {
-      throw new Error("OpenAI widget bridge callTool unavailable");
+  protected emitDisplayMode(): void {
+    for (const cb of this.displayModeListeners) {
+      cb(this.displayMode, this.capabilities.canToggleFullscreen);
     }
-    const raw = await this.widget.callTool(name, args);
-    return unwrapOpenAiToolResult<T>(name, raw);
+  }
+
+  getDisplayMode(): DisplayMode {
+    return this.displayMode;
+  }
+
+  onDisplayModeChange(
+    cb: (mode: DisplayMode, canToggleFullscreen: boolean) => void
+  ): () => void {
+    this.displayModeListeners.add(cb);
+    return () => {
+      this.displayModeListeners.delete(cb);
+    };
   }
 
   async listTasks(params: ListTasksParams): Promise<DashboardTasksResponse> {
@@ -790,6 +746,72 @@ class OpenAiWidgetDashboardClient implements DashboardClient {
       { ...req }
     );
   }
+}
+
+class OpenAiWidgetDashboardClient extends AppToolDashboardClient implements DashboardClient {
+  private readonly bridge: OpenAiWidgetBridge;
+  private readonly widget: ReturnType<typeof createOpenAiWindowBridge>;
+  private lastBootstrapRef: unknown = null;
+  capabilities: HostCapabilitiesSummary;
+
+  private readonly onGlobalsEvent = (event: Event) => {
+    const detail = (event as CustomEvent<{ globals?: Partial<OpenAiWidgetBridge> }>).detail;
+    const globals = detail?.globals;
+    const theme = globals?.theme ?? this.bridge.theme;
+    if (theme === "light" || theme === "dark") {
+      syncHostTheme(theme);
+    }
+    const nextMode = normalizeDisplayMode(globals?.displayMode ?? this.bridge.displayMode);
+    if (nextMode && nextMode !== this.displayMode) {
+      this.displayMode = nextMode;
+      this.emitDisplayMode();
+    }
+    const nextOut = globals && "toolOutput" in globals ? globals.toolOutput : this.bridge.toolOutput;
+    if (nextOut && nextOut !== this.lastBootstrapRef && isBootstrapPayload(nextOut)) {
+      this.lastBootstrapRef = nextOut;
+      this.deliverBootstrap(nextOut);
+    }
+  };
+
+  constructor(bridge: OpenAiWidgetBridge) {
+    super();
+    this.bridge = bridge;
+    this.widget = createOpenAiWindowBridge({ openai: bridge });
+    initThemeController();
+    if (bridge.theme === "light" || bridge.theme === "dark") {
+      syncHostTheme(bridge.theme);
+    }
+    const initialMode = normalizeDisplayMode(bridge.displayMode);
+    if (initialMode) {
+      this.displayMode = initialMode;
+    }
+    if (isBootstrapPayload(bridge.toolOutput)) {
+      this.lastBootstrapRef = bridge.toolOutput;
+      this.deliverBootstrap(bridge.toolOutput);
+    }
+    this.capabilities = {
+      mode: "openai",
+      editorScheme: "copy",
+      canOpenFileInPane: false,
+      canUpdateModelContext: false,
+      canSendMessage: typeof bridge.sendFollowUpMessage === "function",
+      canOpenExternalLink: typeof bridge.openExternal === "function",
+      canCancelTasks: true,
+      canMutateLegions: true,
+      canToggleFullscreen: typeof bridge.requestDisplayMode === "function",
+    };
+    if (typeof window !== "undefined") {
+      window.addEventListener("openai:set_globals", this.onGlobalsEvent);
+    }
+  }
+
+  protected async callAppTool<T>(name: string, args: Record<string, unknown>): Promise<T> {
+    if (!this.bridge.callTool) {
+      throw new Error("OpenAI widget bridge callTool unavailable");
+    }
+    const raw = await this.widget.callTool(name, args);
+    return unwrapOpenAiToolResult<T>(name, raw);
+  }
 
   async openFileInPane(): Promise<boolean> {
     return false;
@@ -827,19 +849,6 @@ class OpenAiWidgetDashboardClient implements DashboardClient {
     } catch {
       return false;
     }
-  }
-
-  getDisplayMode(): DisplayMode {
-    return this.displayMode;
-  }
-
-  onDisplayModeChange(
-    cb: (mode: DisplayMode, canToggleFullscreen: boolean) => void
-  ): () => void {
-    this.displayModeListeners.add(cb);
-    return () => {
-      this.displayModeListeners.delete(cb);
-    };
   }
 
   onCapabilitiesChange(): () => void {
@@ -936,17 +945,11 @@ function observeDashboardSize(app: EndogentClient): () => void {
   );
 }
 
-class McpAppDashboardClient implements DashboardClient {
+class McpAppDashboardClient extends AppToolDashboardClient implements DashboardClient {
   private readonly app: EndogentClient;
   private stopResize?: () => void;
   private nextMessageId = 0;
-  private bootstrapCb: ((payload: DashboardBootstrapPayload) => void) | null = null;
-  private pendingBootstrap: DashboardBootstrapPayload | null = null;
   private auxPaneSupported = true;
-  private displayMode: DisplayMode = "inline";
-  private readonly displayModeListeners = new Set<
-    (mode: DisplayMode, canToggleFullscreen: boolean) => void
-  >();
   private readonly capListeners = new Set<(caps: HostCapabilitiesSummary) => void>();
   capabilities: HostCapabilitiesSummary = {
     mode: "mcp",
@@ -961,18 +964,13 @@ class McpAppDashboardClient implements DashboardClient {
   };
 
   private constructor(app: EndogentClient) {
+    super();
     this.app = app;
   }
 
   private emitCapabilities(): void {
     for (const cb of this.capListeners) {
       cb(this.capabilities);
-    }
-  }
-
-  private emitDisplayMode(): void {
-    for (const cb of this.displayModeListeners) {
-      cb(this.displayMode, this.capabilities.canToggleFullscreen);
     }
   }
 
@@ -1016,7 +1014,7 @@ class McpAppDashboardClient implements DashboardClient {
     initThemeController();
     const app = createEndogentClient({
       transport: "postMessage",
-      appInfo: { name: "MarshAI Dashboard", version: "0.4.1" },
+      appInfo: { name: "MarshAI Dashboard", version },
       timeoutMs: 60_000,
       ...dashboardTransport(),
     });
@@ -1027,11 +1025,7 @@ class McpAppDashboardClient implements DashboardClient {
       const sc = result.structuredContent;
       if (isBootstrapPayload(sc)) {
         client.applyBootstrapEditorScheme(sc);
-        if (client.bootstrapCb) {
-          client.bootstrapCb(sc);
-        } else {
-          client.pendingBootstrap = sc;
-        }
+        client.deliverBootstrap(sc);
       }
     });
 
@@ -1066,16 +1060,7 @@ class McpAppDashboardClient implements DashboardClient {
     return client;
   }
 
-  onBootstrap(cb: (payload: DashboardBootstrapPayload) => void): void {
-    this.bootstrapCb = cb;
-    if (this.pendingBootstrap) {
-      const payload = this.pendingBootstrap;
-      this.pendingBootstrap = null;
-      cb(payload);
-    }
-  }
-
-  private async callAppTool<T>(name: string, args: Record<string, unknown>): Promise<T> {
+  protected async callAppTool<T>(name: string, args: Record<string, unknown>): Promise<T> {
     const { isError, structuredContent, content } = await this.app.callTool(name, args) as Metadata;
     return unwrapOpenAiToolResult<T>(name, { isError, structuredContent, content });
   }
@@ -1086,96 +1071,6 @@ class McpAppDashboardClient implements DashboardClient {
   ): Promise<boolean> {
     const result = await this.app.callTool(method, params) as Metadata;
     return !result.isError;
-  }
-
-  async listTasks(params: ListTasksParams): Promise<DashboardTasksResponse> {
-    return this.callAppTool<DashboardTasksResponse>("marshai_app_tasks", {
-      ...(params.status ? { status: params.status } : {}),
-      ...(params.executor ? { executor: params.executor } : {}),
-      ...(params.cwd ? { cwd: params.cwd } : {}),
-      ...(params.query ? { query: params.query } : {}),
-      ...(params.limit ? { limit: params.limit } : {}),
-    });
-  }
-
-  async getTaskDetail(taskId: string): Promise<DashboardTaskDetail> {
-    return this.callAppTool<DashboardTaskDetail>("marshai_app_task_detail", {
-      task_id: taskId,
-    });
-  }
-
-  async getTaskLog(params: GetLogParams): Promise<TaskLogResponse> {
-    return this.callAppTool<TaskLogResponse>("marshai_app_task_log", {
-      task_id: params.taskId,
-      ...(params.mode ? { mode: params.mode } : {}),
-      ...(params.cursorByte !== undefined ? { cursor_byte: params.cursorByte } : {}),
-      ...(params.beforeByte !== undefined ? { before_byte: params.beforeByte } : {}),
-      ...(params.maxBytes !== undefined ? { max_bytes: params.maxBytes } : {}),
-    });
-  }
-
-  async getTaskDiff(taskId: string): Promise<TaskGitDiffReport> {
-    return this.callAppTool<TaskGitDiffReport>("marshai_app_task_diff", {
-      task_id: taskId,
-    });
-  }
-
-  async getStats(params: GetStatsParams): Promise<TaskStatsReport> {
-    return this.callAppTool<TaskStatsReport>("marshai_app_stats", {
-      ...(params.since ? { since: params.since } : {}),
-      ...(params.executor ? { executor: params.executor } : {}),
-      ...(params.kind ? { kind: params.kind } : {}),
-      ...(params.cwd ? { cwd: params.cwd } : {}),
-    });
-  }
-
-  async getExecutors(options?: GetExecutorsParams): Promise<DashboardExecutorsResponse> {
-    return this.callAppTool<DashboardExecutorsResponse>("marshai_app_executors", executorParams(options));
-  }
-
-  async cancelTask(
-    taskId: string
-  ): Promise<{ ok: boolean; signal_sent: boolean; message: string; task: DashboardTaskItem }> {
-    return this.callAppTool("marshai_app_cancel", {
-      task_id: taskId,
-      confirm: true,
-    });
-  }
-
-  async listLegions(limit = 50): Promise<DashboardLegionsResponse> {
-    return this.callAppTool<DashboardLegionsResponse>("marshai_app_legions", { limit });
-  }
-
-  async getLegionOverview(legionId: string): Promise<LegionOverview> {
-    return this.callAppTool<LegionOverview>("marshai_app_legion_overview", {
-      legion_id: legionId,
-    });
-  }
-
-  async getLegionBoard(params: GetLegionBoardParams): Promise<DashboardLegionBoardResponse> {
-    return this.callAppTool<DashboardLegionBoardResponse>("marshai_app_legion_board", {
-      legion_id: params.legionId,
-      ...(params.channel ? { channel: params.channel } : {}),
-      ...(params.sinceSeq !== undefined ? { since_seq: params.sinceSeq } : {}),
-      ...(params.author ? { author: params.author } : {}),
-      ...(params.query ? { query: params.query } : {}),
-      ...(params.tag ? { tag: params.tag } : {}),
-      ...(params.limit ? { limit: params.limit } : {}),
-    });
-  }
-
-  async getLegionRaw(legionId: string, file: LegionRawFileKind): Promise<DashboardLegionRawResponse> {
-    return this.callAppTool<DashboardLegionRawResponse>("marshai_app_legion_raw", {
-      legion_id: legionId,
-      file,
-    });
-  }
-
-  async runLegionAction(req: LegionActionRequest): Promise<Record<string, unknown>> {
-    return this.callAppTool<Record<string, unknown>>(
-      "marshai_app_legion_action",
-      { ...req }
-    );
   }
 
   async openFileInPane(absPath: string, line?: number): Promise<boolean> {
@@ -1244,19 +1139,6 @@ class McpAppDashboardClient implements DashboardClient {
     } catch {
       return false;
     }
-  }
-
-  getDisplayMode(): DisplayMode {
-    return this.displayMode;
-  }
-
-  onDisplayModeChange(
-    cb: (mode: DisplayMode, canToggleFullscreen: boolean) => void
-  ): () => void {
-    this.displayModeListeners.add(cb);
-    return () => {
-      this.displayModeListeners.delete(cb);
-    };
   }
 
   onCapabilitiesChange(cb: (caps: HostCapabilitiesSummary) => void): () => void {

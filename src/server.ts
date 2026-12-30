@@ -423,6 +423,11 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
     }
   );
 
+  const effortOverride = EffortLevelSchema.optional().describe(
+    `Reasoning effort override (${EffortLevelSchema.options.join(", ")}). ` +
+    "Codex rejects max. Claude Code and Antigravity reject ultra and persistent. " +
+    "OpenCode forwards --variant, Cursor ignores effort, and custom templates can use {{effort}}."
+  );
   const marshaiRunInputSchema = {
     cwd: z.string().min(1).describe("Absolute path to the target repository or directory."),
     prompt: z.string().min(1).describe("Deterministic task specification for the executor."),
@@ -431,9 +436,7 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
       .optional()
       .describe("Profile name from config (defaults to config.defaultExecutor)."),
     model: z.string().optional().describe("Override model for this run."),
-    effort: EffortLevelSchema.optional().describe(
-      "Override reasoning/effort level (low, medium, high, xhigh, max, ultra, persistent)."
-    ),
+    effort: effortOverride,
     sandbox: z
       .enum(["read-only", "workspace-write", "danger-full-access"])
       .optional()
@@ -818,9 +821,7 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
             "Compatible executor profile override (must match the parent task's adapter, command, and session-isolation env such as CODEX_HOME)."
           ),
         model: z.string().optional().describe("Model override."),
-        effort: EffortLevelSchema.optional().describe(
-          "Reasoning/effort level override (low, medium, high, xhigh, max)."
-        ),
+        effort: effortOverride,
         worktree: z.boolean().optional().describe("Resume in the parent task's recorded Git worktree. Worktree tasks reuse it automatically."),
         skip_git_repo_check: z.boolean().optional(),
         use_output_schema: z.boolean().optional(),
@@ -927,9 +928,7 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
           .optional()
           .describe("Optional custom review focus instructions."),
         model: z.string().optional().describe("Model override."),
-        effort: EffortLevelSchema.optional().describe(
-          "Reasoning/effort level override (low, medium, high, xhigh, max)."
-        ),
+        effort: effortOverride,
         skip_git_repo_check: z.boolean().optional(),
         use_output_schema: z.boolean().optional(),
         wait_ms: z.number().int().min(0).optional(),

@@ -3,8 +3,8 @@ name: marshai
 description: >-
   Command and orchestration workflow for MarshAI — delegating deterministic
   coding, refactoring, and review tasks from any Commander agent (Antigravity,
-  Codex, Claude Code, Cursor) to swappable CLI executors (Codex, Claude Code,
-  Antigravity CLI) via the MarshAI MCP server. Use when bootstrapping MarshAI
+  Codex, Claude Code, Cursor, OpenCode) to configured CLI executors, including
+  custom adapters, via the MarshAI MCP server. Use when bootstrapping MarshAI
   on a host agent or dispatching implementation and review work.
 metadata:
   icon: military_tech
@@ -33,10 +33,10 @@ If they are **not** available, follow these 4 steps:
 
 2. **Preview Setup & Probe Executor CLIs**
    - Run `node <marshai-dir>/dist/index.js setup --dry-run` and `node <marshai-dir>/dist/index.js doctor`.
-   - `doctor` checks availability of all configured executor CLIs (`codex`, `claude`, `agy`).
+   - `doctor` checks the configured executor profiles.
 
 3. **Choose & Provision Executors (Never Assume Codex)**
-   - Present the `doctor` results to the user and ask which executor(s) they want to use and which profile should be the default (`codex`, `claude`, `antigravity`, or their `*-readonly` variants).
+   - Present the `doctor` results to the user and ask which executor(s) they want to use and which profile should be the default.
    - When helpful, recommend complementary pairing (for example, inside Codex highlight `antigravity` or `claude`; inside Antigravity highlight `codex` or `claude`).
    - If the user's chosen executor CLI is missing or unauthenticated, follow the **Executor CLI Install & Auth** section in [references/setup-guide.md](./references/setup-guide.md), then re-run `doctor`.
 
@@ -54,7 +54,7 @@ At session start or before routing a new task, call `marshai_list` (passing `che
   - Check the returned `strategy` object (`{ name, definition_path, workspace_path, installed }`).
   - If `strategy.name !== "none"` and `strategy.installed === true`, read `<strategy.definition_path>/STRATEGY.md` and follow that strategy's governance/verification rules, keeping any strategy-owned runtime artifacts strictly inside `<strategy.workspace_path>` (never polluting target repositories).
   - If `strategy.name === "none"` (or `installed === false`), operate using pure Core Commander → Executor mechanics below.
-- **Policy-Driven Routing**: Use `policy` (`strategy`, `rules`, `allowSelfDelegation`) alongside executor `role`, `tags`, `model`, and `effort` (`low` | `medium` | `high` | `xhigh` | `max` | `ultra` | `persistent`) to pick a `ready` profile.
+- **Policy-Driven Routing**: Use `policy` (`strategy`, `rules`, `allowSelfDelegation`) alongside executor `role`, `tags`, `model`, and `effort` (`low` | `medium` | `high` | `xhigh` | `max` | `ultra` | `persistent`) to pick a `ready` profile. Codex accepts `ultra` and `persistent` but rejects `max`. Claude Code and Antigravity accept `max` but reject `ultra` and `persistent`. OpenCode forwards effort as `--variant`. Cursor ignores it. Custom CLI templates can interpolate `{{effort}}`.
 - **Isolated Self-Delegation**: When `policy.allowSelfDelegation` is `true` and your own backing CLI is the right fit, still dispatch via `marshai_run` to keep planning context clean in an isolated worker session.
 - **Worker Identity & Recursion Guard**: Dispatched executors run with `MARSHAI_ROLE=executor`, `MARSHAI_TASK_ID`, `MARSHAI_DEPTH`, and a `[MarshAI Executor Context: ...]` prompt header. Nested `marshai_run` / `marshai_resume` / `marshai_review` calls inside executors are blocked at `MARSHAI_MAX_DEPTH` (default `1`).
 - **Read-Only vs Read-Write**: Use `*-readonly` profiles for inspections, audits, and second opinions, and read-write profiles for edits. Note that `codex-readonly` allows read-only shell commands (`git`, `rg`, tests), whereas `antigravity-readonly` and `claude-readonly` run in `plan` mode (file-read/search only, no Bash/shell; `marshai_review` automatically pre-collects bounded Git diffs for plan-mode reviewers).
@@ -72,14 +72,14 @@ Never forward raw conversational fragments. Always structure prompts using the 5
 Call `marshai_run` with:
 - `cwd`: absolute path to the repository root
 - `prompt`: compiled task specification
-- `worktree: true`: when running parallel tasks or isolating risky edits (Core creates a detached checkout under `<MARSHAI_HOME>/worktrees/<task_id>` for `codex`, `claude`, or `antigravity`, and `marshai_resume` reuses that verified checkout)
+- Use `worktree: true` for parallel tasks or risky edits with any adapter, including custom ones. Core passes a detached checkout under `<MARSHAI_HOME>/worktrees/<task_id>` as the executor’s `cwd`. Resume by `task_id` to reuse the verified checkout.
 - `wait_ms`: defaults to `30000` (pass `wait_ms: 0` when fanning out parallel tasks)
 
 When a task returns `status: "running"`, **never tight-poll `marshai_status` with `wait_ms: 0` or run `sleep` loops**:
 1. **Background shell wait (preferred when host supports async shell wakeup)**: Run `node <marshai-dir>/dist/index.js wait <task_id...>` (or `marshai wait <task_id...> [--any]`) in a background shell and end your turn (0 polling turns burned).
 2. **Long-wait fallback**: Call `marshai_status(task_id: "...", wait_ms: 120000)` to wait in a single call with MCP `notifications/progress` heartbeats.
-- Use `marshai_cancel` to abort an active background task.
-- When running parallel or long-running tasks in hosts that support MCP Apps (such as Antigravity), immediately call `marshai_dashboard` (e.g. `marshai_dashboard({ legion_id })` or `marshai_dashboard({ task_id })` as suggested by `open_board`) after creating a Legion or dispatching background tasks so the user has live right-pane visibility without polluting model context. In CLI/other hosts, run `marshai ui` for the read-only local web dashboard.
+- For a running standalone task, use `marshai steer <task_id> <instruction>` to redirect it or `marshai_cancel` to abort it. For human edits use `marshai takeover <task_id>`, inspect `marshai takeover status <task_id>`, then run `marshai takeover resume <task_id> [instruction]` once the human is done. Add `--no-continue` to release the checkout without launching another run.
+- When running parallel or long-running tasks in hosts that support MCP Apps (such as Antigravity), immediately call `marshai_dashboard` (e.g. `marshai_dashboard({ legion_id })` or `marshai_dashboard({ task_id })` as suggested by `open_board`) after creating a Legion or dispatching background tasks so the user has live right-pane visibility without polluting model context. In CLI/other hosts, run `marshai ui` for the read-only local web dashboard or `marshai ui --interactive` for local Legion actions.
 - For coordinated multi-agent legions with shared message boards, channels, shard groups, warm resumes, fork context, cross-adapter model switching with handoff context, active stall detection, and live health checks (`action="models", check_health: true`), use `marshai_mission` and `marshai_board`. Workers running inside a legion may call `marshai_board` (`read`/`post`) mid-task to collaborate directly while remaining blocked from nested task spawning. For zero-token wakeup on long waits, run `marshai legion wait <legion_id> --since <seq>` in a background shell. Custom CLI worker plugins can use `adapter: "custom"` in `config.json` with placeholder templates (`{{prompt}}`, `{{session_id}}`, `{{model}}`, `{{effort}}`, etc.) or `registerAdapter()`.
 
 As Commander, pass `legion_id` and `name` to `marshai_mission`. Use `action="steer"` with `instruction` for a running worker or `action="take_over"` for manual edits. For `waiting_for_human`, inspect `overview.humanInterventions` and get the requested human input before `action="resume_takeover"`. Pass the answer in `instruction` or set `continue_run: false` to release without continuing. Mentions and automatic DAG dispatch cannot wake the worker. An explicit DAG retry resolves only an inline reply. Authentication, workspace trust and deep takeovers require an explicit resume first.

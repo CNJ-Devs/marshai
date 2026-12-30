@@ -1,5 +1,6 @@
 // @vitest-environment happy-dom
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { MARSHAI_VERSION } from "../src/runtime.js";
 import { createDashboardClient } from "../ui/src/client";
 import { mockMcpHost } from "./ui-mcp-host";
 
@@ -29,7 +30,7 @@ it("initializes SEP-1865 in a Codex iframe before consulting its injected OpenAI
     expect(postMessage.mock.calls).toEqual([
       [{ jsonrpc: "2.0", id: expect.any(Number), method: "ui/initialize", params: {
         protocolVersion: "2026-01-26",
-        appInfo: { name: "MarshAI Dashboard", version: expect.any(String) },
+        appInfo: { name: "MarshAI Dashboard", version: MARSHAI_VERSION },
         appCapabilities: {},
       } }, "*"],
       [{ jsonrpc: "2.0", method: "ui/notifications/initialized", params: {} }, origin],
@@ -91,6 +92,50 @@ it("initializes SEP-1865 in a Codex iframe before consulting its injected OpenAI
   send({ method: "ui/notifications/host-context-changed", params: { theme: "dark" } });
   expect(document.documentElement.style.colorScheme).toBe("light");
   expect(vi.getTimerCount()).toBe(0);
+});
+
+it.each(["mcp", "openai"])("sends the same dashboard tool arguments over %s", async (mode) => {
+  const callTool = vi.fn((_name: unknown, _args: unknown) => ({ structuredContent: { ok: true } }));
+  if (mode === "mcp") {
+    mockMcpHost().request.mockImplementation((method, params) => {
+      expect(method).toBe("tools/call");
+      return callTool(params.name, params.arguments);
+    });
+  } else {
+    vi.stubGlobal("openai", { callTool });
+  }
+  const client = await createDashboardClient();
+  try {
+    expect(client.capabilities.mode).toBe(mode);
+    await client.listTasks({ status: "running", limit: 5 });
+    await client.getTaskDetail("t");
+    await client.getTaskLog({ taskId: "t", cursorByte: 0, maxBytes: 4096 });
+    await client.getTaskDiff("t");
+    await client.getStats({ kind: "review" });
+    await client.getExecutors({ checkHealth: true, force: true });
+    await client.cancelTask("t");
+    await client.listLegions();
+    await client.getLegionOverview("team");
+    await client.getLegionBoard({ legionId: "team", sinceSeq: 0 });
+    await client.getLegionRaw("team", "board");
+    await client.runLegionAction({ action: "post", legion_id: "team", text: "Hi" });
+    expect(callTool.mock.calls).toEqual([
+      ["marshai_app_tasks", { status: "running", limit: 5 }],
+      ["marshai_app_task_detail", { task_id: "t" }],
+      ["marshai_app_task_log", { task_id: "t", cursor_byte: 0, max_bytes: 4096 }],
+      ["marshai_app_task_diff", { task_id: "t" }],
+      ["marshai_app_stats", { kind: "review" }],
+      ["marshai_app_executors", { check_health: true, force: true }],
+      ["marshai_app_cancel", { task_id: "t", confirm: true }],
+      ["marshai_app_legions", { limit: 50 }],
+      ["marshai_app_legion_overview", { legion_id: "team" }],
+      ["marshai_app_legion_board", { legion_id: "team", since_seq: 0 }],
+      ["marshai_app_legion_raw", { legion_id: "team", file: "board" }],
+      ["marshai_app_legion_action", { action: "post", legion_id: "team", text: "Hi" }],
+    ]);
+  } finally {
+    client.dispose();
+  }
 });
 
 it("keeps long-running tools on SEP-1865 past the handshake deadline and rejects malformed results", async () => {

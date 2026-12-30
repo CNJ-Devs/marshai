@@ -120,6 +120,11 @@ describe("managed worktrees", () => {
     let teardown: (() => void) | undefined;
     vi.stubEnv("GIT_DIR", path.join(repo, ".git"));
     vi.stubEnv("GIT_INDEX_FILE", path.join(repo, ".git", "index"));
+    const globalConfig = path.join(home, "gitconfig");
+    fs.writeFileSync(globalConfig, "[commit]\n  gpgSign = true\n[gpg]\n  program = missing-test-signer\n");
+    vi.stubEnv("GIT_CONFIG_GLOBAL", globalConfig);
+    vi.stubEnv("GIT_AUTHOR_NAME", "Caller");
+    vi.stubEnv("GIT_COMMITTER_EMAIL", "caller@example.com");
     try {
       teardown = globalSetup({
         provide: (key: string, value: string) => {
@@ -129,11 +134,13 @@ describe("managed worktrees", () => {
       vi.unstubAllEnvs();
       expect(fs.existsSync(path.join(templateDir, ".git"))).toBe(true);
       expect(git(templateDir, "rev-parse", "--verify", "HEAD")).toMatch(/^[0-9a-f]{40}$/);
+      expect(git(templateDir, "log", "-1", "--format=%an <%ce>")).toBe("Test <test@example.com>");
       expect(git(repo, "rev-parse", "HEAD")).toBe(headBefore);
       expect(git(repo, "status", "--porcelain")).toBe(statusBefore);
     } finally {
       vi.unstubAllEnvs();
       teardown?.();
     }
+    expect(fs.existsSync(templateDir)).toBe(false);
   });
 });

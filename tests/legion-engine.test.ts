@@ -794,17 +794,26 @@ describe("LegionEngine & store safety", () => {
       expect(progressEvents.length).toBeGreaterThanOrEqual(1);
 
       // 6. Active background stall monitor posts deduplicated [stall] alert
-      engine.startStallMonitor(legion.legionId, {
-        intervalMs: 50,
-        thresholds: {
-          stuckWaitThresholdMs: 1,
-          coordinatorIdleThresholdMs: 999_999_999,
-          unansweredMentionThresholdMs: 999_999_999,
-          workingSilentThresholdMs: 999_999_999,
-        },
-      });
-      await new Promise((r) => setTimeout(r, 180));
-      engine.finishLegion(legion.legionId, "Done");
+      const stallChecks = vi.spyOn(engine, "checkStall");
+      vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
+      try {
+        engine.startStallMonitor(legion.legionId, {
+          intervalMs: 50,
+          thresholds: {
+            stuckWaitThresholdMs: 1,
+            coordinatorIdleThresholdMs: 999_999_999,
+            unansweredMentionThresholdMs: 999_999_999,
+            workingSilentThresholdMs: 999_999_999,
+          },
+        });
+        await vi.advanceTimersToNextTimerAsync();
+        await vi.advanceTimersToNextTimerAsync();
+        expect(stallChecks).toHaveBeenCalledTimes(2);
+        engine.finishLegion(legion.legionId, "Done");
+      } finally {
+        stallChecks.mockRestore();
+        vi.useRealTimers();
+      }
       const stallMsgs = engine
         .readBoard({ legionId: legion.legionId, author: "monitor" })
         .messages.filter((m) => m.tags.includes("stall"));

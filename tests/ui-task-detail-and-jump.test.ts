@@ -2,7 +2,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { act, createElement } from "react";
+import { act, createElement, StrictMode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { readTaskLogWindow } from "../src/ui/log-reader.js";
@@ -73,8 +73,9 @@ function log(id: string, text: string, cursor: number): TaskLogResponse {
   };
 }
 
-function dashboard(tasks: DashboardTaskItem[]) {
-  const counts = { total: 1, working: 1, waiting: 0, stopped: 0, killed: 0, messages: 0, doneCount: 0 };
+function dashboard(tasks: DashboardTaskItem[], legionStatus: "active" | "finished" | "empty" = "active") {
+  const working = legionStatus === "active" ? 1 : 0;
+  const counts = { total: 1, working, waiting: 0, stopped: 1 - working, killed: 0, messages: 0, doneCount: 0 };
   const client = {
     capabilities: { canOpenExternalLink: true, canMutateLegions: false },
     getDisplayMode: () => "inline", onDisplayModeChange: vi.fn(), onCapabilitiesChange: vi.fn(),
@@ -84,10 +85,12 @@ function dashboard(tasks: DashboardTaskItem[]) {
     getTaskDetail: vi.fn(async (id: string) => detail(tasks.find((t) => t.task_id === id) ?? task(id))),
     getTaskLog: vi.fn(async ({ taskId }: { taskId: string }) => log(taskId, `log ${taskId}`, 10)),
     listLegions: vi.fn(async () => ({
-      legions: ["Alpha", "Beta"].map((title) => ({ legion_id: title, title, status: "active", counts })),
+      legions: legionStatus === "empty" ? [] : ["Alpha", "Beta"].map((title) => ({
+        legion_id: title, title, status: legionStatus, counts,
+      })),
     })),
     getLegionOverview: vi.fn(async (id: string) => ({
-      legion: { legionId: id, title: id, status: "active", channels: [] }, counts,
+      legion: { legionId: id, title: id, status: legionStatus, channels: [] }, counts,
       members: [{ name: "worker", role: "worker", status: "working", currentTaskId: `${id}-job`, taskIds: [] }],
       recentScreenshots: [], stalls: [], latestMessages: [],
     })),
@@ -118,6 +121,69 @@ async function renderDetail(client: DashboardClient, item: DashboardTaskItem) {
     onBack: vi.fn(), onSelectTask: vi.fn(), onTaskChanged: vi.fn(), onToast: vi.fn(),
   })));
 }
+
+describe("Dashboard initial view", () => {
+  const activeTab = () => container.querySelector('.topbar-tabs [aria-selected="true"]')?.textContent;
+
+  it.each([
+    ["empty", false, "Legions"],
+    ["empty", true, "Tasks"],
+    ["finished", false, "Legions"],
+    ["finished", true, "Tasks"],
+    ["active", true, "Legions"],
+    ["unavailable", true, "Tasks"],
+  ] as const)("opens the expected tab with %s Legions and tasks=%s", async (state, hasTasks, expected) => {
+    const client = dashboard(hasTasks ? [task("first")] : [], state === "unavailable" ? "empty" : state);
+    const list = vi.mocked(client.listLegions);
+    if (state === "unavailable") list.mockRejectedValue(new Error("Cannot read Legions"));
+    await mountApp(client);
+    expect(activeTab()).toContain(expected);
+    expect(list).toHaveBeenCalledExactlyOnceWith(50);
+    expect(client.listTasks).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps an explicit Legions selection when the initial task list arrives late", async () => {
+    const client = dashboard([], "empty");
+    const pending = deferred<DashboardTasksResponse>();
+    vi.mocked(client.listTasks).mockReturnValueOnce(pending.promise);
+    await mountApp(client);
+    await click("Legions", ".topbar-tabs button");
+    await act(async () => pending.resolve(snapshot([task("late")])));
+    expect(activeTab()).toContain("Legions");
+  });
+
+  it("waits for the active Legion list across StrictMode effect replay", async () => {
+    const client = dashboard([task("first")]);
+    const list = vi.mocked(client.listLegions);
+    const page = await list.getMockImplementation()!();
+    const pending = deferred<typeof page>();
+    list.mockReturnValue(pending.promise);
+    await act(async () => root.render(createElement(StrictMode, null, createElement(App, { client }))));
+    await advance(1);
+    expect(client.listTasks).toHaveBeenCalled();
+    expect(activeTab()).toContain("Legions");
+    await act(async () => pending.resolve(page));
+    expect(activeTab()).toContain("Legions");
+    expect(container.querySelector(".legion-title")?.textContent).toBe("Alpha");
+  });
+
+  it("respects a host bootstrap while the initial Legion list is pending", async () => {
+    const client = dashboard([task("first")]);
+    const list = vi.mocked(client.listLegions);
+    const page = await list.getMockImplementation()!();
+    const pending = deferred<typeof page>();
+    list.mockReturnValueOnce(pending.promise);
+    await mountApp(client);
+    const [bootstrap] = vi.mocked(client.onBootstrap).mock.calls[0]!;
+    await act(async () => bootstrap({
+      initial_view: "tasks", initial_task_id: "first", initial_status: "all", initial_cwd: null,
+      server_mode: "mcp", snapshot: snapshot([task("first")]),
+    }));
+    await act(async () => pending.resolve(page));
+    expect(activeTab()).toContain("Tasks");
+    expect(container.querySelector(".detail-title")?.textContent).toBe("Task first");
+  });
+});
 
 describe("Legion task navigation", () => {
   it("opens an off-list worker before refresh resolves and returns to the same Legion and tab", async () => {

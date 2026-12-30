@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { initialDashboardView } from "../../src/ui/initial-view";
 import { createDashboardClient, type DashboardClient } from "./client";
 import { DropdownSelect } from "./components/DropdownSelect";
 import {
@@ -60,12 +61,13 @@ const NARROW_BREAKPOINT = 780;
 
 export const App: React.FC<{ client?: DashboardClient }> = ({ client: injectedClient }) => {
   const [client, setClient] = useState<DashboardClient | null>(null);
-  const [view, setView] = useState<MainView>("legions");
+  const [selectedView, setView] = useState<MainView | null>(null);
+  const view = selectedView ?? "legions";
   const [focusLegionRequest, setFocusLegionRequest] = useState<{
     legionId: string;
     nonce: number;
   } | null>(null);
-  const [legionActiveCount, setLegionActiveCount] = useState(0);
+  const [legionActiveCount, setLegionActiveCount] = useState<number | null>(null);
   const [legionWorkingCount, setLegionWorkingCount] = useState(0);
   const [statusFilter, setStatusFilter] = useState<TaskStatus | "all">("all");
   const [executorFilter, setExecutorFilter] = useState<string>("");
@@ -99,7 +101,6 @@ export const App: React.FC<{ client?: DashboardClient }> = ({ client: injectedCl
     return subscribeTheme((pref) => setThemePref(pref));
   }, []);
 
-  const bootstrappedRef = useRef(false);
   const focusNonceRef = useRef(0);
   const toastTimerRef = useRef<number | null>(null);
   const filters = useMemo(() => ({
@@ -167,7 +168,6 @@ export const App: React.FC<{ client?: DashboardClient }> = ({ client: injectedCl
       });
       c.onBootstrap((payload) => {
         if (!active) return;
-        bootstrappedRef.current = true;
         setView(payload.initial_view);
         if (payload.initial_legion_id) {
           focusNonceRef.current += 1;
@@ -212,24 +212,6 @@ export const App: React.FC<{ client?: DashboardClient }> = ({ client: injectedCl
           setStatsRefreshTick((v) => v + 1);
         }
       });
-      // In HTTP mode (no bootstrap push), land on Legions if active or workspace is fresh; otherwise Tasks.
-      void c
-        .listLegions(10)
-        .then((sw) => {
-          if (!active || bootstrappedRef.current) return;
-          const act = sw.legions.filter((s) => s.status === "active").length;
-          const wrk = sw.legions.reduce((acc, s) => acc + s.counts.working, 0);
-          setLegionActiveCount(act);
-          setLegionWorkingCount(wrk);
-          if (act === 0 && sw.legions.length === 0) {
-            setView((prev) => (prev === "legions" ? "tasks" : prev));
-          }
-        })
-        .catch(() => {
-          if (active && !bootstrappedRef.current) {
-            setView((prev) => (prev === "legions" ? "tasks" : prev));
-          }
-        });
       setClient(c);
     });
     return () => {
@@ -306,6 +288,12 @@ export const App: React.FC<{ client?: DashboardClient }> = ({ client: injectedCl
   useDashboardPolling(refreshWorkers, watchWorkers ? 2500 : null);
 
   const tasks = snapshot?.tasks ?? [];
+  // Reuse LegionView's first list response. A host bootstrap or tab click wins over late data.
+  useEffect(() => {
+    if (selectedView !== null || listLoading || legionActiveCount === null) return;
+    setView(initialDashboardView({ activeLegions: legionActiveCount, taskCount: tasks.length }));
+  }, [selectedView, listLoading, legionActiveCount, tasks.length]);
+
   const selectedIndex = tasks.findIndex((t) => t.task_id === selectedTaskId);
   const selectedTask = selectedIndex >= 0 ? tasks[selectedIndex]! : null;
   const hasActiveFilters = Boolean(
@@ -551,7 +539,7 @@ export const App: React.FC<{ client?: DashboardClient }> = ({ client: injectedCl
               >
                 <CrownIcon size={11} />
                 <span>Legions</span>
-                {legionActiveCount > 0 && <span className="chip-count">{legionActiveCount}</span>}
+                {legionActiveCount !== null && legionActiveCount > 0 && <span className="chip-count">{legionActiveCount}</span>}
               </button>
               <button
                 type="button"
@@ -692,6 +680,7 @@ export const App: React.FC<{ client?: DashboardClient }> = ({ client: injectedCl
               refreshTick={legionRefreshTick}
               onRefreshingChange={setLegionRefreshing}
               onLegionsMeta={handleLegionsMeta}
+              onLoadError={() => setLegionActiveCount((count) => count ?? 0)}
               onJumpToTask={handleJumpToTask}
               onToast={showToast}
             />
