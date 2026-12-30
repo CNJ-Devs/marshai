@@ -150,6 +150,37 @@ it("keeps the selected Legion through an empty filter and a background refresh",
   expect(find(".legion-card.selected .task-card-title").textContent).toBe("beta");
 });
 
+it("refreshes an explicitly focused off-page Legion until the user selects another", async () => {
+  const { client, render } = await mount({ ids: ["newest"], working: 0 });
+  const page = await client.listLegions();
+  page.legions[0]!.status = "finished";
+  client.listLegions.mockResolvedValue(page);
+  await render({ legionId: "older-active", nonce: 1 });
+  await click("Board");
+  await act(async () => { vi.advanceTimersByTime(4000); });
+  expect(client.getLegionOverview).toHaveBeenLastCalledWith("older-active");
+  expect(client.getLegionBoard).toHaveBeenLastCalledWith(expect.objectContaining({ legionId: "older-active" }));
+  expect(find("h2.legion-title").textContent).toBe("older-active");
+  expect(find(".board-feed").textContent).toContain("older-active post 1");
+  await switchLegion("newest");
+  await act(async () => { vi.advanceTimersByTime(4000); });
+  expect(find("h2.legion-title").textContent).toBe("newest");
+});
+
+it("retries an off-page focus after a transient error and releases it when the Legion is gone", async () => {
+  const { client, render } = await mount({ working: 0 });
+  client.getLegionBoard.mockRejectedValueOnce(new Error("Board unavailable"));
+  await render({ legionId: "off-page", nonce: 1 });
+  expect(find(".callout.err").textContent).toContain("Board unavailable");
+  await act(async () => { vi.advanceTimersByTime(4000); });
+  expect(find("h2.legion-title").textContent).toBe("off-page");
+  client.getLegionOverview.mockRejectedValueOnce(new Error("Legion not found: off-page"));
+  await act(async () => { vi.advanceTimersByTime(4000); });
+  await act(async () => { vi.advanceTimersByTime(4000); });
+  expect(find("h2.legion-title").textContent).toBe("alpha");
+  expect(find(".callout.err")).toBeNull();
+});
+
 it("reserves scrollbar space on the mounted Legion panes and separates the collapsed preview from the header", async () => {
   await mount({ narrow: false });
   loadStyles();

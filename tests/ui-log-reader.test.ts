@@ -19,6 +19,102 @@ afterEach(() => {
 });
 
 describe("UI bounded log reader", () => {
+  it("holds the very first partial JSONL row until its newline arrives", () => {
+    const logPath = path.join(makeTempDir(), "output.log");
+    const row = JSON.stringify({
+      type: "item.completed", item: { id: "first", type: "agent_message", text: "你好" },
+    });
+    const bytes = Buffer.from(row + "\r\n");
+    const split = bytes.indexOf("好") + 1;
+    fs.writeFileSync(logPath, bytes.subarray(0, split));
+    const tail = readTaskLogWindow({ logPath, isRunning: true });
+    expect(tail).toMatchObject({ start_byte: 0, end_byte: 0, next_cursor_byte: 0, raw_lines: [], events: [] });
+    fs.appendFileSync(logPath, bytes.subarray(split));
+    const next = readTaskLogWindow({ logPath, isRunning: true, cursorByte: tail.next_cursor_byte });
+    expect(next.raw_lines).toEqual([{ line_number: 1, text: row }]);
+    expect(next.events).toMatchObject([{ id: "first", title: "你好" }]);
+    expect(next.next_cursor_byte).toBe(bytes.length);
+  });
+
+  it.each(["both", "raw", "timeline"] as const)("pages a 600-line burst without gaps in %s mode", (mode) => {
+    const logPath = path.join(makeTempDir(), "output.log");
+    const rows = Array.from({ length: 600 }, (_, i) => `行 ${i}`);
+    const prefix = "previous\n";
+    const bytes = Buffer.from(prefix + rows.join("\r\n") + "\r\n");
+    fs.writeFileSync(logPath, bytes);
+    let cursor = prefix.length;
+    const limit = mode === "raw" ? 400 : 250;
+    for (let i = 0; i < rows.length; i += limit) {
+      const page = readTaskLogWindow({ logPath, cursorByte: cursor, mode, isRunning: true });
+      const expected = rows.slice(i, i + limit);
+      expect(page.start_byte).toBe(cursor);
+      expect(page.raw_lines.map((line) => line.text)).toEqual(mode === "timeline" ? [] : expected);
+      expect(page.events.map((event) => event.title)).toEqual(mode === "raw" ? [] : expected);
+      cursor += Buffer.byteLength(expected.join("\r\n") + "\r\n");
+      expect(page.end_byte).toBe(cursor);
+      expect(page.next_cursor_byte).toBe(cursor);
+    }
+    expect(cursor).toBe(bytes.length);
+    const tail = readTaskLogWindow({ logPath, mode });
+    expect(tail.start_byte).toBe(bytes.length - Buffer.byteLength(rows.slice(-limit).join("\r\n") + "\r\n"));
+  });
+
+  it("keeps a terminal row spanning a byte boundary intact and flushes its unterminated tail", () => {
+    const logPath = path.join(makeTempDir(), "output.log");
+    const first = "a".repeat(4094) + "\n";
+    const last = "终点";
+    fs.writeFileSync(logPath, first + last);
+    const page = readTaskLogWindow({ logPath, cursorByte: 0, maxBytes: 4096 });
+    expect(page.next_cursor_byte).toBe(first.length);
+    expect(page.raw_lines).toHaveLength(1);
+    const end = readTaskLogWindow({ logPath, cursorByte: page.next_cursor_byte, maxBytes: 4096 });
+    expect(end.raw_lines).toEqual([{ line_number: 1, text: last }]);
+    expect(end.next_cursor_byte).toBe(end.file_size);
+  });
+
+  it("keeps multi-event JSONL rows together when they exceed a page's combined event budget", () => {
+    const logPath = path.join(makeTempDir(), "output.log");
+    const rows = ["first", "second"].map((name) => JSON.stringify({
+      type: "assistant",
+      message: { content: Array.from({ length: 6 }, (_, i) => ({ type: "text", text: `${name} ${i}` })) },
+    }));
+    fs.writeFileSync(logPath, rows.join("\n") + "\n");
+    const split = Buffer.byteLength(rows[0]! + "\n");
+    const first = readTaskLogWindow({ logPath, cursorByte: 0, maxEvents: 10 });
+    const last = readTaskLogWindow({ logPath, maxEvents: 10 });
+    expect(first.next_cursor_byte).toBe(split);
+    expect(last.start_byte).toBe(split);
+    expect(first.events.map((event) => event.title)).toEqual(Array.from({ length: 6 }, (_, i) => `first ${i}`));
+    expect(last.events.map((event) => event.title)).toEqual(Array.from({ length: 6 }, (_, i) => `second ${i}`));
+    expect(first.events_truncated || last.events_truncated).toBe(false);
+  });
+
+  it("makes bounded backward progress across a 300,001-byte line", () => {
+    const logPath = path.join(makeTempDir(), "output.log");
+    fs.writeFileSync(logPath, "x".repeat(300_000) + "\n");
+    const tail = readTaskLogWindow({ logPath });
+    expect(tail.end_byte).toBe(300_001);
+    expect(tail.start_byte).toBe(300_001 - 256 * 1024);
+    expect(tail.has_more_before).toBe(true);
+    expect(tail.raw_truncated).toBe(true);
+    expect(tail.events_truncated).toBe(true);
+    expect(tail.raw_lines).toMatchObject([{ truncated: true }]);
+    const earlier = readTaskLogWindow({ logPath, beforeByte: tail.start_byte });
+    expect(earlier).toMatchObject({ start_byte: 0, end_byte: tail.start_byte, has_more_before: false });
+    expect(earlier.raw_lines).toMatchObject([{ truncated: true }]);
+  });
+
+  it("keeps a full row that begins exactly at the tail window boundary", () => {
+    const logPath = path.join(makeTempDir(), "output.log");
+    const row = "x".repeat(4095);
+    fs.writeFileSync(logPath, `old\n${row}\n`);
+    const tail = readTaskLogWindow({ logPath, maxBytes: 4096, isRunning: true });
+    expect(tail.start_byte).toBe(4);
+    expect(tail.raw_lines).toEqual([{ line_number: 1, text: row }]);
+    expect(tail.raw_truncated).toBe(false);
+    expect(tail.events_truncated).toBe(false);
+  });
+
   it("aligns incremental polling to newline boundaries while running so JSONL never tears", () => {
     const dir = makeTempDir();
     const logPath = path.join(dir, "output.log");

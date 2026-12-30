@@ -40,60 +40,42 @@ function clampWindowBytes(requested?: number): number {
   return Math.max(4096, Math.min(Math.floor(requested), MAX_LOG_WINDOW_BYTES));
 }
 
-function alignBufferToNewlineStart(buffer: Buffer): { sliced: Buffer; skippedBytes: number } {
-  const nl = buffer.indexOf(0x0a);
-  if (nl === -1) {
-    return { sliced: Buffer.alloc(0), skippedBytes: buffer.length };
+function limitLines(buffer: Buffer, limit: number, fromStart: boolean): Buffer {
+  if (fromStart) {
+    let end = 0;
+    for (let i = 0; i < limit; i++) {
+      const nl = buffer.indexOf(0x0a, end);
+      if (nl < 0) return buffer;
+      end = nl + 1;
+    }
+    return buffer.subarray(0, end);
   }
-  return { sliced: buffer.subarray(nl + 1), skippedBytes: nl + 1 };
+
+  let start = buffer.length;
+  if (buffer[start - 1] === 0x0a) start--;
+  for (let i = 0; i < limit; i++) {
+    if (start <= 0) return buffer;
+    start = buffer.lastIndexOf(0x0a, start - 1);
+  }
+  return buffer.subarray(start + 1);
 }
 
-function alignBufferToNewlineEnd(buffer: Buffer): Buffer {
-  const lastNl = buffer.lastIndexOf(0x0a);
-  if (lastNl === -1) {
-    return Buffer.alloc(0);
-  }
-  return buffer.subarray(0, lastNl + 1);
-}
-
-function tailLineOffset(buffer: Buffer, maxLines: number): number {
-  let end = buffer.length;
-  if (buffer[end - 1] === 0x0a) end--;
-  for (let i = 0; i < maxLines; i++) {
-    if (end <= 0) return 0;
-    end = buffer.lastIndexOf(0x0a, end - 1);
-  }
-  return end + 1;
-}
-
-function toRawLines(text: string, maxLines = 400): { lines: RawLogLine[]; truncated: boolean } {
-  if (!text) return { lines: [], truncated: false };
-  const split = text.replace(/\r\n/g, "\n").split("\n");
-  if (split.at(-1) === "") split.pop();
-  const truncated = split.length > maxLines;
-  const visible = truncated ? split.slice(-maxLines) : split;
-  const baseLine = split.length - visible.length + 1;
-  return {
-    lines: visible.map((raw, i) => {
-      if (raw.length <= MAX_RAW_LINE_CHARS) {
-        return { line_number: baseLine + i, text: raw };
-      }
-      return {
-        line_number: baseLine + i,
-        text: `${raw.slice(0, MAX_RAW_LINE_CHARS)} … [truncated ${raw.length - MAX_RAW_LINE_CHARS} chars]`,
-        truncated: true,
-      };
-    }),
-    truncated,
-  };
+function toRawLines(text: string): RawLogLine[] {
+  const lines = text.replace(/\r\n/g, "\n").split("\n");
+  if (lines.at(-1) === "") lines.pop();
+  return lines.map((raw, i) => {
+    if (raw.length <= MAX_RAW_LINE_CHARS) return { line_number: i + 1, text: raw };
+    return {
+      line_number: i + 1,
+      text: `${raw.slice(0, MAX_RAW_LINE_CHARS)} … [truncated ${raw.length - MAX_RAW_LINE_CHARS} chars]`,
+      truncated: true,
+    };
+  });
 }
 
 /**
- * Reads a bounded window of a task's `output.log` without loading the entire file into memory.
- * Supports:
- * - Initial tail load (omit `cursorByte` & `beforeByte`)
- * - Incremental polling (`cursorByte`, aligned to `\n` while running so JSONL lines never tear)
- * - Backward history pagination (`beforeByte`)
+ * Poll forward from cursorByte, or read back from beforeByte (default EOF).
+ * Only rows larger than the byte budget may require multiple bounded fragments.
  */
 export function readTaskLogWindow(params: {
   logPath: string | null;
@@ -107,45 +89,7 @@ export function readTaskLogWindow(params: {
   maxRawLines?: number;
 }): TaskLogWindow {
   const mode: LogReadMode = params.mode ?? "both";
-  if (!params.logPath) {
-    return {
-      exists: false,
-      file_size: 0,
-      mtime_ms: null,
-      start_byte: 0,
-      end_byte: 0,
-      next_cursor_byte: 0,
-      has_more_before: false,
-      incremental: false,
-      mode,
-      events: [],
-      events_truncated: false,
-      in_flight_count: 0,
-      raw_lines: [],
-      raw_truncated: false,
-    };
-  }
-
-  const stat = statSafeRegularFile(params.logPath);
-  if (!stat) {
-    return {
-      exists: false,
-      file_size: 0,
-      mtime_ms: null,
-      start_byte: 0,
-      end_byte: 0,
-      next_cursor_byte: 0,
-      has_more_before: false,
-      incremental: false,
-      mode,
-      events: [],
-      events_truncated: false,
-      in_flight_count: 0,
-      raw_lines: [],
-      raw_truncated: false,
-    };
-  }
-
+  const stat = params.logPath ? statSafeRegularFile(params.logPath) : null;
   const maxBytes = clampWindowBytes(params.maxBytes);
   const isIncremental =
     typeof params.cursorByte === "number" &&
@@ -157,43 +101,17 @@ export function readTaskLogWindow(params: {
     Number.isFinite(params.beforeByte) &&
     params.beforeByte > 0;
 
-  let readStart = 0;
-  let readEnd = stat.size;
-  let shouldSkipFirstPartial = false;
-
-  if (isIncremental) {
-    const cursor = Math.min(Math.floor(params.cursorByte!), stat.size);
-    if (cursor === stat.size) {
-      return {
-        exists: true,
-        file_size: stat.size,
-        mtime_ms: stat.mtimeMs,
-        start_byte: cursor,
-        end_byte: cursor,
-        next_cursor_byte: cursor,
-        has_more_before: cursor > 0,
-        incremental: true,
-        mode,
-        events: [],
-        events_truncated: false,
-        in_flight_count: 0,
-        raw_lines: [],
-        raw_truncated: false,
-      };
-    }
-    readStart = cursor;
-    readEnd = Math.min(stat.size, cursor + maxBytes);
-  } else if (isBackward) {
-    readEnd = Math.min(Math.floor(params.beforeByte!), stat.size);
-    readStart = Math.max(0, readEnd - maxBytes);
-    shouldSkipFirstPartial = readStart > 0;
-  } else {
-    readEnd = stat.size;
-    readStart = Math.max(0, stat.size - maxBytes);
-    shouldSkipFirstPartial = readStart > 0;
-  }
-
-  const range = readFileByteRange(params.logPath, readStart, readEnd - readStart);
+  const size = stat?.size ?? 0;
+  const readEnd = isBackward ? Math.min(Math.floor(params.beforeByte!), size) : size;
+  const readStart = isIncremental
+    ? Math.min(Math.floor(params.cursorByte!), size)
+    : Math.max(0, readEnd - maxBytes);
+  // Inspect the preceding byte so a window starting exactly on a line boundary keeps that row.
+  const lookBehind = readStart > 0 ? 1 : 0;
+  const readLength = Math.min(readEnd - readStart, maxBytes);
+  const range = stat && params.logPath
+    ? readFileByteRange(params.logPath, readStart - lookBehind, readLength + lookBehind)
+    : null;
   if (!range) {
     return {
       exists: false,
@@ -203,7 +121,7 @@ export function readTaskLogWindow(params: {
       end_byte: 0,
       next_cursor_byte: 0,
       has_more_before: false,
-      incremental: isIncremental,
+      incremental: !!stat && isIncremental,
       mode,
       events: [],
       events_truncated: false,
@@ -213,88 +131,73 @@ export function readTaskLogWindow(params: {
     };
   }
 
-  let effectiveStart = readStart;
-  let working = range.buffer;
-
-  if (shouldSkipFirstPartial) {
-    const aligned = alignBufferToNewlineStart(working);
-    effectiveStart += aligned.skippedBytes;
-    working = aligned.sliced;
-  }
-
-  let effectiveEnd = readStart + range.buffer.length;
-  // While the executor is still writing, hold back any trailing incomplete line until the next poll.
-  if (params.isRunning && working.length > 0 && working[working.length - 1] !== 0x0a) {
-    const trimmed = alignBufferToNewlineEnd(working);
-    if (trimmed.length === 0 && isIncremental && range.fileSize - effectiveStart < maxBytes) {
-      return {
-        exists: true,
-        file_size: range.fileSize,
-        mtime_ms: range.mtimeMs,
-        start_byte: effectiveStart,
-        end_byte: effectiveStart,
-        next_cursor_byte: effectiveStart,
-        has_more_before: effectiveStart > 0,
-        incremental: true,
-        mode,
-        events: [],
-        events_truncated: false,
-        in_flight_count: 0,
-        raw_lines: [],
-        raw_truncated: false,
-      };
-    }
-    if (trimmed.length > 0) {
-      effectiveEnd = effectiveStart + trimmed.length;
-      working = trimmed;
+  const startsMidLine = lookBehind > 0 && range.buffer[0] !== 0x0a;
+  let availableStart = Math.min(range.fileSize, readStart);
+  let available = range.buffer.subarray(lookBehind);
+  const atEof = readStart + available.length >= range.fileSize;
+  if (!isIncremental && startsMidLine) {
+    const nl = available.indexOf(0x0a);
+    // A single oversized row must still move the history cursor back by a bounded fragment.
+    if (nl >= 0 && nl + 1 < available.length) {
+      availableStart += nl + 1;
+      available = available.subarray(nl + 1);
     }
   }
 
-  // A byte window can contain more rows than either view can show. Keep that prefix pageable.
-  if (mode === "both" && !isIncremental) {
-    const limit = Math.min(params.maxRawLines ?? 400, params.maxEvents ?? DEFAULT_MAX_EVENTS);
-    const skipped = limit > 0 ? tailLineOffset(working, limit) : 0;
-    effectiveStart += skipped;
-    working = working.subarray(skipped);
+  // The file can grow between the initial stat and read. Only terminal EOF seals a row without LF.
+  if ((atEof && params.isRunning) || (!atEof && !isBackward)) {
+    const complete = available.lastIndexOf(0x0a) + 1;
+    const oversized = isIncremental && !atEof && complete === 0 && available.length === maxBytes;
+    if (!oversized) available = available.subarray(0, complete);
   }
 
-  const text = working.toString("utf8");
-  const parsed =
-    mode === "raw"
-      ? {
-          events: [] as TimelineEvent[],
-          events_truncated: false,
-          in_flight_count: 0,
-          latest_usage: undefined,
-        }
-      : parseLogText(text, {
-          adapter: params.adapter,
-          maxEvents: params.maxEvents ?? DEFAULT_MAX_EVENTS,
-          // Disjoint byte windows need distinct parser-generated IDs (e.g. raw_1).
-          startLine: effectiveStart + 1,
-        });
-  for (const event of parsed.events) event.line_number -= effectiveStart;
+  const maxEvents = Math.max(1, Math.floor(params.maxEvents ?? DEFAULT_MAX_EVENTS));
+  const maxRawLines = Math.max(1, Math.floor(params.maxRawLines ?? 400));
+  let limit = mode === "raw" ? maxRawLines : mode === "timeline" ? maxEvents : Math.min(maxRawLines, maxEvents);
+  for (;;) {
+    const window = limitLines(available, limit, isIncremental);
+    const start = availableStart + (isIncremental ? 0 : available.length - window.length);
+    const end = start + window.length;
+    const text = window.toString("utf8");
+    const parsed = mode === "raw" ? undefined : parseLogText(text, {
+      adapter: params.adapter,
+      maxEvents,
+      // Disjoint byte windows need distinct parser-generated IDs (e.g. raw_1).
+      startLine: start + 1,
+    });
+    // One Claude JSONL row can expand to several events. Keep whole rows pageable until
+    // only an indivisible row remains, in which case the parser reports truncation.
+    if (parsed?.events_truncated) {
+      const count = text.split("\n").length - Number(text.endsWith("\n"));
+      if (count > 1) {
+        limit = Math.ceil(count / 2);
+        continue;
+      }
+    }
 
-  const rawResult =
-    mode === "timeline"
-      ? { lines: [] as RawLogLine[], truncated: false }
-      : toRawLines(text, params.maxRawLines ?? 400);
+    for (const event of parsed?.events ?? []) event.line_number -= start;
+    const rawLines = mode === "timeline" ? [] : toRawLines(text);
+    const partialStart = window.length > 0 && startsMidLine && start === readStart;
+    const partialEnd = window.length > 0 && end < range.fileSize && window.at(-1) !== 0x0a;
+    if (partialStart && rawLines.length) rawLines[0]!.truncated = true;
+    if (partialEnd && rawLines.length) rawLines.at(-1)!.truncated = true;
 
-  return {
-    exists: true,
-    file_size: range.fileSize,
-    mtime_ms: range.mtimeMs,
-    start_byte: effectiveStart,
-    end_byte: effectiveEnd,
-    next_cursor_byte: effectiveEnd,
-    has_more_before: effectiveStart > 0,
-    incremental: isIncremental,
-    mode,
-    events: parsed.events,
-    events_truncated: parsed.events_truncated,
-    in_flight_count: parsed.in_flight_count,
-    ...(parsed.latest_usage ? { latest_usage: parsed.latest_usage } : {}),
-    raw_lines: rawResult.lines,
-    raw_truncated: rawResult.truncated,
-  };
+    return {
+      exists: true,
+      file_size: range.fileSize,
+      mtime_ms: range.mtimeMs,
+      start_byte: start,
+      end_byte: end,
+      next_cursor_byte: end,
+      has_more_before: start > 0,
+      incremental: isIncremental,
+      mode,
+      events: parsed?.events ?? [],
+      events_truncated: !!parsed && (parsed.events_truncated || partialStart || partialEnd),
+      in_flight_count: parsed?.in_flight_count ?? 0,
+      ...(parsed?.latest_usage ? { latest_usage: parsed.latest_usage } : {}),
+      raw_lines: rawLines,
+      raw_truncated: mode !== "timeline" && (partialStart || partialEnd),
+    };
+  }
 }

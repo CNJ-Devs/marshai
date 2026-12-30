@@ -6,6 +6,7 @@ import type {
   DashboardTaskItem,
   RawLogLine,
   TaskGitDiffReport,
+  TaskLogResponse,
   TimelineEvent,
 } from "../types";
 import { useDashboardPolling } from "../useDashboardPolling";
@@ -61,11 +62,9 @@ interface TaskDetailProps {
   onToast: (message: string, tone?: "info" | "success" | "error") => void;
 }
 
-function mergeEvents(existing: TimelineEvent[], incoming: TimelineEvent[]): TimelineEvent[] {
-  if (incoming.length === 0) return existing;
-  const next = [...existing];
+function mergeEvents(incoming: TimelineEvent[]): TimelineEvent[] {
+  const next: TimelineEvent[] = [];
   const indexById = new Map<string, number>();
-  next.forEach((ev, idx) => indexById.set(ev.id, idx));
 
   for (const ev of incoming) {
     const found = indexById.get(ev.id);
@@ -88,8 +87,30 @@ function mergeEvents(existing: TimelineEvent[], incoming: TimelineEvent[]): Time
   return next;
 }
 
-function offsetLines<T extends { line_number: number }>(lines: T[], offset: number): T[] {
-  return lines.map((line) => ({ ...line, line_number: line.line_number + offset }));
+function combineLogPages(pages: TaskLogResponse[]) {
+  const events: TimelineEvent[] = [];
+  const rawLines: RawLogLine[] = [];
+  for (const page of pages) {
+    const offset = rawLines.at(-1)?.line_number ?? 0;
+    for (const event of page.events) events.push({ ...event, line_number: event.line_number + offset });
+    for (const line of page.raw_lines) rawLines.push({ ...line, line_number: line.line_number + offset });
+  }
+  return { events: mergeEvents(events), rawLines };
+}
+
+function appendLogPage(pages: TaskLogResponse[], page: TaskLogResponse, limits: { events: number; lines: number }) {
+  // Evict whole windows so both views can page back from the same byte boundary.
+  let events = page.events.length;
+  let lines = page.raw_lines.length;
+  let first = pages.length;
+  while (first > 0) {
+    const previous = pages[first - 1]!;
+    events += previous.events.length;
+    lines += previous.raw_lines.length;
+    if (events > limits.events || lines > limits.lines) break;
+    first--;
+  }
+  return [...pages.slice(first), page];
 }
 
 const EventRow: React.FC<{
@@ -189,22 +210,12 @@ const TaskPane: React.FC<TaskDetailProps & { taskId: string }> = ({
   const [outputMode, setOutputMode] = useState<"rendered" | "raw" | null>(null);
 
   // Log state (Activity + Raw)
-  const [events, setEvents] = useState<TimelineEvent[]>([]);
-  const [rawLines, setRawLines] = useState<RawLogLine[]>([]);
-  const [logMeta, setLogMeta] = useState<{
-    fileSize: number;
-    startByte: number;
-    nextCursorByte: number;
-    hasMoreBefore: boolean;
-    eventsTruncated: boolean;
-    inFlightCount: number;
-    exists: boolean;
-  }>({
+  const [logPages, setLogPages] = useState<TaskLogResponse[]>([]);
+  const { events, rawLines } = useMemo(() => combineLogPages(logPages), [logPages]);
+  const startByte = logPages[0]?.start_byte ?? 0;
+  const [logMeta, setLogMeta] = useState({
     fileSize: 0,
-    startByte: 0,
     nextCursorByte: 0,
-    hasMoreBefore: false,
-    eventsTruncated: false,
     inFlightCount: 0,
     exists: true,
   });
@@ -225,7 +236,6 @@ const TaskPane: React.FC<TaskDetailProps & { taskId: string }> = ({
   const [triaging, setTriaging] = useState(false);
 
   const cursorRef = useRef<number | null>(null);
-  const lineCountRef = useRef(0);
   const logLimitsRef = useRef({ events: 400, lines: 800 });
   const logRequestRef = useRef<{ flush: boolean } | null>(null);
   const logScrollRef = useRef<HTMLDivElement | null>(null);
@@ -234,6 +244,7 @@ const TaskPane: React.FC<TaskDetailProps & { taskId: string }> = ({
     ? taskSummary
     : detail?.task ?? taskSummary;
   const isRunning = currentTask?.status === "running";
+  const wasRunning = useRef(isRunning);
 
   useEffect(() => {
     activeTaskIdRef.current = taskId;
@@ -292,61 +303,42 @@ const TaskPane: React.FC<TaskDetailProps & { taskId: string }> = ({
     const isCurrent = () => activeTaskIdRef.current === reqTaskId && logRequestRef.current === request;
     if (!opts.incremental) setLogLoading(true);
     try {
+      const cursorByte = opts.incremental ? cursorRef.current ?? undefined : undefined;
       const res = await client.getTaskLog({
         taskId: reqTaskId,
         mode: "both",
-        cursorByte: opts.incremental && cursorRef.current !== null ? cursorRef.current : undefined,
+        cursorByte,
         beforeByte: opts.beforeByte,
       });
       if (!isCurrent()) return;
-      // Line numbers restart in each bounded byte window, including any truncated prefix.
-      const lineCount = res.raw_lines.at(-1)?.line_number ?? 0;
       if (opts.beforeByte !== undefined) {
         setAutoFollow(false);
         logLimitsRef.current.events += res.events.length;
         logLimitsRef.current.lines += res.raw_lines.length;
-        setEvents((prev) => mergeEvents(res.events, offsetLines(prev, lineCount)));
-        setRawLines((prev) => [...res.raw_lines, ...offsetLines(prev, lineCount)]);
-        lineCountRef.current += lineCount;
-        setLogMeta((prev) => ({
-          ...prev,
-          startByte: Math.min(prev.startByte, res.start_byte),
-          hasMoreBefore: res.has_more_before,
-          fileSize: res.file_size,
-          exists: res.exists,
-        }));
-      } else if (opts.incremental) {
-        if (res.events.length > 0 || res.raw_lines.length > 0) {
-          const offset = lineCountRef.current;
-          const incoming = offsetLines(res.events, offset);
-          const lines = offsetLines(res.raw_lines, offset);
-          const { events: eventLimit, lines: lineLimit } = logLimitsRef.current;
-          setEvents((prev) => mergeEvents(prev, incoming).slice(-eventLimit));
-          setRawLines((prev) => [...prev, ...lines].slice(-lineLimit));
-          lineCountRef.current += lineCount;
-        }
-        cursorRef.current = res.next_cursor_byte;
-        setLogMeta((prev) => ({
-          ...prev,
-          fileSize: res.file_size,
-          nextCursorByte: res.next_cursor_byte,
-          inFlightCount: res.in_flight_count,
-          exists: res.exists,
-        }));
+        setLogPages((prev) => [res, ...prev]);
+        setLogMeta((prev) => ({ ...prev, fileSize: res.file_size, exists: res.exists }));
       } else {
-        setEvents(res.events);
-        setRawLines(res.raw_lines);
-        lineCountRef.current = lineCount;
+        if (cursorByte === undefined) {
+          setLogPages([res]);
+        } else if (res.events.length || res.raw_lines.length) {
+          const limits = { ...logLimitsRef.current };
+          setLogPages((prev) => appendLogPage(prev, res, limits));
+        }
         cursorRef.current = res.next_cursor_byte;
         setLogMeta({
           fileSize: res.file_size,
-          startByte: res.start_byte,
           nextCursorByte: res.next_cursor_byte,
-          hasMoreBefore: res.has_more_before,
-          eventsTruncated: res.events_truncated,
           inFlightCount: res.in_flight_count,
           exists: res.exists,
         });
+        // A terminal backlog may span several byte or row windows after polling stops.
+        if (
+          (!wasRunning.current || res.status !== "running") &&
+          res.next_cursor_byte > (cursorByte ?? 0) &&
+          res.next_cursor_byte < res.file_size
+        ) {
+          request.flush = true;
+        }
       }
       setLogError(null);
     } catch (err) {
@@ -360,7 +352,6 @@ const TaskPane: React.FC<TaskDetailProps & { taskId: string }> = ({
     }
   };
 
-  const wasRunning = useRef(isRunning);
   useEffect(() => {
     const finished = wasRunning.current && !isRunning;
     wasRunning.current = isRunning;
@@ -390,7 +381,7 @@ const TaskPane: React.FC<TaskDetailProps & { taskId: string }> = ({
     if (el) {
       el.scrollTop = el.scrollHeight;
     }
-  }, [events.length, rawLines.length, autoFollow, isRunning, activeTab]);
+  }, [logPages, autoFollow, isRunning, activeTab]);
 
   // On-demand Git diff loader (guarded against stale task switches)
   const loadDiff = async () => {
@@ -1151,15 +1142,15 @@ const TaskPane: React.FC<TaskDetailProps & { taskId: string }> = ({
               </div>
             </div>
 
-            {logMeta.hasMoreBefore && (
+            {logPages[0]?.has_more_before && (
               <div className="load-earlier-row">
                 <button
                   type="button"
                   className="btn xs ghost"
                   disabled={logLoading}
-                  onClick={() => void fetchLogWindow({ beforeByte: logMeta.startByte })}
+                  onClick={() => void fetchLogWindow({ beforeByte: startByte })}
                 >
-                  Load earlier events ({formatBytes(logMeta.startByte)} before cursor)
+                  Load earlier events ({formatBytes(startByte)} before cursor)
                 </button>
               </div>
             )}
@@ -1191,7 +1182,7 @@ const TaskPane: React.FC<TaskDetailProps & { taskId: string }> = ({
           <div className="log-tab">
             <div className="log-toolbar">
               <div className="muted xs mono">
-                {formatBytes(logMeta.startByte)}–{formatBytes(logMeta.nextCursorByte)} /{" "}
+                {formatBytes(startByte)}–{formatBytes(logMeta.nextCursorByte)} /{" "}
                 {formatBytes(logMeta.fileSize)}
               </div>
               <div className="log-toolbar-right">
@@ -1226,15 +1217,15 @@ const TaskPane: React.FC<TaskDetailProps & { taskId: string }> = ({
               </div>
             </div>
 
-            {logMeta.hasMoreBefore && (
+            {logPages[0]?.has_more_before && (
               <div className="load-earlier-row">
                 <button
                   type="button"
                   className="btn xs ghost"
                   disabled={logLoading}
-                  onClick={() => void fetchLogWindow({ beforeByte: logMeta.startByte })}
+                  onClick={() => void fetchLogWindow({ beforeByte: startByte })}
                 >
-                  Load earlier bytes ({formatBytes(logMeta.startByte)} earlier)
+                  Load earlier bytes ({formatBytes(startByte)} earlier)
                 </button>
               </div>
             )}
