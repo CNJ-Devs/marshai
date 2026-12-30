@@ -1,8 +1,8 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
-import { saveTask } from "../src/store.js";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { CorruptTaskMetadataError, getTaskPaths, saveTask } from "../src/store.js";
 import type { TaskRecord } from "../src/types.js";
 import { formatCompactTaskOutcome, waitForTasks } from "../src/wait.js";
 
@@ -54,10 +54,29 @@ function makeRecord(
 }
 
 afterEach(() => {
+  vi.restoreAllMocks();
+  vi.useRealTimers();
   for (const dir of tempDirs.splice(0)) {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+function startWatchedWait(timeoutMs = 0, pollIntervalMs = 25) {
+  vi.useFakeTimers();
+  const home = makeTempDir();
+  const record = makeRecord(home, "tsk_watched", "running");
+  const { metaPath } = getTaskPaths(record.taskId, home);
+  const close = vi.fn();
+  let notify!: () => void;
+  vi.spyOn(fs, "watch").mockImplementation((_dir, listener) => {
+    notify = () => (listener as fs.WatchListener<string>)("change", "meta.json");
+    return { on: vi.fn(), close } as unknown as fs.FSWatcher;
+  });
+  const wait = waitForTasks({
+    taskIds: [record.taskId], marshaiHome: home, timeoutMs, pollIntervalMs,
+  });
+  return { home, record, metaPath, wait, notify, close };
+}
 
 describe("waitForTasks", () => {
   it("returns immediately for terminal tasks and omits log_tail on clean structured completion", async () => {
@@ -164,6 +183,91 @@ describe("waitForTasks", () => {
     await expect(
       waitForTasks({ taskIds: ["tsk_missing"], marshaiHome: home })
     ).rejects.toThrow(/Task not found: tsk_missing/);
+  });
+
+  it.each(["missing", "corrupt"])("rejects an unlimited wait after repeated %s metadata", async problem => {
+    const { metaPath, wait, close } = startWatchedWait();
+    if (problem === "missing") fs.unlinkSync(metaPath);
+    else fs.writeFileSync(metaPath, "{");
+    vi.advanceTimersByTime(75);
+    if (problem === "missing") await expect(wait).rejects.toThrow("Task not found: tsk_watched");
+    else await expect(wait).rejects.toBeInstanceOf(CorruptTaskMetadataError);
+    expect(close).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("retries a vanished file between lookup and read but propagates other metadata errors", async () => {
+    const { wait, notify, close } = startWatchedWait();
+    const denied = Object.assign(new Error("metadata denied"), { code: "EACCES" });
+    vi.spyOn(fs, "readFileSync")
+      .mockImplementationOnce(() => { throw Object.assign(new Error("gone"), { code: "ENOENT" }); })
+      .mockImplementationOnce(() => { throw denied; });
+    notify();
+    expect(close).not.toHaveBeenCalled();
+    notify();
+    await expect(wait).rejects.toBe(denied);
+    expect(close).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("rejects missing metadata at the deadline instead of returning a stale running task", async () => {
+    const { wait, metaPath, close } = startWatchedWait(10);
+    fs.unlinkSync(metaPath);
+    vi.advanceTimersByTime(10);
+    await expect(wait).rejects.toThrow("Task not found: tsk_watched");
+    expect(close).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("allows transient metadata gaps despite watch bursts and resets retries on recovery", async () => {
+    const { home, record, metaPath, wait, notify, close } = startWatchedWait();
+    for (let gap = 0; gap < 2; gap++) {
+      fs.unlinkSync(metaPath);
+      for (let event = 0; event < 10; event++) notify();
+      vi.advanceTimersByTime(50);
+      expect(close).not.toHaveBeenCalled();
+      saveTask(record, home);
+      notify();
+    }
+    saveTask({ ...record, status: "completed" }, home);
+    notify();
+    await expect(wait).resolves.toMatchObject({ timedOut: false, tasks: [{ status: "completed" }] });
+    expect(close).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each(["completion", "timeout"])("rejects log read errors during %s and releases the wait", async trigger => {
+    const { home, record, wait, notify, close } = startWatchedWait(10);
+    const read = fs.readFileSync;
+    const failure = new Error("log read failed");
+    vi.spyOn(fs, "readFileSync").mockImplementation((file, options) => {
+      if (file === record.logPath) throw failure;
+      return read(file, options);
+    });
+    if (trigger === "completion") {
+      saveTask({ ...record, status: "failed" }, home);
+      notify();
+    } else {
+      vi.advanceTimersByTime(10);
+    }
+    await expect(wait).rejects.toBe(failure);
+    expect(close).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each(["completion", "timeout"])("settles a persisted wait on %s after the signed timer limit", async trigger => {
+    const { home, record, wait, notify, close } = startWatchedWait(2_147_483_650, 2_147_483_647);
+    await vi.advanceTimersByTimeAsync(2_147_483_649);
+    expect(close).not.toHaveBeenCalled();
+    if (trigger === "completion") {
+      saveTask({ ...record, status: "completed" }, home);
+      notify();
+    } else {
+      vi.advanceTimersByTime(1);
+    }
+    await expect(wait).resolves.toMatchObject({ timedOut: trigger === "timeout" });
+    expect(close).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it("exposes worktree_path only when worktreePathVerified is true and keeps unverified paths diagnostic", () => {

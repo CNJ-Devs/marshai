@@ -30,6 +30,7 @@ import {
 import { assertSafeTaskId, resolveSafeTaskFile } from "./ui/safe-fs.js";
 import { createTaskDir, createTaskId, derivePromptPreview, getTaskPaths, listTasksDetailed, loadTask, readLogTail, saveTask, saveTaskPrompt, type CorruptTaskEntry } from "./store.js";
 import { isTerminalStatus, waitForTasks } from "./wait.js";
+import { MAX_TIMER_MS, scheduleTimeout } from "./timers.js";
 import {
   assertSafeWorktreesRoot, captureExecutionBaseline, createLeasedWorktree, finalizeExecutionSnapshot,
   GIT_LOCATION_ENV_KEYS, resolveRepoRoot, stripGitLocationEnv, validateManagedWorktree, worktreeGit,
@@ -179,7 +180,7 @@ function startProgressHeartbeat(
     progress += 1;
   };
   emit(true);
-  const timer = setInterval(() => emit(false), Math.max(10, intervalMs));
+  const timer = setInterval(() => emit(false), Math.min(MAX_TIMER_MS, Math.max(10, intervalMs)));
   timer.unref();
   return () => clearInterval(timer);
 }
@@ -300,7 +301,7 @@ interface ActiveExecution {
   cancelled: boolean;
   timedOut: boolean;
   finalizing: boolean;
-  timeoutTimer?: NodeJS.Timeout;
+  cancelTimeout?: () => void;
   killTimer?: NodeJS.Timeout;
   completion: Promise<TaskRecord>;
 }
@@ -462,35 +463,21 @@ async function assertGroupStopped(taskId: string, pid: number): Promise<void> {
   throw new Error(`Cannot confirm that task "${taskId}" process group ${pid} stopped. Inspect it before continuing.`);
 }
 
-function waitWithRace(
+async function waitWithRace(
   completion: Promise<TaskRecord>,
   waitMs: number,
   getCurrent: () => TaskRecord
 ): Promise<TaskRecord> {
-  if (waitMs <= 0) return Promise.resolve(getCurrent());
-  return new Promise<TaskRecord>((resolve) => {
-    let settled = false;
-    const timer = setTimeout(() => {
-      if (settled) return;
-      settled = true;
-      resolve(getCurrent());
-    }, waitMs);
-
-    completion.then(
-      (finalRecord) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        resolve(finalRecord);
-      },
-      () => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        resolve(getCurrent());
-      }
-    );
+  if (waitMs <= 0) return getCurrent();
+  const result = await new Promise<TaskRecord | undefined>((resolve) => {
+    const cancelTimeout = scheduleTimeout(() => resolve(undefined), waitMs);
+    const finish = (record?: TaskRecord) => {
+      cancelTimeout();
+      resolve(record);
+    };
+    completion.then(finish, () => finish());
   });
+  return result ?? getCurrent();
 }
 
 /** Spawns, tracks, persists, and supervises executor CLI invocations. */
@@ -519,6 +506,12 @@ export class TaskRunner {
   private resolveTask(taskId: string, home: string): TaskRecord | null {
     const cached = this.unsavedTerminal.get(taskId);
     return cached ? structuredClone(cached) : loadTask(taskId, home);
+  }
+
+  private requireTask(taskId: string, home: string): TaskRecord {
+    const task = this.resolveTask(taskId, home);
+    if (!task) throw new Error(`Task not found: ${taskId}`);
+    return task;
   }
 
   private failReservedStartup(taskId: string, error: unknown, rollbackWorktree: boolean): TaskRecord | null {
@@ -1011,7 +1004,7 @@ export class TaskRunner {
     const { instruction, waitMs, timeoutMs, onProgress } = params;
     if (!instruction.trim() || instruction.includes("\0")) throw new Error("A non-empty steering instruction is required.");
     for (const [name, value] of Object.entries({ waitMs, timeoutMs })) {
-      if (value !== undefined && (!Number.isInteger(value) || value < 0 || value > 2_147_483_647)) {
+      if (value !== undefined && (!Number.isInteger(value) || value < 0 || value > MAX_TIMER_MS)) {
         throw new Error(`Invalid ${name}. Expected a non-negative integer within the timer range.`);
       }
     }
@@ -1146,16 +1139,15 @@ export class TaskRunner {
   ): Promise<{ task: TaskRecord; isActive: boolean }> {
     const home = this.home();
     const activeEntry = this.active.get(taskId);
+    const current = this.requireTask(taskId, home);
     if (activeEntry) {
-      const current = this.resolveTask(taskId, home);
       if (waitMs <= 0) {
-        if (!current) throw new Error(`Task not found: ${taskId}`);
         return { task: current, isActive: true };
       }
-      const startedAtMs = current ? Date.parse(current.createdAt) || Date.now() : Date.now();
+      const startedAtMs = Date.parse(current.createdAt) || Date.now();
       const stopHeartbeat = startProgressHeartbeat(
         taskId,
-        current?.executor ?? "executor",
+        current.executor,
         startedAtMs,
         this.progressIntervalMs,
         onProgress
@@ -1164,7 +1156,7 @@ export class TaskRunner {
         const task = await waitWithRace(
           activeEntry.completion,
           waitMs,
-          () => this.resolveTask(taskId, home) as TaskRecord
+          () => this.requireTask(taskId, home)
         );
         return { task, isActive: this.active.has(taskId) };
       } finally {
@@ -1172,9 +1164,7 @@ export class TaskRunner {
       }
     }
 
-    const rawExisting = this.resolveTask(taskId, home);
-    if (!rawExisting) throw new Error(`Task not found: ${taskId}`);
-    const existing = this.reconcileTaskRecord(rawExisting);
+    const existing = this.reconcileTaskRecord(current);
     if (isTerminalStatus(existing.status) || waitMs <= 0) return { task: existing, isActive: this.isDetachedActive(existing) };
 
     const startedAtMs = Date.parse(existing.createdAt) || Date.now();
@@ -1198,7 +1188,7 @@ export class TaskRunner {
     } finally {
       stopHeartbeat();
     }
-    const latest = this.reconcileTaskRecord(this.resolveTask(taskId, home) ?? existing);
+    const latest = this.reconcileTaskRecord(this.requireTask(taskId, home));
     return { task: latest, isActive: this.isDetachedActive(latest) };
   }
 
@@ -1437,7 +1427,7 @@ export class TaskRunner {
       };
     }
 
-    const waitForExit = () => waitWithRace(entry.completion, 2000, () => this.resolveTask(taskId, home) as TaskRecord);
+    const waitForExit = () => waitWithRace(entry.completion, 2000, () => this.requireTask(taskId, home));
     if (entry.finalizing || (!this.processGroup && (entry.child.exitCode !== null || entry.child.signalCode !== null))) {
       const task = await entry.completion;
       return { task, signalSent: false, message: `Task "${taskId}" is already finishing (status: ${task.status}).` };
@@ -1759,7 +1749,7 @@ export class TaskRunner {
       if (execution.finalizing || !this.active.has(input.taskId)) return;
       execution.finalizing = true;
 
-      clearTimeout(execution.timeoutTimer);
+      execution.cancelTimeout?.();
       if (execution.killTimer) clearTimeout(execution.killTimer);
       // A descendant can ignore TERM and close its pipes before the group leader exits.
       if (this.processGroup && (execution.cancelled || execution.timedOut)) {
@@ -1860,7 +1850,7 @@ export class TaskRunner {
         else finalize(null, err);
       });
       if (input.timeoutMs > 0) {
-        execution.timeoutTimer = setTimeout(() => {
+        execution.cancelTimeout = scheduleTimeout(() => {
           if (execution.finalizing) return;
           execution.timedOut = true;
           signalExecutor(child, "SIGTERM", this.processGroup);
@@ -1870,8 +1860,7 @@ export class TaskRunner {
             }
           }, 5000);
           execution.killTimer.unref();
-        }, input.timeoutMs);
-        execution.timeoutTimer.unref();
+        }, input.timeoutMs, { ref: false });
       }
       // Ignore EPIPE when the executor exits before consuming stdin.
       child.stdin?.on("error", () => {});
@@ -1882,7 +1871,7 @@ export class TaskRunner {
       if (earlyClose !== undefined) finalize(earlyClose.code);
       else if (ioError) failRuntimeIo(ioError);
     } catch (err) {
-      clearTimeout(execution.timeoutTimer);
+      execution.cancelTimeout?.();
       logStream?.destroy();
       if (logFd !== undefined) fs.closeSync(logFd);
       await terminateAndReap(child, this.processGroup);

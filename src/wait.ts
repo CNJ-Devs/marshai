@@ -14,6 +14,7 @@ import {
   readLogTail,
 } from "./store.js";
 import type { GitSnapshot, TaskRecord } from "./types.js";
+import { MAX_TIMER_MS, scheduleTimeout } from "./timers.js";
 
 export type WaitMode = "all" | "any";
 
@@ -199,17 +200,7 @@ export function formatCompactTaskOutcome(
   return outcome;
 }
 
-function tryReloadTask(taskId: string, home: string): TaskRecord | null {
-  try {
-    return loadTask(taskId, home);
-  } catch (err) {
-    // Allow brief transient parse races if a writer is replacing metadata concurrently.
-    if (err instanceof CorruptTaskMetadataError) {
-      return null;
-    }
-    throw err;
-  }
-}
+const MAX_MISSED_POLLS = 3;
 
 /** Waits for one or more persisted MarshAI tasks to finish using fs.watch plus a low-frequency fallback timer. */
 export async function waitForTasks(
@@ -222,7 +213,7 @@ export async function waitForTasks(
 
   const mode: WaitMode = options.mode ?? "all";
   const timeoutMs = options.timeoutMs ?? 0;
-  const pollIntervalMs = Math.max(25, options.pollIntervalMs ?? 500);
+  const pollIntervalMs = Math.min(MAX_TIMER_MS, Math.max(25, options.pollIntervalMs ?? 500));
   const staleGraceMs = options.staleGraceMs ?? DEFAULT_DEAD_TASK_GRACE_MS;
   const home = options.marshaiHome ?? getMarshaiHome();
 
@@ -281,87 +272,81 @@ export async function waitForTasks(
     return buildResult(false);
   }
 
-  return new Promise<WaitTasksResult>((resolve, reject) => {
-    let settled = false;
-    const watchers: fs.FSWatcher[] = [];
-    let pollTimer: NodeJS.Timeout | undefined;
-    let timeoutTimer: NodeJS.Timeout | undefined;
+  const missedPolls = new Map<string, number>();
+  type RefreshSource = "watch" | "poll" | "timeout";
+  const reload = (id: string, source: RefreshSource) => {
+    // One metadata replacement can produce many watch events. Only consecutive
+    // poll misses consume retries, and a deadline must never return stale state.
+    const misses = (missedPolls.get(id) ?? 0) + 1;
+    const retry = source === "watch" || (source === "poll" && misses < MAX_MISSED_POLLS);
+    let record: TaskRecord | null = null;
+    try {
+      record = loadTask(id, home);
+    } catch (err) {
+      const transient = err instanceof CorruptTaskMetadataError || (err as NodeJS.ErrnoException)?.code === "ENOENT";
+      if (!retry || !transient) throw err;
+    }
+    if (record) {
+      missedPolls.delete(id);
+      records.set(id, maybeReconcile(record));
+    } else if (!retry) {
+      throw new Error(`Task not found: ${id}`);
+    } else if (source === "poll") {
+      missedPolls.set(id, misses);
+    }
+  };
 
-    const cleanup = () => {
-      for (const watcher of watchers) {
+  const watchers: fs.FSWatcher[] = [];
+  let pollTimer: NodeJS.Timeout | undefined;
+  let cancelTimeout: (() => void) | undefined;
+  try {
+    const timedOut = await new Promise<boolean>((resolve, reject) => {
+      let settled = false;
+      const refresh = (source: RefreshSource, targetIds = uniqueIds) => {
+        if (settled) return;
         try {
-          watcher.close();
-        } catch {
-          // Ignore already-closed watchers.
-        }
-      }
-      if (pollTimer) {
-        clearInterval(pollTimer);
-      }
-      if (timeoutTimer) {
-        clearTimeout(timeoutTimer);
-      }
-    };
-
-    const finish = (timedOut: boolean) => {
-      if (settled) {
-        return;
-      }
-      settled = true;
-      cleanup();
-      resolve(buildResult(timedOut));
-    };
-
-    const refresh = (targetIds: string[] = uniqueIds) => {
-      if (settled) {
-        return;
-      }
-      for (const id of targetIds) {
-        const current = records.get(id);
-        if (current && isTerminalStatus(current.status)) {
-          continue;
-        }
-        try {
-          const reloaded = tryReloadTask(id, home);
-          if (reloaded) records.set(id, maybeReconcile(reloaded));
+          for (const id of targetIds) {
+            if (!isTerminalStatus(records.get(id)!.status)) reload(id, source);
+          }
+          const done = isDone();
+          if (done || source === "timeout") {
+            settled = true;
+            resolve(!done);
+          }
         } catch (err) {
           settled = true;
-          cleanup();
           reject(err);
-          return;
+        }
+      };
+
+      for (const id of uniqueIds) {
+        if (isTerminalStatus(records.get(id)!.status)) continue;
+        const { taskDir } = getTaskPaths(id, home);
+        try {
+          const watcher = fs.watch(taskDir, () => refresh("watch", [id]));
+          watchers.push(watcher);
+          watcher.on("error", () => {});
+        } catch {
+          // Fallback interval handles environments without fs.watch support.
         }
       }
-      if (isDone()) {
-        finish(false);
-      }
-    };
 
-    for (const id of uniqueIds) {
-      const current = records.get(id);
-      if (current && isTerminalStatus(current.status)) {
-        continue;
+      // Keep standalone CLI waits alive even when every filesystem watcher fails.
+      pollTimer = setInterval(() => refresh("poll"), pollIntervalMs);
+      if (timeoutMs > 0) {
+        cancelTimeout = scheduleTimeout(() => refresh("timeout"), timeoutMs, { ref: false });
       }
-      const { taskDir } = getTaskPaths(id, home);
+    });
+    return buildResult(timedOut);
+  } finally {
+    clearInterval(pollTimer);
+    cancelTimeout?.();
+    for (const watcher of watchers) {
       try {
-        const watcher = fs.watch(taskDir, () => refresh([id]));
-        watcher.on("error", () => {
-          // Fallback interval still refreshes state cleanly.
-        });
-        watchers.push(watcher);
+        watcher.close();
       } catch {
-        // Fallback interval handles environments without fs.watch support.
+        // Ignore already-closed watchers.
       }
     }
-
-    // Keep standalone CLI waits alive even when every filesystem watcher fails.
-    pollTimer = setInterval(() => refresh(), pollIntervalMs);
-
-    if (timeoutMs > 0) {
-      timeoutTimer = setTimeout(() => {
-        refresh();
-        finish(true);
-      }, timeoutMs);
-      timeoutTimer.unref();
-    }
-  });
+  }
 }

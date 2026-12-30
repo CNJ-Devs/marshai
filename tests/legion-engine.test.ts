@@ -75,6 +75,39 @@ describe("LegionEngine & store safety", () => {
     expect(dashboard.getBootstrapPayload().legions_summary.active).toBe(1);
   });
 
+  it.each(["present", "missing", "corrupt"])("records completion once after multiple days with %s worker metadata", async metadata => {
+    const home = makeTempDir();
+    const child = new FakeChildProcess();
+    const runner = new TaskRunner({ marshaiHome: home, spawnFn: () => child as unknown as ChildProcess });
+    const engine = new LegionEngine({ marshaiHome: home, runner });
+    const { legion: { legionId } } = engine.createLegion({ title: "Long run", cwd: home });
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    try {
+      const { tasks: [task] } = await engine.addWorker({ legionId, name: "builder", brief: "Build", waitMs: 0 });
+      const { metaPath } = getTaskPaths(task.taskId, home);
+      if (metadata === "missing") fs.unlinkSync(metaPath);
+      if (metadata === "corrupt") fs.writeFileSync(metaPath, "{");
+      await vi.advanceTimersByTimeAsync(2 * 86_400_000 + 1);
+      expect(runner.isActive(task.taskId)).toBe(true);
+      child.stdout.end('{"thread_id":"ses_long"}\n');
+      child.stderr.end();
+      child.exitCode = 0;
+      child.emit("close", 0);
+      await runner.awaitCompletion(task.taskId);
+      await engine.flushBackgroundWatchers();
+      expect(engine.getStatus(legionId).members.find(member => member.name === "builder")).toMatchObject({
+        status: "waiting", lastTaskId: task.taskId, sessionId: "ses_long",
+      });
+      const events = engine.readBoard({ legionId, author: "builder" }).messages;
+      expect(events.filter(event => event.kind === "completion")).toMatchObject([{ taskId: task.taskId }]);
+    } finally {
+      vi.useRealTimers();
+      if (child.exitCode === null) child.kill();
+      await engine.flushBackgroundWatchers();
+      engine.dispose();
+    }
+  });
+
   it("defaults legacy Legion metadata to mission on read and preserves explicit kinds in dashboard lists", () => {
     const home = makeTempDir();
     const engine = new LegionEngine({ marshaiHome: home, runner: new TaskRunner({ marshaiHome: home }) });

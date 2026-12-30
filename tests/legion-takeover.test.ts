@@ -505,8 +505,8 @@ describe("Commander handoff and steering", () => {
     });
     const continuation = session ? resume : run;
     continuation.mockResolvedValueOnce(next);
-    let settle!: (value: { task: TaskRecord; isActive: boolean }) => void;
-    const wait = vi.spyOn(runner, "waitForTask").mockImplementation(() => new Promise(resolve => { settle = resolve; }));
+    let settle!: (value: TaskRecord) => void;
+    const wait = vi.spyOn(runner, "awaitCompletion").mockImplementation(() => new Promise(resolve => { settle = resolve; }));
     const steered = await engine.steerMember({ ...target, instruction: "Keep the patch", timeoutMs: 7000 });
     expect(steered.mode).toBe(session ? "interrupt_resume" : "interrupt_fallback_run");
     expect(continuation).toHaveBeenLastCalledWith(expect.objectContaining({
@@ -519,9 +519,9 @@ describe("Commander handoff and steering", () => {
       status: "working", currentTaskId: next.taskId, lastTaskId: next.taskId, sessionId: "new-session",
       taskIds: [parent.taskId, next.taskId],
     });
-    expect(wait).toHaveBeenCalledWith(next.taskId, expect.any(Number));
+    expect(wait).toHaveBeenCalledWith(next.taskId);
     const terminal = record(home, cwd, { ...next, status: "completed", result: blocked() });
-    settle({ task: terminal, isActive: false });
+    settle(terminal);
     await engine.flushBackgroundWatchers();
     await engine.completeWorkerTask(target.legionId, target.name, cancelled);
     expect(member()).toMatchObject({ status: "waiting_for_human", lastTaskId: next.taskId });
@@ -533,7 +533,7 @@ describe("Commander handoff and steering", () => {
     const task = await add();
     const steer = vi.spyOn(runner, "steer").mockRejectedValueOnce(new Error("Cannot interrupt"))
       .mockResolvedValueOnce({ task, mode: "native", resumed_with_session: false, git_index_lock_detected: false });
-    const wait = vi.spyOn(runner, "waitForTask");
+    const wait = vi.spyOn(runner, "awaitCompletion");
     const request = { ...target, instruction: "Preserve edits", waitMs: 100, timeoutMs: 4000 };
     await expect(engine.steerMember(request)).rejects.toThrow("Cannot interrupt");
     expect(member().handoffOwner).toBeUndefined();
