@@ -250,6 +250,14 @@ export function buildRouteHandlers(service) {
         }),
     },
     {
+      path: "/api/quotas",
+      method: "GET",
+      handler: async (data = {}) =>
+        service.getQuotas({
+          force: data.force === true || data.force === "true" || data.force === "1" || data.force === 1,
+        }),
+    },
+    {
       path: "/api/commanders",
       method: "GET",
       handler: () => service.listCommanders(),
@@ -326,6 +334,9 @@ async function main() {
     allowMutations: true,
     mode: "http",
     runtimeInfoFn: () => inspectServerRuntime(),
+  });
+  runner.addTerminalListener(() => {
+    service.invalidateQuotaCache();
   });
 
   const forceStandalone = process.argv.includes("--standalone");

@@ -72,23 +72,42 @@ function isAllowedHostHeader(hostHeader: string | undefined): boolean {
   return match[2] === undefined || isValidPort(match[2]);
 }
 
+function isAllowedLoopbackOrigin(raw: string, listeningPort: number): boolean {
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== "http:") return false;
+    if (!ALLOWED_LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase())) return false;
+    const effectivePort = parsed.port || "80";
+    return effectivePort === String(listeningPort);
+  } catch {
+    return false;
+  }
+}
+
 function isAllowedSameOriginPost(req: http.IncomingMessage, listeningPort: number): boolean {
-  const expectedPort = String(listeningPort);
-  const checkUrl = (raw: string): boolean => {
-    try {
-      const parsed = new URL(raw);
-      if (parsed.protocol !== "http:") return false;
-      if (!ALLOWED_LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase())) return false;
-      const effectivePort = parsed.port || "80";
-      return effectivePort === expectedPort;
-    } catch {
+  const origin = req.headers.origin;
+  if (origin) return isAllowedLoopbackOrigin(origin, listeningPort);
+  const referer = req.headers.referer;
+  if (referer) return isAllowedLoopbackOrigin(referer, listeningPort);
+  return true;
+}
+
+function isAllowedQuotaGet(req: http.IncomingMessage, listeningPort: number): boolean {
+  const secFetchSite = req.headers["sec-fetch-site"];
+  if (typeof secFetchSite === "string") {
+    const normalized = secFetchSite.trim().toLowerCase();
+    if (normalized !== "same-origin" && normalized !== "none") {
       return false;
     }
-  };
+  }
   const origin = req.headers.origin;
-  if (origin) return checkUrl(origin);
+  if (origin && !isAllowedLoopbackOrigin(origin, listeningPort)) {
+    return false;
+  }
   const referer = req.headers.referer;
-  if (referer) return checkUrl(referer);
+  if (referer && !isAllowedLoopbackOrigin(referer, listeningPort)) {
+    return false;
+  }
   return true;
 }
 
@@ -307,6 +326,19 @@ export async function startDashboardHttpServer(
         const checkHealth = parsedUrl.searchParams.get("check_health") === "true";
         const force = parsedUrl.searchParams.get("force") === "true";
         const data = await options.service.getExecutors({ checkHealth, force });
+        sendJson(res, 200, data);
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/quotas") {
+        const boundPort = (server.address() as AddressInfo | null)?.port ?? port;
+        if (!isAllowedQuotaGet(req, boundPort)) {
+          sendJson(res, 403, { error: "Forbidden cross-origin quota request." });
+          return;
+        }
+        const rawForce = parsedUrl.searchParams.get("force");
+        const force = rawForce === "true" || rawForce === "1";
+        const data = await options.service.getQuotas({ force });
         sendJson(res, 200, data);
         return;
       }

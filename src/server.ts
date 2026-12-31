@@ -14,6 +14,7 @@ import {
   discoverModelsForProfiles,
   getAdapter,
   type ListModelsFn,
+  type QuotaProbeFn,
 } from "./adapters/index.js";
 import {
   EffortLevelSchema,
@@ -71,6 +72,7 @@ export interface MarshaiServerOptions {
   runner?: TaskRunner;
   runtimeInfoFn?: () => ServerRuntimeInfo;
   listModelsFn?: ListModelsFn;
+  probeQuotaFn?: QuotaProbeFn;
   dashboardOnly?: boolean;
   hostRegistry?: HostAdapterRegistry;
   env?: NodeJS.ProcessEnv;
@@ -317,7 +319,26 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
     listModelsFn: options.listModelsFn,
   });
 
+  const dashboardService = new MarshaiDashboardService({
+    getCommander,
+    marshaiHome,
+    configPath: resolvedConfigPath,
+    runner,
+    legionEngine,
+    allowMutations: true,
+    mode: "mcp",
+    runtimeInfoFn: getRuntimeInfo,
+    probeQuotaFn: options.probeQuotaFn,
+    editorSchemeFn: () => {
+      const signals = getHostSignals();
+      return hostRegistry.resolve(signals).getEditorScheme(signals);
+    },
+  });
+
   const prevOnClose = server.server.onclose;
+  const unsubQuotaCache = runner.addTerminalListener(() => {
+    dashboardService.invalidateQuotaCache();
+  });
   let unsubscribe: (() => void) | undefined;
   if (!options.dashboardOnly) {
     const eventDispatcher = new HostEventDispatcher({
@@ -340,25 +361,11 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
   }
   server.server.onclose = () => {
     legionEngine.dispose();
+    unsubQuotaCache();
     unsubscribe?.();
     mcpTaskStore?.cleanup();
     prevOnClose?.();
   };
-
-  const dashboardService = new MarshaiDashboardService({
-    getCommander,
-    marshaiHome,
-    configPath: resolvedConfigPath,
-    runner,
-    legionEngine,
-    allowMutations: true,
-    mode: "mcp",
-    runtimeInfoFn: getRuntimeInfo,
-    editorSchemeFn: () => {
-      const signals = getHostSignals();
-      return hostRegistry.resolve(signals).getEditorScheme(signals);
-    },
-  });
 
   if (!options.dashboardOnly) {
   const rootsTracker = new WorkspaceRootsTracker(server, getHostSignals);

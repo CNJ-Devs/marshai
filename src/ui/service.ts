@@ -1,14 +1,23 @@
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { z } from "zod";
 import { loadCommanderIndex, type CommanderAttribution } from "../commanders.js";
-import { getAdapter } from "../adapters/index.js";
+import {
+  DEFAULT_QUOTA_PROBE_TIMEOUT_MS,
+  getAdapter,
+  probeQuotasForProfiles,
+  type ExecutorQuotaEntry,
+  type QuotaProbeFn,
+  type QuotaSummary,
+} from "../adapters/index.js";
 import {
   getConfigPath,
   getMarshaiHome,
   loadConfig,
   resolveActiveStrategy,
 } from "../config.js";
+import { accountScope } from "../isolation.js";
 import { inspectTaskProcessState, type RecordedProcessStatus } from "../liveness.js";
 import type { TaskRunner } from "../runner.js";
 import type { EditorScheme } from "../hosts/types.js";
@@ -242,6 +251,17 @@ export interface DashboardExecutorsResponse {
   executors: DashboardExecutorEntry[];
 }
 
+export interface DashboardQuotasResponse {
+  generated_at: string;
+  checked_at: string;
+  cached: boolean;
+  ttl_ms: number;
+  summary: QuotaSummary;
+  entries: ExecutorQuotaEntry[];
+}
+
+export type { ExecutorQuotaEntry, QuotaSummary };
+
 export type { DashboardMainView };
 
 export const LEGION_RAW_FILES = ["meta", "members", "board", "plan", "view", "dag", "wargame", "verdict"] as const;
@@ -405,8 +425,40 @@ const MAX_PROMPT_BYTES = 128 * 1024;
 const MAX_RAW_OUTPUT_BYTES = 256 * 1024;
 const MAX_LEGION_RAW_BYTES = 512 * 1024;
 const HEALTH_CACHE_TTL_MS = 15_000;
+const DEFAULT_QUOTA_CACHE_TTL_MS = 60_000;
 const ACTIVE_MS = 30_000;
 const WORKING_MS = 3 * 60_000;
+
+function computeQuotaConfigSignature(
+  executors: Record<string, import("../types.js").ExecutorProfileConfig>
+): string {
+  const entries = Object.entries(executors)
+    .filter(([, profile]) => profile.enabled !== false)
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([name, profile]) => {
+      let scope: string | undefined;
+      if (profile.trustProfile === "isolated-app") {
+        try {
+          scope = accountScope(profile);
+        } catch {
+          scope = undefined;
+        }
+      }
+      const envEntries = profile.env
+        ? Object.entries(profile.env).sort(([a], [b]) => a.localeCompare(b))
+        : [];
+      return [
+        name,
+        profile.adapter,
+        profile.command,
+        profile.trustProfile ?? "host-workspace",
+        profile.profileDir ?? null,
+        scope ?? null,
+        envEntries,
+      ];
+    });
+  return createHash("sha256").update(JSON.stringify(entries)).digest("hex");
+}
 
 function basenameOrSelf(dirPath: string): string {
   const cleaned = dirPath.replace(/[\\/]+$/, "");
@@ -461,6 +513,9 @@ export interface MarshaiDashboardServiceOptions {
   mode: "mcp" | "http";
   runtimeInfoFn: () => ServerRuntimeInfo;
   editorSchemeFn?: () => EditorScheme;
+  probeQuotaFn?: QuotaProbeFn;
+  quotaCacheTtlMs?: number;
+  quotaTimeoutMs?: number;
 }
 
 /** Shared backend service backing both the native MCP App tools and `marshai ui` HTTP API. */
@@ -474,8 +529,33 @@ export class MarshaiDashboardService {
   private readonly mode: "mcp" | "http";
   private readonly runtimeInfoFn: () => ServerRuntimeInfo;
   private readonly editorSchemeFn?: () => EditorScheme;
+  private readonly probeQuotaFn?: QuotaProbeFn;
+  private readonly quotaCacheTtlMs: number;
+  private readonly quotaTimeoutMs: number;
   private healthCache: { atMs: number; byName: Map<string, AdapterHealth> } | null = null;
   private healthCheckSeq = 0;
+  private quotaCache: {
+    configSignature: string;
+    checkedAtMs: number;
+    checkedAtIso: string;
+    entries: ExecutorQuotaEntry[];
+    summary: QuotaSummary;
+    seq: number;
+  } | null = null;
+  private quotaInFlight: {
+    configSignature: string;
+    forced: boolean;
+    seq: number;
+    invalidatedGen: number;
+    promise: Promise<{
+      checkedAtMs: number;
+      checkedAtIso: string;
+      entries: ExecutorQuotaEntry[];
+      summary: QuotaSummary;
+    }>;
+  } | null = null;
+  private quotaProbeSeq = 0;
+  private quotaInvalidationGen = 0;
   private terminalAlerts = new Map<string, { version: string; waiting: boolean }>();
 
   constructor(options: MarshaiDashboardServiceOptions) {
@@ -490,6 +570,14 @@ export class MarshaiDashboardService {
     );
     this.runtimeInfoFn = options.runtimeInfoFn;
     this.editorSchemeFn = options.editorSchemeFn;
+    this.probeQuotaFn = options.probeQuotaFn;
+    this.quotaCacheTtlMs = Math.max(0, options.quotaCacheTtlMs ?? DEFAULT_QUOTA_CACHE_TTL_MS);
+    this.quotaTimeoutMs = options.quotaTimeoutMs ?? DEFAULT_QUOTA_PROBE_TIMEOUT_MS;
+  }
+
+  invalidateQuotaCache(): void {
+    this.quotaCache = null;
+    this.quotaInvalidationGen += 1;
   }
 
   canMutateLegions(): boolean {
@@ -990,6 +1078,100 @@ export class MarshaiDashboardService {
       strategy,
       health_checked_at: healthCheckedAt,
       executors,
+    };
+  }
+
+  async getQuotas(options?: { force?: boolean }): Promise<DashboardQuotasResponse> {
+    const force = Boolean(options?.force);
+    const home = this.resolveHome();
+    const configPath = this.resolveConfigPath();
+    const cfg = loadConfig(configPath, home);
+    const configSignature = computeQuotaConfigSignature(cfg.executors);
+    const nowMs = Date.now();
+
+    if (
+      !force &&
+      this.quotaCache &&
+      this.quotaCache.configSignature === configSignature &&
+      nowMs - this.quotaCache.checkedAtMs < this.quotaCacheTtlMs
+    ) {
+      return {
+        generated_at: new Date(nowMs).toISOString(),
+        checked_at: this.quotaCache.checkedAtIso,
+        cached: true,
+        ttl_ms: this.quotaCacheTtlMs,
+        summary: this.quotaCache.summary,
+        entries: this.quotaCache.entries,
+      };
+    }
+
+    const active = this.quotaInFlight;
+    if (
+      active &&
+      active.configSignature === configSignature &&
+      active.invalidatedGen === this.quotaInvalidationGen &&
+      (!force || active.forced)
+    ) {
+      const coalesced = await active.promise;
+      return {
+        generated_at: new Date().toISOString(),
+        checked_at: coalesced.checkedAtIso,
+        cached: false,
+        ttl_ms: this.quotaCacheTtlMs,
+        summary: coalesced.summary,
+        entries: coalesced.entries,
+      };
+    }
+
+    const seq = ++this.quotaProbeSeq;
+    const invalidatedGen = this.quotaInvalidationGen;
+    const promise = probeQuotasForProfiles(cfg.executors, {
+      timeoutMs: this.quotaTimeoutMs,
+      probeQuotaFn: this.probeQuotaFn,
+    })
+      .then((res) => {
+        const checkedAtMs = Date.now();
+        const checkedAtIso = new Date(checkedAtMs).toISOString();
+        const snapshot = {
+          checkedAtMs,
+          checkedAtIso,
+          entries: res.entries,
+          summary: res.summary,
+        };
+        if (
+          seq === this.quotaProbeSeq &&
+          invalidatedGen === this.quotaInvalidationGen
+        ) {
+          this.quotaCache = {
+            configSignature,
+            ...snapshot,
+            seq,
+          };
+        }
+        return snapshot;
+      })
+      .finally(() => {
+        if (this.quotaInFlight?.seq === seq) {
+          this.quotaInFlight = null;
+        }
+      });
+
+    this.quotaInFlight = {
+      configSignature,
+      forced: force,
+      seq,
+      invalidatedGen,
+      promise,
+    };
+
+    const fresh = await promise;
+    return {
+      generated_at: new Date().toISOString(),
+      checked_at: fresh.checkedAtIso,
+      cached: false,
+      ttl_ms: this.quotaCacheTtlMs,
+      summary: fresh.summary,
+      entries: fresh.entries,
     };
   }
 

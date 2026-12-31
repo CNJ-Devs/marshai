@@ -179,6 +179,7 @@ describe("MarshAI MCP Server", () => {
       "marshai_app_legion_overview",
       "marshai_app_legion_raw",
       "marshai_app_legions",
+      "marshai_app_quotas",
       "marshai_app_stats",
       "marshai_app_task_detail",
       "marshai_app_task_diff",

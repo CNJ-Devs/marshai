@@ -323,6 +323,30 @@ export function registerDashboardMcpApp(
   );
 
   server.registerTool(
+    "marshai_app_quotas",
+    {
+      title: "Dashboard: Executor Quotas",
+      description: "App-only endpoint returning live cross-executor subscription quotas, usage stats, and cached probe status.",
+      annotations: READ_ONLY_ANNOTATIONS,
+      inputSchema: {
+        force: z.boolean().optional(),
+      },
+      _meta: appOnlyMeta,
+    },
+    async ({ force }) => {
+      try {
+        const data = await service.getQuotas({ force });
+        return appStructuredResult(
+          `${data.summary.total} providers (${data.summary.ok} ok, ${data.summary.exhausted} exhausted, ${data.summary.warning} low)`,
+          data as unknown as Record<string, unknown>
+        );
+      } catch (err) {
+        return appErrorResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
     "marshai_app_cancel",
     {
       title: "Dashboard: Cancel Task",

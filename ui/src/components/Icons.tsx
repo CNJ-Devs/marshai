@@ -319,3 +319,10 @@ export const MinimizeIcon: React.FC<IconProps> = ({ size, className }) => (
     <path d="M16 21v-3a2 2 0 0 1 2-2h3" />
   </svg>
 );
+
+export const GaugeIcon: React.FC<IconProps> = ({ size, className }) => (
+  <svg {...base(size, className)} strokeWidth={1.7}>
+    <path d="m12 14 4-4" />
+    <path d="M3.34 19a10 10 0 1 1 17.32 0" />
+  </svg>
+);
