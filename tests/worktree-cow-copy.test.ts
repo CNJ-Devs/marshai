@@ -365,8 +365,8 @@ describe("worktree warm-up copy-on-write cloning and fallback", () => {
     expect(fs.lstatSync(path.join(target, "multi-2.bin")).mode & 0o777).toBe(expectedMode(0o755));
   });
 
-  it.runIf(process.platform === "darwin")(
-    "clones >= 512 KiB files via real APFS /bin/cp -c -P -n with CoW isolation and hardlink safety",
+  it(
+    "clones >= 512 KiB files cleanly on the host OS (real APFS /bin/cp -c -P -n on darwin) with CoW isolation and hardlink safety",
     () => {
       const payload = Buffer.alloc(512 * 1024, 0x4b);
       payload[0] = 0xde;
@@ -382,13 +382,17 @@ describe("worktree warm-up copy-on-write cloning and fallback", () => {
       const state = createCopyEntryState();
       copyEntry(source, target, "cache/bundle.bin", state);
 
-      expect(state.ficloneSupported).toBe(false);
-      expect(state.darwinCloneSupported).toBe(true);
-      // Proves APFS /bin/cp -c -P -n succeeded and passed verification without falling back to copyFromFd.
-      expect(state.copyBuffer).toBeUndefined();
+      if (process.platform === "darwin") {
+        expect(state.ficloneSupported).toBe(false);
+        expect(state.darwinCloneSupported).toBe(true);
+        // Proves APFS /bin/cp -c -P -n succeeded and passed verification without falling back to copyFromFd.
+        expect(state.copyBuffer).toBeUndefined();
+      }
 
       copyEntry(source, target, "cache/meta.json", state);
-      expect(state.copyBuffer).toBeDefined();
+      if (process.platform === "darwin") {
+        expect(state.copyBuffer).toBeDefined();
+      }
 
       const dstBig = path.join(target, "cache/bundle.bin");
       const srcStat = fs.lstatSync(srcBig);
