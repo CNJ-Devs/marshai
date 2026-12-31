@@ -19,7 +19,7 @@ import type { SpawnFn, TaskRecord } from "../src/types.js";
 import { buildMarshaiMcpIcons, getMarshaiMcpIcons } from "../src/ui/icons.js";
 import { DASHBOARD_RESOURCE_URI, MCP_APP_MIME_TYPE, registerDashboardMcpApp } from "../src/ui/mcp-app.js";
 import { assertSafeTaskId, resolveSafeTaskFile } from "../src/ui/safe-fs.js";
-import { MarshaiDashboardService } from "../src/ui/service.js";
+import { LEGION_RAW_FILES, MarshaiDashboardService } from "../src/ui/service.js";
 
 const tempDirs: string[] = [];
 
@@ -374,6 +374,79 @@ describe("MCP App dashboard & UI backend service", () => {
     expect(afterFinish.structuredContent?.initial_view).toBe("tasks");
     const focused = await client.callTool({ name: "marshai_dashboard", arguments: { legion_id: legionId } });
     expect(focused.structuredContent?.initial_view).toBe("legions");
+  });
+
+  it("accepts view='commanders' in marshai_dashboard MCP schema and defaults wargame_judge waitMs to 0", async () => {
+    const home = makeTempDir("marshai-ui-109-");
+    const judgeWargame = vi.fn(async () => ({
+      status: "running" as const,
+      legion_id: "wg_1",
+      task_ids: ["tsk_judge_1"],
+    }));
+    const service = new MarshaiDashboardService({
+      mode: "mcp",
+      marshaiHome: home,
+      runtimeInfoFn: inspectServerRuntime,
+      legionEngine: {
+        getSessionContext: () => ({ role: "commander" }),
+        judgeWargame,
+      } as unknown as LegionEngine,
+    });
+    const server = new McpServer({ name: "dashboard-109", version: "1" });
+    registerDashboardMcpApp(server, service);
+    const client = new Client({ name: "ui-test-109", version: "1" });
+    const [a, b] = InMemoryTransport.createLinkedPair();
+    try {
+      await Promise.all([server.connect(a), client.connect(b)]);
+      const tools = await client.listTools();
+      const dashTool = tools.tools.find((t) => t.name === "marshai_dashboard");
+      const viewSchema = (dashTool?.inputSchema?.properties as Record<string, { enum?: string[] }> | undefined)?.view;
+      expect(viewSchema?.enum).toContain("commanders");
+
+      const res = await client.callTool({ name: "marshai_dashboard", arguments: { view: "commanders" } });
+      expect(res.isError).toBeUndefined();
+      expect(res.structuredContent?.initial_view).toBe("commanders");
+
+      const judgeRes = await client.callTool({
+        name: "marshai_app_legion_action",
+        arguments: { action: "wargame_judge", legion_id: "wg_1" },
+      });
+      expect(judgeRes.isError).toBeUndefined();
+      expect(judgeWargame).toHaveBeenCalledWith(expect.objectContaining({ legionId: "wg_1", waitMs: 0 }));
+      expect(judgeRes.structuredContent).toMatchObject({
+        ok: true,
+        action: "wargame_judge",
+        status: "running",
+        legion_id: "wg_1",
+        task_ids: ["tsk_judge_1"],
+      });
+
+      await service.runLegionAction({ action: "wargame_judge", legion_id: "wg_1", wait_ms: 5000 });
+      expect(judgeWargame).toHaveBeenLastCalledWith(expect.objectContaining({ legionId: "wg_1", waitMs: 5000 }));
+    } finally {
+      await Promise.all([client.close(), server.close()]);
+    }
+  });
+
+  it("keeps Antigravity Sidecar /api/legion/raw allowlist in exact sync with LEGION_RAW_FILES", async () => {
+    const sidecarMod = await import("../plugins/antigravity/sidecars/dashboard/main.mjs");
+    expect([...(sidecarMod.VALID_LEGION_RAW ?? [])].sort()).toEqual([...LEGION_RAW_FILES].sort());
+
+    const getLegionRaw = vi.fn((legionId: string, file: string) => ({
+      legion_id: legionId,
+      file,
+      exists: true,
+      bytes: 2,
+      truncated: false,
+      content: "{}",
+    }));
+    const routes = sidecarMod.buildRouteHandlers({ getLegionRaw });
+    const rawRoute = routes.find((r: { path: string }) => r.path === "/api/legion/raw");
+    expect(rawRoute).toBeDefined();
+    for (const file of LEGION_RAW_FILES) {
+      expect(rawRoute.handler({ legion_id: "wg_1", file })).toMatchObject({ legion_id: "wg_1", file });
+    }
+    expect(() => rawRoute.handler({ legion_id: "wg_1", file: "secret" })).toThrow(/Invalid legion raw file/);
   });
 
   it("blocks path traversal and symlink escapes in safe-fs helpers", () => {

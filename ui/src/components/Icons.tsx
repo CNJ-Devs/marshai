@@ -139,12 +139,6 @@ export const MessageIcon: React.FC<IconProps> = ({ size, className }) => (
   </svg>
 );
 
-export const SparkIcon: React.FC<IconProps> = ({ size, className }) => (
-  <svg {...base(size, className)}>
-    <path d="M9.937 15.5A2 2 0 0 0 8.5 14.063l-6.135-1.582a.5.5 0 0 1 0-.962L8.5 9.936A2 2 0 0 0 9.937 8.5l1.582-6.135a.5.5 0 0 1 .963 0L14.063 8.5A2 2 0 0 0 15.5 9.937l6.135 1.581a.5.5 0 0 1 0 .964L15.5 14.063a2 2 0 0 0-1.437 1.437l-1.582 6.135a.5.5 0 0 1-.963 0z" />
-  </svg>
-);
-
 export const StopIcon: React.FC<IconProps> = ({ size, className }) => (
   <svg {...base(size, className)}>
     <rect width="14" height="14" x="5" y="5" rx="2" />
@@ -223,24 +217,6 @@ export const UsersIcon: React.FC<IconProps> = ({ size, className }) => (
   </svg>
 );
 
-export const NetworkIcon: React.FC<IconProps> = ({ size, className }) => (
-  <svg {...base(size, className)}>
-    <circle cx="12" cy="5" r="3" />
-    <circle cx="5" cy="19" r="3" />
-    <circle cx="19" cy="19" r="3" />
-    <line x1="10.5" y1="7.5" x2="6.5" y2="16.5" />
-    <line x1="13.5" y1="7.5" x2="17.5" y2="16.5" />
-    <line x1="8" y1="19" x2="16" y2="19" />
-  </svg>
-);
-
-export const CodeIcon: React.FC<IconProps> = ({ size, className }) => (
-  <svg {...base(size, className)}>
-    <polyline points="16 18 22 12 16 6" />
-    <polyline points="8 6 2 12 8 18" />
-  </svg>
-);
-
 export const PlayIcon: React.FC<IconProps> = ({ size, className }) => (
   <svg {...base(size, className)}>
     <polygon points="6 3 20 12 6 21 6 3" fill="currentColor" stroke="none" />
@@ -273,15 +249,6 @@ export const DownloadIcon: React.FC<IconProps> = ({ size, className }) => (
     <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
     <polyline points="7 10 12 15 17 10" />
     <line x1="12" x2="12" y1="15" y2="3" />
-  </svg>
-);
-
-export const LayoutIcon: React.FC<IconProps> = ({ size, className }) => (
-  <svg {...base(size, className)}>
-    <rect width="7" height="9" x="3" y="3" rx="1" />
-    <rect width="7" height="5" x="14" y="3" rx="1" />
-    <rect width="7" height="9" x="14" y="12" rx="1" />
-    <rect width="7" height="5" x="3" y="16" rx="1" />
   </svg>
 );
 

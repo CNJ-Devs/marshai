@@ -183,6 +183,7 @@ export async function startDashboardHttpServer(
           ok: true,
           mode: "http",
           editor_scheme: options.service.getEditorScheme(),
+          can_mutate_legions: options.service.canMutateLegions(),
         });
         return;
       }

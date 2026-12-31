@@ -9,6 +9,7 @@ import { ChevronLeftIcon, ChevronRightIcon, CrownIcon, ShieldIcon, TerminalIcon 
 interface CommanderData {
   groups: DashboardCommanderSummary[];
   legions: Map<string, DashboardLegionListItem>;
+  tasks: Map<string, DashboardTaskItem>;
 }
 
 function activeTotal(group: DashboardCommanderSummary) {
@@ -19,29 +20,43 @@ function order(group: DashboardCommanderSummary) {
   return group.id === null ? 3 : group.is_current ? 0 : activeTotal(group) ? 1 : 2;
 }
 
-export function useCommanders(client: DashboardClient | null) {
+export function useCommanders(client: DashboardClient | null, includeDetails = false) {
   const [data, setData] = useState<CommanderData | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const pending = useRef<Promise<unknown> | null>(null);
+  const tasksPending = useRef<Promise<unknown> | null>(null);
+  const includeDetailsRef = useRef(includeDetails);
+  includeDetailsRef.current = includeDetails;
 
   const refresh = useCallback(async (options?: { silent: true }) => {
     if (!client || pending.current) return;
     if (!options?.silent) setRefreshing(true);
-    // Only the rollup covers the full history. Recent Legion details are optional.
-    const request = Promise.all([client.listCommanders(), client.listLegions(100).catch(() => null)]);
+    const loadTasks = includeDetailsRef.current;
+    // Only the rollup covers the full history. Recent Legion and standalone task details are optional.
+    const tasksRequest = loadTasks ? client.listTasks({ status: "all", limit: 200 }).catch(() => null) : null;
+    if (tasksRequest) tasksPending.current = tasksRequest;
+    const request = Promise.all([
+      client.listCommanders(),
+      client.listLegions(100).catch(() => null),
+      tasksRequest ?? Promise.resolve(null),
+    ]);
     pending.current = request;
     try {
-      const [summary, list] = await request;
+      const [summary, list, taskList] = await request;
       if (pending.current !== request) return;
-      setData({
+      setData(prev => ({
         groups: [...summary.commanders].sort((a, b) => order(a) - order(b)),
-        legions: new Map(list?.legions.map(item => [item.legion_id, item])),
-      });
+        legions: list ? new Map(list.legions.map(item => [item.legion_id, item])) : (prev?.legions ?? new Map()),
+        tasks: taskList
+          ? new Map(taskList.tasks.filter(task => !task.legion_id).map(task => [task.task_id, task]))
+          : (prev?.tasks ?? new Map()),
+      }));
       setError(null);
     } catch (err) {
       if (pending.current === request) setError(err instanceof Error ? err.message : String(err));
     } finally {
+      if (tasksRequest && tasksPending.current === tasksRequest) tasksPending.current = null;
       if (pending.current === request) {
         pending.current = null;
         setRefreshing(false);
@@ -53,8 +68,25 @@ export function useCommanders(client: DashboardClient | null) {
     setData(null);
     setError(null);
     void refresh();
-    return () => { pending.current = null; };
+    return () => {
+      pending.current = null;
+      tasksPending.current = null;
+    };
   }, [refresh]);
+
+  useEffect(() => {
+    if (!client || !includeDetails || tasksPending.current) return;
+    const request = client.listTasks({ status: "all", limit: 200 }).catch(() => null);
+    tasksPending.current = request;
+    void request.then((taskList) => {
+      if (tasksPending.current !== request) return;
+      tasksPending.current = null;
+      if (!taskList) return;
+      const tasks = new Map(taskList.tasks.filter(task => !task.legion_id).map(task => [task.task_id, task]));
+      setData(prev => (prev ? { ...prev, tasks } : prev));
+    });
+  }, [client, includeDetails]);
+
   useDashboardPolling(refresh, client ? 4000 : null);
   const active = data?.groups.reduce((sum, group) => sum + activeTotal(group), 0);
   return { data, error, active, refresh, refreshing };
@@ -234,7 +266,6 @@ function Lane({ lane: { title, icon: Icon }, ids, details, nowMs, onJump }: Lane
 interface CommandersViewProps {
   data: CommanderData | null;
   error: string | null;
-  tasks: DashboardTaskItem[];
   nowMs: number;
   selectedKey: string | null;
   lobbyScrollTop: React.RefObject<number>;
@@ -244,7 +275,7 @@ interface CommandersViewProps {
 }
 
 export const CommandersView = React.memo(function CommandersView({
-  data, error, tasks, nowMs, selectedKey, lobbyScrollTop, onSelect, onLegion, onTask,
+  data, error, nowMs, selectedKey, lobbyScrollTop, onSelect, onLegion, onTask,
 }: CommandersViewProps) {
   const scrollRef = useRef<HTMLElement>(null);
   const selected = data?.groups.find(group => commanderKey(group) === selectedKey);
@@ -253,8 +284,6 @@ export const CommandersView = React.memo(function CommandersView({
     if (scrollRef.current) scrollRef.current.scrollTop = inDetail ? 0 : lobbyScrollTop.current;
   }, [inDetail, lobbyScrollTop]);
 
-  const standalone = React.useMemo(() =>
-    new Map(tasks.filter(task => !task.legion_id).map(task => [task.task_id, task])), [tasks]);
   return (
     <main ref={scrollRef} className="commanders-scroll" aria-label="Commanders">
       <div className="commanders-list">
@@ -276,7 +305,7 @@ export const CommandersView = React.memo(function CommandersView({
             {lanes.map(lane => {
               const taskLane = lane.ids === "standalone_task_ids";
               return <Lane key={lane.ids} lane={lane} ids={selected[lane.ids]} nowMs={nowMs}
-                details={taskLane ? standalone : data.legions}
+                details={taskLane ? data.tasks : data.legions}
                 onJump={id => (taskLane ? onTask : onLegion)(id, selectedKey)} />;
             })}
           </div>

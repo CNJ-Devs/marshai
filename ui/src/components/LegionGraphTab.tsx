@@ -387,6 +387,34 @@ export const LegionGraphTab: React.FC<LegionGraphTabProps> = ({
     return () => window.clearInterval(t);
   }, [messages.length, playing, speed]);
 
+  const gifCloseBtnRef = useRef<HTMLButtonElement>(null);
+  const gifOpen = Boolean(gifModal);
+
+  useEffect(() => {
+    if (!gifOpen) return;
+    const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    gifCloseBtnRef.current?.focus();
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && !event.isComposing && !event.defaultPrevented) {
+        event.preventDefault();
+        event.stopPropagation();
+        setGifModal(null);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown, true);
+      const validOpener =
+        opener &&
+        opener !== document.body &&
+        opener !== document.documentElement &&
+        opener.isConnected &&
+        !opener.hasAttribute("disabled") &&
+        !opener.closest("[inert]");
+      if (validOpener) opener.focus();
+    };
+  }, [gifOpen]);
+
   useEffect(() => {
     return () => {
       if (gifModal?.url) URL.revokeObjectURL(gifModal.url);
@@ -396,7 +424,7 @@ export const LegionGraphTab: React.FC<LegionGraphTabProps> = ({
   useEffect(() => {
     if (!pinnedMember) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setPinnedMember(null);
+      if (e.key === "Escape" && !e.defaultPrevented) setPinnedMember(null);
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -941,7 +969,7 @@ export const LegionGraphTab: React.FC<LegionGraphTabProps> = ({
             </button>
           </div>
 
-          <div className={`collapse-wrap ${showOptions ? "open" : ""}`}>
+          <div className={`collapse-wrap ${showOptions ? "open" : ""}`} inert={!showOptions}>
             <div className="collapse-inner">
               <div className="player-options-row">
                 <label className="inline-toggle xs">
@@ -1557,7 +1585,22 @@ export const LegionGraphTab: React.FC<LegionGraphTabProps> = ({
 
       {/* GIF Preview Modal */}
       {gifModal && (
-        <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Exported GIF">
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Exported GIF"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setGifModal(null);
+          }}
+          onKeyDown={(e) => {
+            e.stopPropagation();
+            if (e.key === "Escape" && !e.nativeEvent.isComposing) {
+              e.preventDefault();
+              setGifModal(null);
+            }
+          }}
+        >
           <div className="modal-card">
             <div className="modal-head">
               <div>
@@ -1567,6 +1610,7 @@ export const LegionGraphTab: React.FC<LegionGraphTabProps> = ({
                 </div>
               </div>
               <button
+                ref={gifCloseBtnRef}
                 type="button"
                 className="icon-btn ghost xs"
                 onClick={() => setGifModal(null)}

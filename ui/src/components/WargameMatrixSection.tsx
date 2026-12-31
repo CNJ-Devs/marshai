@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import type { LegionOverview, WargameJudgeRunRecord, WargameMatrixRow, WargameVerdict } from "../types";
 import { useLegionAction, type LegionActionProps } from "../useLegionAction";
 import { copyText, formatDurationMs, formatTokens, shortTaskId } from "../utils";
@@ -194,10 +194,56 @@ function CandidateRow(props: Omit<MatrixProps, "wargame"> & { row: WargameMatrix
   );
 }
 
+const JUDGE_PENDING_TIMEOUT_MS = 120_000;
+
 export function WargameMatrixSection({ wargame, ...props }: MatrixProps) {
   const { client, canMutate, legionId } = props;
   const { run, busy } = useLegionAction(props);
   const { matrix, verdict, base_commit, max_concurrency, judge } = wargame;
+  const currentVerdictId = verdict?.verdict_id ?? null;
+  const [judgePending, setJudgePending] = useState<{
+    legionId: string;
+    verdictId: string | null;
+    taskCount: number;
+  } | null>(null);
+  const isJudgePending =
+    judgePending !== null &&
+    judgePending.legionId === legionId &&
+    judgePending.verdictId === currentVerdictId;
+
+  useEffect(() => {
+    if (!judgePending) return;
+    if (!isJudgePending) {
+      setJudgePending(null);
+      return;
+    }
+    const timer = window.setTimeout(() => setJudgePending(null), JUDGE_PENDING_TIMEOUT_MS);
+    return () => window.clearTimeout(timer);
+  }, [isJudgePending, judgePending]);
+
+  const judging = busy || isJudgePending;
+
+  async function requestJudge() {
+    if (judging || !judge) return;
+    const ok = await run(
+      { action: "wargame_judge", legion_id: legionId },
+      "Blind judge requested",
+      undefined,
+      (result) => {
+        if (result.status === "running") {
+          const taskCount = Array.isArray(result.task_ids) ? result.task_ids.length : 0;
+          setJudgePending({ legionId, verdictId: currentVerdictId, taskCount });
+          return taskCount > 1
+            ? `Blind judge running (${taskCount} judges)…`
+            : "Blind judge running…";
+        }
+        setJudgePending(null);
+        return undefined;
+      }
+    );
+    if (!ok) setJudgePending(null);
+  }
+
   return (
     <section className="wargame-matrix" aria-label="Wargame matrix">
       <header className="matrix-heading">
@@ -206,17 +252,22 @@ export function WargameMatrixSection({ wargame, ...props }: MatrixProps) {
           <span className="chip">{matrix.rows.length} {matrix.rows.length === 1 ? "candidate" : "candidates"}</span>
           {canMutate && (
             <button
-              type="button" className="btn xs primary" disabled={busy || !judge}
-              title={!judge ? "Blind judging is disabled for this Wargame" : undefined}
-              onClick={() => void run({ action: "wargame_judge", legion_id: legionId }, "Blind judge requested")}
+              type="button" className="btn xs primary" disabled={judging || !judge}
+              title={!judge ? "Blind judging is disabled for this Wargame" : isJudgePending ? "Blind judge panel is running…" : undefined}
+              onClick={() => void requestJudge()}
             >
-              {busy ? "Judging…" : verdict ? "Re-judge" : "Run Blind Judge"}
+              {judging ? "Judging…" : verdict ? "Re-judge" : "Run Blind Judge"}
             </button>
           )}
         </div>
         <div className="muted xs">
           Base <span className="mono" title={base_commit}>{base_commit.slice(0, 8)}</span>
-          {" · "}Max concurrency {max_concurrency}{!judge && " · Judging disabled"}
+          {" · "}Max concurrency {max_concurrency}
+          {!judge && " · Judging disabled"}
+          {isJudgePending &&
+            (judgePending.taskCount > 1
+              ? ` · Blind judge running (${judgePending.taskCount} judges)…`
+              : " · Blind judge running…")}
         </div>
       </header>
       {verdict && <VerdictPanel key={verdict.verdict_id} verdict={verdict} />}

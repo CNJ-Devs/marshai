@@ -1241,6 +1241,37 @@ describe("Wargame matrix and verdict", () => {
     expect(button("Run Blind Judge").disabled).toBe(true);
     expect(find(".wargame-verdict")).toBeNull();
   });
+
+  it("guards against duplicate blind-judge clicks while running and resets when a new verdict arrives", async () => {
+    const overview = game();
+    const { client, render, onToast } = harness(overview);
+    await render();
+    client.runLegionAction.mockResolvedValueOnce({
+      ok: true,
+      action: "wargame_judge",
+      status: "running",
+      legion_id: "team",
+      task_ids: ["judge-1", "judge-2"],
+    });
+    await click("Run Blind Judge");
+    expect(onToast).toHaveBeenCalledExactlyOnceWith("Blind judge running (2 judges)…", "success");
+    expect(find(".matrix-heading").textContent).toContain("Blind judge running (2 judges)…");
+    const pendingBtn = button("Judging…");
+    expect(pendingBtn.disabled).toBe(true);
+    await click(pendingBtn);
+    expect(client.runLegionAction).toHaveBeenCalledTimes(1);
+
+    overview.wargame!.verdict = verdict();
+    await poll();
+    expect(find(".matrix-heading").textContent).not.toContain("Blind judge running");
+    const rejudge = button("Re-judge");
+    expect(rejudge.disabled).toBe(false);
+
+    client.runLegionAction.mockRejectedValueOnce(new Error("Judge panel failed"));
+    await click(rejudge);
+    expect(button("Re-judge").disabled).toBe(false);
+    expect(onToast).toHaveBeenLastCalledWith("Judge panel failed", "error");
+  });
 });
 
 describe("Mission roster and raw inspection", () => {
@@ -1341,8 +1372,11 @@ describe("Mission roster and raw inspection", () => {
   it("keeps mission actions away from candidates and prioritizes Wargame raw files", async () => {
     const { client, render } = harness(game());
     await render();
+    await click("Board");
+    expect(find(".board-composer")).toBeNull();
+    expect(find(".legion-board-pane").textContent).not.toContain("Will wake");
     await click("Members");
-    expect(find(".legion-members-pane").textContent).not.toMatch(/Take Over|Steer|Resume|Add Worker|Kill|Model/);
+    expect(find(".legion-members-pane").textContent).not.toMatch(/Take Over|Steer|Resume|Add Worker|Kill|Model|Ping/);
     await click("Raw");
     expect(find(".raw-files button.active").textContent).toBe("wargame.json");
     expect(client.getLegionRaw).toHaveBeenCalledWith("team", "wargame");
@@ -1350,6 +1384,20 @@ describe("Mission roster and raw inspection", () => {
     expect(client.getLegionRaw).toHaveBeenLastCalledWith("team", "verdict");
     expect(find(".legion-raw-pre").textContent).toBe("raw verdict");
     expect(client.runLegionAction).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { label: "finished mission", status: "finished" as const, mutable: true },
+    { label: "read-only active mission", status: "active" as const, mutable: false },
+  ])("hides Board composer and Members Ping on $label", async ({ status, mutable }) => {
+    const overview = mission([reply]);
+    overview.legion.status = status;
+    const { render } = harness(overview, mutable);
+    await render();
+    await click("Board");
+    expect(find(".board-composer")).toBeNull();
+    await click("Members");
+    expect(find(".legion-members-pane").textContent).not.toContain("Ping");
   });
 
   it("uses the compact height tokens for the banner, roster, matrix and feedback controls", async () => {

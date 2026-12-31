@@ -473,7 +473,7 @@ export const LegionOverviewTab: React.FC<LegionOverviewTabProps> = ({
             </div>
           </button>
 
-          <div className={`collapse-wrap ${doneOpen ? "open" : ""}`}>
+          <div className={`collapse-wrap ${doneOpen ? "open" : ""}`} inert={!doneOpen}>
             <div className="collapse-inner">
               <div className="deck-checklist">
                 {doneOpen && !!decisions?.length && (
@@ -816,7 +816,7 @@ export const LegionOverviewTab: React.FC<LegionOverviewTabProps> = ({
                       <div className="ov-thread-now xs muted truncate">{th.nowLine}</div>
                     )}
 
-                    <div className={`collapse-wrap ${isOpen ? "open" : ""}`}>
+                    <div className={`collapse-wrap ${isOpen ? "open" : ""}`} inert={!isOpen}>
                       <div className="collapse-inner">
                         <div className="ov-thread-body">
                           {thMembers.map((m) => {

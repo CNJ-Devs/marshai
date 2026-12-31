@@ -316,6 +316,53 @@ export const LegionView: React.FC<LegionViewProps> = ({
   const [newGoal, setNewGoal] = useState("");
   const [newCwd, setNewCwd] = useState("");
   const [creating, setCreating] = useState(false);
+  const createTitleInputRef = useRef<HTMLInputElement>(null);
+  const workspaceRef = useRef<HTMLElement>(null);
+
+  useEffect(() => {
+    if (!showCreate) return;
+    const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    createTitleInputRef.current?.focus();
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && !event.isComposing && !event.defaultPrevented) {
+        event.preventDefault();
+        event.stopPropagation();
+        setShowCreate(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown, true);
+      const isFocusable = (el: HTMLElement | null): el is HTMLElement =>
+        Boolean(
+          el &&
+            el !== document.body &&
+            el !== document.documentElement &&
+            el.isConnected &&
+            !el.hasAttribute("disabled") &&
+            !el.closest("[inert]")
+        );
+      if (isFocusable(opener)) {
+        opener.focus();
+        if (document.activeElement === opener) return;
+      }
+      if (isFocusable(triggerRef.current)) {
+        triggerRef.current.focus();
+        if (document.activeElement === triggerRef.current) return;
+      }
+      const root = workspaceRef.current;
+      if (root) {
+        const candidates = root.querySelectorAll<HTMLElement>(
+          'button:not([disabled]), [tabindex]:not([tabindex="-1"]), a[href], input:not([disabled])'
+        );
+        for (const el of candidates) {
+          if (el.closest(".modal-backdrop") || !isFocusable(el)) continue;
+          el.focus();
+          if (document.activeElement === el) return;
+        }
+      }
+    };
+  }, [showCreate]);
 
   const inFlightRef = useRef(false);
   const mountedRef = useRef(true);
@@ -538,7 +585,7 @@ export const LegionView: React.FC<LegionViewProps> = ({
   const options = (values: string[]) => values.map((value) => ({ value, label: value }));
 
   return (
-    <main className={`workspace legion-workspace ${isNarrow ? "narrow" : "split"}`}>
+    <main ref={workspaceRef} className={`workspace legion-workspace ${isNarrow ? "narrow" : "split"}`}>
       {isNarrow && (
         <div
           className={`legion-drawer-backdrop ${drawerOpen ? "open" : ""}`}
@@ -992,7 +1039,7 @@ export const LegionView: React.FC<LegionViewProps> = ({
                   initialChannel={boardChannel}
                   composerPrefill={composerPrefill}
                   onComposerPrefillConsumed={() => setComposerPrefill(undefined)}
-                  canMutate={canMutate}
+                  canMutate={canManageMission && overview.legion.status === "active"}
                   nowMs={nowMs}
                   onRefresh={() => refreshAll({ silent: true })}
                   onJumpToTask={onJumpToTask}
@@ -1046,7 +1093,22 @@ export const LegionView: React.FC<LegionViewProps> = ({
       </section>
 
       {showCreate && (
-        <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Create Legion">
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Create Legion"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setShowCreate(false);
+          }}
+          onKeyDown={(e) => {
+            e.stopPropagation();
+            if (e.key === "Escape" && !e.nativeEvent.isComposing) {
+              e.preventDefault();
+              setShowCreate(false);
+            }
+          }}
+        >
           <form className="modal-card" onSubmit={(e) => void handleCreateLegion(e)}>
             <div className="modal-head">
               <div className="strong">New Legion</div>
@@ -1063,6 +1125,7 @@ export const LegionView: React.FC<LegionViewProps> = ({
               <label className="form-field">
                 <span className="xs muted">Title</span>
                 <input
+                  ref={createTitleInputRef}
                   type="text"
                   className="input sm"
                   placeholder="e.g. Release Readiness Audit"

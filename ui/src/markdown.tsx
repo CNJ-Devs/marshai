@@ -120,13 +120,15 @@ export const MarkdownView: React.FC<MarkdownViewProps> = ({ source, onOpenLink }
       continue;
     }
 
-    // Fenced code block
-    const fenceMatch = /^```([^\s`]*)\s*$/.exec(trimmed);
+    // Fenced code block (CommonMark backtick fence + optional info string without backticks)
+    const fenceMatch = /^(`{3,})([^`]*)$/.exec(trimmed);
     if (fenceMatch) {
-      const lang = fenceMatch[1] ?? "";
+      const fenceLen = fenceMatch[1]!.length;
+      const lang = fenceMatch[2]!.trim().split(/\s+/)[0] ?? "";
+      const closeFenceRe = new RegExp(`^\`{${fenceLen},}$`);
       const codeLines: string[] = [];
       i += 1;
-      while (i < lines.length && !(lines[i]?.trim().startsWith("```"))) {
+      while (i < lines.length && !closeFenceRe.test((lines[i] ?? "").trim())) {
         codeLines.push(lines[i] ?? "");
         i += 1;
       }
@@ -261,8 +263,13 @@ export const MarkdownView: React.FC<MarkdownViewProps> = ({ source, onOpenLink }
     while (
       i < lines.length &&
       (lines[i] ?? "").trim() !== "" &&
-      !/^(#{1,6}\s+|```|>|[-*+]\s+|\d+\.\s+|-{3,}$)/.test((lines[i] ?? "").trim())
+      (paraLines.length === 0 ||
+        !/^(#{1,6}\s+|`{3,}|>|[-*+]\s+|\d+\.\s+|(-{3,}|\*{3,}|_{3,})$)/.test((lines[i] ?? "").trim()))
     ) {
+      paraLines.push(lines[i] ?? "");
+      i += 1;
+    }
+    if (paraLines.length === 0) {
       paraLines.push(lines[i] ?? "");
       i += 1;
     }

@@ -53,6 +53,7 @@ export interface StructuredTaskResult {
 export type { DashboardTaskItem };
 
 export interface DashboardTasksResponse {
+  current_commander_id?: string;
   generated_at: string;
   server_mode: "mcp" | "http";
   total_matching: number;
@@ -308,6 +309,7 @@ export type {
 } from "../../src/ui/service";
 
 export interface DashboardLegionsResponse {
+  current_commander_id?: string;
   generated_at: string;
   server_mode: "mcp" | "http";
   editor_scheme?: EditorScheme;
@@ -324,6 +326,7 @@ export type EditorScheme =
   | "copy";
 
 export interface DashboardBootstrapPayload {
+  current_commander_id?: string;
   initial_view: DashboardMainView;
   initial_task_id: string | null;
   initial_legion_id?: string | null;

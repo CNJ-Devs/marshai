@@ -5,7 +5,7 @@ import { formatDurationMs } from "./utils";
 
 export type LegionRef = LegionMember | LegionBoardMessage | LegionStallFinding;
 
-export function refKey(ref: LegionRef): string {
+function refKey(ref: LegionRef): string {
   if ("role" in ref) return `member:${ref.name}`;
   if ("author" in ref) return `post:${ref.seq}`;
   return `stall:${ref.kind}:${ref.member ?? ""}:${ref.seq ?? ""}`;
