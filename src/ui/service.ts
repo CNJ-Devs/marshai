@@ -24,6 +24,7 @@ import { getHumanTakeover, InterventionTier } from "../takeover-store.js";
 import {
   assertSafeLegionDir,
   assertSafeLegionId,
+  LegionOutcomeSchema,
   listLegions as listStoredLegions,
   loadLegion,
   loadMembers,
@@ -33,6 +34,7 @@ import type {
   LegionBoardMessage,
   LegionChannelRecord,
   LegionHumanIntervention,
+  LegionOutcome,
   LegionOverview,
   LegionPlanStep,
   LegionRecord,
@@ -254,6 +256,7 @@ export interface DashboardLegionListItem {
   cwd: string;
   cwd_name: string;
   status: "active" | "finished";
+  outcome?: LegionOutcome;
   created_at: string;
   updated_at: string;
   finished_at?: string;
@@ -370,6 +373,7 @@ export type LegionActionRequest =
       action: "finish";
       legion_id: string;
       summary?: string;
+      outcome?: LegionOutcome;
     }
   | {
       action: "update_plan";
@@ -1115,6 +1119,7 @@ export class MarshaiDashboardService {
         cwd: rec.cwd,
         cwd_name: basenameOrSelf(rec.cwd),
         status: rec.status,
+        ...(rec.outcome ? { outcome: rec.outcome } : {}),
         created_at: rec.createdAt,
         updated_at: rec.updatedAt,
         ...(rec.finishedAt ? { finished_at: rec.finishedAt } : {}),
@@ -1301,9 +1306,15 @@ export class MarshaiDashboardService {
         return { ok: true, action: req.action, ...res };
       }
       case "finish": {
+        if (req.outcome !== undefined && !LegionOutcomeSchema.safeParse(req.outcome).success) {
+          throw new Error(
+            `Invalid finish outcome "${String(req.outcome)}". Expected completed, partial, or cancelled.`
+          );
+        }
         const legion = this.legionEngine.finishLegion(
           assertSafeLegionId(req.legion_id),
-          req.summary
+          req.summary,
+          req.outcome
         );
         return { ok: true, action: req.action, legion };
       }

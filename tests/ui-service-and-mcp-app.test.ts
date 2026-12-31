@@ -367,13 +367,59 @@ describe("MCP App dashboard & UI backend service", () => {
 
     const finishRes = await client.callTool({
       name: "marshai_app_legion_action",
-      arguments: { action: "finish", legion_id: legionId, summary: "Done" },
+      arguments: { action: "finish", legion_id: legionId, summary: "Done", outcome: "partial" },
     });
     expect(finishRes.isError).toBeUndefined();
+    expect((finishRes.structuredContent as { legion: { status: string; outcome?: string } }).legion).toMatchObject({
+      status: "finished",
+      outcome: "partial",
+    });
+    const afterFinishList = await client.callTool({ name: "marshai_app_legions", arguments: {} });
+    expect((afterFinishList.structuredContent as { legions: Array<{ legion_id: string; outcome?: string }> }).legions[0]).toMatchObject({
+      legion_id: legionId,
+      outcome: "partial",
+    });
     const afterFinish = await client.callTool({ name: "marshai_dashboard", arguments: {} });
     expect(afterFinish.structuredContent?.initial_view).toBe("tasks");
     const focused = await client.callTool({ name: "marshai_dashboard", arguments: { legion_id: legionId } });
     expect(focused.structuredContent?.initial_view).toBe("legions");
+
+    // Verify marshai_mission(action="finish", outcome="cancelled") persists outcome and keeps 0/2 plan progress truthful.
+    const missionCreated = await client.callTool({
+      name: "marshai_mission",
+      arguments: { action: "create", title: "Cancelled Mission", cwd: repo },
+    });
+    expect(missionCreated.isError).toBeUndefined();
+    const missionId = (JSON.parse((missionCreated.content[0] as { text: string }).text) as { legion: { legionId: string } }).legion.legionId;
+    await client.callTool({
+      name: "marshai_mission",
+      arguments: {
+        action: "plan",
+        legion_id: missionId,
+        goal: "Ship",
+        steps: [
+          { title: "Step 1", status: "in_progress" },
+          { title: "Step 2", status: "pending" },
+        ],
+      },
+    });
+    const missionFinished = await client.callTool({
+      name: "marshai_mission",
+      arguments: { action: "finish", legion_id: missionId, outcome: "cancelled", summary: "Superseded" },
+    });
+    expect(missionFinished.isError).toBeUndefined();
+    expect(JSON.parse((missionFinished.content[0] as { text: string }).text)).toMatchObject({
+      legion: { legionId: missionId, status: "finished", outcome: "cancelled" },
+    });
+    const missionOverview = await client.callTool({
+      name: "marshai_mission",
+      arguments: { action: "overview", legion_id: missionId },
+    });
+    expect(JSON.parse((missionOverview.content[0] as { text: string }).text)).toMatchObject({
+      legion: { status: "finished", outcome: "cancelled" },
+      progressPct: 0,
+      stalls: [],
+    });
   });
 
   it("accepts view='commanders' in marshai_dashboard MCP schema and defaults wargame_judge waitMs to 0", async () => {

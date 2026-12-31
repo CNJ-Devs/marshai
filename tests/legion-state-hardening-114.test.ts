@@ -1009,11 +1009,13 @@ describe("Issue #114: Legion state hardening invariants", () => {
 
       const first = engine.finishLegion(legionId, "First summary");
       expect(first.status).toBe("finished");
+      expect(first.outcome).toBe("completed");
       expect(first.finishedAt).toBe("2026-06-01T10:00:00.000Z");
 
       vi.setSystemTime(Date.parse("2026-06-01T10:05:00.000Z"));
-      const second = engine.finishLegion(legionId, "Duplicate summary");
+      const second = engine.finishLegion(legionId, "Duplicate summary", "cancelled");
       expect(second).toEqual(first);
+      expect(loadLegion(legionId, home)?.outcome).toBe("completed");
       expect(loadLegion(legionId, home)?.finishedAt).toBe("2026-06-01T10:00:00.000Z");
 
       const doneMessages = readBoardMessages(legionId, undefined, home).filter((m) =>

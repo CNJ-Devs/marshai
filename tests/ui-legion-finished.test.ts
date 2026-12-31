@@ -3,8 +3,9 @@ import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { DashboardClient } from "../ui/src/client";
+import { LegionGraphTab } from "../ui/src/components/LegionGraphTab";
 import { LegionOverviewTab } from "../ui/src/components/LegionOverviewTab";
-import type { LegionHumanIntervention, LegionOverview } from "../ui/src/types";
+import type { LegionHumanIntervention, LegionOutcome, LegionOverview, LegionPlan } from "../ui/src/types";
 
 const now = "2026-12-30T00:00:00Z";
 let container: HTMLDivElement;
@@ -33,53 +34,80 @@ const deep: LegionHumanIntervention = {
   ...prompt, member: "ops", taskId: "edit", tier: "deep_takeover", reasonCode: "human_takeover",
 };
 
-function render(
-  items: LegionHumanIntervention[], status: "active" | "finished" = "finished",
-  latestMessages: LegionOverview["latestMessages"] = []
-) {
-  const overview: LegionOverview = {
+function makeOverview(
+  items: LegionHumanIntervention[],
+  status: "active" | "finished" = "finished",
+  latestMessages: LegionOverview["latestMessages"] = [],
+  opts?: { outcome?: LegionOutcome; plan?: LegionPlan | null; progressPct?: number }
+): LegionOverview {
+  const defaultPlan: LegionPlan = {
+    goal: "Release", updatedAt: now, steps: [
+      { title: "Compile", status: "in_progress", owner: "dev" },
+      { title: "Deploy", status: "pending", owner: "dev" },
+    ],
+  };
+  const plan = opts?.plan === undefined ? defaultPlan : opts.plan;
+  return {
     legion: {
-      legionId: "team", title: "Team", cwd: "/repo", status, maxAutoWakeHops: 1,
-      createdAt: now, updatedAt: now, channels: [],
+      legionId: "team", title: "Team", cwd: "/repo", status,
+      ...(opts?.outcome ? { outcome: opts.outcome } : {}),
+      maxAutoWakeHops: 1, createdAt: now, updatedAt: now, channels: [],
     },
-    members: items.map(({ member, taskId }) => ({
-      name: member, role: "worker", status: "waiting_for_human", taskIds: [taskId], lastTaskId: taskId,
-      cwd: "/repo", workspaceMode: "branch", createdAt: now, updatedAt: now,
-    })),
+    members: [
+      {
+        name: "coordinator", role: "coordinator", status: "waiting", taskIds: [],
+        cwd: "/repo", workspaceMode: "inherit", createdAt: now, updatedAt: now,
+      },
+      ...items.map(({ member, taskId }) => ({
+        name: member, role: "worker" as const, status: "waiting_for_human" as const, taskIds: [taskId], lastTaskId: taskId,
+        cwd: "/repo", workspaceMode: "branch" as const, createdAt: now, updatedAt: now,
+      })),
+    ],
     counts: {
       total: items.length, working: 0, waiting: 0, waitingForHuman: items.length,
       stopped: 0, killed: 0, messages: 0, doneCount: 0,
     },
-    humanInterventions: items, progressPct: 0, latestMessages, stalls: [], recentScreenshots: [],
-    plan: {
-      goal: "Release", updatedAt: now, steps: [
-        { title: "Compile", status: "in_progress", owner: "dev" },
-        { title: "Deploy", status: "pending", owner: "dev" },
-      ],
-    },
+    humanInterventions: items, progressPct: opts?.progressPct ?? 0, latestMessages, stalls: [], recentScreenshots: [],
+    plan,
     view: { updatedAt: now, groups: [{ id: "code", label: "Build", members: ["dev"], status: "active" }] },
   };
-  act(() => root.render(createElement(LegionOverviewTab, {
-    client: {} as DashboardClient, canMutate: false, overview, nowMs: Date.parse(now), liveByTaskId: {},
-    onRefresh: vi.fn(), onJumpToBoard: vi.fn(), onJumpToMember: vi.fn(), onJumpToTask: vi.fn(), onToast: vi.fn(),
-  })));
 }
 
-it("settles live progress and workstreams while keeping the recorded plan inspectable", () => {
+function render(
+  items: LegionHumanIntervention[], status: "active" | "finished" = "finished",
+  latestMessages: LegionOverview["latestMessages"] = [],
+  opts?: { outcome?: LegionOutcome; plan?: LegionPlan | null; progressPct?: number }
+) {
+  const overview = makeOverview(items, status, latestMessages, opts);
+  act(() => root.render(createElement(LegionOverviewTab, {
+    client: {} as DashboardClient, canMutate: false, isNarrow: false, overview, nowMs: Date.parse(now), liveByTaskId: {},
+    onRefresh: vi.fn(), onJumpToBoard: vi.fn(), onJumpToMember: vi.fn(), onJumpToTask: vi.fn(), onToast: vi.fn(),
+  })));
+  return overview;
+}
+
+it("settles active indicators on finish while reporting truthful plan progress and workstream counts", () => {
   render([prompt], "active");
+  expect(find(".deck-horizon-btn").textContent).toContain("0%");
   expect(find(".deck-horizon-btn").textContent).toContain("0/2 done");
   expect(find(".deck-horizon-track .is-running")).toBeTruthy();
   expect(find(".ov-thread-state").textContent).toBe("Moving");
   expect(find(".deck-mini-tag").textContent).toContain("1 waiting for human");
 
+  // Legacy finished record (no outcome) keeps truthful 0% / 0/2 done and renders neutral Finished badge.
   render([prompt]);
   const horizon = find(".deck-horizon-btn");
-  expect(horizon.textContent).toContain("100%");
+  expect(horizon.textContent).toContain("0%");
+  expect(horizon.textContent).toContain("0/2 done");
   expect(horizon.textContent).toContain("Finished");
-  expect(container.textContent).not.toMatch(/0\/2|Moving|waiting for human/);
-  expect(find(".deck-horizon-track .is-done").style.width).toBe("100%");
-  expect(find(".ov-thread-state").textContent).toBe("Finished");
+  expect(horizon.textContent).not.toContain("100%");
+  expect(horizon.querySelector(".chip.subtle")?.textContent).toBe("Finished");
+  expect(container.textContent).not.toMatch(/Moving|waiting for human/);
+  expect(find(".deck-horizon-track .is-done")).toBeNull();
   expect(find(".is-running")).toBeNull();
+  expect(find(".ov-thread-state").textContent).toBe("Incomplete");
+  expect(find(".ov-thread-head").textContent).toContain("0/2");
+  expect(find(".ov-thread .ov-mbar .is-done")).toBeNull();
   act(() => horizon.click());
   expect(horizon.getAttribute("aria-expanded")).toBe("true");
   const steps = [...container.querySelectorAll(".deck-checklist .ov-step-row")];
@@ -88,15 +116,114 @@ it("settles live progress and workstreams while keeping the recorded plan inspec
   expect(steps[1].textContent).toContain("pending");
 });
 
+it.each([
+  ["completed" as const, "Completed", "ok"],
+  ["partial" as const, "Partial", "warn"],
+  ["cancelled" as const, "Cancelled", "subtle"],
+  [undefined, "Finished", "subtle"],
+])("reports truthful 0% / 0/6 done across Overview and Flow tabs for finished outcome=%s", (outcome, label, tone) => {
+  const sixStepPlan: LegionPlan = {
+    goal: "Ship 6 slices",
+    updatedAt: now,
+    steps: Array.from({ length: 6 }, (_, i) => ({
+      title: `Slice ${i + 1}`,
+      status: i === 0 ? "in_progress" : "pending",
+      owner: "dev",
+    })),
+  };
+  const overview = render([prompt], "finished", [], { outcome, plan: sixStepPlan, progressPct: 0 });
+  const horizon = find(".deck-horizon-btn");
+  expect(horizon.textContent).toContain("0%");
+  expect(horizon.textContent).toContain("0/6 done");
+  expect(horizon.textContent).not.toContain("100%");
+  expect(horizon.querySelector(`.chip.${tone}`)?.textContent).toBe(label);
+  expect(find(".ov-thread-state").textContent).toBe("Incomplete");
+  expect(find(".ov-thread-head").textContent).toContain("0/6");
+  expect(find(".attention-bar")).toBeNull();
+
+  // Verify Flow tab (LegionGraphTab) matches Overview 100%.
+  act(() => root.render(createElement(LegionGraphTab, {
+    overview,
+    members: overview.members,
+    messages: [],
+    liveByTaskId: {},
+    onJumpToMember: vi.fn(),
+    onJumpToTask: vi.fn(),
+    onToast: vi.fn(),
+  })));
+  const hub = find(".ws-hub-card");
+  expect(hub.textContent).toContain("0 of 6 done");
+  expect(hub.textContent).not.toContain("working");
+  expect(hub.querySelector(`.chip.${tone}`)?.textContent).toBe(label);
+  expect(find(".ws-cluster").classList.contains("status-pending")).toBe(true);
+  expect(find(".ws-cluster-head").textContent).toContain("0/6");
+});
+
+it("marks completed workstreams Done and incomplete workstreams Incomplete on a 3/6 partial Mission", () => {
+  const partialPlan: LegionPlan = {
+    goal: "Partial Ship",
+    updatedAt: now,
+    steps: [
+      { title: "A1", status: "done", owner: "dev" },
+      { title: "A2", status: "done", owner: "dev" },
+      { title: "A3", status: "skipped", owner: "dev" },
+      { title: "B1", status: "in_progress", owner: "ops" },
+      { title: "B2", status: "pending", owner: "ops" },
+      { title: "B3", status: "blocked", owner: "ops" },
+    ],
+  };
+  const overview = makeOverview([prompt, deep], "finished", [], {
+    outcome: "partial",
+    plan: partialPlan,
+    progressPct: 50,
+  });
+  overview.view = {
+    updatedAt: now,
+    groups: [
+      { id: "a", label: "Track A", members: ["dev"], status: "active" },
+      { id: "b", label: "Track B", members: ["ops"], status: "active" },
+    ],
+  };
+  act(() => root.render(createElement(LegionOverviewTab, {
+    client: {} as DashboardClient, canMutate: false, isNarrow: false, overview, nowMs: Date.parse(now), liveByTaskId: {},
+    onRefresh: vi.fn(), onJumpToBoard: vi.fn(), onJumpToMember: vi.fn(), onJumpToTask: vi.fn(), onToast: vi.fn(),
+  })));
+  expect(find(".deck-horizon-btn").textContent).toContain("50%");
+  expect(find(".deck-horizon-btn").textContent).toContain("3/6 done");
+  expect(find(".deck-horizon-btn .chip.warn").textContent).toBe("Partial");
+  expect(find(".deck-horizon-track .is-done").style.width).toBe("50%");
+
+  const threads = [...container.querySelectorAll<HTMLElement>(".ov-thread")];
+  expect(threads).toHaveLength(2);
+  expect(threads[0].querySelector(".ov-thread-state")?.textContent).toBe("Done");
+  expect(threads[0].querySelector(".ov-thread-head")?.textContent).toContain("3/3");
+  expect(threads[1].querySelector(".ov-thread-state")?.textContent).toBe("Incomplete");
+  expect(threads[1].querySelector(".ov-thread-head")?.textContent).toContain("0/3");
+});
+
+it("displays overview.progressPct cleanly for planless finished completed vs cancelled Missions", () => {
+  render([prompt], "finished", [], { outcome: "completed", plan: null, progressPct: 100 });
+  expect(find(".deck-horizon-btn").textContent).toContain("100%");
+  expect(find(".deck-horizon-btn .chip.ok").textContent).toBe("Completed");
+  expect(find(".deck-horizon-frac")).toBeNull();
+
+  render([prompt], "finished", [], { outcome: "cancelled", plan: null, progressPct: 0 });
+  expect(find(".deck-horizon-btn").textContent).toContain("0%");
+  expect(find(".deck-horizon-btn .chip.subtle").textContent).toBe("Cancelled");
+  expect(find(".deck-horizon-track .is-done")).toBeNull();
+});
+
 it("counts only live deep takeovers, including when filtering workers", () => {
   render([prompt, deep]);
   expect(find(".deck-mini-tag").textContent).toBe("1 waiting for human");
   act(() => find('[title^="Filter by @dev"]').click());
   expect(find(".deck-mini-tag")).toBeNull();
-  expect(find(".ov-thread-state").textContent).toBe("Finished");
+  expect(find(".ov-thread-state").textContent).toBe("Incomplete");
+  expect(find(".deck-horizon-btn").textContent).toContain("0%");
   act(() => find('[title^="Filter by @ops"]').click());
   expect(find(".deck-mini-tag").textContent).toBe("1 waiting for human");
-  expect(find(".deck-horizon-btn").textContent).toContain("100%");
+  expect(find(".deck-horizon-btn").textContent).toContain("0%");
+  expect(find(".deck-horizon-btn").textContent).toContain("Finished");
 });
 
 it("skips settled notices in both workstream views without changing the Board history", () => {

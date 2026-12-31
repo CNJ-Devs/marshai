@@ -241,17 +241,95 @@ it("dismisses the drawer on Escape, backdrop and resize, reusing the desktop car
   expect(find(".legion-card.selected .task-card-title").textContent).toBe("beta");
 });
 
-it("requires confirmation to finish and warns about working members", async () => {
-  const { client } = await mount();
+it("requires confirmation to finish, lets user pick outcome, supports Escape, and warns about working members", async () => {
+  const { client } = await mount({ narrow: false });
   await click("Finish");
   expect(find('[role="alert"]').textContent).toContain("1 member is still working");
+  expect(find('[role="radio"][aria-checked="true"]').textContent).toBe("Completed");
+
+  // Escape closes confirmation and restores focus to Finish without firing an action.
+  await act(async () => {
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", cancelable: true }));
+  });
+  expect(find('[role="alert"]')).toBeNull();
+  expect(document.activeElement?.textContent?.trim()).toBe("Finish");
+  expect(client.runLegionAction).not.toHaveBeenCalled();
+
+  await click("Finish");
   await click("Cancel");
   expect(client.runLegionAction).not.toHaveBeenCalled();
+
+  // Pick Cancelled via click and confirm.
   await click("Finish");
+  await click("Cancelled");
+  expect(find('[role="radio"][aria-checked="true"]').textContent).toBe("Cancelled");
+  await click("Confirm Finish");
+  expect(client.runLegionAction).toHaveBeenCalledWith(
+    expect.objectContaining({ action: "finish", legion_id: "alpha", outcome: "cancelled" })
+  );
+
+  // Pick Partial via ArrowRight keyboard navigation from default Completed and confirm.
+  client.runLegionAction.mockClear();
+  await click("Finish");
+  const radioGroup = find('[role="radiogroup"][aria-label="Finish outcome"]');
+  expect(find('[role="radio"][aria-checked="true"]').textContent).toBe("Completed");
+  await act(async () => {
+    radioGroup.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true, cancelable: true }));
+  });
+  expect(find('[role="radio"][aria-checked="true"]').textContent).toBe("Partial");
   await click("Confirm Finish");
   expect(client.runLegionAction).toHaveBeenCalledExactlyOnceWith(
-    expect.objectContaining({ action: "finish", legion_id: "alpha" })
+    expect.objectContaining({ action: "finish", legion_id: "alpha", outcome: "partial" })
   );
+});
+
+it("displays terminal outcome badges and truthful progress in LegionView sidebar and header", async () => {
+  const counts = { total: 2, working: 0, waiting: 2, stopped: 0, killed: 0, messages: 2, doneCount: 0 };
+  const rows: DashboardLegionListItem[] = [
+    { legion_id: "lgn_done", title: "Done Mission", cwd: "/repo", cwd_name: "repo", status: "finished", outcome: "completed", created_at: timestamp, updated_at: timestamp, channels_count: 1, counts, progress_pct: 100, stalls_count: 0, active_members: [] },
+    { legion_id: "lgn_part", title: "Partial Mission", cwd: "/repo", cwd_name: "repo", status: "finished", outcome: "partial", created_at: timestamp, updated_at: timestamp, channels_count: 1, counts, progress_pct: 50, stalls_count: 0, active_members: [] },
+    { legion_id: "lgn_canc", title: "Cancelled Mission", cwd: "/repo", cwd_name: "repo", status: "finished", outcome: "cancelled", created_at: timestamp, updated_at: timestamp, channels_count: 1, counts, progress_pct: 0, stalls_count: 0, active_members: [] },
+    { legion_id: "lgn_leg", title: "Legacy Mission", cwd: "/repo", cwd_name: "repo", status: "finished", created_at: timestamp, updated_at: timestamp, channels_count: 1, counts, progress_pct: 0, stalls_count: 0, active_members: [] },
+  ];
+  const client = {
+    capabilities: { canMutateLegions: true },
+    listLegions: vi.fn(async () => ({ can_mutate_legions: true, legions: rows })),
+    getLegionOverview: vi.fn(async (id: string) => {
+      const row = rows.find(r => r.legion_id === id)!;
+      return {
+        legion: { legionId: id, title: row.title, status: row.status, ...(row.outcome ? { outcome: row.outcome } : {}), channels },
+        counts,
+        progressPct: row.progress_pct,
+        plan: { goal: "Goal", updatedAt: timestamp, steps: Array.from({ length: 6 }, (_, i) => ({ title: `S${i + 1}`, status: "pending" })) },
+        members: [{ name: "worker", role: "worker", status: "waiting", taskIds: [] }],
+        recentScreenshots: [],
+        latestMessages: [],
+        stalls: [],
+      };
+    }),
+    getLegionBoard: vi.fn(async () => ({ channels, messages: [] })),
+    runLegionAction: vi.fn(async () => ({})),
+  };
+  await act(async () => {
+    root.render(createElement(LegionView, {
+      client: client as unknown as DashboardClient, isNarrow: false,
+      focusRequest: { legionId: "lgn_canc", nonce: 1 },
+      nowMs: Date.parse(timestamp), liveByTaskId: {}, onJumpToTask: vi.fn(), onToast: vi.fn(),
+    }));
+  });
+
+  const cards = [...container.querySelectorAll<HTMLElement>(".legion-sidebar .legion-card")];
+  expect(cards).toHaveLength(4);
+  expect(cards[0].querySelector(".task-card-foot .chip.ok")?.textContent).toBe("Completed");
+  expect(cards[0].textContent).toContain("100%");
+  expect(cards[1].querySelector(".task-card-foot .chip.warn")?.textContent).toBe("Partial");
+  expect(cards[1].textContent).toContain("50%");
+  expect(cards[2].querySelector(".task-card-foot .chip.subtle")?.textContent).toBe("Cancelled");
+  expect(cards[2].textContent).toContain("0%");
+  expect(cards[3].querySelector(".task-card-foot .chip.subtle")?.textContent).toBe("Finished");
+  expect(cards[3].textContent).toContain("0%");
+  expect(container.querySelector(".legion-compact-row .chip.subtle")?.textContent).toBe("Cancelled");
+  expect(container.querySelector(".legion-head-actions button")).toBeNull();
 });
 
 it("exposes the drawer without granting read-only users mutation controls", async () => {

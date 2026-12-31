@@ -4,10 +4,17 @@ import { describeRef, LegionRefContext, type LegionRef } from "../context-refs";
 import type {
   DashboardLegionBoardResponse,
   DashboardLegionListItem,
+  LegionOutcome,
   LegionOverview,
 } from "../types";
 import { useDashboardPolling } from "../useDashboardPolling";
-import { copyText, formatRelativeAge } from "../utils";
+import {
+  copyText,
+  formatRelativeAge,
+  legionOutcomeChipClass,
+  legionOutcomeDotColor,
+  legionOutcomeLabel,
+} from "../utils";
 import {
   AlertIcon,
   CheckIcon,
@@ -30,6 +37,11 @@ import { LegionRawTab } from "./LegionRawTab";
 type LegionTab = "overview" | "board" | "members" | "graph" | "raw";
 
 const LEGION_FILTERS = ["All", "Mission", "Wargame"] as const;
+const FINISH_OUTCOMES: ReadonlyArray<{ value: LegionOutcome; label: string }> = [
+  { value: "completed", label: "Completed" },
+  { value: "partial", label: "Partial" },
+  { value: "cancelled", label: "Cancelled" },
+];
 const STATUS_FILTERS = ["All", "Active", "Waiting for Human", "Has Stalls", "Finished"];
 const SORT_ORDERS = ["Recently updated", "Needs attention first", "Progress", "Created time"];
 const DEFAULT_FILTERS = { commander: "", status: "All", cwd: "", sort: SORT_ORDERS[0], group: false };
@@ -254,8 +266,12 @@ export const LegionView: React.FC<LegionViewProps> = ({
   const [highlightedMember, setHighlightedMember] = useState<string | null>(null);
   const [decisionModalTaskId, setDecisionModalTaskId] = useState<string | null>(null);
   const [confirmFinish, setConfirmFinish] = useState(false);
+  const [finishOutcome, setFinishOutcome] = useState<LegionOutcome>("completed");
   const [finishingId, setFinishingId] = useState<string | null>(null);
   const finishing = finishingId !== null && finishingId === selectedId;
+  const finishBtnRef = useRef<HTMLButtonElement>(null);
+  const finishPopoverRef = useRef<HTMLDivElement>(null);
+  const restoreFinishFocusRef = useRef(false);
 
   const sidebarId = useId();
   const [drawerOpen, setDrawerOpen] = useState(false);
@@ -386,7 +402,9 @@ export const LegionView: React.FC<LegionViewProps> = ({
     setComposerPrefill(undefined);
     setHighlightedMember(null);
     setDecisionModalTaskId(null);
+    restoreFinishFocusRef.current = false;
     setConfirmFinish(false);
+    setFinishOutcome("completed");
     setError(null);
     setLoading(true);
   }, []);
@@ -525,17 +543,47 @@ export const LegionView: React.FC<LegionViewProps> = ({
     }
   };
 
+  const canManageMission = canMutate && overview?.legion.kind !== "wargame";
+  const showFinishConfirm = canManageMission && overview?.legion.status === "active" && confirmFinish;
+
+  useEffect(() => {
+    if (!showFinishConfirm) {
+      if (restoreFinishFocusRef.current) {
+        restoreFinishFocusRef.current = false;
+        finishBtnRef.current?.focus();
+      }
+      return;
+    }
+    finishPopoverRef.current?.querySelector<HTMLButtonElement>('[role="radio"][aria-checked="true"]')?.focus();
+  }, [showFinishConfirm]);
+
+  useEffect(() => {
+    if (!showFinishConfirm) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.isComposing || event.defaultPrevented) return;
+      if (showCreate || popover || drawerOpen || decisionModalTaskId) return;
+      event.preventDefault();
+      restoreFinishFocusRef.current = true;
+      setConfirmFinish(false);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [showFinishConfirm, decisionModalTaskId, drawerOpen, popover, showCreate]);
+
   const handleFinish = async () => {
-    if (!selectedId || finishing || !confirmFinish) return;
+    if (!selectedId || finishing || !showFinishConfirm) return;
+    const chosenOutcome = finishOutcome;
     setFinishingId(selectedId);
+    restoreFinishFocusRef.current = false;
     setConfirmFinish(false);
     try {
       await client.runLegionAction({
         action: "finish",
         legion_id: selectedId,
-        summary: "Marked finished from MarshAI dashboard",
+        outcome: chosenOutcome,
+        summary: `Marked ${chosenOutcome} from MarshAI dashboard`,
       });
-      onToast("Legion marked finished", "success");
+      onToast(`Legion marked ${legionOutcomeLabel("finished", chosenOutcome).toLowerCase()}`, "success");
       await refreshAll({ silent: true });
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), "error");
@@ -568,7 +616,6 @@ export const LegionView: React.FC<LegionViewProps> = ({
     });
   };
 
-  const canManageMission = canMutate && overview?.legion.kind !== "wargame";
   const query = search.trim().toLowerCase();
   const { results, searching, incomplete, commanders, current, workspaces, groups } =
     useLegionList(client, legions, overview, filters, kindFilter, query);
@@ -816,13 +863,13 @@ export const LegionView: React.FC<LegionViewProps> = ({
                       <div className="task-card-top">
                         <div className="task-card-title-wrap">
                           <span
-                            className={`status-dot ${s.counts.working > 0 ? "pulse" : ""}`}
+                            className={`status-dot ${s.status === "active" && s.counts.working > 0 ? "pulse" : ""}`}
                             style={{
                               color:
-                                s.counts.working > 0
-                                  ? "var(--marsh-info)"
-                                  : s.status === "finished"
-                                    ? "var(--marsh-ok)"
+                                s.status === "finished"
+                                  ? legionOutcomeDotColor(s.outcome)
+                                  : s.counts.working > 0
+                                    ? "var(--marsh-info)"
                                     : "var(--marsh-text-muted)",
                             }}
                           />
@@ -833,11 +880,20 @@ export const LegionView: React.FC<LegionViewProps> = ({
                       </div>
                       {s.goal && <div className="task-card-snippet">{s.goal}</div>}
                       <div className="task-card-foot">
-                        <span className="xs muted">
-                          {s.counts.working > 0 ? `${s.counts.working} active` : s.status}
-                          {" · "}
-                          {s.counts.total} members
-                        </span>
+                        {s.status === "finished" ? (
+                          <>
+                            <span className={legionOutcomeChipClass(s.status, s.outcome)}>
+                              {legionOutcomeLabel(s.status, s.outcome)}
+                            </span>
+                            <span className="xs muted">{s.counts.total} members</span>
+                          </>
+                        ) : (
+                          <span className="xs muted">
+                            {s.counts.working > 0 ? `${s.counts.working} active` : "active"}
+                            {" · "}
+                            {s.counts.total} members
+                          </span>
+                        )}
                         {waitingCount(s) > 0 && (
                           <span className="chip warn">{waitingCount(s)} waiting for human</span>
                         )}
@@ -878,15 +934,24 @@ export const LegionView: React.FC<LegionViewProps> = ({
                 </button>
               </span>
               <h2 className="legion-title truncate">{overview?.legion.title ?? "Legions"}</h2>
+              {overview?.legion.status === "finished" && (
+                <span className={legionOutcomeChipClass(overview.legion.status, overview.legion.outcome)}>
+                  {legionOutcomeLabel(overview.legion.status, overview.legion.outcome)}
+                </span>
+              )}
               <span className="meta-spacer" />
 
               <div className="legion-head-actions">
                 {canManageMission && overview?.legion.status === "active" && !confirmFinish && (
                   <button
+                    ref={finishBtnRef}
                     type="button"
                     className="btn xs ghost"
                     disabled={finishing}
-                    onClick={() => setConfirmFinish(true)}
+                    onClick={() => {
+                      setFinishOutcome("completed");
+                      setConfirmFinish(true);
+                    }}
                     title="Mark legion finished"
                   >
                     <CheckIcon size={11} /> {finishing ? "Finishing…" : "Finish"}
@@ -896,8 +961,8 @@ export const LegionView: React.FC<LegionViewProps> = ({
               {showCommanderReturn && <CommanderReturnCapsule {...returnToCommander} />}
             </div>
 
-            {canManageMission && overview?.legion.status === "active" && confirmFinish && (
-              <div className="inline-popover danger">
+            {showFinishConfirm && overview && (
+              <div ref={finishPopoverRef} className="inline-popover danger">
                 <div className="xs" role="alert">
                   Finish <strong>{overview.legion.title}</strong>? This can't be undone.
                   {overview.counts.working > 0 && (
@@ -906,8 +971,51 @@ export const LegionView: React.FC<LegionViewProps> = ({
                     </strong>
                   )}
                 </div>
+                <div className="finish-outcome-row">
+                  <span className="xs muted">Outcome</span>
+                  <div
+                    className="segmented xs"
+                    role="radiogroup"
+                    aria-label="Finish outcome"
+                    onKeyDown={(e) => {
+                      const step =
+                        e.key === "ArrowRight" || e.key === "ArrowDown"
+                          ? 1
+                          : e.key === "ArrowLeft" || e.key === "ArrowUp"
+                            ? -1
+                            : 0;
+                      if (!step) return;
+                      e.preventDefault();
+                      const idx = FINISH_OUTCOMES.findIndex((opt) => opt.value === finishOutcome);
+                      const next = FINISH_OUTCOMES[(idx + step + FINISH_OUTCOMES.length) % FINISH_OUTCOMES.length]!;
+                      setFinishOutcome(next.value);
+                      const buttons = e.currentTarget.querySelectorAll<HTMLButtonElement>('[role="radio"]');
+                      buttons[(idx + step + FINISH_OUTCOMES.length) % FINISH_OUTCOMES.length]?.focus();
+                    }}
+                  >
+                    {FINISH_OUTCOMES.map((opt) => (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        role="radio"
+                        aria-checked={finishOutcome === opt.value}
+                        className={finishOutcome === opt.value ? "active" : ""}
+                        onClick={() => setFinishOutcome(opt.value)}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
                 <div className="form-actions">
-                  <button type="button" className="btn xs ghost" onClick={() => setConfirmFinish(false)}>
+                  <button
+                    type="button"
+                    className="btn xs ghost"
+                    onClick={() => {
+                      restoreFinishFocusRef.current = true;
+                      setConfirmFinish(false);
+                    }}
+                  >
                     Cancel
                   </button>
                   <button type="button" className="btn xs danger" onClick={() => void handleFinish()}>

@@ -4,6 +4,7 @@ import { APP_MIME_TYPE as MCP_APP_MIME_TYPE } from "endogent/contracts";
 import { defineAppOnlyToolMeta, defineAppSurface } from "endogent/server";
 import { z } from "zod";
 import { EffortLevelSchema } from "../config.js";
+import { LegionOutcomeSchema } from "../legion/store.js";
 import { genericFallbackHostAdapter } from "../hosts/adapters.js";
 import {
   CANCEL_ANNOTATIONS,
@@ -537,6 +538,7 @@ export function registerDashboardMcpApp(
         confirm: z.boolean().optional(),
         force: z.boolean().optional(),
         summary: z.string().optional(),
+        outcome: LegionOutcomeSchema.optional(),
         steps: z
           .array(
             z.object({

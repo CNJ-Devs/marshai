@@ -544,7 +544,10 @@ describe("Wargame decisions", () => {
     expect(promoted.data).toMatchObject({ promoted: true, mode: "pr", branch, head_commit: head });
     expect(gitCmd(remote, "rev-parse", "refs/heads/" + branch)).toBe(head);
     expect(gitCmd(repo, "rev-parse", "HEAD")).toBe(base);
-    expect(engine.getWargameStatus(legionId).legion.status).toBe("finished");
+    expect(engine.getWargameStatus(legionId).legion).toMatchObject({
+      status: "finished",
+      outcome: "completed",
+    });
   }, 15_000);
 
   it("refuses active leases, index locks and redirected candidate paths, even for forced cleanup", async () => {
@@ -695,7 +698,11 @@ describe("Wargame decisions", () => {
     fs.unlinkSync(path.join(dir, "changed"));
     await expect(dismiss()).resolves.toMatchObject({ status: "dismissed", worktreeCleaned: true });
     expect(fs.existsSync(dir)).toBe(false);
-    expect(engine.getWargameStatus(legionId).legion.status).toBe("finished");
+    expect(engine.getWargameStatus(legionId).legion).toMatchObject({
+      status: "finished",
+      outcome: "cancelled",
+    });
+    expect(engine.buildOverview(legionId).progressPct).toBeLessThan(100);
   }, 15_000);
 });
 

@@ -7,7 +7,7 @@ import type { Window as HappyWindow } from "happy-dom";
 import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { saveLegion, saveMembers } from "../src/legion/store.js";
+import { saveLegion, saveMembers, savePlan } from "../src/legion/store.js";
 import { inspectServerRuntime } from "../src/runtime.js";
 import { saveTask } from "../src/store.js";
 import { MarshaiDashboardService } from "../src/ui/service.js";
@@ -416,6 +416,45 @@ it.each(["mcp", "http"])("requests the Commander rollup over %s", async mode => 
   } finally {
     client.dispose();
   }
+});
+
+it("renders terminal outcome badges and truthful progress_pct in Commanders detail cards while keeping Finished Legions idle", async () => {
+  const { client } = fixture();
+  const now = new Date().toISOString();
+  const base = { cwd: "/repo", createdAt: now, updatedAt: now, maxAutoWakeHops: 1, channels: [] };
+  saveLegion({ ...base, legionId: "done-m", title: "Done Mission", status: "finished", outcome: "completed", commander: other }, home);
+  saveLegion({ ...base, legionId: "part-m", title: "Partial Mission", status: "finished", outcome: "partial", commander: other }, home);
+  saveLegion({ ...base, legionId: "canc-m", title: "Cancelled Mission", status: "finished", outcome: "cancelled", commander: other }, home);
+  saveLegion({ ...base, legionId: "leg-m", title: "Legacy Mission", status: "finished", commander: other }, home);
+  savePlan("done-m", { goal: "G", updatedAt: now, steps: [{ title: "A", status: "done" }] }, home);
+  savePlan("part-m", { goal: "G", updatedAt: now, steps: [{ title: "A", status: "done" }, { title: "B", status: "pending" }] }, home);
+  savePlan("canc-m", { goal: "G", updatedAt: now, steps: Array.from({ length: 6 }, (_, i) => ({ title: `S${i + 1}`, status: "pending" })) }, home);
+  savePlan("leg-m", { goal: "G", updatedAt: now, steps: [{ title: "A", status: "in_progress" }] }, home);
+  // Mark South finished too so session-b is Idle in lobby
+  saveLegion({ ...base, legionId: "south", title: "South", status: "finished", outcome: "cancelled", commander: other }, home);
+
+  await mount(client);
+  await tab();
+  const otherCard = [...container.querySelectorAll<HTMLElement>(".commander-card")].find(c => c.textContent?.includes(other.id))!;
+  expect(otherCard.querySelector(".commander-status")?.textContent).toBe("Idle");
+  await click(otherCard);
+
+  const doneCard = find('[title="done-m"]');
+  expect(doneCard.textContent).toContain("100%");
+  expect(doneCard.querySelector(".chip.ok")?.textContent).toBe("Completed");
+
+  const partCard = find('[title="part-m"]');
+  expect(partCard.textContent).toContain("50%");
+  expect(partCard.querySelector(".chip.warn")?.textContent).toBe("Partial");
+
+  const cancCard = find('[title="canc-m"]');
+  expect(cancCard.textContent).toContain("0%");
+  expect(cancCard.textContent).not.toContain("100%");
+  expect(cancCard.querySelector(".chip.subtle")?.textContent).toBe("Cancelled");
+
+  const legCard = find('[title="leg-m"]');
+  expect(legCard.textContent).toContain("0%");
+  expect(legCard.querySelector(".chip.subtle")?.textContent).toBe("Finished");
 });
 
 it("reads persisted groups through the native Antigravity Sidecar route table", async () => {

@@ -21,10 +21,13 @@ import type {
   WargameVerdict,
 } from "./types.js";
 
-// Leave legacy extension fields untouched when validating ownership and kind.
+export const LegionOutcomeSchema = z.enum(["completed", "partial", "cancelled"]);
+
+// Leave legacy extension fields untouched when validating ownership, kind and outcome.
 const LegionRecordSchema = z.object({
   commander: CommanderAttributionSchema.optional(),
   kind: z.enum(["mission", "wargame"]).optional(),
+  outcome: LegionOutcomeSchema.optional(),
 });
 const MAX_ACTIVITY_META_BYTES = 64 * 1024;
 const ActivityMetaSchema = TaskRecordSchema.pick({

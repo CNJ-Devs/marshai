@@ -3,7 +3,7 @@ import { ChessPieceIcon, ChessPieceTile } from "../chess-pieces";
 import { RefTile, useRefControls } from "../context-refs";
 import type { LegionHumanIntervention, LegionMember, LegionOverview, LegionPlanStep, LegionStallFinding, LegionViewGroup } from "../types";
 import type { LegionActionProps } from "../useLegionAction";
-import { copyText, formatRelativeAge } from "../utils";
+import { copyText, formatRelativeAge, legionOutcomeChipClass, legionOutcomeLabel } from "../utils";
 import {
   AlertIcon,
   CheckIcon,
@@ -310,15 +310,20 @@ export const LegionOverviewTab: React.FC<LegionOverviewTabProps> = ({
     return activeFilter ? raw.filter((s) => s.owner === activeFilter) : raw;
   }, [activeFilter, plan]);
 
+  const hasPlan = Boolean(plan && plan.steps.length > 0);
+  const hasPlanSteps = planSteps.length > 0;
   const checklist = useMemo(() => finished ? planSteps : planSteps.filter(stepComplete), [finished, planSteps]);
   const queuedSteps = useMemo(() => finished ? [] : planSteps.filter((s) => s.status === "pending"), [finished, planSteps]);
   const { total: totalSteps, done: doneCount, active, stopped } = planProgress(planSteps) ?? {
     ...progress, stopped: progress.stopped + progress.human,
   };
   const percent = (count: number) => (totalSteps ? Math.round((count / totalSteps) * 100) : 0);
-  const pctDone = finished ? 100 : percent(doneCount);
-  const pctRun = Math.min(100 - pctDone, percent(active));
-  const pctBlk = Math.min(100 - pctDone - pctRun, percent(stopped));
+  const pctDone =
+    !activeFilter && !hasPlan && typeof overview.progressPct === "number"
+      ? overview.progressPct
+      : percent(doneCount);
+  const pctRun = finished ? 0 : Math.min(100 - pctDone, percent(active));
+  const pctBlk = finished ? 0 : Math.min(100 - pctDone - pctRun, percent(stopped));
 
   // Distinct runtime engines participating in this legion (compact 1-row summary)
   const executorSummary = useMemo(() => {
@@ -368,8 +373,9 @@ export const LegionOverviewTab: React.FC<LegionOverviewTabProps> = ({
         const workerStats = memberProgress(gMembers);
         const group = planProgress(gSteps) ?? { ...workerStats, stopped: workerStats.stopped + workerStats.human };
         let status = g.status;
-        if (finished) status = "done";
-        else if (activeFilter) {
+        if (finished) {
+          status = group.total > 0 && group.done >= group.total ? "done" : "pending";
+        } else if (activeFilter) {
           if (group.active) status = "active";
           else if (group.stopped) status = "blocked";
           else status = group.done === group.total ? "done" : "pending";
@@ -450,10 +456,17 @@ export const LegionOverviewTab: React.FC<LegionOverviewTabProps> = ({
             <div className="deck-horizon-top">
               <span className="deck-horizon-stat mono">
                 <strong>{pctDone}%</strong>
-                <span className="deck-horizon-frac">
-                  {finished ? "Finished" : `${doneCount}/${totalSteps} done`}
-                </span>
+                {(hasPlanSteps || !finished) && (
+                  <span className="deck-horizon-frac">
+                    {doneCount}/{totalSteps} done
+                  </span>
+                )}
               </span>
+              {finished && (
+                <span className={legionOutcomeChipClass(legion.status, legion.outcome)}>
+                  {legionOutcomeLabel(legion.status, legion.outcome)}
+                </span>
+              )}
               <span className="meta-spacer" />
               {!finished && activeCount > 0 && (
                 <span className="deck-mini-tag is-live">{activeCount} active</span>
@@ -537,7 +550,7 @@ export const LegionOverviewTab: React.FC<LegionOverviewTabProps> = ({
               <ChessPieceTile
                 member={{
                   ...coordinator,
-                  status: activeCount > 0 ? "working" : coordinator.status,
+                  status: !finished && activeCount > 0 ? "working" : coordinator.status,
                 }}
                 size="md"
                 showStatusDot={false}
@@ -774,16 +787,18 @@ export const LegionOverviewTab: React.FC<LegionOverviewTabProps> = ({
               {threads.map((th) => {
                 const isOpen = !!openThreads[th.id];
                 const stateLabel =
-                  finished ? "Finished" : th.status === "done"
+                  th.status === "done"
                     ? "Done"
-                    : th.status === "blocked"
-                      ? "Attention"
-                      : th.status === "active"
-                        ? "Moving"
-                        : "Queued";
-                const donePct = finished ? 100 : (th.doneN / th.totN) * 100;
-                const runPct = finished ? 0 : (th.runN / th.totN) * 100;
-                const blkPct = finished ? 0 : (th.blkN / th.totN) * 100;
+                    : finished
+                      ? "Incomplete"
+                      : th.status === "blocked"
+                        ? "Attention"
+                        : th.status === "active"
+                          ? "Moving"
+                          : "Queued";
+                const donePct = th.totN > 0 ? (th.doneN / th.totN) * 100 : 0;
+                const runPct = finished || th.totN === 0 ? 0 : (th.runN / th.totN) * 100;
+                const blkPct = finished || th.totN === 0 ? 0 : (th.blkN / th.totN) * 100;
                 const thMembers = th.members
                   .map((n) => memberByName.get(n))
                   .filter((x): x is LegionMember => Boolean(x));
@@ -808,7 +823,7 @@ export const LegionOverviewTab: React.FC<LegionOverviewTabProps> = ({
                         {runPct > 0 && <i className="is-running" style={{ width: `${runPct}%` }} />}
                         {blkPct > 0 && <i className="is-blocked" style={{ width: `${blkPct}%` }} />}
                       </span>
-                      {!finished && <span className="mono muted xs">{th.doneN}/{th.totN}</span>}
+                      <span className="mono muted xs">{th.doneN}/{th.totN}</span>
                       <ChevronRightIcon size={12} className={`ov-chev ${isOpen ? "open" : ""}`} />
                     </button>
 

@@ -282,6 +282,8 @@ export interface LegionView {
   updatedAt: string;
 }
 
+export type LegionOutcome = "completed" | "partial" | "cancelled";
+
 export interface LegionRecord {
   commander?: CommanderAttribution;
   legionId: string;
@@ -290,6 +292,7 @@ export interface LegionRecord {
   goal?: string;
   cwd: string;
   status: "active" | "finished";
+  outcome?: LegionOutcome;
   maxAutoWakeHops: number;
   autoMonitor?: boolean;
   monitorIntervalMs?: number;

@@ -65,6 +65,7 @@ import {
   appendBoardMessage,
   assertSafeLegionDir,
   createLegionId,
+  LegionOutcomeSchema,
   listLegions as listStoredLegions,
   loadDag,
   loadJudgeGenerations,
@@ -103,6 +104,7 @@ import type {
   LegionDagRecord,
   LegionMember,
   LegionMemberRole,
+  LegionOutcome,
   LegionOverview,
   LegionPlan,
   LegionPlanStep,
@@ -1253,8 +1255,11 @@ export class LegionEngine {
     const home = this.getHome();
     wargame.updatedAt = new Date().toISOString();
     if (wargame.candidates.every(item => item.status === "dismissed" || item.status === "promoted")) {
-      legion.status = "finished";
-      legion.finishedAt = wargame.updatedAt;
+      if (legion.status !== "finished") {
+        legion.status = "finished";
+        legion.outcome = wargame.candidates.some(item => item.status === "promoted") ? "completed" : "cancelled";
+        legion.finishedAt = wargame.updatedAt;
+      }
     }
     // Promotion and dismissal have already changed Git. Publish that outcome
     // before attempting cleanup that can contend with a CLI handoff.
@@ -3795,7 +3800,18 @@ export class LegionEngine {
     return { stalls };
   }
 
-  finishLegion(legionId: string, summary?: string): LegionRecord {
+  finishLegion(
+    legionId: string,
+    summary?: string,
+    outcome: LegionOutcome = "completed"
+  ): LegionRecord {
+    const parsedOutcome = LegionOutcomeSchema.safeParse(outcome);
+    if (!parsedOutcome.success) {
+      throw new Error(
+        `Invalid finish outcome "${String(outcome)}". Expected completed, partial, or cancelled.`
+      );
+    }
+    const resolvedOutcome = parsedOutcome.data;
     const home = this.getHome();
     return withLegionFileLockSync(
       legionId,
@@ -3810,6 +3826,7 @@ export class LegionEngine {
         const next: LegionRecord = {
           ...legion,
           status: "finished",
+          outcome: resolvedOutcome,
           finishedAt: now,
           updatedAt: now,
         };
@@ -3818,12 +3835,13 @@ export class LegionEngine {
           saveLegion(next, home);
         });
         this.stopStallMonitor(legionId);
+        const outcomeQualifier = resolvedOutcome === "completed" ? "" : ` (${resolvedOutcome})`;
         appendBoardMessage(
           legionId,
           {
             author: "coordinator",
             channel: "main",
-            text: `[done] Legion finished${summary ? `: ${summary}` : "."}`,
+            text: `[done] Legion finished${outcomeQualifier}${summary ? `: ${summary}` : "."}`,
             mentions: [],
             channelMentions: [],
             citations: [],

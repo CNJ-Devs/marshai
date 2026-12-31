@@ -2655,6 +2655,14 @@ body,
   background: var(--marsh-err-bg);
 }
 
+.finish-outcome-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
 /* Flow Graph Tab */
 .legion-graph-pane {
   flex: 1;

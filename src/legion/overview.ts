@@ -55,14 +55,17 @@ export function readLegionSummary(legion: LegionRecord, home: string) {
   const stats = readBoardStats(legion, home, members);
   const { counts } = stats;
   let progressPct = 0;
-  if (legion.status === "finished") {
-    progressPct = 100;
-  } else if (plan && plan.steps.length > 0) {
+  if (plan && plan.steps.length > 0) {
     const done = plan.steps.filter(s => s.status === "done" || s.status === "skipped").length;
     progressPct = Math.round((done / plan.steps.length) * 100);
   } else if (counts.total > 0) {
     const inactive = counts.waiting + counts.stopped + counts.killed;
-    progressPct = Math.min(99, Math.round((inactive / counts.total) * 100));
+    const rawPct = Math.round((inactive / counts.total) * 100);
+    const allowFull =
+      legion.status === "finished" &&
+      legion.outcome !== "partial" &&
+      legion.outcome !== "cancelled";
+    progressPct = allowFull ? rawPct : Math.min(99, rawPct);
   }
   return { legion, plan, ...stats, progressPct };
 }

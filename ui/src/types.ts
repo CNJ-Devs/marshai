@@ -280,6 +280,7 @@ export type {
   LegionMember,
   LegionMemberRole,
   LegionMemberStatus,
+  LegionOutcome,
   LegionOverview,
   LegionOverviewCounts,
   LegionPlan,
