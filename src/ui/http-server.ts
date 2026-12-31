@@ -311,6 +311,14 @@ export async function startDashboardHttpServer(
         return;
       }
 
+      if (method === "GET" && pathname === "/api/quotas") {
+        const rawForce = parsedUrl.searchParams.get("force");
+        const force = rawForce === "true" || rawForce === "1";
+        const data = await options.service.getQuotas({ force });
+        sendJson(res, 200, data);
+        return;
+      }
+
       if (method === "GET" && pathname === "/api/legions") {
         const data = options.service.listLegions(
           parseIntParam(parsedUrl.searchParams.get("limit"))

@@ -6,7 +6,8 @@ export type AdapterKind =
   | "antigravity"
   | "opencode"
   | "cursor"
-  | "custom";
+  | "custom"
+  | "acp";
 export type SandboxMode = "read-only" | "workspace-write" | "danger-full-access";
 export type EffortLevel =
   | "low"
@@ -268,6 +269,99 @@ export interface DashboardExecutorsResponse {
   };
   health_checked_at: string | null;
   executors: DashboardExecutorEntry[];
+}
+
+export type QuotaProbeStatus = "ok" | "needs_auth" | "unavailable" | "unsupported" | "error";
+export type QuotaProbeKind = "quota" | "plan_only" | "usage_stats" | "unsupported";
+
+export interface QuotaWindow {
+  id: string;
+  label: string;
+  group?: string;
+  window?: string;
+  usedPercent?: number;
+  remainingPercent?: number;
+  resetsAt?: string;
+}
+
+export interface QuotaCredits {
+  hasCredits: boolean;
+  unlimited: boolean;
+  balance?: string;
+}
+
+export interface QuotaUsageTokens {
+  input: number;
+  output: number;
+  reasoning?: number;
+  cacheRead?: number;
+  cacheWrite?: number;
+  total: number;
+}
+
+export interface QuotaUsageModel {
+  id: string;
+  provider?: string;
+  variant?: string;
+  steps?: number;
+  costUsd?: number;
+  tokens?: QuotaUsageTokens;
+}
+
+export interface QuotaUsageStats {
+  periodDays?: number;
+  from?: string;
+  to?: string;
+  sessions?: number;
+  prompts?: number;
+  steps?: number;
+  activeDays?: number;
+  costUsd?: number;
+  tokens?: QuotaUsageTokens;
+  models?: readonly QuotaUsageModel[];
+}
+
+export interface QuotaProbeResult {
+  adapter: string;
+  status: QuotaProbeStatus;
+  kind: QuotaProbeKind;
+  checkedAt: string;
+  plan?: string;
+  exhausted?: boolean;
+  windows: readonly QuotaWindow[];
+  credits?: QuotaCredits;
+  usageStats?: QuotaUsageStats;
+  note?: string;
+  error?: string;
+}
+
+export interface ExecutorQuotaEntry {
+  key: string;
+  adapter: AdapterKind;
+  display_name: string;
+  command: string;
+  isolated: boolean;
+  executors: string[];
+  result: QuotaProbeResult;
+}
+
+export interface QuotaSummary {
+  total: number;
+  ok: number;
+  exhausted: number;
+  warning: number;
+  needs_auth: number;
+  unavailable: number;
+  worst_used_percent: number | null;
+}
+
+export interface DashboardQuotasResponse {
+  generated_at: string;
+  checked_at: string;
+  cached: boolean;
+  ttl_ms: number;
+  summary: QuotaSummary;
+  entries: ExecutorQuotaEntry[];
 }
 
 export type { DashboardMainView };

@@ -15,6 +15,7 @@ import type {
   DashboardLegionBoardResponse,
   DashboardLegionRawResponse,
   DashboardLegionsResponse,
+  DashboardQuotasResponse,
   DashboardTaskDetail,
   DashboardTaskItem,
   DashboardTasksResponse,
@@ -59,6 +60,10 @@ export interface GetStatsParams {
 
 type GetExecutorsParams = boolean | { checkHealth?: boolean; force?: boolean };
 
+export interface GetQuotasParams {
+  force?: boolean;
+}
+
 function executorParams(options: GetExecutorsParams = false) {
   const { checkHealth, force } = typeof options === "boolean" ? { checkHealth: options } : options;
   return { check_health: checkHealth ?? false, ...(checkHealth && force ? { force: true } : {}) };
@@ -83,6 +88,7 @@ export interface DashboardClient {
   getTaskDiff(taskId: string): Promise<TaskGitDiffReport>;
   getStats(params: GetStatsParams): Promise<TaskStatsReport>;
   getExecutors(options?: GetExecutorsParams): Promise<DashboardExecutorsResponse>;
+  getQuotas(options?: GetQuotasParams): Promise<DashboardQuotasResponse>;
   cancelTask(
     taskId: string
   ): Promise<{ ok: boolean; signal_sent: boolean; message: string; task: DashboardTaskItem }>;
@@ -374,6 +380,11 @@ class HttpDashboardClient implements DashboardClient {
     const { check_health, force } = executorParams(options);
     const query = check_health ? `?check_health=true${force ? "&force=true" : ""}` : "";
     return this.getJson<DashboardExecutorsResponse>(`/api/executors${query}`);
+  }
+
+  async getQuotas(options?: GetQuotasParams): Promise<DashboardQuotasResponse> {
+    const query = options?.force ? "?force=true" : "";
+    return this.getJson<DashboardQuotasResponse>(`/api/quotas${query}`);
   }
 
   async cancelTask(): Promise<never> {
@@ -746,6 +757,13 @@ abstract class AppToolDashboardClient {
 
   async getExecutors(options?: GetExecutorsParams): Promise<DashboardExecutorsResponse> {
     return this.callAppTool<DashboardExecutorsResponse>("marshai_app_executors", executorParams(options));
+  }
+
+  async getQuotas(options?: GetQuotasParams): Promise<DashboardQuotasResponse> {
+    return this.callAppTool<DashboardQuotasResponse>(
+      "marshai_app_quotas",
+      options?.force ? { force: true } : {}
+    );
   }
 
   async cancelTask(

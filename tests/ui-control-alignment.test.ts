@@ -124,7 +124,7 @@ it("aligns Tasks and Stats controls while keeping card badges compact", async ()
 
 it.each([390, 550, 1024])("aligns the topbar, Legion header and kind filter at %ipx", async (width) => {
   await mount(width);
-  aligned(".topbar", "26px", ".topbar-tabs", ".live-ping-pill", ".theme-switcher", ".topbar-refresh-btn");
+  aligned(".topbar", "26px", ".topbar-tabs", ".quota-trigger-pill", ".live-ping-pill", ".theme-switcher", ".topbar-refresh-btn");
   aligned(".legion-compact-row", "26px", ".legion-menu-trigger", ".btn.xs");
   aligned(".legion-sidebar", "26px", ".legion-kind-filter");
   await click("Finish");

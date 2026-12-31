@@ -1227,6 +1227,9 @@ Options:
       return hostRegistry.resolve(signals).getEditorScheme(signals);
     },
   });
+  const unsubQuotaCache = runner?.addTerminalListener(() => {
+    service.invalidateQuotaCache();
+  });
   const running = await startDashboardHttpServer({ service, host, port });
   console.log(`MarshAI Dashboard listening at ${running.url}`);
   console.log(
@@ -1252,6 +1255,7 @@ Options:
     const stop = () => {
       if (stopping) return;
       stopping = true;
+      unsubQuotaCache?.();
       void Promise.resolve(runner?.shutdownAll())
         .catch(() => undefined)
         .then(() => running.close())
