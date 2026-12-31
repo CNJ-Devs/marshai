@@ -38,8 +38,8 @@ import {
 const { makeTempDir, cleanupTempDirs } = createTempTracker();
 
 afterEach(() => {
-  vi.useRealTimers();
   vi.restoreAllMocks();
+  vi.useRealTimers();
   vi.unstubAllEnvs();
   cleanupTempDirs();
 });
@@ -1102,16 +1102,21 @@ describe("Issue #114: Legion state hardening invariants", () => {
       const setTimeoutSpy = vi.spyOn(globalThis, "setTimeout");
       const setIntervalSpy = vi.spyOn(globalThis, "setInterval");
       const cb = vi.fn();
-
-      for (const bad of [Number.NaN, 0, -100, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
-        const stop = scheduleInterval(cb, bad, { ref: false });
-        vi.advanceTimersByTime(1);
-        stop();
+      try {
+        for (const bad of [Number.NaN, 0, -100, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+          const stop = scheduleInterval(cb, bad, { ref: false });
+          vi.advanceTimersByTime(1);
+          stop();
+        }
+        expect(setTimeoutSpy).not.toHaveBeenCalled();
+        expect(setIntervalSpy).toHaveBeenCalledTimes(5);
+        expect(cb).toHaveBeenCalledTimes(5);
+        expect(vi.getTimerCount()).toBe(0);
+      } finally {
+        setTimeoutSpy.mockRestore();
+        setIntervalSpy.mockRestore();
+        vi.useRealTimers();
       }
-      expect(setTimeoutSpy).not.toHaveBeenCalled();
-      expect(setIntervalSpy).toHaveBeenCalledTimes(5);
-      expect(cb).toHaveBeenCalledTimes(5);
-      expect(vi.getTimerCount()).toBe(0);
     });
   });
 
