@@ -110,9 +110,9 @@ describe("Issue #114: Legion state hardening invariants", () => {
       const { lockPath } = getLegionPaths(legionId, home);
 
       let finishedOnce = false;
-      const realUnlink = fs.unlinkSync;
-      const unlinkSpy = vi.spyOn(fs, "unlinkSync").mockImplementation((target) => {
-        realUnlink(target);
+      const realRmdir = fs.rmdirSync;
+      const rmdirSpy = vi.spyOn(fs, "rmdirSync").mockImplementation((target) => {
+        realRmdir(target);
         if (!finishedOnce && target === lockPath) {
           const persisted = loadDag(legionId, home);
           if (persisted?.nodes[0]?.dispatchOwner) {
@@ -137,7 +137,7 @@ describe("Issue #114: Legion state hardening invariants", () => {
         expect(engine.getStatus(legionId).counts.working).toBe(0);
         expect(readBoardMessages(legionId, undefined, home).filter((m) => m.kind === "completion")).toEqual([]);
       } finally {
-        unlinkSpy.mockRestore();
+        rmdirSpy.mockRestore();
       }
     });
 
@@ -154,9 +154,9 @@ describe("Issue #114: Legion state hardening invariants", () => {
       const { lockPath } = getLegionPaths(legionId, home);
 
       let finishedOnce = false;
-      const realUnlink = fs.unlinkSync;
-      const unlinkSpy = vi.spyOn(fs, "unlinkSync").mockImplementation((target) => {
-        realUnlink(target);
+      const realRmdir = fs.rmdirSync;
+      const rmdirSpy = vi.spyOn(fs, "rmdirSync").mockImplementation((target) => {
+        realRmdir(target);
         if (!finishedOnce && target === lockPath) {
           const persisted = loadDag(legionId, home);
           if (persisted?.nodes[0]?.dispatchOwner) {
@@ -178,7 +178,7 @@ describe("Issue #114: Legion state hardening invariants", () => {
         expect(dag.nodes[0]?.dispatchOwner).toBeUndefined();
         expect(loadMembers(legionId, home).map((m) => m.name)).toEqual(["coordinator"]);
       } finally {
-        unlinkSpy.mockRestore();
+        rmdirSpy.mockRestore();
       }
     });
 
@@ -214,9 +214,9 @@ describe("Issue #114: Legion state hardening invariants", () => {
       );
       const { lockPath } = getLegionPaths(legionId, home);
       let finishedRetry = false;
-      const realUnlink = fs.unlinkSync;
-      const unlinkSpy = vi.spyOn(fs, "unlinkSync").mockImplementation((target) => {
-        realUnlink(target);
+      const realRmdir = fs.rmdirSync;
+      const rmdirSpy = vi.spyOn(fs, "rmdirSync").mockImplementation((target) => {
+        realRmdir(target);
         if (!finishedRetry && target === lockPath) {
           const persisted = loadDag(legionId, home);
           if (persisted?.nodes[0]?.attempt === 2 && persisted.nodes[0].dispatchOwner) {
@@ -252,7 +252,7 @@ describe("Issue #114: Legion state hardening invariants", () => {
         expect(restored.worktreeBranch).toBeUndefined();
         expect(restored.currentTaskId).toBeUndefined();
       } finally {
-        unlinkSpy.mockRestore();
+        rmdirSpy.mockRestore();
       }
 
       // Part B: Replayed reservation (reservedInBatch=false) resets out of "dispatching"
@@ -278,8 +278,8 @@ describe("Issue #114: Legion state hardening invariants", () => {
       );
       const { lockPath: replayLock } = getLegionPaths(replayId, home);
       let finishedReplay = false;
-      const replaySpy = vi.spyOn(fs, "unlinkSync").mockImplementation((target) => {
-        realUnlink(target);
+      const replaySpy = vi.spyOn(fs, "rmdirSync").mockImplementation((target) => {
+        realRmdir(target);
         if (!finishedReplay && target === replayLock) {
           const persisted = loadDag(replayId, home);
           if (persisted?.nodes[0]?.dispatchOwner) {
@@ -1098,23 +1098,18 @@ describe("Issue #114: Legion state hardening invariants", () => {
     });
 
     it("normalizes NaN, Infinity, and non-positive intervals onto native setInterval instead of chunked setTimeout", () => {
-      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
-      const setTimeoutSpy = vi.spyOn(globalThis, "setTimeout");
-      const setIntervalSpy = vi.spyOn(globalThis, "setInterval");
+      vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
       const cb = vi.fn();
       try {
         for (const bad of [Number.NaN, 0, -100, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
           const stop = scheduleInterval(cb, bad, { ref: false });
+          expect(vi.getTimerCount()).toBe(1);
           vi.advanceTimersByTime(1);
           stop();
+          expect(vi.getTimerCount()).toBe(0);
         }
-        expect(setTimeoutSpy).not.toHaveBeenCalled();
-        expect(setIntervalSpy).toHaveBeenCalledTimes(5);
         expect(cb).toHaveBeenCalledTimes(5);
-        expect(vi.getTimerCount()).toBe(0);
       } finally {
-        setTimeoutSpy.mockRestore();
-        setIntervalSpy.mockRestore();
         vi.useRealTimers();
       }
     });
