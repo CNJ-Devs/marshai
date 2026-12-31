@@ -35,9 +35,10 @@ function isCursorOrGrokBuildAgentCommand(
       if (
         base === "cursor-agent" ||
         base === "cursor" ||
+        base === "grok" ||
         base === "grok-build" ||
         base === "grokbuild" ||
-        /(?:^|\/)(?:cursor-agent|grok[- ]?build|grokbuild|cursor)(?:\.app)?(?:\/|$)/.test(
+        /(?:^|\/)(?:\.?grok|cursor-agent|grok[- ]?build|grokbuild|cursor)(?:\.app)?(?:\/|$)/.test(
           normalized
         )
       ) {
@@ -55,9 +56,11 @@ export function isolationKind(profile: ExecutorProfileConfig) {
   if (
     command === "cursor-agent" ||
     command === "cursor" ||
+    command === "grok" ||
     command === "grok-build" ||
     command === "grokbuild" ||
-    (command === "agent" && isCursorOrGrokBuildAgentCommand(profile.command, profile.env))
+    ((command === "agent" || command === "agent-host") &&
+      isCursorOrGrokBuildAgentCommand(profile.command, profile.env))
   ) {
     return "cursor";
   }

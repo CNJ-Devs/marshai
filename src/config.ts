@@ -282,7 +282,7 @@ export function getDefaultConfig(): MarshaiConfig {
         sandbox: "workspace-write",
         useOutputSchema: true,
         description:
-          "Cursor / Grok Build Agent CLI executor (sandboxed workspace-write, --force --trust, stream-json)",
+          "Cursor / Grok Build Agent CLI executor (sandboxed workspace-write, --permission-mode auto on grok 2.0 / --force --trust on legacy cursor-agent, stream-json)",
       },
       "cursor-readonly": {
         adapter: "cursor",
@@ -293,7 +293,7 @@ export function getDefaultConfig(): MarshaiConfig {
         sandbox: "read-only",
         useOutputSchema: true,
         description:
-          "Read-only Cursor / Grok Build Agent CLI profile (plan mode, stream-json: no file edits; shell commands restricted without --force)",
+          "Read-only Cursor / Grok Build Agent CLI profile (plan mode, stream-json: no file edits; shell commands restricted)",
       },
     },
     policy: getDefaultPolicy(),

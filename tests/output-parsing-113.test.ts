@@ -23,6 +23,14 @@ import {
 
 const { makeTempDir, cleanupTempDirs } = createTempTracker();
 
+function isolatedDefaultConfig() {
+  const cfg = getDefaultConfig();
+  for (const executor of Object.values(cfg.executors)) {
+    executor.env = { ...executor.env, PATH: "" };
+  }
+  return cfg;
+}
+
 afterEach(() => {
   vi.restoreAllMocks();
   cleanupTempDirs();
@@ -37,7 +45,7 @@ describe("Issue #113 — Large (>2 MiB) output preserves terminal failures & ses
     const home = makeTempDir("marshai-113-big-home-");
     const repo = makeTempDir("marshai-113-big-repo-");
     const configPath = path.join(home, "config.json");
-    const cfg = getDefaultConfig();
+    const cfg = isolatedDefaultConfig();
     cfg.executors["custom-jsonl"] = {
       adapter: "custom",
       enabled: true,
@@ -141,7 +149,7 @@ describe("Issue #113 — Large (>2 MiB) output preserves terminal failures & ses
     const home = makeTempDir("marshai-113-mid-home-");
     const repo = makeTempDir("marshai-113-mid-repo-");
     const configPath = path.join(home, "config.json");
-    saveConfig(getDefaultConfig(), configPath);
+    saveConfig(isolatedDefaultConfig(), configPath);
 
     const filler = `${JSON.stringify({ type: "tool_call", data: "y".repeat(32_000) })}\n`;
     const spawnFn: SpawnFn = () => {
@@ -231,7 +239,7 @@ describe("Issue #113 — Streaming multi-byte UTF-8 without U+FFFD corruption", 
     const home = makeTempDir("marshai-113-utf8-home-");
     const repo = makeTempDir("marshai-113-utf8-repo-");
     const configPath = path.join(home, "config.json");
-    saveConfig(getDefaultConfig(), configPath);
+    saveConfig(isolatedDefaultConfig(), configPath);
 
     const expectedText = "你好世界🚀测试";
     const stdoutPayload = Buffer.from(
@@ -340,7 +348,7 @@ describe("Issue #113 — Bounded newline-free buffering, backpressure & healthch
     const home = makeTempDir("marshai-113-nonl-home-");
     const repo = makeTempDir("marshai-113-nonl-repo-");
     const configPath = path.join(home, "config.json");
-    saveConfig(getDefaultConfig(), configPath);
+    saveConfig(isolatedDefaultConfig(), configPath);
 
     const chunk = "a".repeat(8 * 1024);
     const spawnFn: SpawnFn = () => {
@@ -375,7 +383,7 @@ describe("Issue #113 — Bounded newline-free buffering, backpressure & healthch
     const home = makeTempDir("marshai-113-bp-home-");
     const repo = makeTempDir("marshai-113-bp-repo-");
     const configPath = path.join(home, "config.json");
-    saveConfig(getDefaultConfig(), configPath);
+    saveConfig(isolatedDefaultConfig(), configPath);
 
     const child1 = new FakeChildProcess();
     const child2 = new FakeChildProcess();
@@ -477,7 +485,7 @@ describe("Issue #113 — Custom adapter outputFormat support", () => {
     const home = makeTempDir("marshai-113-custom-home-");
     const repo = makeTempDir("marshai-113-custom-repo-");
     const configPath = path.join(home, "config.json");
-    const cfg = getDefaultConfig();
+    const cfg = isolatedDefaultConfig();
     cfg.executors["custom-jsonl"] = {
       adapter: "custom",
       enabled: true,
@@ -578,7 +586,7 @@ describe("Issue #113 — Detached dispatch guard for non-serializable runtime ov
     const repo = makeTempDir("marshai-113-dispatch-repo-");
     initRepo(repo);
     const configPath = path.join(home, "config.json");
-    const cfg = getDefaultConfig();
+    const cfg = isolatedDefaultConfig();
     cfg.executors["custom-test"] = {
       adapter: "custom",
       enabled: true,
@@ -750,7 +758,7 @@ describe("Issue #113 — Review P2 hardening (custom output-file precedence & Bo
     const home = makeTempDir("marshai-113-fileprec-home-");
     const repo = makeTempDir("marshai-113-fileprec-repo-");
     const configPath = path.join(home, "config.json");
-    const cfg = getDefaultConfig();
+    const cfg = isolatedDefaultConfig();
     cfg.executors["custom-file"] = {
       adapter: "custom",
       enabled: true,

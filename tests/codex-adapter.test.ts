@@ -29,6 +29,8 @@ const profile: ExecutorProfileConfig = {
   sandbox: "workspace-write",
   useOutputSchema: true,
   extraArgs: ["-c", 'model_reasoning_effort="high"'],
+  // Isolate synthetic unit specs from host-installed codex CLI binaries on PATH.
+  env: { PATH: "" },
 };
 
 const paths: TaskPaths = {
@@ -424,7 +426,7 @@ describe("CodexAdapter", () => {
     const cwd = makeTempDir();
     initRepo(repo);
     const head = gitCmd(repo, "rev-parse", "HEAD");
-    const gitProfile = { ...profile, env: { GIT_DIR: path.join(repo, ".git"), GIT_WORK_TREE: repo } };
+    const gitProfile = { ...profile, env: { ...profile.env, GIT_DIR: path.join(repo, ".git"), GIT_WORK_TREE: repo } };
     const review = (ref: { base?: string; commit?: string }) =>
       adapter.buildReviewSpec({ cwd, ...ref }, gitProfile, paths);
 
@@ -442,7 +444,7 @@ describe("CodexAdapter", () => {
     const config = path.join(codexHome, "config.toml");
     const reviewArgs = (model?: string, profileModel?: string) => adapter.buildReviewSpec(
       { cwd: codexHome, model },
-      { ...profile, model: profileModel, env: { CODEX_HOME: codexHome } },
+      { ...profile, model: profileModel, env: { ...profile.env, CODEX_HOME: codexHome } },
       paths
     ).args;
     expect(reviewArgs()).not.toContain("-m");
@@ -479,7 +481,7 @@ describe("CodexAdapter", () => {
     fs.writeFileSync(path.join(dir, "config.toml"), 'review_model = "home-model"');
     vi.stubEnv("CODEX_HOME", undefined);
     try {
-      expect(adapter.buildReviewSpec({ cwd: home }, { ...profile, env: { HOME: home } }, paths).args).toContain("home-model");
+      expect(adapter.buildReviewSpec({ cwd: home }, { ...profile, env: { ...profile.env, HOME: home } }, paths).args).toContain("home-model");
     } finally { vi.unstubAllEnvs(); }
   });
 });

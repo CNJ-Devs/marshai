@@ -86,7 +86,7 @@ function lightweight(kind: AdapterKind, reasonCode: "needs_auth" | "workspace_tr
     ? `Check the configured executor with marshai doctor, then follow its ${auth ? "sign-in" : "workspace trust"} instructions.`
     : kind === "cursor"
       ? (auth
-        ? `Run ${command} (or agent login, or set CURSOR_API_KEY / GROK_BUILD_API_KEY) and sign in to the executor, then retry.`
+        ? `Run ${command} (or agent login / grok login, or set CURSOR_API_KEY / GROK_BUILD_API_KEY / XAI_API_KEY) and sign in to the executor, then retry.`
         : `Review the checkout first. If you trust it, run ${command} (or agent --trust --workspace .) in that directory and confirm workspace trust.`)
     : auth ? `Run ${command} and sign in to the executor, then retry.`
     : `Review the checkout first. If you trust it, run ${command} in that directory and confirm workspace trust.`;

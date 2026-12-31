@@ -97,6 +97,14 @@ function createSampleGitRepo(): { repo: string; baseSha: string; headSha: string
   return { repo, baseSha: baseSha!, headSha: headSha! };
 }
 
+function isolatedDefaultConfig() {
+  const cfg = getDefaultConfig();
+  for (const executor of Object.values(cfg.executors)) {
+    executor.env = { ...executor.env, PATH: "" };
+  }
+  return cfg;
+}
+
 const dummyPaths: TaskPaths = {
   taskDir: "/tmp/marshai/tasks/t_issue32",
   metaPath: "/tmp/marshai/tasks/t_issue32/meta.json",
@@ -130,7 +138,7 @@ describe("Issue #32 and sibling adapter error / read-only plan-mode reliability"
     const home = makeTempDir("marshai-home-");
     const repo = makeTempDir("marshai-repo-");
     const configPath = path.join(home, "config.json");
-    saveConfig(getDefaultConfig(), configPath);
+    saveConfig(isolatedDefaultConfig(), configPath);
 
     let capturedPrompt = "";
     const fakeSpawn: SpawnFn = (_cmd, args) => {
@@ -270,7 +278,7 @@ describe("Issue #32 and sibling adapter error / read-only plan-mode reliability"
     const home = makeTempDir("marshai-home-");
     const repo = makeTempDir("marshai-repo-");
     const configPath = path.join(home, "config.json");
-    saveConfig(getDefaultConfig(), configPath);
+    saveConfig(isolatedDefaultConfig(), configPath);
 
     let step = 0;
     const fakeSpawn: SpawnFn = (_cmd, args) => {
@@ -369,7 +377,7 @@ describe("Issue #32 and sibling adapter error / read-only plan-mode reliability"
     const cursorAdapter = new CursorAdapter();
     const opencodeAdapter = new OpenCodeAdapter();
     const codexAdapter = new CodexAdapter("/abs/schema.json");
-    const cfg = getDefaultConfig();
+    const cfg = isolatedDefaultConfig();
 
     const agySpec = agyAdapter.buildReviewSpec(
       { cwd: repo, base: "base-branch", instructions: "Focus on regressions" },
@@ -459,6 +467,7 @@ describe("Issue #32 and sibling adapter error / read-only plan-mode reliability"
       command: "agy",
       sandbox: "workspace-write",
       extraArgs: ["--effort", "high", "--effort=xhigh", "--disable-slash-commands"],
+      env: { PATH: "" },
     };
     const agyRun = agyAdapter.buildRunSpec(
       { cwd: "/repo", prompt: "Fix", effort: "low" },
@@ -481,6 +490,7 @@ describe("Issue #32 and sibling adapter error / read-only plan-mode reliability"
       command: "claude",
       sandbox: "workspace-write",
       extraArgs: ["--effort", "high", "--effort=low", "--verbose"],
+      env: { PATH: "" },
     };
     const claudeRun = claudeAdapter.buildRunSpec(
       { cwd: "/repo", prompt: "Fix", effort: "max" },
@@ -501,6 +511,7 @@ describe("Issue #32 and sibling adapter error / read-only plan-mode reliability"
       model: "openai/gpt-5",
       sandbox: "workspace-write",
       extraArgs: ["--variant", "high", "--variant=max", "--share"],
+      env: { PATH: "" },
     };
     const ocRun = opencodeAdapter.buildRunSpec(
       { cwd: "/repo", prompt: "Fix", effort: "low", useOutputSchema: false },
@@ -523,7 +534,7 @@ describe("Issue #32 and sibling adapter error / read-only plan-mode reliability"
     const home = makeTempDir("marshai-home-");
     const repo = makeTempDir("marshai-repo-");
     const configPath = path.join(home, "config.json");
-    saveConfig(getDefaultConfig(), configPath);
+    saveConfig(isolatedDefaultConfig(), configPath);
 
     const spawnedArgs: string[][] = [];
     const fakeSpawn: SpawnFn = (_cmd, args) => {
@@ -571,10 +582,11 @@ describe("Issue #32 and sibling adapter error / read-only plan-mode reliability"
     expect(spawnedArgs[1]![spawnedArgs[1]!.indexOf("--mode") + 1]).toBe("plan");
 
     // Claude, OpenCode, and Cursor resume specs also preserve sandbox mode
+    const isolatedCfg = isolatedDefaultConfig();
     const claudeAdapter = new ClaudeAdapter();
     const claudeResume = claudeAdapter.buildResumeSpec(
       { cwd: "/repo", sessionId: "ses_c", prompt: "Continue", sandbox: "read-only" },
-      getDefaultConfig().executors.claude!,
+      isolatedCfg.executors.claude!,
       dummyPaths
     );
     expect(claudeResume.args[claudeResume.args.indexOf("--permission-mode") + 1]).toBe("plan");
@@ -582,7 +594,7 @@ describe("Issue #32 and sibling adapter error / read-only plan-mode reliability"
     const ocAdapter = new OpenCodeAdapter();
     const ocResume = ocAdapter.buildResumeSpec(
       { cwd: "/repo", sessionId: "ses_o", prompt: "Continue", sandbox: "read-only", useOutputSchema: false },
-      getDefaultConfig().executors.opencode!,
+      isolatedCfg.executors.opencode!,
       dummyPaths
     );
     expect(ocResume.args[ocResume.args.indexOf("--agent") + 1]).toBe("plan");
@@ -590,7 +602,7 @@ describe("Issue #32 and sibling adapter error / read-only plan-mode reliability"
     const curAdapter = new CursorAdapter();
     const curResume = curAdapter.buildResumeSpec(
       { cwd: "/repo", sessionId: "ses_cur", prompt: "Continue", sandbox: "read-only", useOutputSchema: false },
-      getDefaultConfig().executors.cursor!,
+      isolatedCfg.executors.cursor!,
       dummyPaths
     );
     expect(curResume.args[curResume.args.indexOf("--mode") + 1]).toBe("plan");
@@ -723,6 +735,7 @@ describe("Issue #32 and sibling adapter error / read-only plan-mode reliability"
         command: "agy",
         sandbox: "workspace-write",
         extraArgs: ["--effort", "high", "--", "trailing-arg"],
+        env: { PATH: "" },
       },
       dummyPaths
     );
@@ -738,6 +751,7 @@ describe("Issue #32 and sibling adapter error / read-only plan-mode reliability"
         command: "opencode",
         sandbox: "workspace-write",
         extraArgs: ["--variant", "high", "--", "extra-pos"],
+        env: { PATH: "" },
       },
       dummyPaths
     );
@@ -808,7 +822,7 @@ describe("Issue #32 and sibling adapter error / read-only plan-mode reliability"
     fs.writeFileSync(path.join(unstagedOnlyRepo, "only.ts"), "export const x = 2;\n", "utf8");
     const unstagedStatusSpec = agyAdapter.buildReviewSpec(
       { cwd: unstagedOnlyRepo, uncommitted: true },
-      getDefaultConfig().executors["antigravity-readonly"]!,
+      isolatedDefaultConfig().executors["antigravity-readonly"]!,
       dummyPaths
     );
     expect(unstagedStatusSpec.args.at(-1)).toContain("#### Working tree status\n M only.ts");
@@ -817,7 +831,7 @@ describe("Issue #32 and sibling adapter error / read-only plan-mode reliability"
     git(repo, "add", "unicode.txt");
     const unicodeSpec = agyAdapter.buildReviewSpec(
       { cwd: repo, uncommitted: true },
-      getDefaultConfig().executors["antigravity-readonly"]!,
+      isolatedDefaultConfig().executors["antigravity-readonly"]!,
       dummyPaths
     );
     const unicodePrompt = unicodeSpec.args.at(-1)!;
@@ -855,11 +869,12 @@ describe("Issue #32 and sibling adapter error / read-only plan-mode reliability"
     const home = makeTempDir("marshai-home-");
     const repoDir = makeTempDir("marshai-repo-");
     const configPath = path.join(home, "config.json");
-    const customCfg = getDefaultConfig();
+    const customCfg = isolatedDefaultConfig();
     customCfg.executors["antigravity-nosandbox"] = {
       adapter: "antigravity",
       enabled: true,
       command: "agy",
+      env: { PATH: "" },
     };
     saveConfig(customCfg, configPath);
 
@@ -912,12 +927,13 @@ describe("Issue #32 and sibling adapter error / read-only plan-mode reliability"
     const home = makeTempDir("marshai-elicit-resume-");
     const repo = makeTempDir("marshai-elicit-repo-");
     const configPath = path.join(home, "config.json");
-    const cfg = getDefaultConfig();
+    const cfg = isolatedDefaultConfig();
     cfg.executors["agy-danger"] = {
       adapter: "antigravity",
       enabled: true,
       command: "agy",
       sandbox: "danger-full-access",
+      env: { PATH: "" },
     };
     saveConfig(cfg, configPath);
 

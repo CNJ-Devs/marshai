@@ -100,6 +100,72 @@ describe("setup host detection, upgrades, and rollbacks", () => {
       status: "would_create",
     });
 
+    // Unified `grok` binary on PATH and `agent` symlink resolving into `~/.grok/bin/agent-host` trigger Cursor host detection.
+    const grokBin = path.join(base, "bin-grok");
+    fs.mkdirSync(grokBin, { recursive: true });
+    makeExecutable(path.join(grokBin, "grok"), "#!/bin/sh\n");
+    const grokReport = await runSetup({
+      homeDir,
+      packageRoot,
+      entrypoint,
+      nodePath: "/node",
+      env: { PATH: grokBin },
+      dryRun: true,
+      skipDoctor: true,
+      skipSkill: true,
+    });
+    expect(grokReport.ok).toBe(true);
+    expect(grokReport.hosts.find((h) => h.host === "cursor")).toMatchObject({
+      host: "cursor",
+      detected: true,
+      status: "would_create",
+    });
+
+    const grokAgentSymlinkBin = path.join(base, "bin-grok-agent-symlink");
+    const grokStore = path.join(base, ".grok", "bin");
+    fs.mkdirSync(grokAgentSymlinkBin, { recursive: true });
+    fs.mkdirSync(grokStore, { recursive: true });
+    const realGrokAgentHost = path.join(grokStore, "agent-host");
+    makeExecutable(realGrokAgentHost, "#!/bin/sh\n");
+    fs.symlinkSync(realGrokAgentHost, path.join(grokAgentSymlinkBin, "agent"));
+    const grokAgentReport = await runSetup({
+      homeDir,
+      packageRoot,
+      entrypoint,
+      nodePath: "/node",
+      env: { PATH: grokAgentSymlinkBin },
+      dryRun: true,
+      skipDoctor: true,
+      skipSkill: true,
+    });
+    expect(grokAgentReport.ok).toBe(true);
+    expect(grokAgentReport.hosts.find((h) => h.host === "cursor")).toMatchObject({
+      host: "cursor",
+      detected: true,
+      status: "would_create",
+    });
+
+    // Unrelated substring path (`ngrok/agent`) must NOT falsely trigger Cursor host detection.
+    const ngrokBin = path.join(base, "ngrok");
+    fs.mkdirSync(ngrokBin, { recursive: true });
+    makeExecutable(path.join(ngrokBin, "agent"), "#!/bin/sh\n");
+    const ngrokReport = await runSetup({
+      homeDir,
+      packageRoot,
+      entrypoint,
+      nodePath: "/node",
+      env: { PATH: ngrokBin },
+      dryRun: true,
+      skipDoctor: true,
+      skipSkill: true,
+    });
+    expect(ngrokReport.ok).toBe(true);
+    expect(ngrokReport.hosts.find((h) => h.host === "cursor")).toMatchObject({
+      host: "cursor",
+      detected: false,
+      status: "not_detected",
+    });
+
     // Explicit --host codex fails when codex is missing
     const explicitMissing = await runSetup({
       homeDir,
