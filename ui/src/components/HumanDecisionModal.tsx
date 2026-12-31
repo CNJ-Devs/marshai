@@ -85,14 +85,16 @@ const RETURN_FOCUS_SELECTORS = [
   ".detail-tabs button",
 ];
 
-function findFallbackFocus(scope: HTMLElement | null): HTMLElement | null {
-  if (scope && !scope.isConnected) return null;
+function focusFirstAvailable(scope: HTMLElement | null): void {
+  if (scope && !scope.isConnected) return;
   const root: ParentNode = scope ?? document;
   for (const selector of RETURN_FOCUS_SELECTORS) {
-    const match = root.querySelector<HTMLElement>(selector);
-    if (match && !match.hasAttribute("disabled")) return match;
+    for (const match of root.querySelectorAll<HTMLElement>(selector)) {
+      if (match.hasAttribute("disabled")) continue;
+      match.focus({ preventScroll: true });
+      if (document.activeElement === match) return;
+    }
   }
-  return null;
 }
 
 function holdKey(item: Intervention) {
@@ -131,11 +133,17 @@ export function HumanDecisionModal(props: DecisionProps) {
     element.showModal();
     close.current?.focus({ preventScroll: true });
     const restoreFocus = () => {
-      const target =
-        trigger instanceof HTMLElement && trigger.isConnected && !trigger.hasAttribute("disabled")
-          ? trigger
-          : findFallbackFocus(scope);
-      target?.focus({ preventScroll: true });
+      const validTrigger =
+        trigger instanceof HTMLElement &&
+        trigger !== document.body &&
+        trigger !== document.documentElement &&
+        trigger.isConnected &&
+        !trigger.hasAttribute("disabled");
+      if (validTrigger) {
+        trigger.focus({ preventScroll: true });
+        if (document.activeElement === trigger) return;
+      }
+      focusFirstAvailable(scope);
     };
     return () => {
       element.close();
@@ -315,7 +323,7 @@ export function HumanDecisionModal(props: DecisionProps) {
         {reason && reason !== remediation.message && <div>{remediation.message}</div>}
         <div className="mono muted xs">Task {taskId}</div>
         {auth && remediation.command && (
-          <div className="inline-action-row">
+          <div key={`auth:${key}`} className="inline-action-row">
             <code className="intervention-code mono">{remediation.command}</code>
             <button type="button" className="btn xs ghost" onClick={() => void copy(remediation.command!, "command")}>
               <CopyIcon size={11} /> Copy command
@@ -323,7 +331,7 @@ export function HumanDecisionModal(props: DecisionProps) {
           </div>
         )}
         {deep && (
-          <div className="inline-action-row">
+          <div key={`deep:${key}`} className="inline-action-row">
             <code className="intervention-code mono">{checkout}</code>
             <button type="button" className="btn xs ghost" onClick={() => void openCheckout()}>
               <ExternalIcon size={11} /> Open checkout
@@ -332,7 +340,7 @@ export function HumanDecisionModal(props: DecisionProps) {
         )}
         {multiple && <span className="muted">Release the first outstanding takeover before continuing this member.</span>}
         {resolveOwner && lookup === "failed" ? (
-          <div className="inline-action-row" role="status">
+          <div key={`retry:${key}`} className="inline-action-row" role="status">
             Could not check mission membership.
             <button type="button" className="btn xs ghost" onClick={() => setAttempt((value) => value + 1)}>Retry</button>
           </div>

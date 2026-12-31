@@ -323,6 +323,36 @@ describe("Human decisions", () => {
     expect(button("Reply & Resume")).not.toBe(releaseOnly);
   });
 
+  it("remounts Copy command and Open checkout rows when polling advances between same-tier holds", async () => {
+    const secondAuth = { ...auth, taskId: "auth-task-2", member: "qa2", remediation: { ...auth.remediation, command: "claude login" } };
+    const secondDeep = { ...deep, taskId: "deep-task-2", member: "ops2", worktreePath: "/repo/checkout-2" };
+    const overview = mission([auth, secondAuth, deep, secondDeep]);
+    const { render, client } = harness(overview);
+    await render();
+    await click(trigger("Sign in first"));
+    const modal = find("dialog[open]");
+
+    const oldCopy = button("Copy command");
+    oldCopy.focus();
+    overview.humanInterventions = [secondAuth, deep, secondDeep];
+    await poll();
+    expect(oldCopy.isConnected).toBe(false);
+    expect(button("Copy command")).not.toBe(oldCopy);
+    expect(modal.contains(document.activeElement)).toBe(true);
+    expect(document.activeElement).not.toBe(button("Copy command"));
+
+    await click(next());
+    const oldCheckout = button("Open checkout");
+    oldCheckout.focus();
+    overview.humanInterventions = [secondAuth, secondDeep];
+    await poll();
+    expect(oldCheckout.isConnected).toBe(false);
+    expect(button("Open checkout")).not.toBe(oldCheckout);
+    expect(modal.contains(document.activeElement)).toBe(true);
+    await act(async () => { oldCheckout.click(); });
+    expect(client.openFileInPane).not.toHaveBeenCalled();
+  });
+
   it("returns focus to a surviving trigger or panel control when the opener is removed", async () => {
     const overview = mission([reply, auth]);
     const { render } = harness(overview);
@@ -342,6 +372,17 @@ describe("Human decisions", () => {
     const secondCard = find(".decision-rail-card");
     secondCard.focus();
     await click(secondCard);
+    overview.humanInterventions = [];
+    await poll();
+    expect(find(".decision-modal")).toBeNull();
+    expect(document.activeElement).toBe(find(".deck-horizon-btn"));
+
+    // Simulate WebKit/pointer click where opening leaves document.activeElement on BODY.
+    overview.humanInterventions = [reply];
+    await poll();
+    (document.activeElement as HTMLElement | null)?.blur?.();
+    expect(document.activeElement).toBe(document.body);
+    await click(find(".decision-rail-card"));
     overview.humanInterventions = [];
     await poll();
     expect(find(".decision-modal")).toBeNull();
