@@ -106,18 +106,6 @@ export function getRuntimeSchemaPath(marshaiHome = getMarshaiHome()): string {
   );
 }
 
-/** Verifies that a schema file exists and is readable before passing it to an executor CLI. */
-export function assertSchemaFileReadable(schemaPath: string): void {
-  try {
-    fs.accessSync(schemaPath, fs.constants.R_OK);
-  } catch (err) {
-    const reason = err instanceof Error ? err.message : String(err);
-    throw new Error(
-      `Output schema file is not readable at "${schemaPath}": ${reason}. Verify permissions or pass use_output_schema: false to explicitly opt out of structured output enforcement.`
-    );
-  }
-}
-
 /** Materializes the embedded task-result schema into MARSHAI_HOME atomically so execution survives repo moves/rebuilds. */
 export function ensureRuntimeSchemaFile(marshaiHome = getMarshaiHome()): string {
   const schemaPath = getRuntimeSchemaPath(marshaiHome);

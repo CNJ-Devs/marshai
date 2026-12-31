@@ -265,14 +265,13 @@ export function loadTask(
   return { ...validated.data, logPath, outputPath };
 }
 
-/** Lists valid recent tasks and reports any skipped corrupt task entries. */
-export function listTasksDetailed(
-  limit = 20,
-  marshaiHome = getMarshaiHome()
-): { tasks: TaskRecord[]; corrupt: CorruptTaskEntry[] } {
+function readAllTaskRecords(marshaiHome = getMarshaiHome()): {
+  records: TaskRecord[];
+  corrupt: CorruptTaskEntry[];
+} {
   const root = getTasksRoot(marshaiHome);
   if (!fs.existsSync(root)) {
-    return { tasks: [], corrupt: [] };
+    return { records: [], corrupt: [] };
   }
   if (!fs.lstatSync(root).isDirectory()) throw new Error("Refusing unsafe tasks root.");
   const entries = fs.readdirSync(root, { withFileTypes: true });
@@ -303,10 +302,68 @@ export function listTasksDetailed(
   }
 
   records.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  return { records, corrupt };
+}
+
+/** Lists valid recent tasks and reports any skipped corrupt task entries. */
+export function listTasksDetailed(
+  limit = 20,
+  marshaiHome = getMarshaiHome()
+): { tasks: TaskRecord[]; corrupt: CorruptTaskEntry[] } {
+  const { records, corrupt } = readAllTaskRecords(marshaiHome);
   return {
     tasks: records.slice(0, Math.max(0, limit)),
     corrupt,
   };
+}
+
+export type TaskStatusCounts = Record<"all" | TaskRecord["status"], number>;
+
+export interface TaskInventory {
+  /** All valid persisted tasks ordered newest-first without a display cap. */
+  tasks: TaskRecord[];
+  /** All tasks whose effective status is `"running"`, ordered newest-first without a display cap. */
+  runningTasks: TaskRecord[];
+  /** Uncapped per-status counts across every valid persisted task. */
+  statusCounts: TaskStatusCounts;
+  /** Corrupt task entries skipped during the single scan. */
+  corrupt: CorruptTaskEntry[];
+}
+
+/**
+ * Scans all persisted tasks in a single pass without truncating to a display slice,
+ * returning uncapped status counts, all active/running tasks, and the full newest-first list.
+ */
+export function listTaskInventory(
+  marshaiHome = getMarshaiHome(),
+  options?: { reconcileRunning?: (record: TaskRecord) => TaskRecord }
+): TaskInventory {
+  const { records, corrupt } = readAllTaskRecords(marshaiHome);
+  const statusCounts: TaskStatusCounts = {
+    all: records.length,
+    running: 0,
+    completed: 0,
+    failed: 0,
+    cancelled: 0,
+    timed_out: 0,
+  };
+  const runningTasks: TaskRecord[] = [];
+  const tasks: TaskRecord[] = new Array(records.length);
+
+  for (let i = 0; i < records.length; i += 1) {
+    const raw = records[i]!;
+    const effective =
+      raw.status === "running" && options?.reconcileRunning
+        ? options.reconcileRunning(raw)
+        : raw;
+    tasks[i] = effective;
+    statusCounts[effective.status] += 1;
+    if (effective.status === "running") {
+      runningTasks.push(effective);
+    }
+  }
+
+  return { tasks, runningTasks, statusCounts, corrupt };
 }
 
 /** Lists recent valid tasks ordered from newest to oldest. */

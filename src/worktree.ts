@@ -388,10 +388,6 @@ function removeCheckout(repoRoot: string | null, worktreePath: string, force = t
   fs.rmSync(worktreePath, { recursive: true, force: true });
 }
 
-export function removeManagedWorktree(repoRoot: string, worktreePath: string, marshaiHome = getMarshaiHome()): void {
-  removeManagedWorktreeSafe(worktreePath, repoRoot, marshaiHome);
-}
-
 export function removeManagedWorktreeSafe(
   worktreePath: string,
   callerCwd: string,
