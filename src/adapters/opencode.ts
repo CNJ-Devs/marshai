@@ -22,6 +22,7 @@ import {
   isAuthFailureText,
   isTransientProbeError,
   runCliProbe,
+  stripAnsi,
 } from "./healthcheck.js";
 import {
   parseJsonRecord,
@@ -58,6 +59,58 @@ function extractOpenCodeSessionId(obj: Record<string, unknown>): string | undefi
   const raw =
     obj.sessionID ?? obj.session_id ?? part?.sessionID ?? part?.session_id;
   return typeof raw === "string" && raw.length > 0 ? raw : undefined;
+}
+
+const OPENCODE_NO_AUTH_PATTERN =
+  /\b(?:0\s+(?:credentials?|integrations?|providers?)|no\s+(?:authenticated\s+)?(?:credentials?|integrations?|providers?)(?:\s+(?:found|configured|available))?|not\s+(?:authenticated|logged\s+in|signed\s+in))\b/i;
+
+const OPENCODE_BORDER_ONLY_PATTERN = /^[-_=─━═┌┐└┘├┤┬┴┼│┃|+.\s]+$/;
+const OPENCODE_COLUMN_HEADER_PATTERN =
+  /^(?:provider|integration|name|service)(?:\s+(?:type|method|auth|status|account|source))+$/i;
+const OPENCODE_GENERIC_NON_ENTRY_PATTERN =
+  /^(?:none|empty|n\/a|credentials?|integrations?|providers?|authenticated\s+integrations?)$/i;
+
+function extractOpenCodeAuthenticatedSummary(authText: string): string | undefined {
+  const cleaned = stripAnsi(authText).trim();
+  if (!cleaned || OPENCODE_NO_AUTH_PATTERN.test(cleaned) || isAuthFailureText(cleaned)) {
+    return undefined;
+  }
+
+  const credMatch = /\b(\d+)\s+credentials?\b/i.exec(cleaned);
+  if (credMatch) {
+    const count = Number.parseInt(credMatch[1]!, 10);
+    return count > 0
+      ? `Authenticated (${count} credential${count === 1 ? "" : "s"})`
+      : undefined;
+  }
+
+  const intMatch = /\b(\d+)\s+integrations?\b/i.exec(cleaned);
+  if (intMatch) {
+    const count = Number.parseInt(intMatch[1]!, 10);
+    return count > 0
+      ? `Authenticated (${count} integration${count === 1 ? "" : "s"})`
+      : undefined;
+  }
+
+  for (const rawLine of cleaned.split(/\r?\n/)) {
+    const line = rawLine
+      .trim()
+      .replace(/^[│┃|•●*✓✔]+\s*/, "")
+      .replace(/\s*[│┃|]+$/, "")
+      .trim();
+    if (!line || OPENCODE_BORDER_ONLY_PATTERN.test(line)) continue;
+    if (line.endsWith(":")) continue;
+    if (/^credentials\s+[~/.\\a-z]/i.test(line)) continue;
+    if (OPENCODE_COLUMN_HEADER_PATTERN.test(line)) continue;
+    if (OPENCODE_GENERIC_NON_ENTRY_PATTERN.test(line)) continue;
+    if (/^(?:usage:|tip:|note:|hint:|warning:|error:|run\s+['"]?opencode\b)/i.test(line)) {
+      continue;
+    }
+    if (/[a-z0-9]/i.test(line)) {
+      return `Authenticated (${line.slice(0, 80)})`;
+    }
+  }
+  return undefined;
 }
 
 function countNonFreeProviders(modelsStdout: string): string[] {
@@ -99,33 +152,17 @@ export class OpenCodeAdapter extends CliAdapter {
       this.spawnFn
     );
     const authText = `${authProbe.stdout}\n${authProbe.stderr}`.trim();
-    const credMatch = /(\d+)\s+credentials?/i.exec(authText);
-    const credCount = credMatch ? Number.parseInt(credMatch[1]!, 10) : null;
-    const hasNoAuthText =
-      /\b0\s+credentials?\b/i.test(authText) ||
-      /\bno\s+authenticated\s+integrations?\b/i.test(authText);
+    const authSummary =
+      authProbe.exitCode === 0
+        ? extractOpenCodeAuthenticatedSummary(authText)
+        : undefined;
 
-    if (authProbe.exitCode === 0 && credCount !== null && credCount > 0) {
+    if (authSummary) {
       return {
         status: "ready",
         available: true,
         version: ver.version,
-        message: `Authenticated (${credCount} credential${credCount === 1 ? "" : "s"})`,
-      };
-    }
-
-    if (
-      authProbe.exitCode === 0 &&
-      credCount === null &&
-      !hasNoAuthText &&
-      authText.length > 0 &&
-      !isAuthFailureText(authText)
-    ) {
-      return {
-        status: "ready",
-        available: true,
-        version: ver.version,
-        message: `Authenticated (${firstNonEmptyLine(authText) ?? "integrations configured"})`,
+        message: authSummary,
       };
     }
 

@@ -1,11 +1,52 @@
 import fs from "node:fs";
 import { createHash } from "node:crypto";
 import path from "node:path";
-import { getBuiltinAdapter } from "exogent/adapters";
+import { getBuiltinAdapter, resolveExecutablePath } from "exogent/adapters";
 import { createIsolatedSignInSpec, prepareIsolatedProfile } from "exogent/isolation";
 import { createSession } from "exogent/session";
 import type { ExecutorProfileConfig } from "./types.js";
 import { isolationConfig } from "./config.js";
+
+function isCursorOrGrokBuildAgentCommand(
+  command: string,
+  env?: Record<string, string>
+): boolean {
+  const candidates: string[] = [];
+  if (command.includes("/") || command.includes("\\")) {
+    candidates.push(command);
+  } else {
+    const resolved = resolveExecutablePath(
+      command,
+      env ? { ...process.env, ...env } : process.env
+    );
+    if (resolved) candidates.push(resolved);
+  }
+  for (const candidate of candidates) {
+    const paths = [candidate];
+    try {
+      const real = fs.realpathSync.native(candidate);
+      if (real !== candidate) paths.push(real);
+    } catch {
+      // Keep original path when realpath cannot resolve.
+    }
+    for (const p of paths) {
+      const normalized = p.replaceAll("\\", "/").toLowerCase();
+      const base = path.posix.basename(normalized).replace(/\.exe$/, "");
+      if (
+        base === "cursor-agent" ||
+        base === "cursor" ||
+        base === "grok-build" ||
+        base === "grokbuild" ||
+        /(?:^|\/)(?:cursor-agent|grok[- ]?build|grokbuild|cursor)(?:\.app)?(?:\/|$)/.test(
+          normalized
+        )
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
 
 export function isolationKind(profile: ExecutorProfileConfig) {
   if (profile.adapter !== "acp") return profile.adapter;
@@ -14,8 +55,9 @@ export function isolationKind(profile: ExecutorProfileConfig) {
   if (
     command === "cursor-agent" ||
     command === "cursor" ||
-    command === "agent" ||
-    command === "grok-build"
+    command === "grok-build" ||
+    command === "grokbuild" ||
+    (command === "agent" && isCursorOrGrokBuildAgentCommand(profile.command, profile.env))
   ) {
     return "cursor";
   }

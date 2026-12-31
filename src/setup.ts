@@ -208,6 +208,31 @@ function getExecutableCandidates(
   return candidates;
 }
 
+function looksLikeCursorOrGrokBuildBinary(filePath: string): boolean {
+  const candidates = [filePath];
+  try {
+    const real = fs.realpathSync.native(filePath);
+    if (real !== filePath) candidates.push(real);
+  } catch {
+    // Keep original path if realpath cannot resolve (e.g., mocked lookup path).
+  }
+  return candidates.some((candidate) => {
+    const normalized = candidate.replaceAll("\\", "/").toLowerCase();
+    const base = path.posix.basename(normalized).replace(/\.exe$/, "");
+    if (
+      base === "cursor-agent" ||
+      base === "cursor" ||
+      base === "grok-build" ||
+      base === "grokbuild"
+    ) {
+      return true;
+    }
+    return /(?:^|\/)(?:cursor-agent|grok[- ]?build|grokbuild|cursor)(?:\.app)?(?:\/|$)/.test(
+      normalized
+    );
+  });
+}
+
 function isExecutableFile(candidate: string, windowsMode: boolean): boolean {
   try {
     const stat = fs.statSync(candidate);
@@ -2348,10 +2373,12 @@ export async function runSetup(
         }
         hosts.push(agyResult);
       } else if (host === "cursor") {
+        const agentBin = commandLookup("agent", env);
         const detected =
           commandLookup("cursor", env) !== null ||
           commandLookup("cursor-agent", env) !== null ||
-          commandLookup("agent", env) !== null ||
+          commandLookup("grok-build", env) !== null ||
+          (agentBin !== null && looksLikeCursorOrGrokBuildBinary(agentBin)) ||
           fs.existsSync(path.join(homeDir, ".cursor"));
         hosts.push(
           configureJsonMcpHost({

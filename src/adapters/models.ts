@@ -178,6 +178,9 @@ export async function discoverModelsForProfiles(
   const tasks: DiscoveryTask[] = [];
 
   for (const [name, profile] of Object.entries(executors)) {
+    if (profile.enabled === false) {
+      continue;
+    }
     const isolated = profile.trustProfile === "isolated-app";
     let resolvedCommand = profile.command;
     let skipCommandOverride = false;

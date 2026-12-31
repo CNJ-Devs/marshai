@@ -162,6 +162,28 @@ describe("Dynamic model discovery, MCP wiring, and Grok Build aliases", () => {
     }
   });
 
+  it("skips disabled (enabled: false) profiles during dynamic model discovery", async () => {
+    const calls: string[] = [];
+    const listModelsFn: ListModelsFn = async (adapter) => {
+      calls.push(adapter);
+      return { supported: true, models: [{ id: `${adapter}-m1` }] };
+    };
+
+    const discovery = await discoverModelsForProfiles(
+      {
+        cursor: { adapter: "cursor", enabled: true, command: "cursor-agent" },
+        "cursor-readonly": { adapter: "cursor", enabled: false, command: "cursor-agent" },
+        opencode: { adapter: "opencode", enabled: false, command: "opencode" },
+        antigravity: { adapter: "antigravity", enabled: false, command: "agy" },
+      },
+      { listModelsFn }
+    );
+
+    expect(calls).toEqual(["cursor"]);
+    expect(discovery.byExecutor).toEqual({ cursor: "cursor" });
+    expect(Object.keys(discovery.discovered)).toEqual(["cursor"]);
+  });
+
   it("enforces isolated-app credential containment and pending sign-in guards during real Exogent listModels discovery", async () => {
     const home = fs.realpathSync.native(makeTempDir());
     vi.stubEnv("MARSHAI_HOME", home);
@@ -246,17 +268,41 @@ if (args[0] === "models" && args.includes("--help")) {
     }
   });
 
-  it("maps ACP agent/grok-build commands to cursor isolation without misclassifying non-ACP adapters and updates takeover hints", () => {
-    const mk = (adapter: ExecutorProfileConfig["adapter"], command: string): ExecutorProfileConfig => ({
+  it("maps ACP cursor/grok-build commands (and verified agent symlinks) to cursor isolation without misclassifying generic agent or non-ACP adapters and updates takeover hints", () => {
+    const tmp = fs.realpathSync.native(makeTempDir());
+    const unrelatedDir = path.join(tmp, "other-bin");
+    const cursorBinDir = path.join(tmp, "cursor-bin");
+    const cursorStoreDir = path.join(tmp, "share", "cursor-agent", "v1");
+    fs.mkdirSync(unrelatedDir, { recursive: true });
+    fs.mkdirSync(cursorBinDir, { recursive: true });
+    fs.mkdirSync(cursorStoreDir, { recursive: true });
+    const unrelatedAgent = path.join(unrelatedDir, "agent");
+    fs.writeFileSync(unrelatedAgent, "#!/bin/sh\n", { mode: 0o755 });
+    const realCursorAgent = path.join(cursorStoreDir, "cursor-agent");
+    fs.writeFileSync(realCursorAgent, "#!/bin/sh\n", { mode: 0o755 });
+    const symlinkedAgent = path.join(cursorBinDir, "agent");
+    fs.symlinkSync(realCursorAgent, symlinkedAgent);
+
+    const mk = (
+      adapter: ExecutorProfileConfig["adapter"],
+      command: string,
+      env?: Record<string, string>
+    ): ExecutorProfileConfig => ({
       adapter,
       enabled: true,
       command,
+      ...(env ? { env } : {}),
     });
     expect(isolationKind(mk("acp", "cursor-agent"))).toBe("cursor");
-    expect(isolationKind(mk("acp", "agent"))).toBe("cursor");
     expect(isolationKind(mk("acp", "/usr/local/bin/grok-build"))).toBe("cursor");
+    expect(isolationKind(mk("acp", "/opt/grok-build/bin/agent"))).toBe("cursor");
+    expect(isolationKind(mk("acp", symlinkedAgent))).toBe("cursor");
+    expect(isolationKind(mk("acp", "agent", { PATH: cursorBinDir }))).toBe("cursor");
+    // Unrelated generic `agent` binaries must stay "custom" (never falsely trigger Cursor Keychain isolation).
+    expect(isolationKind(mk("acp", unrelatedAgent))).toBe("custom");
+    expect(isolationKind(mk("acp", "agent", { PATH: unrelatedDir }))).toBe("custom");
     expect(isolationKind(mk("acp", "other-acp-agent"))).toBe("custom");
-    expect(isolationKind(mk("custom", "agent"))).toBe("custom");
+    expect(isolationKind(mk("custom", symlinkedAgent))).toBe("custom");
 
     const home = fs.realpathSync.native(makeTempDir());
     const baseTask: TaskRecord = {

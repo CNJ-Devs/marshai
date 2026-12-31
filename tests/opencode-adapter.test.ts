@@ -271,22 +271,33 @@ describe("OpenCodeAdapter", () => {
     expect(unauthRes.status).toBe("needs_auth");
     expect(unauthRes.available).toBe(false);
 
-    // OpenCode v2 reports "No authenticated integrations" when unauthenticated.
-    const v2Unauth = new OpenCodeAdapter(
-      makeFakeSpawn([
-        { exitCode: 0, stdout: "opencode v2.7.0\n" },
-        { exitCode: 0, stdout: "No authenticated integrations\n" },
-        { exitCode: 0, stdout: "opencode/big-pickle\n" },
-      ])
-    );
-    const v2UnauthRes = await v2Unauth.healthcheck({ ...profile, env: clearedEnv });
-    expect(v2UnauthRes.status).toBe("needs_auth");
-    expect(v2UnauthRes.available).toBe(false);
+    // OpenCode v2 negative/empty/header-only outputs must fall through to models/needs_auth (never falsely ready).
+    for (const negativeAuthStdout of [
+      "No authenticated integrations\n",
+      "No credentials found\n",
+      "No credentials configured\n",
+      "No integrations found\n",
+      "No integrations configured\n",
+      "0 integrations\n",
+      "Credentials ~/.local/share/opencode/auth.json\n──────────\n",
+      "Authenticated integrations:\nProvider   Method\n─────────  ──────\n",
+    ]) {
+      const negAdapter = new OpenCodeAdapter(
+        makeFakeSpawn([
+          { exitCode: 0, stdout: "opencode v2.7.0\n" },
+          { exitCode: 0, stdout: negativeAuthStdout },
+          { exitCode: 0, stdout: "opencode/big-pickle\n" },
+        ])
+      );
+      const negRes = await negAdapter.healthcheck({ ...profile, env: clearedEnv });
+      expect(negRes.status, `stdout=${JSON.stringify(negativeAuthStdout)}`).toBe("needs_auth");
+      expect(negRes.available, `stdout=${JSON.stringify(negativeAuthStdout)}`).toBe(false);
+    }
 
     const v2Authed = new OpenCodeAdapter(
       makeFakeSpawn([
         { exitCode: 0, stdout: "opencode v2.7.0\n" },
-        { exitCode: 0, stdout: "anthropic  API key\n" },
+        { exitCode: 0, stdout: "Authenticated integrations:\n  anthropic  API key\n" },
       ])
     );
     const v2AuthedRes = await v2Authed.healthcheck({ ...profile, env: clearedEnv });
