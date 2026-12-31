@@ -414,7 +414,7 @@ describe("worktree warm-up copy-on-write cloning and fallback", () => {
     }
   );
 
-  it("defeats same-inode swap-and-restore via ancestor ctimeNs check and falls back to pinned fd bytes", () => {
+  it("defeats same-inode swap-and-restore via ancestor ctimeNs check and falls back to pinned fd bytes", async () => {
     const original = Buffer.alloc(1024, 0x4f);
     const attacker = Buffer.alloc(1024, 0x58);
     const srcFile = writeSource("sub/secret.bin", original, 0o640);
@@ -426,6 +426,8 @@ describe("worktree warm-up copy-on-write cloning and fallback", () => {
 
     const beforeParentCtime = fs.lstatSync(parentDir, { bigint: true }).ctimeNs;
     const beforeIno = fs.lstatSync(srcFile, { bigint: true }).ino;
+    // Ensure filesystem ctime advances even on Linux kernels with coarse ~4ms timer ticks.
+    await new Promise((resolve) => setTimeout(resolve, 15));
 
     const darwinCloneFile = vi.fn((_src: string, dest: string) => {
       // Simulate swap-and-restore: swap out to attacker symlink, write attacker bytes, then restore exact same inode.
@@ -579,7 +581,7 @@ describe("worktree warm-up copy-on-write cloning and fallback", () => {
     expect(listTempFiles(target)).toEqual([]);
   });
 
-  it("defeats true ancestor directory swap-and-restore even when the leaf file itself is untouched", () => {
+  it("defeats true ancestor directory swap-and-restore even when the leaf file itself is untouched", async () => {
     const original = Buffer.alloc(1024, 0x41);
     const attacker = Buffer.alloc(1024, 0x5a);
     const srcFile = writeSource("outer/inner/secret.bin", original, 0o640);
@@ -592,6 +594,8 @@ describe("worktree warm-up copy-on-write cloning and fallback", () => {
 
     const beforeOuterCtime = fs.lstatSync(outerDir, { bigint: true }).ctimeNs;
     const beforeLeafCtime = fs.lstatSync(srcFile, { bigint: true }).ctimeNs;
+    // Ensure filesystem ctime advances even on Linux kernels with coarse ~4ms timer ticks.
+    await new Promise((resolve) => setTimeout(resolve, 15));
 
     const darwinCloneFile = vi.fn((_src: string, dest: string) => {
       // Rename the ancestor directory away and back without touching the leaf file itself.
