@@ -281,6 +281,9 @@ export interface ExecutorAdapter {
     outputPath: string;
     logPath?: string;
     stdoutTruncated?: boolean;
+    stdoutTail?: string;
+    outputFormat?: CustomOutputFormat;
+    profile?: ExecutorProfileConfig;
   }): ParsedFinalOutput;
 }
 

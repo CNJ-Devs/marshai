@@ -6,10 +6,16 @@ import { ChildProcess, spawn } from "node:child_process";
 import { once } from "node:events";
 import fs from "node:fs";
 import path from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import { readSessionTurn, SessionAdapter, type SessionHooks } from "./adapters/acp.js";
 import { accountScope, checkIsolatedLaunch } from "./isolation.js";
-import { getAdapter } from "./adapters/index.js";
-import { parseOutputFile } from "./adapters/parse.js";
+import { getAdapter, isAdapterOverridden } from "./adapters/index.js";
+import {
+  extractExplicitEnvelopeError,
+  parseJsonRecord,
+  parseOutputFile,
+  readErrorString,
+} from "./adapters/parse.js";
 import { getMarshaiHome, loadConfig, resolveExecutorProfile } from "./config.js";
 import { requestCancellation, startSupervisor, type WorkerRequest } from "./detached.js";
 import {
@@ -23,6 +29,7 @@ import {
   isLiveProcess,
   isValidPid,
   reconcileStaleRunningTask,
+  TaskStateLockContentionError,
   withTaskStateLock,
   type DeadProcessReason,
   type ProcessProbeFn,
@@ -311,8 +318,15 @@ interface ExecutionSpec extends TaskOwnership {
   timeoutMs: number;
   onProgress?: ProgressCallback;
   onSpawned?: () => void;
+  startupSignal?: AbortSignal;
   lease?: WorktreeLease;
   worktreeSetup?: TaskRecord["worktreeSetup"];
+}
+
+interface PendingStartup {
+  taskId: string;
+  controller: AbortController;
+  settled: Promise<void>;
 }
 
 interface ActiveExecution {
@@ -327,6 +341,329 @@ interface ActiveExecution {
   session?: SessionTransport;
   sessionEnded?: boolean;
   completion: Promise<TaskRecord>;
+  completedRecord?: TaskRecord;
+  waiters: Set<(record: TaskRecord) => void>;
+}
+
+const HEAD_CAPTURE_CHARS = 1024 * 1024;
+const TAIL_CAPTURE_CHARS = 1024 * 1024;
+const MAX_LINE_BUFFER_CHARS = 256 * 1024;
+const MAX_LAST_STDERR_CHARS = 4096;
+
+/** Captures a bounded prefix + bounded rolling tail in O(1) memory and amortized O(1) time. */
+export class BoundedStreamCapture {
+  private readonly headParts: string[] = [];
+  private headLen = 0;
+  private tailParts: string[] = [];
+  private tailHeadIdx = 0;
+  private tailLen = 0;
+  private tailStartsMidLine = false;
+  truncated = false;
+
+  constructor(
+    private readonly headMax = HEAD_CAPTURE_CHARS,
+    private readonly tailMax = TAIL_CAPTURE_CHARS
+  ) {}
+
+  append(text: string): void {
+    if (!text) return;
+    let rest = text;
+    if (this.headLen < this.headMax) {
+      const headRoom = this.headMax - this.headLen;
+      if (rest.length <= headRoom) {
+        this.headParts.push(rest);
+        this.headLen += rest.length;
+        return;
+      }
+      this.headParts.push(rest.slice(0, headRoom));
+      this.headLen = this.headMax;
+      rest = rest.slice(headRoom);
+    }
+
+    if (rest.length >= this.tailMax) {
+      if (rest.length > this.tailMax) {
+        this.truncated = true;
+        this.tailStartsMidLine = rest.charCodeAt(rest.length - this.tailMax - 1) !== 0x0a;
+      } else if (this.tailLen > 0) {
+        this.truncated = true;
+        const prev = this.tailParts[this.tailParts.length - 1]!;
+        this.tailStartsMidLine = prev.charCodeAt(prev.length - 1) !== 0x0a;
+      }
+      this.tailParts = [rest.slice(rest.length - this.tailMax)];
+      this.tailHeadIdx = 0;
+      this.tailLen = this.tailMax;
+      return;
+    }
+
+    this.tailParts.push(rest);
+    this.tailLen += rest.length;
+
+    if (this.tailLen > this.tailMax) {
+      this.truncated = true;
+      let overflow = this.tailLen - this.tailMax;
+      let lastDroppedCode = -1;
+      while (overflow > 0 && this.tailHeadIdx < this.tailParts.length) {
+        const front = this.tailParts[this.tailHeadIdx]!;
+        if (front.length <= overflow) {
+          if (front.length > 0) {
+            lastDroppedCode = front.charCodeAt(front.length - 1);
+          }
+          overflow -= front.length;
+          this.tailLen -= front.length;
+          this.tailParts[this.tailHeadIdx] = "";
+          this.tailHeadIdx += 1;
+        } else {
+          lastDroppedCode = front.charCodeAt(overflow - 1);
+          this.tailParts[this.tailHeadIdx] = front.slice(overflow);
+          this.tailLen -= overflow;
+          overflow = 0;
+        }
+      }
+      if (lastDroppedCode !== -1) {
+        this.tailStartsMidLine = lastDroppedCode !== 0x0a;
+      }
+      if (this.tailHeadIdx >= 64 && this.tailHeadIdx * 2 >= this.tailParts.length) {
+        this.tailParts = this.tailParts.slice(this.tailHeadIdx);
+        this.tailHeadIdx = 0;
+      }
+    }
+  }
+
+  toOutput(): { text: string; tail?: string; truncated: boolean } {
+    const head = this.headParts.join("");
+    const tail = this.tailParts.slice(this.tailHeadIdx).join("");
+    if (!this.truncated) {
+      return { text: head + tail, truncated: false };
+    }
+    const lastHeadNl = head.lastIndexOf("\n");
+    const cleanHead = lastHeadNl >= 0 ? head.slice(0, lastHeadNl) : head;
+    let cleanTail: string;
+    if (!this.tailStartsMidLine) {
+      // Tail already starts on a clean line boundary; keep its complete first line.
+      cleanTail = tail;
+    } else {
+      const firstTailNl = tail.indexOf("\n");
+      // Drop the mid-line leading fragment up through its terminating newline;
+      // if no newline exists in tail at all, preserve the raw suffix.
+      cleanTail = firstTailNl >= 0 ? tail.slice(firstTailNl + 1) : tail;
+    }
+    return {
+      text: cleanHead && cleanTail ? `${cleanHead}\n${cleanTail}` : cleanHead || cleanTail,
+      tail: cleanTail,
+      truncated: true,
+    };
+  }
+}
+
+/** Splits streaming text into lines in O(n) time while strictly bounding unfinished newline-free lines. */
+class BoundedLineSplitter {
+  private parts: string[] = [];
+  private bufferedLen = 0;
+  private discardingOversized = false;
+
+  constructor(private readonly maxLineChars = MAX_LINE_BUFFER_CHARS) {}
+
+  push(text: string, onLine: (line: string) => void, shouldStop?: () => boolean): void {
+    let pos = 0;
+    while (pos < text.length) {
+      const nl = text.indexOf("\n", pos);
+      if (nl === -1) {
+        if (!this.discardingOversized) {
+          const segment = text.slice(pos);
+          if (this.bufferedLen + segment.length <= this.maxLineChars) {
+            this.parts.push(segment);
+            this.bufferedLen += segment.length;
+          } else {
+            this.parts = [];
+            this.bufferedLen = 0;
+            this.discardingOversized = true;
+          }
+        }
+        return;
+      }
+
+      if (this.discardingOversized) {
+        this.discardingOversized = false;
+        this.parts = [];
+        this.bufferedLen = 0;
+        pos = nl + 1;
+        continue;
+      }
+
+      const segment = text.slice(pos, nl);
+      if (this.bufferedLen + segment.length <= this.maxLineChars) {
+        const rawLine = this.parts.length === 0 ? segment : this.parts.join("") + segment;
+        this.parts = [];
+        this.bufferedLen = 0;
+        const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+        onLine(line);
+        if (shouldStop?.()) return;
+      } else {
+        this.parts = [];
+        this.bufferedLen = 0;
+      }
+      pos = nl + 1;
+    }
+  }
+
+  flush(onLine: (line: string) => void): void {
+    if (!this.discardingOversized && this.bufferedLen > 0) {
+      const rawLine = this.parts.join("");
+      const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+      this.parts = [];
+      this.bufferedLen = 0;
+      if (line.trim()) onLine(line);
+      return;
+    }
+    this.parts = [];
+    this.bufferedLen = 0;
+    this.discardingOversized = false;
+  }
+}
+
+function extractLastNonEmptyLine(text: string): string | undefined {
+  let end = text.length;
+  while (end > 0) {
+    const ch = text.charCodeAt(end - 1);
+    if (ch === 0x0a || ch === 0x0d || ch === 0x20 || ch === 0x09) {
+      end -= 1;
+    } else {
+      break;
+    }
+  }
+  if (end === 0) return undefined;
+  const prevNl = text.lastIndexOf("\n", end - 1);
+  const start = Math.max(prevNl + 1, end - MAX_LAST_STDERR_CHARS);
+  const line = text.slice(start, end).trim();
+  return line || undefined;
+}
+
+interface StreamErrorState {
+  fatalError?: string;
+  softError?: string;
+  sawTurnCompleted: boolean;
+}
+
+const STREAM_ERROR_HINT_RE =
+  /"(?:error|turn\.failed|turn\.completed|turn\.started|is_error|subtype|result|denied_actions|permission_denials|status)"/;
+
+function updateStreamErrorState(
+  state: StreamErrorState,
+  line: string,
+  adapterKind: TaskRecord["adapter"]
+): void {
+  if (
+    adapterKind !== "codex" &&
+    adapterKind !== "cursor" &&
+    adapterKind !== "opencode" &&
+    adapterKind !== "custom"
+  ) {
+    return;
+  }
+  const trimmed = line.trim();
+  if (!trimmed.startsWith("{") || !STREAM_ERROR_HINT_RE.test(trimmed)) {
+    return;
+  }
+  const obj = parseJsonRecord(trimmed);
+  if (!obj) return;
+  const type = typeof obj.type === "string" ? obj.type : undefined;
+
+  if (adapterKind === "codex") {
+    if (type === "turn.started") {
+      state.sawTurnCompleted = false;
+      state.fatalError = undefined;
+      state.softError = undefined;
+    } else if (type === "turn.completed") {
+      state.sawTurnCompleted = true;
+      state.fatalError = undefined;
+      state.softError = undefined;
+    } else if (type === "turn.failed") {
+      state.fatalError =
+        readErrorString(obj.error) ?? readErrorString(obj.message) ?? "Codex turn failed.";
+    } else if (type === "error") {
+      state.softError =
+        readErrorString(obj.error) ?? readErrorString(obj.message) ?? "Codex stream error.";
+    }
+    return;
+  }
+
+  if (adapterKind === "opencode") {
+    if (type === "error") {
+      state.fatalError =
+        readErrorString(obj.error) ?? readErrorString(obj.message) ?? "OpenCode execution error";
+    }
+    return;
+  }
+
+  if (type === "turn.started") {
+    state.sawTurnCompleted = false;
+  } else if (adapterKind === "custom" && type === "turn.completed") {
+    state.sawTurnCompleted = true;
+    state.fatalError = undefined;
+  } else if (type === "result") {
+    const fallbackText =
+      typeof obj.result === "string" && obj.result.trim() ? obj.result.trim() : undefined;
+    const envErr = extractExplicitEnvelopeError(obj, fallbackText);
+    if (envErr) {
+      state.fatalError = envErr;
+      state.sawTurnCompleted = false;
+    } else {
+      state.fatalError = undefined;
+      state.sawTurnCompleted = true;
+    }
+  } else if (
+    type === "tool_call" ||
+    type === "tool_result" ||
+    type === "tool_use" ||
+    type === "item.started" ||
+    type === "item.updated" ||
+    type === "item.completed" ||
+    type === "user" ||
+    type === "system"
+  ) {
+    return;
+  } else if (type === "error" || type === "turn.failed") {
+    const fallbackText =
+      typeof obj.result === "string" && obj.result.trim() ? obj.result.trim() : undefined;
+    state.fatalError = extractExplicitEnvelopeError(obj, fallbackText);
+    state.sawTurnCompleted = false;
+  }
+}
+
+function hasNonEmptyOutputFile(filePath: string): boolean {
+  if (!filePath) return false;
+  let fd: number | undefined;
+  try {
+    const stat = fs.lstatSync(filePath, { throwIfNoEntry: false });
+    if (!stat || stat.isSymbolicLink() || !stat.isFile() || stat.size <= 0) return false;
+    fd = fs.openSync(
+      filePath,
+      fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0)
+    );
+    const opened = fs.fstatSync(fd);
+    if (!opened.isFile() || opened.dev !== stat.dev || opened.ino !== stat.ino || opened.size <= 0) {
+      return false;
+    }
+    const buf = Buffer.allocUnsafe(Math.min(opened.size, 4096));
+    let offset = 0;
+    while (offset < opened.size) {
+      const n = fs.readSync(fd, buf, 0, Math.min(buf.length, opened.size - offset), offset);
+      if (n <= 0) break;
+      if (buf.subarray(0, n).toString("utf8").trim().length > 0) return true;
+      offset += n;
+    }
+    return false;
+  } catch {
+    return false;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // Ignore close errors.
+      }
+    }
+  }
 }
 
 const SESSION_ISOLATION_ENV_KEYS = [
@@ -357,7 +694,8 @@ function allocateRunWorktree(params: RunTaskParams, cwd: string, taskId: string,
         // This attempt did not create the checkout or branch. Never remove either on a startup error.
         return {
           checkout: { worktreePath, headCommit, createdBranch: undefined }, lease, rollback: undefined,
-          warmUp: (env: NodeJS.ProcessEnv) => warmUpWorktree(repoRoot, lease, home, taskId, env),
+          warmUp: (env: NodeJS.ProcessEnv, signal?: AbortSignal) =>
+            warmUpWorktree(repoRoot, lease, home, taskId, env, signal),
         };
       } catch (err) {
         lease.release();
@@ -521,20 +859,33 @@ async function assertGroupStopped(taskId: string, pid: number): Promise<void> {
 }
 
 async function waitWithRace(
-  completion: Promise<TaskRecord>,
+  entry: Pick<ActiveExecution, "completedRecord" | "waiters">,
   waitMs: number,
   getCurrent: () => TaskRecord
 ): Promise<TaskRecord> {
+  if (entry.completedRecord) return entry.completedRecord;
   if (waitMs <= 0) return getCurrent();
-  const result = await new Promise<TaskRecord | undefined>((resolve) => {
-    const cancelTimeout = scheduleTimeout(() => resolve(undefined), waitMs);
-    const finish = (record?: TaskRecord) => {
-      cancelTimeout();
-      resolve(record);
-    };
-    completion.then(finish, () => finish());
-  });
-  return result ?? getCurrent();
+  let onDone: ((record: TaskRecord) => void) | undefined;
+  try {
+    const result = await new Promise<TaskRecord | undefined>((resolve) => {
+      let settled = false;
+      const cancelTimeout = scheduleTimeout(() => {
+        if (settled) return;
+        settled = true;
+        resolve(undefined);
+      }, waitMs);
+      onDone = (record: TaskRecord) => {
+        if (settled) return;
+        settled = true;
+        cancelTimeout();
+        resolve(record);
+      };
+      entry.waiters.add(onDone);
+    });
+    return result ?? getCurrent();
+  } finally {
+    if (onDone) entry.waiters.delete(onDone);
+  }
 }
 
 /** Spawns, tracks, persists, and supervises executor CLI invocations. */
@@ -553,9 +904,32 @@ export class TaskRunner {
   private readonly probeFn?: ProcessProbeFn;
   private readonly signalFn: (pid: number, signal: NodeJS.Signals) => void;
   private readonly active = new Map<string, ActiveExecution>();
+  private readonly pendingStartups = new Set<PendingStartup>();
+  private shuttingDownCount = 0;
   private readonly terminalListeners = new Set<(record: TaskRecord) => void>();
 
   private readonly unsavedTerminal = new Map<string, TaskRecord>();
+
+  private beginPendingStartup(taskId: string): { pending: PendingStartup; finish: () => void } {
+    if (this.shuttingDownCount > 0) {
+      throw new Error("TaskRunner is shutting down.");
+    }
+    const controller = new AbortController();
+    let resolveSettled!: () => void;
+    const settled = new Promise<void>((resolve) => {
+      resolveSettled = resolve;
+    });
+    const pending: PendingStartup = { taskId, controller, settled };
+    this.pendingStartups.add(pending);
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      this.pendingStartups.delete(pending);
+      resolveSettled();
+    };
+    return { pending, finish };
+  }
 
   private recordUnsavedTerminal(record: TaskRecord): void {
     this.unsavedTerminal.set(record.taskId, structuredClone(record));
@@ -572,28 +946,48 @@ export class TaskRunner {
     return task;
   }
 
-  private failReservedStartup(taskId: string, error: unknown, rollbackWorktree: boolean): TaskRecord | null {
+  private failReservedStartup(
+    taskId: string,
+    error: unknown,
+    rollbackWorktree: boolean
+  ): { record: TaskRecord | null; skipDiscard: boolean } {
     const home = this.home();
-    return withTaskStateLock(taskId, home, () => {
-      const current = loadTask(taskId, home);
-      if (!current || current.status !== "running" || current.ownerPid !== process.pid) return current;
-      const now = new Date().toISOString();
-      const failed: TaskRecord = {
-        ...current,
-        status: "failed",
-        error: error instanceof Error ? error.message : String(error),
-        updatedAt: now,
-        completedAt: now,
-        ...(rollbackWorktree ? { worktreePath: null, worktreePathVerified: false } : {}),
-      };
-      try {
-        saveTask(failed, home);
-        clearDeadObservedMarker(taskId, home);
-      } catch {
-        this.recordUnsavedTerminal(failed);
+    try {
+      const record = withTaskStateLock(taskId, home, () => {
+        const current = loadTask(taskId, home);
+        if (!current || current.status !== "running" || current.ownerPid !== process.pid) return current;
+        const now = new Date().toISOString();
+        const failed: TaskRecord = {
+          ...current,
+          status: "failed",
+          error: error instanceof Error ? error.message : String(error),
+          updatedAt: now,
+          completedAt: now,
+          ...(rollbackWorktree ? { worktreePath: null, worktreePathVerified: false } : {}),
+        };
+        try {
+          saveTask(failed, home);
+          clearDeadObservedMarker(taskId, home);
+        } catch {
+          this.recordUnsavedTerminal(failed);
+        }
+        return failed;
+      });
+      return { record, skipDiscard: false };
+    } catch (lockErr) {
+      if (lockErr instanceof TaskStateLockContentionError) {
+        console.error(
+          `[marshai] failed to acquire task state lock while failing reserved startup for "${taskId}": ${lockErr.message}`
+        );
+        return { record: null, skipDiscard: true };
       }
-      return failed;
-    });
+      console.error(
+        `[marshai] failed to mark reserved startup "${taskId}" as failed: ${
+          lockErr instanceof Error ? lockErr.message : String(lockErr)
+        }`
+      );
+      return { record: null, skipDiscard: Boolean(resolveSafeTaskFile(taskId, "meta.json", home)) };
+    }
   }
 
   /** Inspects whether a task's recorded OS process is still alive and verified. */
@@ -722,9 +1116,19 @@ export class TaskRunner {
   }
 
   private shouldDispatch(profile: ExecutorProfileConfig): boolean {
-    // Callbacks and external sandboxes cannot be serialized over supervisor IPC.
-    return this.supervision === "dispatch" &&
-      !((this.sessionHooks || this.spawnFn !== spawn) && (profile.adapter === "acp" || profile.executionMode === "session"));
+    if (this.supervision !== "dispatch") return false;
+    // Runtime-injected callbacks, spawn hooks, and process-local adapter overrides
+    // cannot be serialized over detached supervisor IPC.
+    if (this.getAdapterFn !== getAdapter) return false;
+    if (this.spawnFn !== spawn) return false;
+    if (this.sessionHooks && (profile.adapter === "acp" || profile.executionMode === "session")) {
+      return false;
+    }
+    const usesBuiltinSession =
+      profile.executionMode === "session" &&
+      (profile.adapter === "codex" || profile.adapter === "claude");
+    if (!usesBuiltinSession && isAdapterOverridden(profile.adapter)) return false;
+    return true;
   }
 
   private async dispatch(request: WorkerRequest): Promise<TaskRecord | undefined> {
@@ -753,7 +1157,7 @@ export class TaskRunner {
       // may leave just its private temporary file in a reserved task directory.
       if (loadTask(taskId, this.home()) || (fs.existsSync(taskDir) &&
           fs.readdirSync(taskDir, { withFileTypes: true }).some(file =>
-            !params.legionContext || !file.isFile() || !/^meta\.json\.\d+\.tmp$/.test(file.name)))) {
+            !params.legionContext || !file.isFile() || !/^meta\.json\.\d+(?:\.[0-9a-f-]+)?\.tmp$/.test(file.name)))) {
         throw new Error(`Task "${taskId}" already exists or has unsafe artifacts.`);
       }
       params = { ...params, taskId };
@@ -805,11 +1209,13 @@ export class TaskRunner {
     const useOutputSchema = params.useOutputSchema ?? profile.useOutputSchema ?? true;
     const schemaPath = useOutputSchema ? ensureRuntimeSchemaFile(this.home()) : undefined;
     const taskId = params.taskId ?? createTaskId();
-    const allocation = params.worktree ? allocateRunWorktree(params, cwd, taskId, this.home()) : undefined;
-    const worktreePath = interrupted ? continuationWorktree(interrupted, this.home()) : allocation?.checkout.worktreePath;
+    const { pending, finish: finishPending } = this.beginPendingStartup(taskId);
+    let allocation: ReturnType<typeof allocateRunWorktree> | undefined;
     let paths: TaskPaths | undefined;
     let spawned = false;
     try {
+      allocation = params.worktree ? allocateRunWorktree(params, cwd, taskId, this.home()) : undefined;
+      const worktreePath = interrupted ? continuationWorktree(interrupted, this.home()) : allocation?.checkout.worktreePath;
       paths = { ...createTaskDir(taskId, this.home()), schemaPath };
       const spec = adapter.buildRunSpec({
         cwd: worktreePath ?? cwd,
@@ -829,12 +1235,19 @@ export class TaskRunner {
         useOutputSchema: params.useOutputSchema,
       }, profile, paths);
 
+      if (pending.controller.signal.aborted) {
+        throw new Error("TaskRunner is shutting down.");
+      }
+
       const sessionOwner = extractSessionOwner(profile);
       const warm = allocation && await allocation.warmUp(profile.trustProfile === "isolated-app" ? spec.env : {
         ...this.currentEnv(),
         ...params.extraEnv,
         PORT: params.extraEnv?.PORT ?? profile.env?.PORT ?? this.currentEnv().PORT ?? spec.env.PORT,
-      });
+      }, pending.controller.signal);
+      if (pending.controller.signal.aborted) {
+        throw new Error("TaskRunner is shutting down.");
+      }
       if (warm) {
         if (profile.trustProfile !== "isolated-app") spec.env = { ...warm.defaults, ...spec.env };
         spec.env.PORT = warm.dynamic.PORT;
@@ -879,18 +1292,25 @@ export class TaskRunner {
         waitMs: params.waitMs ?? cfg.defaultWaitMs,
         timeoutMs: params.timeoutMs ?? cfg.defaultTimeoutMs,
         onProgress: params.onProgress,
-        onSpawned: () => { spawned = true; },
+        startupSignal: pending.controller.signal,
+        onSpawned: () => {
+          spawned = true;
+          finishPending();
+        },
       });
     } catch (err) {
       if (!spawned) {
         let reserved: TaskRecord | null = null;
+        let skipDiscard = false;
         try {
           // Once a DAG task is visible to other reconcilers it cannot disappear
           // on startup rollback, even when the launching Commander has exited.
           if (paths && params.taskId && params.legionContext) {
-            reserved = this.failReservedStartup(taskId, err, !!allocation?.rollback);
+            const failed = this.failReservedStartup(taskId, err, !!allocation?.rollback);
+            reserved = failed.record;
+            skipDiscard = failed.skipDiscard;
           }
-          if (paths && !reserved) discardUnstartedTask(paths);
+          if (paths && !reserved && !skipDiscard) discardUnstartedTask(paths);
         } finally {
           if (allocation) {
             try { allocation.rollback?.(); } finally { allocation.lease.release(); }
@@ -902,6 +1322,8 @@ export class TaskRunner {
         }
       }
       throw err;
+    } finally {
+      finishPending();
     }
   }
 
@@ -966,6 +1388,7 @@ export class TaskRunner {
       params.useOutputSchema ?? parentTask?.useOutputSchema ?? profile.useOutputSchema ?? true;
     const schemaPath = useOutputSchema ? ensureRuntimeSchemaFile(home) : undefined;
     const taskId = createTaskId();
+    const { pending, finish: finishPending } = this.beginPendingStartup(taskId);
     let paths: TaskPaths | undefined;
     let spawned = false;
     try {
@@ -1026,11 +1449,17 @@ export class TaskRunner {
         waitMs: params.waitMs ?? cfg.defaultWaitMs,
         timeoutMs: params.timeoutMs ?? cfg.defaultTimeoutMs,
         onProgress: params.onProgress,
-        onSpawned: () => { spawned = true; },
+        startupSignal: pending.controller.signal,
+        onSpawned: () => {
+          spawned = true;
+          finishPending();
+        },
       });
     } catch (err) {
       if (!spawned && paths) discardUnstartedTask(paths);
       throw err;
+    } finally {
+      finishPending();
     }
   }
 
@@ -1208,6 +1637,7 @@ export class TaskRunner {
     const useOutputSchema = params.useOutputSchema ?? profile.useOutputSchema ?? true;
     const schemaPath = useOutputSchema ? ensureRuntimeSchemaFile(this.home()) : undefined;
     const taskId = createTaskId();
+    const { pending, finish: finishPending } = this.beginPendingStartup(taskId);
     let paths: TaskPaths | undefined;
     let spawned = false;
     try {
@@ -1257,11 +1687,17 @@ export class TaskRunner {
         waitMs: params.waitMs ?? cfg.defaultWaitMs,
         timeoutMs: params.timeoutMs ?? cfg.defaultTimeoutMs,
         onProgress: params.onProgress,
-        onSpawned: () => { spawned = true; },
+        startupSignal: pending.controller.signal,
+        onSpawned: () => {
+          spawned = true;
+          finishPending();
+        },
       });
     } catch (err) {
       if (!spawned && paths) discardUnstartedTask(paths);
       throw err;
+    } finally {
+      finishPending();
     }
   }
 
@@ -1287,7 +1723,7 @@ export class TaskRunner {
       );
       try {
         const task = await waitWithRace(
-          activeEntry.completion,
+          activeEntry,
           waitMs,
           () => this.requireTask(taskId, home)
         );
@@ -1560,7 +1996,7 @@ export class TaskRunner {
       };
     }
 
-    const waitForExit = () => waitWithRace(entry.completion, 2000, () => this.requireTask(taskId, home));
+    const waitForExit = () => waitWithRace(entry, 2000, () => this.requireTask(taskId, home));
     if (entry.finalizing || entry.sessionEnded || (!this.processGroup && !entry.group && (entry.child.exitCode !== null || entry.child.signalCode !== null))) {
       const task = await entry.completion;
       return { task, signalSent: false, message: `Task "${taskId}" is already finishing (status: ${task.status}).` };
@@ -1578,11 +2014,28 @@ export class TaskRunner {
   }
 
   async shutdownAll(): Promise<void> {
-    await Promise.all([...this.active].map(async ([id, entry]) => {
-      await this.cancel(id).catch(() => undefined);
-      // In-process fallback must stay alive for escalation and the final metadata write.
-      await entry.completion;
-    }));
+    this.shuttingDownCount += 1;
+    try {
+      while (this.pendingStartups.size > 0 || this.active.size > 0) {
+        const pendingSnapshot = [...this.pendingStartups];
+        for (const pending of pendingSnapshot) {
+          if (!pending.controller.signal.aborted) {
+            pending.controller.abort(new Error("TaskRunner is shutting down."));
+          }
+        }
+        const activeSnapshot = [...this.active];
+        await Promise.all([
+          ...pendingSnapshot.map((pending) => pending.settled.catch(() => undefined)),
+          ...activeSnapshot.map(async ([id, entry]) => {
+            await this.cancel(id).catch(() => undefined);
+            // In-process fallback must stay alive for escalation and the final metadata write.
+            await entry.completion;
+          }),
+        ]);
+      }
+    } finally {
+      this.shuttingDownCount -= 1;
+    }
   }
 
   private async executeSpec(input: ExecutionSpec): Promise<TaskRecord> {
@@ -1681,24 +2134,47 @@ export class TaskRunner {
       }
     }
     let logStream!: fs.WriteStream;
+    let pipeChild: ChildProcess | undefined;
+    let pausedForDrain = false;
+    let drainHandler: (() => void) | undefined;
     let ioError: Error | undefined;
     let ioKilled = false;
-    const MAX_CAPTURE_BYTES = 2 * 1024 * 1024;
-    let stdoutBuffer = "", stderrBuffer = "";
-    let fullStdout = "", fullStderr = "";
-    let stdoutTruncated = false;
+    const stdoutCapture = new BoundedStreamCapture();
+    const stderrCapture = new BoundedStreamCapture();
+    const stdoutLines = new BoundedLineSplitter();
+    const stderrLines = new BoundedLineSplitter();
+    const stdoutDecoder = new StringDecoder("utf8");
+    const stderrDecoder = new StringDecoder("utf8");
+    let stdoutDecoderFlushed = false;
+    let stderrDecoderFlushed = false;
+    const streamErrorState: StreamErrorState = { sawTurnCompleted: false };
+    const skipCustomTextLineParsing =
+      input.profile.adapter === "custom" && input.profile.outputFormat === "text";
     let lastStderrLine = "";
 
-    const appendCaptured = (current: string, chunkText: string, onTruncate?: () => void): string => {
-      if (current.length >= MAX_CAPTURE_BYTES) {
-        if (chunkText.length > 0) onTruncate?.();
-        return current;
+    const resumePipeSources = () => {
+      if (!pausedForDrain) return;
+      pausedForDrain = false;
+      if (drainHandler && logStream) {
+        logStream.off("drain", drainHandler);
       }
-      const remaining = MAX_CAPTURE_BYTES - current.length;
-      if (chunkText.length > remaining) {
-        onTruncate?.();
+      drainHandler = undefined;
+      pipeChild?.stdout?.resume();
+      pipeChild?.stderr?.resume();
+    };
+
+    const writeToLogStream = (chunk: Buffer | string) => {
+      if (logStream.destroyed || logStream.writableEnded || ioError) return;
+      const ok = logStream.write(chunk);
+      if (!ok && !pausedForDrain && !logStream.destroyed && !logStream.writableEnded && !ioError) {
+        pausedForDrain = true;
+        pipeChild?.stdout?.pause();
+        pipeChild?.stderr?.pause();
+        drainHandler = () => {
+          resumePipeSources();
+        };
+        logStream.once("drain", drainHandler);
       }
-      return current + chunkText.slice(0, remaining);
     };
 
     const applyParsedEvent = (parsed: { sessionId?: string; tokensUsed?: number }) => {
@@ -1720,48 +2196,60 @@ export class TaskRunner {
     };
 
     const handleStdoutLine = (line: string) => {
+      if (skipCustomTextLineParsing) return;
+      updateStreamErrorState(streamErrorState, line, input.adapter.kind);
       if (!input.adapter.parseStdoutLine) return;
       applyParsedEvent(input.adapter.parseStdoutLine(line));
     };
 
     const handleStderrLine = (line: string) => {
+      const trimmed = line.trim();
+      if (trimmed) {
+        lastStderrLine =
+          trimmed.length > MAX_LAST_STDERR_CHARS
+            ? trimmed.slice(trimmed.length - MAX_LAST_STDERR_CHARS)
+            : trimmed;
+      }
       if (!input.adapter.parseStderrLine) return;
       applyParsedEvent(input.adapter.parseStderrLine(line));
     };
 
+    const processStdoutText = (text: string) => {
+      if (!text) return;
+      stdoutCapture.append(text);
+      stdoutLines.push(text, handleStdoutLine, () => Boolean(ioError));
+    };
+
+    const processStderrText = (text: string) => {
+      if (!text) return;
+      stderrCapture.append(text);
+      stderrLines.push(text, handleStderrLine, () => Boolean(ioError));
+    };
+
+    const flushStdoutDecoder = () => {
+      if (stdoutDecoderFlushed) return;
+      stdoutDecoderFlushed = true;
+      processStdoutText(stdoutDecoder.end());
+    };
+
+    const flushStderrDecoder = () => {
+      if (stderrDecoderFlushed) return;
+      stderrDecoderFlushed = true;
+      processStderrText(stderrDecoder.end());
+    };
+
     const onStdout = (chunk: Buffer | string) => {
-      if (logStream.destroyed || ioError) return;
-      const text = chunk.toString();
-      logStream.write(text);
-      fullStdout = appendCaptured(fullStdout, text, () => {
-        stdoutTruncated = true;
-      });
-      stdoutBuffer += text;
-      const lines = stdoutBuffer.split(/\r?\n/);
-      stdoutBuffer = lines.pop() ?? "";
-      for (const line of lines) {
-        handleStdoutLine(line);
-        if (ioError) break;
-      }
+      if (logStream.destroyed || logStream.writableEnded || ioError) return;
+      writeToLogStream(chunk);
+      const text = typeof chunk === "string" ? chunk : stdoutDecoder.write(chunk);
+      processStdoutText(text);
     };
 
     const onStderr = (chunk: Buffer | string) => {
-      if (logStream.destroyed || ioError) return;
-      const text = chunk.toString();
-      logStream.write(text);
-      fullStderr = appendCaptured(fullStderr, text);
-      stderrBuffer += text;
-      const errLines = stderrBuffer.split(/\r?\n/);
-      stderrBuffer = errLines.pop() ?? "";
-      for (const line of errLines) {
-        handleStderrLine(line);
-        if (ioError) break;
-      }
-      const trimmed = text.trim();
-      if (trimmed) {
-        const lines = trimmed.split(/\r?\n/);
-        lastStderrLine = lines.at(-1) ?? lastStderrLine;
-      }
+      if (logStream.destroyed || logStream.writableEnded || ioError) return;
+      writeToLogStream(chunk);
+      const text = typeof chunk === "string" ? chunk : stderrDecoder.write(chunk);
+      processStderrText(text);
     };
 
     let resolveCompletion!: (record: TaskRecord) => void;
@@ -1770,31 +2258,54 @@ export class TaskRunner {
     const finishRecord = (exitCode: number | null, spawnError?: Error) => {
       this.active.delete(input.taskId);
       ioError ??= logStream.errored ?? undefined;
-      if (stdoutBuffer.trim()) {
-        handleStdoutLine(stdoutBuffer);
-        stdoutBuffer = "";
+      flushStdoutDecoder();
+      flushStderrDecoder();
+      stdoutLines.flush(handleStdoutLine);
+      stderrLines.flush(handleStderrLine);
+
+      const stdoutOutput = stdoutCapture.toOutput();
+      const stderrOutput = stderrCapture.toOutput();
+      if (!lastStderrLine && stderrOutput.text) {
+        lastStderrLine = extractLastNonEmptyLine(stderrOutput.text) ?? "";
       }
-      if (stderrBuffer.trim()) {
-        handleStderrLine(stderrBuffer);
-        stderrBuffer = "";
-      }
+      const stdoutTruncated = stdoutOutput.truncated;
 
       const completedAtMs = Date.now();
       const completedIso = new Date(completedAtMs).toISOString();
+      const outputPath = resolveSafeTaskFile(input.taskId, "last-message.txt", home) ?? "";
       let parsedFinal: ParsedFinalOutput;
       try {
-        const outputPath = resolveSafeTaskFile(input.taskId, "last-message.txt", home) ?? "";
         parsedFinal = sessionResult ?? (input.adapter.parseFinalOutput
           ? input.adapter.parseFinalOutput({
-              stdout: fullStdout,
-              stderr: fullStderr,
+              stdout: stdoutOutput.text,
+              stderr: stderrOutput.text,
               outputPath,
               logPath: resolveSafeTaskFile(input.taskId, "output.log", home) ?? undefined,
               stdoutTruncated,
+              stdoutTail: stdoutOutput.tail,
+              outputFormat: input.profile.outputFormat,
+              profile: input.profile,
             })
           : parseOutputFile(outputPath));
       } catch (err) {
         parsedFinal = { error: err instanceof Error ? err.message : String(err) };
+      }
+
+      const parsedFromDedicatedOutputFile =
+        !sessionResult &&
+        (!input.adapter.parseFinalOutput || input.adapter.kind === "custom") &&
+        hasNonEmptyOutputFile(outputPath);
+
+      if (!sessionResult && !parsedFinal.error && stdoutTruncated && !parsedFromDedicatedOutputFile) {
+        const hasOutputContent = Boolean(parsedFinal.result || parsedFinal.rawLastMessage);
+        const recoveredError =
+          streamErrorState.fatalError ??
+          (input.adapter.kind === "codex" && !streamErrorState.sawTurnCompleted && !hasOutputContent
+            ? streamErrorState.softError
+            : undefined);
+        if (recoveredError) {
+          parsedFinal = { ...parsedFinal, error: recoveredError };
+        }
       }
 
       if (parsedFinal.sessionId && !record.sessionId) {
@@ -1903,14 +2414,58 @@ export class TaskRunner {
           }
         }
         this.emitTaskTerminal(record);
+        execution.completedRecord = record;
+        const waiters = [...execution.waiters];
+        execution.waiters.clear();
+        for (const notify of waiters) {
+          try {
+            notify(record);
+          } catch {
+            // Waiter notifications are best-effort.
+          }
+        }
         resolveCompletion(record);
       };
-      // A surviving descendant may outlive both the group leader and the final pipe.
-      const drained = () => execution.stopping ? void execution.stopping.then(done) : done();
-      if (logStream.destroyed || logStream.writableFinished) drained();
-      else {
-        logStream.once("close", drained);
-        logStream.end();
+      const finishClose = () => {
+        resumePipeSources();
+        // A surviving descendant may outlive both the group leader and the final pipe.
+        const drained = () => execution.stopping ? void execution.stopping.then(done) : done();
+        if (logStream.destroyed || logStream.writableFinished) drained();
+        else {
+          logStream.once("close", drained);
+          logStream.end();
+        }
+      };
+      const hasBufferedPipeData = () =>
+        !ioError &&
+        !logStream.destroyed &&
+        !logStream.writableEnded &&
+        !execution.cancelled &&
+        !execution.timedOut &&
+        ((pipeChild?.stdout?.readableLength ?? 0) > 0 || (pipeChild?.stderr?.readableLength ?? 0) > 0);
+      if (hasBufferedPipeData()) {
+        const drainBuffered = () => {
+          if (!hasBufferedPipeData()) {
+            finishClose();
+            return;
+          }
+          if (pausedForDrain) {
+            const onWake = () => {
+              logStream.off("drain", onWake);
+              logStream.off("error", onWake);
+              logStream.off("close", onWake);
+              drainBuffered();
+            };
+            logStream.once("drain", onWake);
+            logStream.once("error", onWake);
+            logStream.once("close", onWake);
+            return;
+          }
+          setImmediate(drainBuffered);
+        };
+        drainBuffered();
+      } else {
+        finishClose();
       }
     };
 
@@ -1925,10 +2480,22 @@ export class TaskRunner {
       throw new Error("Isolated account changed before launch.");
     }
     checkIsolatedLaunch(input.profile, spawnCwd);
+    if (input.startupSignal?.aborted) {
+      throw new Error("TaskRunner is shutting down.");
+    }
     const native = input.adapter instanceof SessionAdapter
-      ? await input.adapter.start({ ...input, spec: { ...input.spec, cwd: spawnCwd, env: childEnv } },
-          this.sessionHooks ?? {}, pid => input.lease?.trackChild(pid), this.spawnFn === spawn ? undefined : this.spawnFn)
+      ? await input.adapter.start(
+          { ...input, spec: { ...input.spec, cwd: spawnCwd, env: childEnv } },
+          this.sessionHooks ?? {},
+          pid => input.lease?.trackChild(pid),
+          this.spawnFn === spawn ? undefined : this.spawnFn,
+          input.startupSignal
+        )
       : undefined;
+    if (input.startupSignal?.aborted) {
+      if (native) await native.session.close().catch(() => {});
+      throw new Error("TaskRunner is shutting down.");
+    }
     const group = native?.child ?? (this.processGroup && this.spawnFn === spawn
       ? spawnProcessGroup({
           command: input.spec.command, args: input.spec.args, cwd: spawnCwd, clearEnv: true, envOverrides: childEnv,
@@ -1940,12 +2507,21 @@ export class TaskRunner {
       stdio: ["pipe", "pipe", "pipe"],
       ...(this.processGroup ? { detached: true } : {}),
     });
+    pipeChild = child;
     const execution: ActiveExecution = {
-      child, group, session: native?.session, cancelled: false, timedOut: false, finalizing: false, completion,
+      child,
+      group,
+      session: native?.session,
+      cancelled: false,
+      timedOut: false,
+      finalizing: false,
+      completion,
+      waiters: new Set(),
     };
     const failRuntimeIo = (err: Error) => {
       ioError ??= err;
       if (logStream && !logStream.destroyed) logStream.destroy();
+      resumePipeSources();
       if (execution.finalizing || !this.active.has(input.taskId)) return;
       if (native) void native.session.close().catch(() => {});
       else if (child.exitCode !== null || child.signalCode !== null) finalize(child.exitCode, err);
@@ -1968,10 +2544,21 @@ export class TaskRunner {
         // Record the PID before yielding or probing OS start time. A live, unverified child still blocks recovery.
         if (isValidPid(initialPid)) input.lease?.trackChild(initialPid);
         await new Promise<void>((resolve, reject) => {
-          const onSpawn = () => { child.off("error", onError); resolve(); };
-          const onError = (err: Error) => { child.off("spawn", onSpawn); reject(err); };
+          const cleanup = () => {
+            child.off("spawn", onSpawn);
+            child.off("error", onError);
+            input.startupSignal?.removeEventListener("abort", onAbort);
+          };
+          const onSpawn = () => { cleanup(); resolve(); };
+          const onError = (err: Error) => { cleanup(); reject(err); };
+          const onAbort = () => { cleanup(); reject(new Error("TaskRunner is shutting down.")); };
+          if (input.startupSignal?.aborted) {
+            onAbort();
+            return;
+          }
           child.once("spawn", onSpawn);
           child.once("error", onError);
+          input.startupSignal?.addEventListener("abort", onAbort, { once: true });
         });
       }
       if (typeof child.pid === "number" && Number.isInteger(child.pid) && child.pid > 0) {
@@ -1995,6 +2582,7 @@ export class TaskRunner {
         fs.constants.O_APPEND | (fs.constants.O_NOFOLLOW ?? 0), 0o600);
       logStream = fs.createWriteStream(input.logPath, { flags: "a", fd: logFd });
       logStream.on("error", failRuntimeIo);
+      logStream.once("close", resumePipeSources);
       logFd = undefined; // The stream owns the descriptor now.
       if (native) {
         void readSessionTurn(native, binding => {
@@ -2015,7 +2603,12 @@ export class TaskRunner {
         });
       } else {
         child.stdout?.on("data", onStdout);
+        child.stdout?.once("end", flushStdoutDecoder);
         child.stderr?.on("data", onStderr);
+        child.stderr?.once("end", flushStderrDecoder);
+        child.once("exit", () => {
+          if (execution.cancelled || execution.timedOut) resumePipeSources();
+        });
         child.on("error", (err) => {
           if (!logStream.destroyed) logStream.write(`\n[marshai] spawn error: ${err.message}\n`);
           // A failed signal can emit error while the executor is still writing.
@@ -2033,6 +2626,9 @@ export class TaskRunner {
           requestStop(execution, this.processGroup);
         }, input.timeoutMs, { ref: false });
       }
+      if (input.startupSignal?.aborted) {
+        throw new Error("TaskRunner is shutting down.");
+      }
       this.active.set(input.taskId, execution);
       activeReady = true;
       input.onSpawned?.();
@@ -2040,9 +2636,10 @@ export class TaskRunner {
       else if (ioError) failRuntimeIo(ioError);
     } catch (err) {
       execution.cancelTimeout?.();
+      resumePipeSources();
       logStream?.destroy();
       if (logFd !== undefined) fs.closeSync(logFd);
-      if (native) await native.session.close();
+      if (native) await native.session.close().catch(() => {});
       else if (group) await stopProcessGroup(group, 0);
       else await terminateAndReap(child, this.processGroup);
       throw err;
@@ -2054,7 +2651,7 @@ export class TaskRunner {
         : () => undefined;
 
     try {
-      return await waitWithRace(completion, input.waitMs, () => record);
+      return await waitWithRace(execution, input.waitMs, () => record);
     } finally {
       stopHeartbeat();
     }

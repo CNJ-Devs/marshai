@@ -4,6 +4,7 @@ import path from "node:path";
 import { z } from "zod";
 import { CommanderAttributionSchema, LegionIdSchema, updateCommanderIndex } from "../commanders.js";
 import { getMarshaiHome } from "../config.js";
+import { captureCurrentProcessIdentity, probeLocalProcess } from "../liveness.js";
 import { TaskRecordSchema } from "../store.js";
 import { readBoundedTextFile, resolveSafeTaskFile, statSafeRegularFile } from "../ui/safe-fs.js";
 import { DagRecordSchema, validateDag } from "./dag.js";
@@ -173,43 +174,312 @@ function ensureLegionDir(legionId: string, marshaiHome = getMarshaiHome()): Legi
 
 const LOCK_STALE_MS = 30_000;
 const LOCK_WAIT_MS = 5_000;
+const LOCK_ZOMBIE_PROBE_INTERVAL_MS = 500;
+const LOCK_TOKEN_RE = /^(\d+)-[0-9a-f-]+$/;
+const PENDING_LOCK_DIR_RE = /^\.lock\.(\d+-[0-9a-f-]+)\.tmp$/;
 const SLEEP_ARR = new Int32Array(new SharedArrayBuffer(4));
 
 function sleepSync(ms: number): void {
   Atomics.wait(SLEEP_ARR, 0, 0, Math.max(1, ms));
 }
 
-function isProcessAlive(pid: number): boolean {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
+function sameFile(current: fs.Stats | undefined, expected: fs.Stats): boolean {
+  return current !== undefined && current.ino === expected.ino && current.dev === expected.dev;
+}
+
+function assertSafeLockDir(dirPath: string): fs.Stats | undefined {
+  const stat = fs.lstatSync(dirPath, { throwIfNoEntry: false });
+  if (stat?.isSymbolicLink()) {
+    throw new Error(`Refusing symlink for legion lock: ${dirPath}`);
+  }
+  if (stat && !stat.isDirectory()) {
+    throw new Error(`Expected directory for legion lock: ${dirPath}`);
+  }
+  return stat;
+}
+
+function assertSafeLockTokenFile(filePath: string): fs.Stats | undefined {
+  const stat = fs.lstatSync(filePath, { throwIfNoEntry: false });
+  if (stat?.isSymbolicLink()) {
+    throw new Error(`Refusing symlink for legion lock token: ${filePath}`);
+  }
+  if (stat && (!stat.isFile() || stat.nlink !== 1)) {
+    throw new Error(`Refusing unsafe legion lock token: ${filePath}`);
+  }
+  return stat;
+}
+
+function readLockTokenStartedAt(tokenPath: string, expectedStat: fs.Stats): string | undefined {
+  let fd: number | undefined;
   try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    return (err as NodeJS.ErrnoException)?.code === "EPERM";
+    fd = fs.openSync(
+      tokenPath,
+      fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0)
+    );
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile() || !sameFile(stat, expectedStat)) return undefined;
+    const raw = fs.readFileSync(fd, "utf8").trim();
+    if (!raw) return undefined;
+    const parsed = JSON.parse(raw) as { startedAt?: unknown };
+    return typeof parsed.startedAt === "string" && parsed.startedAt.trim()
+      ? parsed.startedAt.trim()
+      : undefined;
+  } catch {
+    return undefined;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // Ignore close errors.
+      }
+    }
   }
 }
 
-function tryRecoverStaleLock(lockPath: string): void {
-  try {
-    const stat = fs.lstatSync(lockPath, { throwIfNoEntry: false });
-    if (!stat || stat.isSymbolicLink()) return;
-    const ageMs = Date.now() - stat.mtimeMs;
-    if (ageMs < LOCK_STALE_MS) {
-      try {
-        const raw = fs.readFileSync(lockPath, "utf8").trim();
-        const pid = Number.parseInt(raw, 10);
-        if (Number.isInteger(pid) && pid > 0 && !isProcessAlive(pid) && ageMs > 500) {
-          fs.unlinkSync(lockPath);
-        }
-      } catch {
-        // Lock disappeared or unreadable while checking.
+function isLockOwnerDead(
+  pid: number,
+  startedAt: string | undefined,
+  ageMs: number,
+  lastZombieProbe: Map<string, number>,
+  probeKey: string
+): boolean {
+  if (pid === process.pid) {
+    if (startedAt) {
+      const self = captureCurrentProcessIdentity();
+      if (self.startedAt && self.startedAt !== startedAt) {
+        return true;
       }
+    }
+    return false;
+  }
+  if (!Number.isInteger(pid) || pid <= 0) return ageMs >= LOCK_STALE_MS;
+  try {
+    process.kill(pid, 0);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === "ESRCH") return true;
+    if (code !== "EPERM" || !startedAt) return false;
+  }
+  const now = Date.now();
+  const lastProbe = lastZombieProbe.get(probeKey);
+  const shouldProbe =
+    startedAt !== undefined
+      ? lastProbe === undefined || now - lastProbe >= LOCK_ZOMBIE_PROBE_INTERVAL_MS
+      : ageMs >= LOCK_ZOMBIE_PROBE_INTERVAL_MS &&
+        (lastProbe === undefined || now - lastProbe >= LOCK_ZOMBIE_PROBE_INTERVAL_MS);
+  if (!shouldProbe) {
+    return false;
+  }
+  lastZombieProbe.set(probeKey, now);
+  const probed = probeLocalProcess(pid, startedAt);
+  if (!probed.alive) return true;
+  if (startedAt && probed.startedAt && probed.startedAt !== startedAt) {
+    return true;
+  }
+  return false;
+}
+
+// Each claimant publishes a non-empty directory atomically. A delayed stale-owner cleanup can
+// only unlink its observed token, and rmdir cannot remove a successor's non-empty lock.
+function releaseLegionLockClaim(
+  legionDir: string,
+  legionDirStat: fs.Stats,
+  claimDir: string,
+  token: string
+): void {
+  if (!sameFile(fs.lstatSync(legionDir, { throwIfNoEntry: false }), legionDirStat)) {
+    return;
+  }
+  const dirStat = fs.lstatSync(claimDir, { throwIfNoEntry: false });
+  if (!dirStat || dirStat.isSymbolicLink() || !dirStat.isDirectory()) return;
+  const ownerPath = path.join(claimDir, token);
+  const ownerStat = fs.lstatSync(ownerPath, { throwIfNoEntry: false });
+  if (ownerStat && !ownerStat.isSymbolicLink() && ownerStat.isFile() && ownerStat.nlink === 1) {
+    fs.rmSync(ownerPath, { force: true });
+  }
+  try {
+    fs.rmdirSync(claimDir);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code ?? "";
+    if (!["ENOENT", "ENOTEMPTY", "EEXIST"].includes(code)) {
+      throw err;
+    }
+  }
+}
+
+function sweepOrphanedPendingLocks(
+  legionDir: string,
+  legionDirStat: fs.Stats,
+  ownPendingDir: string,
+  lastZombieProbe: Map<string, number>
+): void {
+  try {
+    if (!sameFile(fs.lstatSync(legionDir, { throwIfNoEntry: false }), legionDirStat)) {
       return;
     }
-    fs.unlinkSync(lockPath);
+    const entries = fs.readdirSync(legionDir, { withFileTypes: true });
+    for (const entry of entries) {
+      const match = PENDING_LOCK_DIR_RE.exec(entry.name);
+      if (!match) continue;
+      const dirPath = path.join(legionDir, entry.name);
+      if (dirPath === ownPendingDir) continue;
+      const stat = fs.lstatSync(dirPath, { throwIfNoEntry: false });
+      if (!stat || stat.isSymbolicLink() || !stat.isDirectory()) continue;
+      const dirAgeMs = Math.max(0, Date.now() - stat.mtimeMs);
+      if (dirAgeMs < LOCK_STALE_MS) continue;
+
+      let inner: string[];
+      try {
+        inner = fs.readdirSync(dirPath);
+      } catch {
+        continue;
+      }
+      if (inner.length === 0) {
+        try {
+          fs.rmdirSync(dirPath);
+        } catch {
+          // Ignore concurrent races.
+        }
+        continue;
+      }
+      const token = match[1]!;
+      if (inner.length !== 1 || inner[0] !== token) continue;
+      const tokenPath = path.join(dirPath, token);
+      const tokenStat = fs.lstatSync(tokenPath, { throwIfNoEntry: false });
+      if (!tokenStat || tokenStat.isSymbolicLink() || !tokenStat.isFile() || tokenStat.nlink !== 1) {
+        continue;
+      }
+      const effectiveAgeMs = Math.max(0, Date.now() - Math.min(stat.mtimeMs, tokenStat.mtimeMs));
+      if (effectiveAgeMs < LOCK_STALE_MS) continue;
+      const pid = Number.parseInt(token.split("-", 1)[0]!, 10);
+      const startedAt = readLockTokenStartedAt(tokenPath, tokenStat);
+      if (isLockOwnerDead(pid, startedAt, effectiveAgeMs, lastZombieProbe, `pending:${token}`)) {
+        releaseLegionLockClaim(legionDir, legionDirStat, dirPath, token);
+      }
+    }
   } catch {
-    // Ignore race if another process already unlinked the stale lock.
+    // Orphan sweep is best-effort and must never disrupt lock acquisition.
   }
+}
+
+function tryRecoverLegacyFileLock(
+  lockPath: string,
+  stat: fs.Stats,
+  lastZombieProbe: Map<string, number>
+): void {
+  if (stat.nlink !== 1) {
+    throw new Error(`Refusing unsafe legacy legion lock: ${lockPath}`);
+  }
+  const ageMs = Math.max(0, Date.now() - stat.mtimeMs);
+  let raw = "";
+  let fd: number | undefined;
+  try {
+    fd = fs.openSync(
+      lockPath,
+      fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0)
+    );
+    const openedStat = fs.fstatSync(fd);
+    if (!openedStat.isFile() || !sameFile(openedStat, stat)) return;
+    raw = fs.readFileSync(fd, "utf8").trim();
+  } catch {
+    return;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // Ignore close errors.
+      }
+    }
+  }
+
+  let canUnlink = false;
+  if (/^\d+$/.test(raw)) {
+    const pid = Number.parseInt(raw, 10);
+    canUnlink = isLockOwnerDead(pid, undefined, ageMs, lastZombieProbe, `legacy:${stat.dev}:${stat.ino}:${pid}`);
+  } else if (ageMs >= LOCK_STALE_MS) {
+    canUnlink = true;
+  }
+  if (!canUnlink) return;
+
+  try {
+    const current = fs.lstatSync(lockPath, { throwIfNoEntry: false });
+    if (current && !current.isSymbolicLink() && current.isFile() && sameFile(current, stat)) {
+      fs.unlinkSync(lockPath);
+    }
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code ?? "";
+    // EISDIR/EPERM can occur if another process already migrated .lock to a directory.
+    if (!["ENOENT", "EISDIR", "EPERM"].includes(code)) {
+      throw err;
+    }
+  }
+}
+
+function tryRecoverStaleLegionLock(
+  legionDir: string,
+  legionDirStat: fs.Stats,
+  lockPath: string,
+  ownPendingDir: string,
+  lastZombieProbe: Map<string, number>
+): void {
+  if (!sameFile(fs.lstatSync(legionDir, { throwIfNoEntry: false }), legionDirStat)) {
+    throw new Error(`Legion directory changed while acquiring lock: ${legionDir}`);
+  }
+  sweepOrphanedPendingLocks(legionDir, legionDirStat, ownPendingDir, lastZombieProbe);
+  const stat = fs.lstatSync(lockPath, { throwIfNoEntry: false });
+  if (!stat) return;
+  if (stat.isSymbolicLink()) {
+    throw new Error(`Refusing symlink for legion lock: ${lockPath}`);
+  }
+  if (stat.isFile()) {
+    tryRecoverLegacyFileLock(lockPath, stat, lastZombieProbe);
+    return;
+  }
+  if (!stat.isDirectory()) {
+    throw new Error(`Refusing unsafe legion lock: ${lockPath}`);
+  }
+
+  let entries: string[];
+  try {
+    entries = fs.readdirSync(lockPath);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code ?? "";
+    if (code === "ENOENT" || code === "ENOTDIR") return;
+    throw err;
+  }
+
+  if (entries.length === 0) {
+    try {
+      fs.rmdirSync(lockPath);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code ?? "";
+      if (!["ENOENT", "ENOTEMPTY", "EEXIST", "ENOTDIR"].includes(code)) throw err;
+    }
+    return;
+  }
+
+  for (const entry of entries) {
+    if (!LOCK_TOKEN_RE.test(entry)) {
+      throw new Error(`Refusing unsafe legion lock: ${lockPath}`);
+    }
+    assertSafeLockTokenFile(path.join(lockPath, entry));
+  }
+
+  const token = entries[0]!;
+  const match = LOCK_TOKEN_RE.exec(token)!;
+  const tokenPath = path.join(lockPath, token);
+  const tokenStat = assertSafeLockTokenFile(tokenPath);
+  if (!tokenStat) return;
+
+  const pid = Number.parseInt(match[1]!, 10);
+  const startedAt = readLockTokenStartedAt(tokenPath, tokenStat);
+  const ageMs = Math.max(0, Date.now() - Math.min(stat.mtimeMs, tokenStat.mtimeMs));
+  if (!isLockOwnerDead(pid, startedAt, ageMs, lastZombieProbe, `token:${token}`)) {
+    return;
+  }
+  releaseLegionLockClaim(legionDir, legionDirStat, lockPath, token);
 }
 
 function isPromiseLike<T>(value: T | Promise<T>): value is Promise<T> {
@@ -220,108 +490,181 @@ function isPromiseLike<T>(value: T | Promise<T>): value is Promise<T> {
   );
 }
 
-function releaseLockFile(lockPath: string, fd: number, lockStat: fs.Stats | null): void {
+interface LegionLockContext {
+  legionDir: string;
+  legionDirStat: fs.Stats;
+  lockPath: string;
+  token: string;
+  pendingDir: string;
+  lastZombieProbe: Map<string, number>;
+}
+
+function prepareLegionLock(legionId: string, marshaiHome: string): LegionLockContext {
+  const paths = ensureLegionDir(legionId, marshaiHome);
+  const legionDirStat = fs.lstatSync(paths.legionDir);
+  if (!legionDirStat.isDirectory() || legionDirStat.isSymbolicLink()) {
+    throw new Error(`Expected directory for legion "${legionId}": ${paths.legionDir}`);
+  }
+  assertNotSymlinkIfExists(paths.lockPath, "legion lock");
+  const self = captureCurrentProcessIdentity();
+  const token = `${self.pid}-${crypto.randomUUID()}`;
+  const pendingDir = path.join(paths.legionDir, `.lock.${token}.tmp`);
+  fs.mkdirSync(pendingDir, { mode: 0o700 });
   try {
-    let shouldUnlink = lockStat === null;
-    if (lockStat !== null) {
-      const currentStat = fs.lstatSync(lockPath, { throwIfNoEntry: false });
-      shouldUnlink =
-        currentStat !== undefined &&
-        !currentStat.isSymbolicLink() &&
-        currentStat.dev === lockStat.dev &&
-        currentStat.ino === lockStat.ino;
-    }
-    if (shouldUnlink) {
-      fs.unlinkSync(lockPath);
-    }
-  } catch {
-    // Ignore unlink/stat races.
-  } finally {
+    const payload = JSON.stringify({
+      pid: self.pid,
+      ...(self.startedAt ? { startedAt: self.startedAt } : {}),
+      at: Date.now(),
+    });
+    fs.writeFileSync(path.join(pendingDir, token), payload, { flag: "wx", mode: 0o600 });
+  } catch (err) {
     try {
-      fs.closeSync(fd);
-    } catch {
-      // Ignore close errors.
+      releaseLegionLockClaim(paths.legionDir, legionDirStat, pendingDir, token);
+    } catch (releaseErr) {
+      console.error(
+        `[marshai] failed to clean up pending legion lock for "${legionId}": ${
+          releaseErr instanceof Error ? releaseErr.message : String(releaseErr)
+        }`
+      );
     }
+    throw err;
+  }
+  return {
+    legionDir: paths.legionDir,
+    legionDirStat,
+    lockPath: paths.lockPath,
+    token,
+    pendingDir,
+    lastZombieProbe: new Map(),
+  };
+}
+
+function tryAcquireLegionLockOnce(ctx: LegionLockContext): boolean {
+  if (!sameFile(fs.lstatSync(ctx.legionDir, { throwIfNoEntry: false }), ctx.legionDirStat)) {
+    throw new Error(`Legion directory changed while acquiring lock: ${ctx.legionDir}`);
+  }
+  const existing = fs.lstatSync(ctx.lockPath, { throwIfNoEntry: false });
+  if (existing) {
+    tryRecoverStaleLegionLock(
+      ctx.legionDir,
+      ctx.legionDirStat,
+      ctx.lockPath,
+      ctx.pendingDir,
+      ctx.lastZombieProbe
+    );
+    const afterRecovery = fs.lstatSync(ctx.lockPath, { throwIfNoEntry: false });
+    if (afterRecovery) {
+      return false;
+    }
+  }
+  try {
+    fs.renameSync(ctx.pendingDir, ctx.lockPath);
+    return true;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code ?? "";
+    if (code === "EEXIST" || code === "ENOTEMPTY" || code === "ENOTDIR") {
+      return false;
+    }
+    if (code === "EPERM" && fs.lstatSync(ctx.lockPath, { throwIfNoEntry: false })) {
+      return false;
+    }
+    throw err;
   }
 }
 
-/** Acquires a cross-process O_CREAT|O_EXCL lockfile around a synchronous legion state section. */
+function assertLegionLockHeld(ctx: LegionLockContext): void {
+  if (!sameFile(fs.lstatSync(ctx.legionDir, { throwIfNoEntry: false }), ctx.legionDirStat)) {
+    throw new Error(`Legion directory changed while holding lock: ${ctx.legionDir}`);
+  }
+  if (!assertSafeLockDir(ctx.lockPath) || !assertSafeLockTokenFile(path.join(ctx.lockPath, ctx.token))) {
+    throw new Error(`Legion state lock ownership lost: ${ctx.lockPath}`);
+  }
+}
+
+function releaseLegionLockBestEffort(legionId: string, ctx: LegionLockContext, acquired: boolean): void {
+  try {
+    releaseLegionLockClaim(
+      ctx.legionDir,
+      ctx.legionDirStat,
+      acquired ? ctx.lockPath : ctx.pendingDir,
+      ctx.token
+    );
+  } catch (err) {
+    console.error(
+      `[marshai] failed to release legion state lock for "${legionId}": ${
+        err instanceof Error ? err.message : String(err)
+      }`
+    );
+  }
+}
+
+export interface LegionLockOptions {
+  waitMs?: number;
+}
+
+/** Acquires a cross-process atomic directory+token lock around a synchronous legion state section. */
 export function withLegionFileLockSync<T>(
   legionId: string,
   fn: () => T,
-  marshaiHome = getMarshaiHome()
+  marshaiHome = getMarshaiHome(),
+  options?: LegionLockOptions
 ): T {
-  const paths = ensureLegionDir(legionId, marshaiHome);
-  assertNotSymlinkIfExists(paths.lockPath, "legion lock");
-  const deadline = Date.now() + LOCK_WAIT_MS;
-  let fd: number | null = null;
+  const ctx = prepareLegionLock(legionId, marshaiHome);
+  const waitMs = Math.max(0, options?.waitMs ?? LOCK_WAIT_MS);
+  const deadline = Date.now() + waitMs;
+  let acquired = false;
   let backoff = 8;
 
-  while (fd === null) {
-    try {
-      fd = fs.openSync(paths.lockPath, "wx", 0o600);
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException)?.code !== "EEXIST") {
-        throw err;
-      }
-      tryRecoverStaleLock(paths.lockPath);
+  try {
+    while (!acquired) {
+      acquired = tryAcquireLegionLockOnce(ctx);
+      if (acquired) break;
       if (Date.now() >= deadline) {
         throw new Error(`Timed out acquiring legion state lock for "${legionId}".`);
       }
       sleepSync(backoff);
       backoff = Math.min(50, Math.round(backoff * 1.5));
     }
-  }
-
-  let lockStat: fs.Stats | null = null;
-  try {
-    lockStat = fs.fstatSync(fd);
-    fs.writeFileSync(fd, `${process.pid}\n`, "utf8");
+    assertLegionLockHeld(ctx);
+    sweepOrphanedPendingLocks(ctx.legionDir, ctx.legionDirStat, ctx.pendingDir, ctx.lastZombieProbe);
     return fn();
   } finally {
-    releaseLockFile(paths.lockPath, fd, lockStat);
+    releaseLegionLockBestEffort(legionId, ctx, acquired);
   }
 }
 
-/** Acquires a cross-process O_CREAT|O_EXCL lockfile around an async or sync legion state section. */
+/** Acquires a cross-process atomic directory+token lock around an async or sync legion state section. */
 export async function withLegionFileLock<T>(
   legionId: string,
   fn: () => Promise<T> | T,
-  marshaiHome = getMarshaiHome()
+  marshaiHome = getMarshaiHome(),
+  options?: LegionLockOptions
 ): Promise<T> {
-  const paths = ensureLegionDir(legionId, marshaiHome);
-  assertNotSymlinkIfExists(paths.lockPath, "legion lock");
-  const deadline = Date.now() + LOCK_WAIT_MS;
-  let fd: number | null = null;
+  const ctx = prepareLegionLock(legionId, marshaiHome);
+  const waitMs = Math.max(0, options?.waitMs ?? LOCK_WAIT_MS);
+  const deadline = Date.now() + waitMs;
+  let acquired = false;
   let backoff = 8;
 
-  while (fd === null) {
-    try {
-      fd = fs.openSync(paths.lockPath, "wx", 0o600);
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException)?.code !== "EEXIST") {
-        throw err;
-      }
-      tryRecoverStaleLock(paths.lockPath);
+  try {
+    while (!acquired) {
+      acquired = tryAcquireLegionLockOnce(ctx);
+      if (acquired) break;
       if (Date.now() >= deadline) {
         throw new Error(`Timed out acquiring legion state lock for "${legionId}".`);
       }
       await new Promise((resolve) => setTimeout(resolve, backoff));
       backoff = Math.min(50, Math.round(backoff * 1.5));
     }
-  }
-
-  let lockStat: fs.Stats | null = null;
-  try {
-    lockStat = fs.fstatSync(fd);
-    fs.writeFileSync(fd, `${process.pid}\n`, "utf8");
+    assertLegionLockHeld(ctx);
+    sweepOrphanedPendingLocks(ctx.legionDir, ctx.legionDirStat, ctx.pendingDir, ctx.lastZombieProbe);
     const result = fn();
     if (isPromiseLike(result)) {
       return await result;
     }
     return result;
   } finally {
-    releaseLockFile(paths.lockPath, fd, lockStat);
+    releaseLegionLockBestEffort(legionId, ctx, acquired);
   }
 }
 

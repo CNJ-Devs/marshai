@@ -162,7 +162,7 @@ describe("TaskRunner lifecycle and rollback", () => {
     const before = gitCmd(repo, "worktree", "list", "--porcelain");
     const write = fs.writeFileSync;
     const spy = vi.spyOn(fs, "writeFileSync").mockImplementation((file, ...args) => {
-      if (path.basename(String(file)) === `meta.json.${process.pid}.tmp`) {
+      if (/^meta\.json\.\d+(?:\.[0-9a-f-]+)?\.tmp$/.test(path.basename(String(file)))) {
         throw Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC" });
       }
       write(file, ...args);

@@ -224,7 +224,16 @@ export function slotEnvironment(lease: WorktreeLease, taskId: string, port?: str
   };
 }
 
-async function runCommand(step: z.infer<typeof Command>, root: string, env: NodeJS.ProcessEnv, lease: WorktreeLease) {
+async function runCommand(
+  step: z.infer<typeof Command>,
+  root: string,
+  env: NodeJS.ProcessEnv,
+  lease: WorktreeLease,
+  signal?: AbortSignal
+) {
+  if (signal?.aborted) {
+    throw new Error("Worktree setup aborted.");
+  }
   const cwd = checkedPath(root, step.cwd ?? ".");
   if (!cwd?.stat.isDirectory()) throw new Error("Invalid worktree setup cwd.");
   await new Promise<void>((resolve, reject) => {
@@ -232,33 +241,56 @@ async function runCommand(step: z.infer<typeof Command>, root: string, env: Node
     const child = spawn(step.command, step.args ?? [], {
       cwd: cwd.file, stdio: "ignore", env: stripGitLocationEnv(env), detached,
     });
+    let settled = false;
+    let aborted = false;
     const kill = () => {
       if (!child.pid) return;
       try { process.kill(detached ? -child.pid : child.pid, "SIGKILL"); } catch { /* Already exited. */ }
     };
-    const timer = setTimeout(kill, 60_000);
-    child.once("error", () => { clearTimeout(timer); reject(new Error("Could not start setup command.")); });
-    child.once("close", (code, signal) => {
+    const onAbort = () => {
+      aborted = true;
+      kill();
+    };
+    const finish = (err?: Error) => {
+      if (settled) return;
+      settled = true;
       clearTimeout(timer);
-      if (code === 0) resolve();
-      else reject(new Error(`Worktree setup failed (${signal ?? code}).`));
+      signal?.removeEventListener("abort", onAbort);
+      if (err) reject(err);
+      else resolve();
+    };
+    const timer = setTimeout(kill, 60_000);
+    signal?.addEventListener("abort", onAbort, { once: true });
+    child.once("spawn", () => { if (aborted) kill(); });
+    child.once("error", () => finish(new Error(aborted ? "Worktree setup aborted." : "Could not start setup command.")));
+    child.once("close", (code, sig) => {
+      if (aborted) finish(new Error("Worktree setup aborted."));
+      else if (code === 0) finish();
+      else finish(new Error(`Worktree setup failed (${sig ?? code}).`));
     });
+    if (signal?.aborted) {
+      onAbort();
+      return;
+    }
     try {
       if (child.pid) lease.trackChild(child.pid);
     } catch (err) {
       kill();
-      reject(err);
+      finish(err instanceof Error ? err : new Error(String(err)));
     }
   });
 }
 
 export async function warmUpWorktree(
-  repo: string, lease: WorktreeLease, home: string, taskId: string, caller: NodeJS.ProcessEnv
+  repo: string, lease: WorktreeLease, home: string, taskId: string, caller: NodeJS.ProcessEnv, signal?: AbortSignal
 ): Promise<{
   defaults?: Record<string, string>;
   dynamic: ReturnType<typeof slotEnvironment>;
   setup?: TaskRecord["worktreeSetup"];
 }> {
+  if (signal?.aborted) {
+    throw new Error("Worktree setup aborted.");
+  }
   lease.assertHeld();
   const target = canonicalWorktreePath(lease.worktreePath, home);
   const includes = readFile(repo, ".worktreeinclude")?.toString("utf8").split(/\r?\n/) ?? [];
@@ -288,13 +320,16 @@ export async function warmUpWorktree(
   const env = { ...plan.config.env, ...caller, ...dynamic };
   // A different base ref or an earlier setup command can change the bytes about to execute.
   for (const step of plan.commands) {
+    if (signal?.aborted) {
+      throw new Error("Worktree setup aborted.");
+    }
     lease.assertHeld();
     const raw = readFile(target, SETUP_FILE) ?? plan.raw;
     if (digest(target, raw, plan.commands).sha256 !== plan.sha256 ||
         inspectSetup(repo)?.sha256 !== plan.sha256 || !isSetupTrusted(home, repo, plan.sha256)) {
       return untrusted;
     }
-    await runCommand(step, target, { ...env, ...step.env, ...dynamic }, lease);
+    await runCommand(step, target, { ...env, ...step.env, ...dynamic }, lease, signal);
   }
   return { defaults: plan.config.env, dynamic, setup: { status: "completed" } };
 }

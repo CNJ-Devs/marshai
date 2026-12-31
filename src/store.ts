@@ -4,23 +4,11 @@ import path from "node:path";
 import { z } from "zod";
 import { CommanderAttributionSchema, LegionIdSchema, updateCommanderIndex } from "./commanders.js";
 import { AdapterKindSchema, getMarshaiHome } from "./config.js";
+import { StructuredTaskResultSchema } from "./schema.js";
 import { assertSafeTaskId, resolveSafeTaskFile } from "./ui/safe-fs.js";
 import type { TaskPaths, TaskRecord } from "./types.js";
 
-const CommandRunResultSchema = z.object({
-  command: z.string(),
-  passed: z.boolean(),
-  notes: z.string(),
-});
-
-export const StructuredTaskResultSchema = z.object({
-  status: z.enum(["completed", "partial", "blocked", "failed"]),
-  summary: z.string(),
-  changed_files: z.array(z.string()),
-  commands_run: z.array(CommandRunResultSchema),
-  blockers: z.array(z.string()),
-  next_steps: z.array(z.string()),
-});
+export { StructuredTaskResultSchema };
 
 const SessionOwnerSchema = z.object({
   accountScope: z.string().regex(/^[a-f0-9]{64}$/).optional(),
@@ -180,9 +168,21 @@ export function saveTaskPrompt(
 ): void {
   const paths = createTaskDir(taskId, marshaiHome);
   const promptPath = path.join(paths.taskDir, "prompt.txt");
-  const tmpPath = `${promptPath}.${process.pid}.tmp`;
-  fs.writeFileSync(tmpPath, prompt, { flag: "wx", mode: 0o600 });
-  fs.renameSync(tmpPath, promptPath);
+  const tmpPath = `${promptPath}.${process.pid}.${crypto.randomUUID()}.tmp`;
+  let renamed = false;
+  try {
+    fs.writeFileSync(tmpPath, prompt, { flag: "wx", mode: 0o600 });
+    fs.renameSync(tmpPath, promptPath);
+    renamed = true;
+  } finally {
+    if (!renamed) {
+      try {
+        fs.unlinkSync(tmpPath);
+      } catch {
+        // Best-effort temp cleanup after failed write or rename.
+      }
+    }
+  }
 }
 
 export function createTaskDir(
@@ -204,9 +204,21 @@ export function saveTask(
 ): void {
   TaskOwnership.parse(record);
   const paths = createTaskDir(record.taskId, marshaiHome);
-  const tmpPath = `${paths.metaPath}.${process.pid}.tmp`;
-  fs.writeFileSync(tmpPath, `${JSON.stringify(record, null, 2)}\n`, { flag: "wx", mode: 0o600 });
-  fs.renameSync(tmpPath, paths.metaPath);
+  const tmpPath = `${paths.metaPath}.${process.pid}.${crypto.randomUUID()}.tmp`;
+  let renamed = false;
+  try {
+    fs.writeFileSync(tmpPath, `${JSON.stringify(record, null, 2)}\n`, { flag: "wx", mode: 0o600 });
+    fs.renameSync(tmpPath, paths.metaPath);
+    renamed = true;
+  } finally {
+    if (!renamed) {
+      try {
+        fs.unlinkSync(tmpPath);
+      } catch {
+        // Best-effort temp cleanup after failed write or rename.
+      }
+    }
+  }
   updateCommanderIndex(marshaiHome, "tasks", record.taskId, loadTask);
 }
 

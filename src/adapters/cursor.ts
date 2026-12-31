@@ -19,7 +19,7 @@ import {
 } from "./healthcheck.js";
 import {
   parseJsonRecord,
-  jsonRecords,
+  parseJsonEnvelopes,
   nativeAnswer,
   extractDeniedActions,
   extractExplicitEnvelopeError,
@@ -28,6 +28,7 @@ import {
   isStructuredTaskResult,
   tryParseStructuredFromText,
   parseJsonEnvelopeOutput,
+  readLogTailText,
 } from "./parse.js";
 
 function extractCursorSessionId(obj: Record<string, unknown>): string | undefined {
@@ -143,14 +144,19 @@ export class CursorAdapter extends CliAdapter {
     stdout: string;
     stderr: string;
     outputPath: string;
+    logPath?: string;
+    stdoutTruncated?: boolean;
+    stdoutTail?: string;
   }): ParsedFinalOutput {
-    const jsonLines = input.stdout
-      .split(/\r?\n/)
-      .map((l) => l.trim())
-      .filter((l) => l.startsWith("{"));
+    const logTail =
+      input.stdoutTruncated && !input.stdoutTail && input.logPath
+        ? readLogTailText(input.logPath)
+        : null;
+    const scanText = logTail ? `${input.stdout}\n${logTail}` : input.stdout;
+    const envelopes = parseJsonEnvelopes(scanText);
 
-    if (jsonLines.length === 0) {
-      return parseJsonEnvelopeOutput(input.stdout);
+    if (envelopes.length === 0) {
+      return parseJsonEnvelopeOutput(scanText);
     }
 
     let sessionId: string | undefined;
@@ -162,7 +168,7 @@ export class CursorAdapter extends CliAdapter {
     let error: string | undefined;
     let sawSuccessResult = false;
 
-    for (const obj of jsonRecords(jsonLines)) {
+    for (const obj of envelopes) {
       const sid = extractCursorSessionId(obj);
       if (sid) sessionId = sid;
 

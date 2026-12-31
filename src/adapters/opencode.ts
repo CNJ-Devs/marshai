@@ -16,13 +16,14 @@ import {
 } from "./healthcheck.js";
 import {
   parseJsonRecord,
-  jsonRecords,
+  parseJsonEnvelopes,
   nativeAnswer,
   extractDeniedActions,
   extractOpenCodeTokens,
   formatDeniedActionsError,
   tryParseStructuredFromText,
   readErrorString,
+  readLogTailText,
 } from "./parse.js";
 
 const PROVIDER_ENV_KEYS = [
@@ -178,7 +179,15 @@ export class OpenCodeAdapter extends CliAdapter {
     stdout: string;
     stderr: string;
     outputPath: string;
+    logPath?: string;
+    stdoutTruncated?: boolean;
+    stdoutTail?: string;
   }): ParsedFinalOutput {
+    const logTail =
+      input.stdoutTruncated && !input.stdoutTail && input.logPath
+        ? readLogTailText(input.logPath)
+        : null;
+    const scanText = logTail ? `${input.stdout}\n${logTail}` : input.stdout;
     let sessionId: string | undefined;
     let totalTokens = 0;
     let sawTokens = false;
@@ -186,7 +195,7 @@ export class OpenCodeAdapter extends CliAdapter {
     const deniedActions: string[] = [];
     let error: string | undefined;
 
-    for (const obj of jsonRecords(input.stdout.split(/\r?\n/))) {
+    for (const obj of parseJsonEnvelopes(scanText)) {
       const sid = extractOpenCodeSessionId(obj);
       if (sid) sessionId = sid;
 

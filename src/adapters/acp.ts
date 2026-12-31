@@ -89,7 +89,16 @@ export class SessionAdapter implements ExecutorAdapter {
     return this.buildRunSpec({ ...req, prompt, sandbox: "read-only" }, profile);
   }
 
-  async start(turn: SessionTurn, hooks: SessionHooks, track: (pid: number) => void, spawnFn?: SpawnFn) {
+  async start(
+    turn: SessionTurn,
+    hooks: SessionHooks,
+    track: (pid: number) => void,
+    spawnFn?: SpawnFn,
+    signal?: AbortSignal
+  ) {
+    if (signal?.aborted) {
+      throw new Error("Session startup aborted.");
+    }
     const { spec, profile, model, sandbox = "workspace-write" } = turn;
     const transport = hooks.transport?.(sandbox);
     if (hooks.transport && typeof transport !== "function") {
@@ -154,16 +163,29 @@ export class SessionAdapter implements ExecutorAdapter {
       turnId: turn.taskId, prompt: spec.stdin!, effort: turn.effort, ephemeral: turn.ephemeral,
       outputSchema: this.kind === "codex" && turn.useOutputSchema ? TASK_RESULT_SCHEMA : undefined,
     };
+    const onAbort = () => {
+      failed(new Error("Session startup aborted."));
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
     try {
       assertCapabilities(session.capabilities, frame);
       // sendTurn may wait for a handshake. Publish the child immediately so a stalled setup remains cancellable.
       const submitted = session.sendTurn(frame).then(() => {
         if (!launched) failed(new Error("Session transport could not start. Check the command and arguments."));
       }, failed);
-      return { session, submitted, child: await startup };
+      if (signal?.aborted) {
+        throw new Error("Session startup aborted.");
+      }
+      const child = await startup;
+      if (signal?.aborted) {
+        throw new Error("Session startup aborted.");
+      }
+      return { session, submitted, child };
     } catch (error) {
-      await session.close();
+      await session.close().catch(() => {});
       throw error;
+    } finally {
+      signal?.removeEventListener("abort", onAbort);
     }
   }
 }

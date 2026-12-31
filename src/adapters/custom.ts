@@ -4,6 +4,7 @@ import { buildEnv } from "./cli.js";
 import { ensureRuntimeSchemaFile } from "../schema.js";
 import type {
   AdapterHealth,
+  CustomOutputFormat,
   ExecutorAdapter,
   ExecutorProfileConfig,
   ParsedFinalOutput,
@@ -20,13 +21,15 @@ import { checkCliVersion } from "./healthcheck.js";
 import {
   buildGitReviewPrompt,
   parseJsonRecord,
-  jsonRecords,
+  parseJsonEnvelopes,
   extractThreadFields,
   extractDeniedActions,
   extractExplicitEnvelopeError,
   formatDeniedActionsError,
   isStructuredTaskResult,
   parseJsonEnvelopeOutput,
+  readLogTailText,
+  tryParseStructuredFromText,
 } from "./parse.js";
 
 const PLACEHOLDER_RE = /\{\{\s*(prompt|cwd|model|effort|session_id|output_path|schema_path|sandbox)\s*\}\}/g;
@@ -87,7 +90,7 @@ function parseJsonlFinalOutput(rawText: string): ParsedFinalOutput {
   let error: string | undefined;
   let sawTerminalSuccess = false;
 
-  for (const obj of jsonRecords(rawText.split(/\r?\n/))) {
+  for (const obj of parseJsonEnvelopes(rawText)) {
     const fields = extractThreadFields(obj, "custom");
     if (fields.sessionId) sessionId = fields.sessionId;
     if (fields.tokensUsed !== undefined) tokensUsed = fields.tokensUsed;
@@ -166,14 +169,7 @@ function parseJsonlFinalOutput(rawText: string): ParsedFinalOutput {
   }
 
   if (!result && lastMessage) {
-    try {
-      const inner: unknown = JSON.parse(lastMessage);
-      if (isStructuredTaskResult(inner)) {
-        result = inner;
-      }
-    } catch {
-      // Keep plain text lastMessage.
-    }
+    result = tryParseStructuredFromText(lastMessage);
   }
 
   if (!error && deniedActions.length > 0 && (!result || result.status === "failed")) {
@@ -263,15 +259,38 @@ export class CustomAdapter implements ExecutorAdapter {
     stdout: string;
     stderr: string;
     outputPath: string;
+    logPath?: string;
+    stdoutTruncated?: boolean;
+    stdoutTail?: string;
+    outputFormat?: CustomOutputFormat;
+    profile?: ExecutorProfileConfig;
   }): ParsedFinalOutput {
     const fileText = readOutputFileIfPresent(input.outputPath);
-    const raw = fileText || input.stdout.trim();
+    const logTail =
+      !fileText && input.stdoutTruncated && !input.stdoutTail && input.logPath
+        ? readLogTailText(input.logPath)
+        : null;
+    const stdoutSource = logTail ? `${input.stdout}\n${logTail}` : input.stdout;
+    const raw = fileText || stdoutSource.trim();
     if (!raw) {
       return {};
     }
 
-    // Try JSON envelope first if it looks like a single JSON object.
-    if (raw.startsWith("{") && !raw.includes("\n{")) {
+    const format = input.outputFormat ?? input.profile?.outputFormat;
+    if (format === "text") {
+      const structured = tryParseStructuredFromText(raw);
+      return structured ? { result: structured, rawLastMessage: raw } : { rawLastMessage: raw };
+    }
+    if (format === "jsonl") {
+      return parseJsonlFinalOutput(raw);
+    }
+    if (format === "json-envelope") {
+      return parseJsonEnvelopeOutput(raw);
+    }
+
+    // Auto-detection fallback for legacy custom profiles without explicit outputFormat.
+    const envelopes = parseJsonEnvelopes(raw);
+    if (envelopes.length === 1) {
       const envParsed = parseJsonEnvelopeOutput(raw);
       if (
         envParsed.result ||
@@ -282,9 +301,7 @@ export class CustomAdapter implements ExecutorAdapter {
         return envParsed;
       }
     }
-
-    // Check JSONL if multi-line JSON objects are present.
-    if (raw.split(/\r?\n/).filter((l) => l.trim().startsWith("{")).length >= 2) {
+    if (envelopes.length >= 2) {
       return parseJsonlFinalOutput(raw);
     }
 
