@@ -15,8 +15,8 @@ importers:
         specifier: ^0.1.0
         version: 0.1.0
       exogent:
-        specifier: ^0.1.0
-        version: 0.1.0(zod@3.25.76)
+        specifier: ^0.1.1
+        version: 0.1.1(zod@3.25.76)
       zod:
         specifier: ^3.24.0
         version: 3.25.76
@@ -706,8 +706,8 @@ packages:
     resolution: {integrity: sha512-CRT1WTyuQoD771GW56XEZFQ/ZoSfWid1alKGDYMmkt2yl8UXrVR4pspqWNEcqKvVIzg6PAltWjxcSSPrboA4iA==}
     engines: {node: '>=18.0.0'}
 
-  exogent@0.1.0:
-    resolution: {integrity: sha512-chIBO1e7yZnuIBuxcrImMR+sDaxCLQ8yjfSDcIoR1nb8UT8J/3CGHshXk/MKAhHmIZ7NAWKmTo0XqZQVEJKejg==}
+  exogent@0.1.1:
+    resolution: {integrity: sha512-XEI5PtirZIgvIwUD8pgOehMpxGw5r19oJtQsBpw7Jq8DZDy8Xj+T6gFwFNSPrTAPuumuHwxXavDDRMcjQ9p1Ig==}
     engines: {node: '>=20.19'}
 
   expect-type@1.4.0:
@@ -1786,7 +1786,7 @@ snapshots:
     dependencies:
       eventsource-parser: 3.1.1
 
-  exogent@0.1.0(zod@3.25.76):
+  exogent@0.1.1(zod@3.25.76):
     dependencies:
       '@agentclientprotocol/sdk': 2.16.1(zod@3.25.76)
     transitivePeerDependencies:
