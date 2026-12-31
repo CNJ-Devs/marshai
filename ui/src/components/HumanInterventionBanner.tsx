@@ -47,8 +47,11 @@ export function HumanInterventionBanner(props: BannerProps) {
           <span className="decision-cue">View <ChevronRightIcon size={12} /></span>
         </button>
       </section>
-      {!props.onOpenModal && openTask && (!task || task.taskId === openTask) && (
-        <HumanDecisionModal {...props} items={items} taskId={openTask} onSelect={setOpenTask} />
+      {!props.onOpenModal && (
+        <HumanDecisionModal
+          key={task?.taskId} {...props} items={items}
+          taskId={task && task.taskId !== openTask ? null : openTask} onSelect={setOpenTask}
+        />
       )}
     </>
   );

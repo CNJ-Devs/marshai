@@ -949,7 +949,7 @@ export const LegionView: React.FC<LegionViewProps> = ({
               onRefresh={() => refreshAll()}
               onToast={onToast}
             />
-            {decisionModalTaskId && !!overview.humanInterventions?.length && (
+            {!!overview.humanInterventions?.length && (
               <HumanDecisionModal
                 client={client}
                 legionId={overview.legion.kind === "wargame" ? undefined : overview.legion.legionId}

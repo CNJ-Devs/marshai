@@ -70,7 +70,7 @@ interface DecisionProps extends LegionActionProps {
   finished?: boolean;
   task?: DashboardTaskItem;
   items: Intervention[];
-  taskId: string;
+  taskId: string | null;
   onSelect: (taskId: string | null) => void;
 }
 
@@ -80,6 +80,7 @@ function holdKey(item: Intervention) {
 
 export function HumanDecisionModal(props: DecisionProps) {
   const { canMutate, client, items, onSelect, onToast } = props;
+  const open = props.taskId !== null;
   const dialog = useRef<HTMLDialogElement>(null);
   const close = useRef<HTMLButtonElement>(null);
   const body = useRef<HTMLDivElement>(null);
@@ -91,6 +92,7 @@ export function HumanDecisionModal(props: DecisionProps) {
   const position = holdPosition(items, preview);
   const [drafts, setDrafts] = useState(new Map<string, string>());
   useLayoutEffect(() => {
+    if (!open) return;
     const element = dialog.current!;
     const trigger = document.activeElement;
     element.showModal();
@@ -99,18 +101,19 @@ export function HumanDecisionModal(props: DecisionProps) {
       element.close();
       if (trigger instanceof HTMLElement && trigger.isConnected) trigger.focus({ preventScroll: true });
     };
-  }, []);
+  }, [open]);
 
   // Polls may reorder pending items. Only fall back to the old slot when the selected task disappears.
   useLayoutEffect(() => {
+    if (!open) return;
     setPreviousIndex(index);
     if (selected < 0) onSelect(taskId);
-  }, [index, selected, onSelect, taskId]);
+  }, [index, selected, open, onSelect, taskId]);
 
   const [lookup, setLookup] = useState<MissionHold | null | "checking" | "failed">("checking");
   const [attempt, setAttempt] = useState(0);
   const { run, busy } = useLegionAction(props);
-  const resolveOwner = !!props.task && canMutate && preview.activeTakeover;
+  const resolveOwner = open && !!props.task && canMutate && preview.activeTakeover;
   useEffect(() => {
     if (!resolveOwner) {
       setLookup("checking");
@@ -128,6 +131,7 @@ export function HumanDecisionModal(props: DecisionProps) {
 
   // The task preview can predate a replacement hold. Show and act on the same mission record.
   const owner = resolveOwner && typeof lookup === "object" ? lookup : null;
+  const checking = resolveOwner && (lookup === "checking" || lookup === "failed");
   const item = owner?.intervention ?? preview;
   const { tier, member, remediation, reason, updatedAt } = item;
   const legionId = owner?.legionId ?? props.legionId;
@@ -145,15 +149,24 @@ export function HumanDecisionModal(props: DecisionProps) {
     });
   }
   useEffect(() => {
+    // A task preview lacks the member and timestamp of its authoritative mission hold.
+    if (props.task && (!open || checking)) return;
     const active = new Set((owner ? [owner.intervention] : items).map(holdKey));
     setDrafts((previous) => {
       if ([...previous.keys()].every((id) => active.has(id))) return previous;
       return new Map([...previous].filter(([id]) => active.has(id)));
     });
-  }, [items, owner]);
+  }, [items, owner, props.task, open, checking]);
   useLayoutEffect(() => {
     if (body.current) body.current.scrollTop = 0;
+    if (dialog.current && !dialog.current.contains(document.activeElement)) {
+      close.current?.focus({ preventScroll: true });
+    }
   }, [key]);
+
+  // Keep drafts and the in-flight action guard alive across dismissals.
+  if (!open) return null;
+
   const unverified = props.task?.worktree_path_verified === false;
   const checkout = unverified ? preview.cwd : item.worktreePath ?? item.cwd;
   const editorUrl = unverified ? undefined : item.editorUrl;
@@ -194,7 +207,8 @@ export function HumanDecisionModal(props: DecisionProps) {
     }, `${release ? "Released" : "Resumed"} @${member}`, (overview) => {
       const holds = overview.humanInterventions?.filter((entry) => entry.member === member && entry.activeTakeover);
       const current = holds?.[0]?.taskId === taskId && holds[0].tier === tier &&
-        holds[0].updatedAt === updatedAt && (release || holds.length === 1);
+        holds[0].updatedAt === updatedAt && (release || holds.length === 1) &&
+        (release || overview.legion.status !== "finished");
       if (!current && resolveOwner) {
         updateDraft("");
         setAttempt((value) => value + 1);
@@ -204,7 +218,6 @@ export function HumanDecisionModal(props: DecisionProps) {
     if (ok) updateDraft("");
   }
 
-  const checking = resolveOwner && (lookup === "checking" || lookup === "failed");
   return (
     <dialog
       ref={dialog} className="modal-card decision-modal" role="dialog" aria-modal="true"

@@ -175,6 +175,107 @@ const next = () => find<HTMLButtonElement>('[aria-label="Next decision"]');
 const close = () => find<HTMLButtonElement>('[aria-label="Close decisions"]');
 
 describe("Human decisions", () => {
+  it.each(["mission", "task"])("keeps %s release locked across dismissal until the request finishes", async (screen) => {
+    const overview = mission([reply]);
+    const { render, client } = screen === "task" ? taskHarness(overview) : harness(overview);
+    let finish!: () => void;
+    client.runLegionAction.mockImplementationOnce(() => new Promise((resolve) => {
+      finish = () => resolve({ ok: true });
+    }));
+    await render();
+    await click(trigger("Which branch?"));
+    await click("Release");
+    expect(client.runLegionAction).toHaveBeenCalledOnce();
+    await click(close());
+    expect(find(".decision-modal")).toBeNull();
+    await click(trigger("Which branch?"));
+    expect(button("Release").disabled).toBe(true);
+    expect(find<HTMLInputElement>(".decision-modal input").disabled).toBe(true);
+    await click("Release");
+    expect(client.runLegionAction).toHaveBeenCalledOnce();
+    await act(async () => finish());
+    expect(button("Release").disabled).toBe(false);
+  });
+
+  it.each(["mission", "task"])("restores a dismissed %s draft only for the same unresolved hold", async (screen) => {
+    const overview = mission([reply]);
+    const { render, client } = screen === "task" ? taskHarness(overview) : harness(overview);
+    await render();
+    await click(trigger("Which branch?"));
+    await type(find(".decision-modal input"), "use main");
+    await click(close());
+    await poll();
+    await click(trigger("Which branch?"));
+    expect(find<HTMLInputElement>(".decision-modal input").value).toBe("use main");
+    await click(close());
+    overview.humanInterventions = [{ ...reply, updatedAt: "2026-12-29T11:15:00Z" }];
+    await poll();
+    await click(trigger("Which branch?"));
+    expect(find<HTMLInputElement>(".decision-modal input").value).toBe("");
+    expect(button("Reply & Resume").disabled).toBe(true);
+    expect(client.runLegionAction).not.toHaveBeenCalled();
+  });
+
+  it("selects the legacy clipboard text inside the open dialog and restores focus", async () => {
+    const { render, onToast } = harness(mission([auth]), false);
+    await render();
+    await click(trigger("Sign in first"));
+    const copyButton = button("Copy command");
+    copyButton.focus();
+    vi.stubGlobal("isSecureContext", false);
+    const command = vi.fn(() => {
+      const field = document.activeElement;
+      return field instanceof HTMLTextAreaElement && field.parentElement === find("dialog[open]") &&
+        field.value.slice(field.selectionStart, field.selectionEnd) === auth.remediation.command;
+    });
+    Object.defineProperty(document, "execCommand", { configurable: true, value: command });
+    try {
+      await click(copyButton);
+      expect(command).toHaveBeenCalledExactlyOnceWith("copy");
+      expect(onToast).toHaveBeenCalledExactlyOnceWith("Copied command", "success");
+      expect(document.activeElement).toBe(copyButton);
+      expect(document.querySelector("textarea")).toBeNull();
+    } finally {
+      Reflect.deleteProperty(document, "execCommand");
+    }
+  });
+
+  it("keeps focus inside the dialog when a poll replaces or removes the focused hold", async () => {
+    const overview = mission([reply, auth]);
+    const { render } = harness(overview);
+    await render();
+    await click(trigger("Which branch?"));
+    const modal = find("dialog[open]");
+    const field = find(".decision-modal input");
+    field.focus();
+    overview.humanInterventions = [{ ...reply, updatedAt: "2026-12-29T11:15:00Z" }, auth];
+    await poll();
+    expect(field.isConnected).toBe(false);
+    expect(modal.contains(document.activeElement)).toBe(true);
+    find(".decision-modal input").focus();
+    overview.humanInterventions = [auth];
+    await poll();
+    expect(find(".decision-modal-head").textContent).toContain("@qa");
+    expect(modal.contains(document.activeElement)).toBe(true);
+  });
+
+  it.each(["mission", "task"])("rejects a %s continuation when the mission finishes during preflight", async (screen) => {
+    const overview = mission([reply]);
+    const { render, client, onToast } = screen === "task" ? taskHarness(overview) : harness(overview);
+    await render();
+    await click(trigger("Which branch?"));
+    await type(find(".decision-modal input"), "main");
+    overview.legion.status = "finished";
+    await click("Reply & Resume");
+    expect(client.runLegionAction).not.toHaveBeenCalled();
+    expect(onToast).toHaveBeenCalledWith(expect.stringContaining("task changed"), "info");
+    expect(find(".decision-modal-dock").textContent).toBe("Release");
+    await click("Release");
+    expect(client.runLegionAction).toHaveBeenCalledExactlyOnceWith({
+      action: "resume_takeover", legion_id: "team", name: reply.member, continue_run: false,
+    });
+  });
+
   it("shows a wide decision rail above the plan with measured overflow and worker filtering", async () => {
     const overview = mission();
     overview.plan = { goal: "Ship", updatedAt: now, steps: [{ title: "Build", status: "pending", owner: "qa" }] };
