@@ -311,8 +311,15 @@ interface ExecutionSpec extends TaskOwnership {
   timeoutMs: number;
   onProgress?: ProgressCallback;
   onSpawned?: () => void;
+  startupSignal?: AbortSignal;
   lease?: WorktreeLease;
   worktreeSetup?: TaskRecord["worktreeSetup"];
+}
+
+interface PendingStartup {
+  taskId: string;
+  controller: AbortController;
+  settled: Promise<void>;
 }
 
 interface ActiveExecution {
@@ -327,6 +334,8 @@ interface ActiveExecution {
   session?: SessionTransport;
   sessionEnded?: boolean;
   completion: Promise<TaskRecord>;
+  completedRecord?: TaskRecord;
+  waiters: Set<(record: TaskRecord) => void>;
 }
 
 const SESSION_ISOLATION_ENV_KEYS = [
@@ -357,7 +366,8 @@ function allocateRunWorktree(params: RunTaskParams, cwd: string, taskId: string,
         // This attempt did not create the checkout or branch. Never remove either on a startup error.
         return {
           checkout: { worktreePath, headCommit, createdBranch: undefined }, lease, rollback: undefined,
-          warmUp: (env: NodeJS.ProcessEnv) => warmUpWorktree(repoRoot, lease, home, taskId, env),
+          warmUp: (env: NodeJS.ProcessEnv, signal?: AbortSignal) =>
+            warmUpWorktree(repoRoot, lease, home, taskId, env, signal),
         };
       } catch (err) {
         lease.release();
@@ -521,20 +531,33 @@ async function assertGroupStopped(taskId: string, pid: number): Promise<void> {
 }
 
 async function waitWithRace(
-  completion: Promise<TaskRecord>,
+  entry: Pick<ActiveExecution, "completedRecord" | "waiters">,
   waitMs: number,
   getCurrent: () => TaskRecord
 ): Promise<TaskRecord> {
+  if (entry.completedRecord) return entry.completedRecord;
   if (waitMs <= 0) return getCurrent();
-  const result = await new Promise<TaskRecord | undefined>((resolve) => {
-    const cancelTimeout = scheduleTimeout(() => resolve(undefined), waitMs);
-    const finish = (record?: TaskRecord) => {
-      cancelTimeout();
-      resolve(record);
-    };
-    completion.then(finish, () => finish());
-  });
-  return result ?? getCurrent();
+  let onDone: ((record: TaskRecord) => void) | undefined;
+  try {
+    const result = await new Promise<TaskRecord | undefined>((resolve) => {
+      let settled = false;
+      const cancelTimeout = scheduleTimeout(() => {
+        if (settled) return;
+        settled = true;
+        resolve(undefined);
+      }, waitMs);
+      onDone = (record: TaskRecord) => {
+        if (settled) return;
+        settled = true;
+        cancelTimeout();
+        resolve(record);
+      };
+      entry.waiters.add(onDone);
+    });
+    return result ?? getCurrent();
+  } finally {
+    if (onDone) entry.waiters.delete(onDone);
+  }
 }
 
 /** Spawns, tracks, persists, and supervises executor CLI invocations. */
@@ -553,9 +576,32 @@ export class TaskRunner {
   private readonly probeFn?: ProcessProbeFn;
   private readonly signalFn: (pid: number, signal: NodeJS.Signals) => void;
   private readonly active = new Map<string, ActiveExecution>();
+  private readonly pendingStartups = new Set<PendingStartup>();
+  private shuttingDownCount = 0;
   private readonly terminalListeners = new Set<(record: TaskRecord) => void>();
 
   private readonly unsavedTerminal = new Map<string, TaskRecord>();
+
+  private beginPendingStartup(taskId: string): { pending: PendingStartup; finish: () => void } {
+    if (this.shuttingDownCount > 0) {
+      throw new Error("TaskRunner is shutting down.");
+    }
+    const controller = new AbortController();
+    let resolveSettled!: () => void;
+    const settled = new Promise<void>((resolve) => {
+      resolveSettled = resolve;
+    });
+    const pending: PendingStartup = { taskId, controller, settled };
+    this.pendingStartups.add(pending);
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      this.pendingStartups.delete(pending);
+      resolveSettled();
+    };
+    return { pending, finish };
+  }
 
   private recordUnsavedTerminal(record: TaskRecord): void {
     this.unsavedTerminal.set(record.taskId, structuredClone(record));
@@ -753,7 +799,7 @@ export class TaskRunner {
       // may leave just its private temporary file in a reserved task directory.
       if (loadTask(taskId, this.home()) || (fs.existsSync(taskDir) &&
           fs.readdirSync(taskDir, { withFileTypes: true }).some(file =>
-            !params.legionContext || !file.isFile() || !/^meta\.json\.\d+\.tmp$/.test(file.name)))) {
+            !params.legionContext || !file.isFile() || !/^meta\.json\.\d+(?:\.[0-9a-f-]+)?\.tmp$/.test(file.name)))) {
         throw new Error(`Task "${taskId}" already exists or has unsafe artifacts.`);
       }
       params = { ...params, taskId };
@@ -805,11 +851,13 @@ export class TaskRunner {
     const useOutputSchema = params.useOutputSchema ?? profile.useOutputSchema ?? true;
     const schemaPath = useOutputSchema ? ensureRuntimeSchemaFile(this.home()) : undefined;
     const taskId = params.taskId ?? createTaskId();
-    const allocation = params.worktree ? allocateRunWorktree(params, cwd, taskId, this.home()) : undefined;
-    const worktreePath = interrupted ? continuationWorktree(interrupted, this.home()) : allocation?.checkout.worktreePath;
+    const { pending, finish: finishPending } = this.beginPendingStartup(taskId);
+    let allocation: ReturnType<typeof allocateRunWorktree> | undefined;
     let paths: TaskPaths | undefined;
     let spawned = false;
     try {
+      allocation = params.worktree ? allocateRunWorktree(params, cwd, taskId, this.home()) : undefined;
+      const worktreePath = interrupted ? continuationWorktree(interrupted, this.home()) : allocation?.checkout.worktreePath;
       paths = { ...createTaskDir(taskId, this.home()), schemaPath };
       const spec = adapter.buildRunSpec({
         cwd: worktreePath ?? cwd,
@@ -829,12 +877,19 @@ export class TaskRunner {
         useOutputSchema: params.useOutputSchema,
       }, profile, paths);
 
+      if (pending.controller.signal.aborted) {
+        throw new Error("TaskRunner is shutting down.");
+      }
+
       const sessionOwner = extractSessionOwner(profile);
       const warm = allocation && await allocation.warmUp(profile.trustProfile === "isolated-app" ? spec.env : {
         ...this.currentEnv(),
         ...params.extraEnv,
         PORT: params.extraEnv?.PORT ?? profile.env?.PORT ?? this.currentEnv().PORT ?? spec.env.PORT,
-      });
+      }, pending.controller.signal);
+      if (pending.controller.signal.aborted) {
+        throw new Error("TaskRunner is shutting down.");
+      }
       if (warm) {
         if (profile.trustProfile !== "isolated-app") spec.env = { ...warm.defaults, ...spec.env };
         spec.env.PORT = warm.dynamic.PORT;
@@ -879,7 +934,11 @@ export class TaskRunner {
         waitMs: params.waitMs ?? cfg.defaultWaitMs,
         timeoutMs: params.timeoutMs ?? cfg.defaultTimeoutMs,
         onProgress: params.onProgress,
-        onSpawned: () => { spawned = true; },
+        startupSignal: pending.controller.signal,
+        onSpawned: () => {
+          spawned = true;
+          finishPending();
+        },
       });
     } catch (err) {
       if (!spawned) {
@@ -902,6 +961,8 @@ export class TaskRunner {
         }
       }
       throw err;
+    } finally {
+      finishPending();
     }
   }
 
@@ -966,6 +1027,7 @@ export class TaskRunner {
       params.useOutputSchema ?? parentTask?.useOutputSchema ?? profile.useOutputSchema ?? true;
     const schemaPath = useOutputSchema ? ensureRuntimeSchemaFile(home) : undefined;
     const taskId = createTaskId();
+    const { pending, finish: finishPending } = this.beginPendingStartup(taskId);
     let paths: TaskPaths | undefined;
     let spawned = false;
     try {
@@ -1026,11 +1088,17 @@ export class TaskRunner {
         waitMs: params.waitMs ?? cfg.defaultWaitMs,
         timeoutMs: params.timeoutMs ?? cfg.defaultTimeoutMs,
         onProgress: params.onProgress,
-        onSpawned: () => { spawned = true; },
+        startupSignal: pending.controller.signal,
+        onSpawned: () => {
+          spawned = true;
+          finishPending();
+        },
       });
     } catch (err) {
       if (!spawned && paths) discardUnstartedTask(paths);
       throw err;
+    } finally {
+      finishPending();
     }
   }
 
@@ -1208,6 +1276,7 @@ export class TaskRunner {
     const useOutputSchema = params.useOutputSchema ?? profile.useOutputSchema ?? true;
     const schemaPath = useOutputSchema ? ensureRuntimeSchemaFile(this.home()) : undefined;
     const taskId = createTaskId();
+    const { pending, finish: finishPending } = this.beginPendingStartup(taskId);
     let paths: TaskPaths | undefined;
     let spawned = false;
     try {
@@ -1257,11 +1326,17 @@ export class TaskRunner {
         waitMs: params.waitMs ?? cfg.defaultWaitMs,
         timeoutMs: params.timeoutMs ?? cfg.defaultTimeoutMs,
         onProgress: params.onProgress,
-        onSpawned: () => { spawned = true; },
+        startupSignal: pending.controller.signal,
+        onSpawned: () => {
+          spawned = true;
+          finishPending();
+        },
       });
     } catch (err) {
       if (!spawned && paths) discardUnstartedTask(paths);
       throw err;
+    } finally {
+      finishPending();
     }
   }
 
@@ -1287,7 +1362,7 @@ export class TaskRunner {
       );
       try {
         const task = await waitWithRace(
-          activeEntry.completion,
+          activeEntry,
           waitMs,
           () => this.requireTask(taskId, home)
         );
@@ -1560,7 +1635,7 @@ export class TaskRunner {
       };
     }
 
-    const waitForExit = () => waitWithRace(entry.completion, 2000, () => this.requireTask(taskId, home));
+    const waitForExit = () => waitWithRace(entry, 2000, () => this.requireTask(taskId, home));
     if (entry.finalizing || entry.sessionEnded || (!this.processGroup && !entry.group && (entry.child.exitCode !== null || entry.child.signalCode !== null))) {
       const task = await entry.completion;
       return { task, signalSent: false, message: `Task "${taskId}" is already finishing (status: ${task.status}).` };
@@ -1578,11 +1653,28 @@ export class TaskRunner {
   }
 
   async shutdownAll(): Promise<void> {
-    await Promise.all([...this.active].map(async ([id, entry]) => {
-      await this.cancel(id).catch(() => undefined);
-      // In-process fallback must stay alive for escalation and the final metadata write.
-      await entry.completion;
-    }));
+    this.shuttingDownCount += 1;
+    try {
+      while (this.pendingStartups.size > 0 || this.active.size > 0) {
+        const pendingSnapshot = [...this.pendingStartups];
+        for (const pending of pendingSnapshot) {
+          if (!pending.controller.signal.aborted) {
+            pending.controller.abort(new Error("TaskRunner is shutting down."));
+          }
+        }
+        const activeSnapshot = [...this.active];
+        await Promise.all([
+          ...pendingSnapshot.map((pending) => pending.settled.catch(() => undefined)),
+          ...activeSnapshot.map(async ([id, entry]) => {
+            await this.cancel(id).catch(() => undefined);
+            // In-process fallback must stay alive for escalation and the final metadata write.
+            await entry.completion;
+          }),
+        ]);
+      }
+    } finally {
+      this.shuttingDownCount -= 1;
+    }
   }
 
   private async executeSpec(input: ExecutionSpec): Promise<TaskRecord> {
@@ -1903,6 +1995,16 @@ export class TaskRunner {
           }
         }
         this.emitTaskTerminal(record);
+        execution.completedRecord = record;
+        const waiters = [...execution.waiters];
+        execution.waiters.clear();
+        for (const notify of waiters) {
+          try {
+            notify(record);
+          } catch {
+            // Waiter notifications are best-effort.
+          }
+        }
         resolveCompletion(record);
       };
       // A surviving descendant may outlive both the group leader and the final pipe.
@@ -1925,10 +2027,22 @@ export class TaskRunner {
       throw new Error("Isolated account changed before launch.");
     }
     checkIsolatedLaunch(input.profile, spawnCwd);
+    if (input.startupSignal?.aborted) {
+      throw new Error("TaskRunner is shutting down.");
+    }
     const native = input.adapter instanceof SessionAdapter
-      ? await input.adapter.start({ ...input, spec: { ...input.spec, cwd: spawnCwd, env: childEnv } },
-          this.sessionHooks ?? {}, pid => input.lease?.trackChild(pid), this.spawnFn === spawn ? undefined : this.spawnFn)
+      ? await input.adapter.start(
+          { ...input, spec: { ...input.spec, cwd: spawnCwd, env: childEnv } },
+          this.sessionHooks ?? {},
+          pid => input.lease?.trackChild(pid),
+          this.spawnFn === spawn ? undefined : this.spawnFn,
+          input.startupSignal
+        )
       : undefined;
+    if (input.startupSignal?.aborted) {
+      if (native) await native.session.close().catch(() => {});
+      throw new Error("TaskRunner is shutting down.");
+    }
     const group = native?.child ?? (this.processGroup && this.spawnFn === spawn
       ? spawnProcessGroup({
           command: input.spec.command, args: input.spec.args, cwd: spawnCwd, clearEnv: true, envOverrides: childEnv,
@@ -1941,7 +2055,14 @@ export class TaskRunner {
       ...(this.processGroup ? { detached: true } : {}),
     });
     const execution: ActiveExecution = {
-      child, group, session: native?.session, cancelled: false, timedOut: false, finalizing: false, completion,
+      child,
+      group,
+      session: native?.session,
+      cancelled: false,
+      timedOut: false,
+      finalizing: false,
+      completion,
+      waiters: new Set(),
     };
     const failRuntimeIo = (err: Error) => {
       ioError ??= err;
@@ -1968,10 +2089,21 @@ export class TaskRunner {
         // Record the PID before yielding or probing OS start time. A live, unverified child still blocks recovery.
         if (isValidPid(initialPid)) input.lease?.trackChild(initialPid);
         await new Promise<void>((resolve, reject) => {
-          const onSpawn = () => { child.off("error", onError); resolve(); };
-          const onError = (err: Error) => { child.off("spawn", onSpawn); reject(err); };
+          const cleanup = () => {
+            child.off("spawn", onSpawn);
+            child.off("error", onError);
+            input.startupSignal?.removeEventListener("abort", onAbort);
+          };
+          const onSpawn = () => { cleanup(); resolve(); };
+          const onError = (err: Error) => { cleanup(); reject(err); };
+          const onAbort = () => { cleanup(); reject(new Error("TaskRunner is shutting down.")); };
+          if (input.startupSignal?.aborted) {
+            onAbort();
+            return;
+          }
           child.once("spawn", onSpawn);
           child.once("error", onError);
+          input.startupSignal?.addEventListener("abort", onAbort, { once: true });
         });
       }
       if (typeof child.pid === "number" && Number.isInteger(child.pid) && child.pid > 0) {
@@ -2033,6 +2165,9 @@ export class TaskRunner {
           requestStop(execution, this.processGroup);
         }, input.timeoutMs, { ref: false });
       }
+      if (input.startupSignal?.aborted) {
+        throw new Error("TaskRunner is shutting down.");
+      }
       this.active.set(input.taskId, execution);
       activeReady = true;
       input.onSpawned?.();
@@ -2042,7 +2177,7 @@ export class TaskRunner {
       execution.cancelTimeout?.();
       logStream?.destroy();
       if (logFd !== undefined) fs.closeSync(logFd);
-      if (native) await native.session.close();
+      if (native) await native.session.close().catch(() => {});
       else if (group) await stopProcessGroup(group, 0);
       else await terminateAndReap(child, this.processGroup);
       throw err;
@@ -2054,7 +2189,7 @@ export class TaskRunner {
         : () => undefined;
 
     try {
-      return await waitWithRace(completion, input.waitMs, () => record);
+      return await waitWithRace(execution, input.waitMs, () => record);
     } finally {
       stopHeartbeat();
     }

@@ -10,6 +10,7 @@ import {
 } from "../worktree.js";
 import {
   ensureRuntimeSchemaFile,
+  StructuredTaskResultSchema,
   TASK_RESULT_SCHEMA_MINIFIED,
 } from "../schema.js";
 import type {
@@ -54,16 +55,7 @@ export function loadTaskResultSchemaText(schemaPath?: string): string {
 export function isStructuredTaskResult(
   value: unknown
 ): value is StructuredTaskResult {
-  if (!value || typeof value !== "object") {
-    return false;
-  }
-  const obj = value as Record<string, unknown>;
-  return (
-    typeof obj.status === "string" &&
-    typeof obj.summary === "string" &&
-    Array.isArray(obj.changed_files) &&
-    Array.isArray(obj.commands_run)
-  );
+  return StructuredTaskResultSchema.safeParse(value).success;
 }
 
 /** Reads and parses a CLI last-message output file (e.g., Codex `-o` outputPath). */

@@ -1,7 +1,24 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { z } from "zod";
 import { getMarshaiHome } from "./config.js";
+
+const CommandRunResultSchema = z.object({
+  command: z.string(),
+  passed: z.boolean(),
+  notes: z.string(),
+});
+
+/** Canonical Zod validator for MarshAI structured task results (SSOT shared by parsers and store). */
+export const StructuredTaskResultSchema = z.object({
+  status: z.enum(["completed", "partial", "blocked", "failed"]),
+  summary: z.string(),
+  changed_files: z.array(z.string()),
+  commands_run: z.array(CommandRunResultSchema),
+  blockers: z.array(z.string()),
+  next_steps: z.array(z.string()),
+});
 
 /** Embedded canonical JSON schema for MarshAI structured task results. */
 export const TASK_RESULT_SCHEMA = {

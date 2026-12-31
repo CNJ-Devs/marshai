@@ -345,7 +345,8 @@ export function createLeasedWorktree(
       ...(branchName ? { branchName } : {}),
       ...(createdBranch ? { createdBranch } : {}),
     };
-    const warmUp = (env: NodeJS.ProcessEnv) => warmUpWorktree(repoRoot, lease, marshaiHome, taskId, env);
+    const warmUp = (env: NodeJS.ProcessEnv, signal?: AbortSignal) =>
+      warmUpWorktree(repoRoot, lease, marshaiHome, taskId, env, signal);
     return { checkout, lease, rollback, warmUp };
   } catch (err) {
     try { rollback(); } catch { /* Keep the allocation error. */ }
