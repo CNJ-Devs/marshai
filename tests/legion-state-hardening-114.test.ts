@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { getDefaultConfig, saveConfig } from "../src/config.js";
+import { newDagNode } from "../src/legion/dag.js";
 import { LegionEngine } from "../src/legion/engine.js";
 import {
   getLegionPaths,
@@ -13,6 +14,7 @@ import {
   loadWargame,
   loadWargameVerdict,
   readBoardMessages,
+  saveDag,
   saveMembers,
   saveWargame,
   saveWargameVerdict,
@@ -22,7 +24,7 @@ import { quotaHit } from "../src/legion/wargame.js";
 import { TaskRunner, type RunTaskParams } from "../src/runner.js";
 import { createTaskId, getTaskPaths, loadTask, saveTask } from "../src/store.js";
 import { getHumanTakeover, resumeHumanTakeover, startHumanTakeover } from "../src/takeover.js";
-import { MAX_TIMER_MS } from "../src/timers.js";
+import { MAX_TIMER_MS, scheduleInterval } from "../src/timers.js";
 import type { StructuredTaskResult, TaskRecord } from "../src/types.js";
 import { createManagedWorktree } from "../src/worktree.js";
 import { inspectWorktreeLease } from "../src/worktree-lease.js";
@@ -179,6 +181,124 @@ describe("Issue #114: Legion state hardening invariants", () => {
         unlinkSpy.mockRestore();
       }
     });
+
+    it("restores all prior member fields on retried DAG rollback and resets replayed dispatching nodes on finish", async () => {
+      const home = fs.realpathSync.native(makeTempDir("marshai-114-dag-rollback-"));
+      const cwd = configuredRepo("marshai-114-dag-rollback-repo-");
+      const altCwd = fs.realpathSync.native(makeTempDir("marshai-114-dag-alt-"));
+      saveConfig(getDefaultConfig(), path.join(home, "config.json"));
+      const runner = new TaskRunner({ marshaiHome: home, env: {} });
+      const run = vi.spyOn(runner, "run").mockImplementation(async (params) =>
+        makeTask(home, params.cwd, {
+          taskId: params.taskId,
+          legionId: params.legionContext?.legionId,
+          executor: params.executor ?? "codex",
+          model: params.model,
+          status: "failed",
+          error: "initial failure",
+        })
+      );
+      const engine = new LegionEngine({ marshaiHome: home, runner });
+
+      // Part A: Retried DAG node with overrides restores full previous member snapshot
+      const { legion: { legionId } } = engine.createLegion({ title: "Retry Rollback", cwd });
+      await engine.addDagNodes({
+        legionId,
+        nodes: [{ id: "step1", brief: "Original brief", executor: "codex", model: "orig-model", cwd }],
+      });
+      const beforeRetry = loadMembers(legionId, home).find((m) => m.name === "step1")!;
+      saveMembers(
+        legionId,
+        loadMembers(legionId, home).map((m) => (m.name === "step1" ? { ...m, autoWakeHops: 2 } : m)),
+        home
+      );
+      const { lockPath } = getLegionPaths(legionId, home);
+      let finishedRetry = false;
+      const realUnlink = fs.unlinkSync;
+      const unlinkSpy = vi.spyOn(fs, "unlinkSync").mockImplementation((target) => {
+        realUnlink(target);
+        if (!finishedRetry && target === lockPath) {
+          const persisted = loadDag(legionId, home);
+          if (persisted?.nodes[0]?.attempt === 2 && persisted.nodes[0].dispatchOwner) {
+            finishedRetry = true;
+            new LegionEngine({ marshaiHome: home, runner }).finishLegion(legionId, "Aborted retry");
+          }
+        }
+      });
+      try {
+        const retried = await engine.retryDagNode({
+          legionId,
+          nodeId: "step1",
+          brief: "Overridden brief",
+          executor: "claude",
+          model: "new-model",
+          cwd: altCwd,
+          workspace: "branch",
+        });
+        expect(finishedRetry).toBe(true);
+        expect(run).toHaveBeenCalledTimes(1);
+        expect(retried.nodes[0]).toMatchObject({ status: "pending", attempt: 1 });
+        expect(retried.nodes[0]?.taskId).toBeUndefined();
+        const restored = loadMembers(legionId, home).find((m) => m.name === "step1")!;
+        expect(restored).toMatchObject({
+          brief: beforeRetry.brief,
+          executor: "codex",
+          model: "orig-model",
+          cwd,
+          autoWakeHops: 2,
+          taskIds: beforeRetry.taskIds,
+          lastTaskId: beforeRetry.lastTaskId,
+        });
+        expect(restored.worktreeBranch).toBeUndefined();
+        expect(restored.currentTaskId).toBeUndefined();
+      } finally {
+        unlinkSpy.mockRestore();
+      }
+
+      // Part B: Replayed reservation (reservedInBatch=false) resets out of "dispatching"
+      const { legion: { legionId: replayId } } = engine.createLegion({ title: "Replay Rollback", cwd });
+      const crashedTaskId = createTaskId();
+      const now = new Date().toISOString();
+      saveDag(
+        replayId,
+        {
+          legionId: replayId,
+          updatedAt: now,
+          nodes: [
+            {
+              ...newDagNode({ id: "replay", brief: "Replay me", cwd }),
+              status: "dispatching",
+              attempt: 1,
+              taskId: crashedTaskId,
+              dispatchedAt: now,
+            },
+          ],
+        },
+        home
+      );
+      const { lockPath: replayLock } = getLegionPaths(replayId, home);
+      let finishedReplay = false;
+      const replaySpy = vi.spyOn(fs, "unlinkSync").mockImplementation((target) => {
+        realUnlink(target);
+        if (!finishedReplay && target === replayLock) {
+          const persisted = loadDag(replayId, home);
+          if (persisted?.nodes[0]?.dispatchOwner) {
+            finishedReplay = true;
+            new LegionEngine({ marshaiHome: home, runner }).finishLegion(replayId, "Done during replay");
+          }
+        }
+      });
+      try {
+        const dag = await engine.reconcileDag(replayId);
+        expect(finishedReplay).toBe(true);
+        expect(run).toHaveBeenCalledTimes(1);
+        expect(dag.nodes[0]).toMatchObject({ id: "replay", status: "pending" });
+        expect(dag.nodes[0]?.taskId).toBeUndefined();
+        expect(dag.nodes[0]?.dispatchOwner).toBeUndefined();
+      } finally {
+        replaySpy.mockRestore();
+      }
+    });
   });
 
   describe("2. CLI takeover hold and release stay synchronized with Mission workers", () => {
@@ -267,6 +387,14 @@ describe("Issue #114: Legion state hardening invariants", () => {
       expect(wakeResult.woken).toEqual(["builder"]);
       expect(resume).toHaveBeenCalledTimes(1);
       expect(run).toHaveBeenCalledTimes(1);
+
+      // Re-hold and finish the mission: continuing without --no-continue must give the actionable hint
+      await startHumanTakeover({ taskId: task.taskId, reason: "Post-finish hold", marshaiHome: home });
+      engine.finishLegion(legionId, "Done");
+      await expect(engine.resumeTaskTakeover({ taskId: task.taskId, runner })).rejects.toThrow(/--no-continue/);
+      await expect(engine.resumeMemberTakeover({ legionId, name: "builder" })).rejects.toThrow(/--no-continue/);
+      const releasedAfterFinish = await engine.resumeTaskTakeover({ taskId: task.taskId });
+      expect(releasedAfterFinish?.takeover.status).toBe("resumed");
     });
 
     it.skipIf(process.platform === "win32")(
@@ -610,6 +738,105 @@ describe("Issue #114: Legion state hardening invariants", () => {
       expect(engine.buildWargameMatrix(legionId).verdict?.stale_snapshot).toBe(true);
       expect(engine.buildOverview(legionId).wargame?.verdict?.stale_snapshot).toBe(true);
     }, 20_000);
+
+    it("does NOT mark the winning verdict stale when promote(..., { dismissOthers: true }) dismisses losing candidates or when an unjudged candidate is dismissed", async () => {
+      vi.stubEnv("GIT_CONFIG_GLOBAL", "/dev/null");
+      vi.stubEnv("GIT_CONFIG_NOSYSTEM", "1");
+
+      const { home, engine, legionId, verdict } = await createJudgedWargame();
+      const winnerName = verdict.winner!;
+      const game = loadWargame(legionId, home)!;
+      const winnerCand = game.candidates.find((c) => c.name === winnerName)!;
+      const winnerWt = loadTask(winnerCand.taskId!, home)!.worktreePath!;
+      commitFile(winnerWt, "solution.txt", "winning change\n", "winner commit");
+
+      // Re-judge after committing so the verdict binds the exact promoted tip
+      const freshVerdict = (await engine.judgeWargame({
+        legionId,
+        judgeExecutor: "codex-readonly",
+        randomInt: () => 1,
+      })) as WargameVerdict;
+      expect(freshVerdict.winner).toBe(winnerName);
+      expect(freshVerdict.stale_snapshot).toBeUndefined();
+
+      // Promoting the winning candidate with dismissOthers=true must keep the verdict current
+      const promoted = await engine.promoteWargameCandidate({
+        legionId,
+        candidate: winnerName,
+        mode: "merge",
+        strategy: "ff",
+        dismissOthers: true,
+        confirmFn: async () => ({ allowed: true, source: "elicitation" }),
+      });
+      expect(promoted.promoted).toBe(true);
+      expect(promoted.dismissed).toEqual(["cand-2"]);
+      expect(loadWargameVerdict(legionId, home)?.stale_snapshot).toBeUndefined();
+      expect(engine.getWargameStatus(legionId).verdict?.stale_snapshot).toBeUndefined();
+      expect(engine.buildWargameMatrix(legionId).verdict?.stale_snapshot).toBeUndefined();
+      expect(engine.buildOverview(legionId).wargame?.verdict?.stale_snapshot).toBeUndefined();
+    }, 20_000);
+
+    it("does NOT mark a published verdict stale when an unjudged queued candidate is dismissed", async () => {
+      const home = fs.realpathSync.native(makeTempDir("marshai-114-wg-unjudged-"));
+      const repo = configuredRepo("marshai-114-wg-unjudged-repo-");
+      commitFile(repo, "file.txt", "init\n", "init");
+      saveConfig(getDefaultConfig(), path.join(home, "config.json"));
+      const runner = new TaskRunner({ marshaiHome: home, env: {} });
+      let worktreeCount = 0;
+      vi.spyOn(runner, "run").mockImplementation(async (input: RunTaskParams) => {
+        if (!input.worktree) {
+          return makeTask(home, repo, {
+            executor: input.executor!,
+            sandbox: "read-only",
+            result: structuredResult(
+              JSON.stringify({
+                winner_label: "Entry A",
+                ranking: [{ label: "Entry A", score: 90, strengths: ["Good"], risks: [] }],
+                rationale: "Single judged candidate.",
+              })
+            ),
+          });
+        }
+        const taskId = input.taskId!;
+        const { worktreePath } = createManagedWorktree(repo, taskId, home, {
+          branchName: input.worktreeBranch,
+          baseRef: input.baseRef,
+        });
+        worktreeCount += 1;
+        return makeTask(home, repo, {
+          taskId,
+          legionId: input.legionId,
+          executor: input.executor!,
+          sandbox: input.sandbox,
+          status: worktreeCount === 1 ? "completed" : "running",
+          worktree: true,
+          worktreePath,
+          worktreePathVerified: true,
+          result: worktreeCount === 1 ? structuredResult("Done") : undefined,
+        });
+      });
+
+      const engine = new LegionEngine({ marshaiHome: home, runner });
+      const { legion: { legionId } } = await engine.createWargame({
+        cwd: repo,
+        goal: "Test unjudged dismissal",
+        candidates: ["codex", "claude", "antigravity"],
+        maxConcurrency: 1,
+      });
+      // cand-1 is completed, cand-2 is running, cand-3 is queued (unjudged!)
+      const verdict = (await engine.judgeWargame({
+        legionId,
+        judgeExecutor: "codex-readonly",
+        randomInt: () => 0,
+      })) as WargameVerdict;
+      expect(verdict.winner).toBe("cand-1");
+      expect(verdict.stale_snapshot).toBeUndefined();
+
+      await engine.dismissWargameCandidate({ legionId, candidate: "cand-3" });
+      expect(loadWargameVerdict(legionId, home)?.stale_snapshot).toBeUndefined();
+      expect(engine.getWargameStatus(legionId).verdict?.stale_snapshot).toBeUndefined();
+      expect(engine.buildOverview(legionId).wargame?.verdict?.stale_snapshot).toBeUndefined();
+    }, 20_000);
   });
 
   describe("5. Fast detached handoffs clear pendingHandoff and reuse the new session", () => {
@@ -717,6 +944,58 @@ describe("Issue #114: Legion state hardening invariants", () => {
       expect(after.pendingHandoff).toBeUndefined();
       expect(after.sessionId).toBe("ses_claude_2");
     });
+
+    it("preserves an unused cross-executor pendingHandoff when a continuation completes on the old executor", async () => {
+      const home = fs.realpathSync.native(makeTempDir("marshai-114-handoff-guard-"));
+      const cwd = fs.realpathSync.native(makeTempDir("marshai-114-handoff-guard-cwd-"));
+      saveConfig(getDefaultConfig(), path.join(home, "config.json"));
+      const runner = new TaskRunner({ marshaiHome: home, env: {} });
+      const engine = new LegionEngine({ marshaiHome: home, runner });
+      const { legion: { legionId } } = engine.createLegion({ title: "Preserve Handoff", cwd });
+
+      const firstTask = makeTask(home, cwd, {
+        legionId,
+        executor: "codex",
+        adapter: "codex",
+        sessionId: "ses_codex_orig",
+      });
+      const oldExecContinuation = makeTask(home, cwd, {
+        legionId,
+        kind: "resume",
+        parentTaskId: firstTask.taskId,
+        executor: "codex",
+        adapter: "codex",
+        sessionId: "ses_codex_orig",
+        status: "running",
+        detached: true,
+      });
+      vi.spyOn(runner, "run").mockResolvedValueOnce(firstTask);
+      await engine.addWorker({ legionId, name: "builder", executor: "codex", brief: "Initial" });
+
+      // Cross-executor switch to claude sets pendingHandoff
+      const switched = await engine.switchModel({ legionId, name: "builder", executor: "claude" });
+      expect(switched.member.pendingHandoff).toBeTruthy();
+
+      // Simulate a takeover/steer continuation running on the OLD executor ("codex")
+      saveMembers(
+        legionId,
+        loadMembers(legionId, home).map((m) =>
+          m.name === "builder"
+            ? {
+                ...m,
+                status: "working" as const,
+                currentTaskId: oldExecContinuation.taskId,
+                lastTaskId: oldExecContinuation.taskId,
+                taskIds: [...m.taskIds, oldExecContinuation.taskId],
+              }
+            : m
+        ),
+        home
+      );
+      await engine.completeWorkerTask(legionId, "builder", { ...oldExecContinuation, status: "completed" });
+      const after = loadMembers(legionId, home).find((m) => m.name === "builder")!;
+      expect(after.pendingHandoff).toBe(switched.member.pendingHandoff);
+    });
   });
 
   describe("6. Repeated finishLegion is idempotent", () => {
@@ -817,6 +1096,23 @@ describe("Issue #114: Legion state hardening invariants", () => {
         engine.dispose();
       }
     });
+
+    it("normalizes NaN, Infinity, and non-positive intervals onto native setInterval instead of chunked setTimeout", () => {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
+      const setTimeoutSpy = vi.spyOn(globalThis, "setTimeout");
+      const setIntervalSpy = vi.spyOn(globalThis, "setInterval");
+      const cb = vi.fn();
+
+      for (const bad of [Number.NaN, 0, -100, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+        const stop = scheduleInterval(cb, bad, { ref: false });
+        vi.advanceTimersByTime(1);
+        stop();
+      }
+      expect(setTimeoutSpy).not.toHaveBeenCalled();
+      expect(setIntervalSpy).toHaveBeenCalledTimes(5);
+      expect(cb).toHaveBeenCalledTimes(5);
+      expect(vi.getTimerCount()).toBe(0);
+    });
   });
 
   describe("9. Canonical quota classifier agrees across failover and Board tags", () => {
@@ -904,5 +1200,61 @@ else if (args[0] === "login") {
       const switched = await engine.switchModel({ legionId, name: "builder", failover: true });
       expect(switched.member.executor).toBe("acct-b");
     }, 15_000);
+
+    it("does not classify a clean completed task mentioning rate limit as quotaHit or [quota] in Mission or Wargame", async () => {
+      const home = fs.realpathSync.native(makeTempDir("marshai-114-quota-clean-"));
+      const cwd = configuredRepo("marshai-114-quota-clean-repo-");
+      commitFile(cwd, "base.txt", "base\n", "base");
+      saveConfig(getDefaultConfig(), path.join(home, "config.json"));
+      const runner = new TaskRunner({ marshaiHome: home, env: {} });
+      const engine = new LegionEngine({ marshaiHome: home, runner });
+
+      const cleanResult: StructuredTaskResult = {
+        status: "completed",
+        summary: "Added rate limit retry logic cleanly.",
+        changed_files: [],
+        commands_run: [],
+        blockers: ["Note: rate limit tests ran against mock server"],
+        next_steps: [],
+      };
+      const cleanTask = makeTask(home, cwd, { status: "completed", result: cleanResult });
+      expect(quotaHit(cleanTask)).toBe(false);
+
+      // Mission Board tags clean completion as [done], not [quota]
+      const { legion: { legionId: missionId } } = engine.createLegion({ title: "Clean Mission", cwd });
+      vi.spyOn(runner, "run").mockResolvedValueOnce(cleanTask);
+      await engine.addWorker({ legionId: missionId, name: "builder", brief: "Add rate limit retries" });
+      const missionMsg = readBoardMessages(missionId, { author: "builder" }, home).find((m) => m.taskId === cleanTask.taskId);
+      expect(missionMsg?.tags).toEqual(["done"]);
+
+      // Wargame Board and matrix also agree: quota_hit=false and [done] tag
+      vi.spyOn(runner, "run").mockImplementationOnce(async (input: RunTaskParams) => {
+        const taskId = input.taskId!;
+        const { worktreePath } = createManagedWorktree(cwd, taskId, home, {
+          branchName: input.worktreeBranch,
+          baseRef: input.baseRef,
+        });
+        return makeTask(home, cwd, {
+          taskId,
+          legionId: input.legionId,
+          executor: input.executor!,
+          sandbox: input.sandbox,
+          status: "completed",
+          worktree: true,
+          worktreePath,
+          worktreePathVerified: true,
+          result: cleanResult,
+        });
+      });
+      const { legion: { legionId: wgId } } = await engine.createWargame({
+        cwd,
+        goal: "Add rate limit retries",
+        candidates: ["codex"],
+      });
+      const matrix = engine.buildWargameMatrix(wgId);
+      expect(matrix.rows[0]?.quota_hit).toBe(false);
+      const wgMsg = readBoardMessages(wgId, { author: "cand-1" }, home).find((m) => m.kind === "completion");
+      expect(wgMsg?.tags).toEqual(["done"]);
+    });
   });
 });

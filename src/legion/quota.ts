@@ -8,9 +8,9 @@ export function isQuotaErrorText(text: string | undefined): boolean {
 }
 
 export function quotaHit(task: TaskRecord): boolean {
-  const messages = [task.error, ...(task.result?.blockers ?? [])];
-  if (task.status !== "completed" || (task.result && task.result.status !== "completed")) {
-    messages.push(task.result?.summary, task.rawLastMessage);
+  if (task.status === "completed" && (!task.result || task.result.status === "completed")) {
+    return false;
   }
+  const messages = [task.error, ...(task.result?.blockers ?? []), task.result?.summary, task.rawLastMessage];
   return messages.some(isQuotaErrorText);
 }

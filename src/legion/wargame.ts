@@ -139,6 +139,7 @@ export function reconcileVerdictStaleness(
 ): WargameVerdict | null {
   if (!verdict || verdict.stale_snapshot) return verdict;
   const byName = new Map(wargame.candidates.map(item => [item.name, item]));
+  const winnerPromoted = Boolean(verdict.winner && byName.get(verdict.winner)?.status === "promoted");
   if (verdict.winner) {
     const winner = byName.get(verdict.winner);
     if (!winner || winner.status === "dismissed") {
@@ -158,8 +159,13 @@ export function reconcileVerdictStaleness(
   }
   for (const [name, expected] of judged) {
     const item = byName.get(name);
-    if (!item || item.status === "dismissed" || item.revision ||
-        item.status === "queued" || isActiveCandidate(item)) {
+    if (!item) return { ...verdict, stale_snapshot: true };
+    if (item.status === "dismissed") {
+      // Dismissing losing candidates after promoting the judged winner preserves the winning verdict.
+      if (winnerPromoted && name !== verdict.winner) continue;
+      return { ...verdict, stale_snapshot: true };
+    }
+    if (item.revision || item.status === "queued" || isActiveCandidate(item)) {
       return { ...verdict, stale_snapshot: true };
     }
     const task = item.taskId ? loadTask(item.taskId, home) : null;

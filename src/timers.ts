@@ -25,8 +25,9 @@ export function scheduleInterval(
   intervalMs: number,
   { ref = true } = {}
 ): () => void {
-  if (intervalMs <= MAX_TIMER_MS) {
-    const timer = setInterval(callback, intervalMs);
+  const safeIntervalMs = Number.isFinite(intervalMs) && intervalMs > 0 ? intervalMs : 1;
+  if (safeIntervalMs <= MAX_TIMER_MS) {
+    const timer = setInterval(callback, safeIntervalMs);
     if (!ref) timer.unref();
     return () => clearInterval(timer);
   }
@@ -38,7 +39,7 @@ export function scheduleInterval(
       if (cancelled) return;
       arm();
       callback();
-    }, intervalMs, { ref });
+    }, safeIntervalMs, { ref });
   };
   arm();
   return () => {
