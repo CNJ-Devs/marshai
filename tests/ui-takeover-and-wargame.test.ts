@@ -405,6 +405,32 @@ describe("Human decisions", () => {
     expect(document.activeElement).toBe(find(".detail-tabs .active"));
   });
 
+  it("prefers a visible card when returning focus to a scrolled Horizon rail", async () => {
+    const fourth = { ...auth, taskId: "auth-4", member: "qa4", reason: "Check fourth" };
+    const fifth = { ...deep, taskId: "deep-5", member: "ops5", reason: "Check fifth" };
+    const overview = mission([reply, auth, deep, fourth, fifth]);
+    const { render } = harness(overview);
+    await render(0, false);
+    await click(find(".deck-horizon-btn"));
+    const track = find(".decision-rail-track");
+    vi.spyOn(track, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 500, 106));
+    const cards = [...container.querySelectorAll<HTMLElement>(".decision-rail-card")];
+    cards[4]!.focus();
+    await click(cards[4]!);
+
+    overview.humanInterventions = [reply, auth, deep, fourth];
+    await poll();
+    const surviving = [...container.querySelectorAll<HTMLElement>(".decision-rail-card")];
+    surviving.forEach((card, i) => {
+      const left = i === 3 ? 20 : -900 + i * 292;
+      vi.spyOn(card, "getBoundingClientRect").mockReturnValue(new DOMRect(left, 0, 284, 106));
+    });
+    await click(close());
+    expect(find(".decision-modal")).toBeNull();
+    expect(document.activeElement).toBe(surviving[3]);
+    expect(document.activeElement?.textContent).toContain("@qa4");
+  });
+
   it("announces copy, stale-hold and failed-action feedback inside the modal live regions", async () => {
     const copy = vi.spyOn(utils, "copyText").mockResolvedValue(true);
     const overview = mission([reply, auth, deep]);

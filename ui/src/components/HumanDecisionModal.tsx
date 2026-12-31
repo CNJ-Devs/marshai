@@ -85,14 +85,34 @@ const RETURN_FOCUS_SELECTORS = [
   ".detail-tabs button",
 ];
 
+function visibleRailCard(cards: NodeListOf<HTMLElement>): HTMLElement | undefined {
+  const track = cards[0]?.closest<HTMLElement>(".decision-rail-track");
+  if (!track) return undefined;
+  const trackRect = track.getBoundingClientRect();
+  if (trackRect.width <= 0) return undefined;
+  return [...cards].find((card) => {
+    if (card.hasAttribute("disabled")) return false;
+    const rect = card.getBoundingClientRect();
+    return rect.right > trackRect.left && rect.left < trackRect.right;
+  });
+}
+
 function focusFirstAvailable(scope: HTMLElement | null): void {
   if (scope && !scope.isConnected) return;
   const root: ParentNode = scope ?? document;
   for (const selector of RETURN_FOCUS_SELECTORS) {
-    for (const match of root.querySelectorAll<HTMLElement>(selector)) {
+    const matches = root.querySelectorAll<HTMLElement>(selector);
+    const preferred = selector === ".decision-rail-card" ? visibleRailCard(matches) : undefined;
+    const ordered = preferred ? [preferred, ...[...matches].filter((el) => el !== preferred)] : [...matches];
+    for (const match of ordered) {
       if (match.hasAttribute("disabled")) continue;
       match.focus({ preventScroll: true });
-      if (document.activeElement === match) return;
+      if (document.activeElement === match) {
+        if (selector === ".decision-rail-card" && match !== preferred) {
+          match.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+        }
+        return;
+      }
     }
   }
 }
