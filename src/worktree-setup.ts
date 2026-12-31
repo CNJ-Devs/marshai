@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -55,7 +55,107 @@ function checkedPath(root: string, name: string) {
   return { file, stat };
 }
 
-function withFile<T>(root: string, name: string, read: (fd: number) => T): T | undefined {
+const COPY_BUFFER_BYTES = 256 * 1024;
+const DARWIN_CLONEFILE_MIN_BYTES = 512 * 1024;
+const FICLONE_FLAGS = fs.constants.COPYFILE_FICLONE_FORCE | fs.constants.COPYFILE_EXCL;
+const FICLONE_CIRCUIT_BREAK_ERRORS = new Set(["ENOSYS", "ENOTSUP", "EOPNOTSUPP", "EXDEV", "EINVAL"]);
+const DARWIN_CLONE_TRIGGERS = new Set(["ENOSYS", "ENOTSUP", "EOPNOTSUPP"]);
+const FICLONE_FALLBACK_ERRORS = new Set([
+  ...FICLONE_CIRCUIT_BREAK_ERRORS,
+  "EPERM",
+  "EACCES",
+  "EROFS",
+  "ETXTBSY",
+]);
+
+export interface CopyEntryState {
+  ficloneSupported: boolean;
+  darwinCloneEligible: boolean;
+  darwinCloneSupported: boolean;
+  copyBuffer?: Buffer;
+}
+
+export interface CopyEntryOptions {
+  platform?: NodeJS.Platform;
+  darwinCloneMinBytes?: number;
+  copyFileSync?: (src: string, dest: string, mode?: number) => void;
+  darwinCloneFile?: (src: string, dest: string) => boolean;
+}
+
+export function createCopyEntryState(): CopyEntryState {
+  return {
+    ficloneSupported: true,
+    darwinCloneEligible: false,
+    darwinCloneSupported: true,
+  };
+}
+
+function errorCode(err: unknown): string | undefined {
+  return typeof err === "object" && err !== null && "code" in err && typeof err.code === "string"
+    ? err.code
+    : undefined;
+}
+
+function cleanupTemp(target: string, temporaryName: string, temp: string): void {
+  const parentDir = path.posix.dirname(temporaryName);
+  if (!checkedPath(target, parentDir)) return;
+  const stat = fs.lstatSync(temp, { throwIfNoEntry: false });
+  if (stat && !stat.isDirectory()) fs.unlinkSync(temp);
+}
+
+function runDarwinCloneFile(src: string, dest: string): boolean {
+  const result = spawnSync("/bin/cp", ["-c", "-P", "-n", "--", src, dest], { stdio: "ignore" });
+  return !result.error && result.status === 0;
+}
+
+function verifyClonedFile(
+  source: string,
+  rel: string,
+  sourceStat: fs.Stats,
+  fd: number,
+  target: string,
+  temporaryName: string,
+  temp: string
+): void {
+  const afterSource = checkedPath(source, rel);
+  if (!afterSource || !afterSource.stat.isFile() ||
+      afterSource.stat.dev !== sourceStat.dev || afterSource.stat.ino !== sourceStat.ino) {
+    throw new Error(`File changed during read: ${rel}`);
+  }
+  const afterFd = fs.fstatSync(fd);
+  if (!afterFd.isFile() || afterFd.dev !== sourceStat.dev ||
+      afterFd.ino !== sourceStat.ino || afterFd.size !== sourceStat.size) {
+    throw new Error(`File changed during read: ${rel}`);
+  }
+  const tempEntry = checkedPath(target, temporaryName);
+  if (!tempEntry || !tempEntry.stat.isFile() || tempEntry.stat.nlink !== 1 ||
+      tempEntry.stat.size !== sourceStat.size ||
+      (tempEntry.stat.dev === sourceStat.dev && tempEntry.stat.ino === sourceStat.ino)) {
+    throw new Error(`Unsafe copy output: ${rel}`);
+  }
+  const mode = sourceStat.mode & 0o777;
+  if ((tempEntry.stat.mode & 0o7777) !== mode) {
+    fs.chmodSync(temp, mode);
+  }
+}
+
+function copyFromFd(fd: number, temp: string, mode: number, state: CopyEntryState): void {
+  const output = fs.openSync(temp, "wx", mode);
+  try {
+    const buffer = (state.copyBuffer ??= Buffer.allocUnsafe(COPY_BUFFER_BYTES));
+    let count: number;
+    while ((count = fs.readSync(fd, buffer)) > 0) {
+      fs.writeFileSync(output, buffer.subarray(0, count));
+    }
+    if ((fs.fstatSync(output).mode & 0o7777) !== mode) {
+      fs.fchmodSync(output, mode);
+    }
+  } finally {
+    fs.closeSync(output);
+  }
+}
+
+function withFile<T>(root: string, name: string, read: (fd: number, stat: fs.Stats, file: string) => T): T | undefined {
   const entry = checkedPath(root, name);
   if (!entry) return undefined;
   if (!entry.stat.isFile()) throw new Error(`Expected regular file: ${name}`);
@@ -65,7 +165,7 @@ function withFile<T>(root: string, name: string, read: (fd: number) => T): T | u
     if (!stat.isFile() || stat.dev !== entry.stat.dev || stat.ino !== entry.stat.ino) {
       throw new Error(`File changed during read: ${name}`);
     }
-    return read(fd);
+    return read(fd, stat, entry.file);
   } finally {
     fs.closeSync(fd);
   }
@@ -75,7 +175,13 @@ function readFile(root: string, name: string) {
   return withFile(root, name, fd => fs.readFileSync(fd));
 }
 
-function copyEntry(source: string, target: string, name: string): void {
+export function copyEntry(
+  source: string,
+  target: string,
+  name: string,
+  state: CopyEntryState = createCopyEntryState(),
+  options: CopyEntryOptions = {}
+): void {
   const rel = relativeName(name);
   if (!rel) throw new Error("Refusing to copy the repository root.");
   const entry = checkedPath(source, rel);
@@ -87,33 +193,74 @@ function copyEntry(source: string, target: string, name: string): void {
   checkedPath(target, rel);
   if (entry.stat.isDirectory()) {
     fs.mkdirSync(dest, { recursive: true });
-    for (const child of fs.readdirSync(entry.file)) copyEntry(source, target, `${rel}/${child}`);
+    for (const child of fs.readdirSync(entry.file)) copyEntry(source, target, `${rel}/${child}`, state, options);
     return;
   }
   fs.mkdirSync(path.dirname(dest), { recursive: true });
   checkedPath(target, rel);
+  const destParent = checkedPath(target, path.posix.dirname(rel));
+  if (!destParent?.stat.isDirectory()) throw new Error(`Invalid copy destination: ${rel}`);
   // Replace the directory entry so a pre-existing hard link cannot redirect the write.
   const temporaryName = path.posix.join(path.posix.dirname(rel), `.${randomUUID()}.tmp`);
   const temp = path.join(target, temporaryName);
+  const platform = options.platform ?? process.platform;
+  const darwinCloneMinBytes = options.darwinCloneMinBytes ?? DARWIN_CLONEFILE_MIN_BYTES;
+  const copyFile = options.copyFileSync ?? fs.copyFileSync;
+  const darwinClone = options.darwinCloneFile ?? runDarwinCloneFile;
   try {
-    const copied = withFile(source, rel, fd => {
-      const output = fs.openSync(temp, "wx", entry.stat.mode & 0o777);
-      try {
-        const buffer = Buffer.allocUnsafe(64 * 1024);
-        let count: number;
-        while ((count = fs.readSync(fd, buffer)) > 0) {
-          fs.writeFileSync(output, buffer.subarray(0, count));
+    const copied = withFile(source, rel, (fd, sourceStat, sourceFile) => {
+      // Keep the O_NOFOLLOW fd open to pin the source inode and reject any TOCTOU swap or hard link before renaming.
+      let cloned = false;
+      if (state.ficloneSupported) {
+        try {
+          // Force CoW-only so libuv never silently falls back to a path-based copy that could follow a swapped symlink.
+          copyFile(sourceFile, temp, FICLONE_FLAGS);
+          cloned = true;
+        } catch (err) {
+          cleanupTemp(target, temporaryName, temp);
+          const code = errorCode(err);
+          if (!code || !FICLONE_FALLBACK_ERRORS.has(code)) throw err;
+          if (FICLONE_CIRCUIT_BREAK_ERRORS.has(code)) {
+            state.ficloneSupported = false;
+            if (DARWIN_CLONE_TRIGGERS.has(code)) state.darwinCloneEligible = true;
+          }
         }
-        return true;
-      } finally {
-        fs.closeSync(output);
       }
+
+      if (!cloned && platform === "darwin" && !state.ficloneSupported &&
+          state.darwinCloneEligible && state.darwinCloneSupported &&
+          sourceStat.dev === destParent.stat.dev && sourceStat.size >= darwinCloneMinBytes) {
+        // libuv omits macOS clonefile(2) (returning ENOSYS for FICLONE_FORCE); use /bin/cp -c -P -n for large same-device files.
+        if (fs.lstatSync(temp, { throwIfNoEntry: false })) {
+          throw new Error(`Unsafe copy output: ${rel}`);
+        }
+        let ok = false;
+        try {
+          ok = darwinClone(sourceFile, temp);
+        } catch {
+          ok = false;
+        }
+        if (ok) {
+          cloned = true;
+        } else {
+          cleanupTemp(target, temporaryName, temp);
+          state.darwinCloneSupported = false;
+        }
+      }
+
+      if (cloned) {
+        verifyClonedFile(source, rel, sourceStat, fd, target, temporaryName, temp);
+        return true;
+      }
+
+      copyFromFd(fd, temp, sourceStat.mode & 0o777, state);
+      return true;
     });
     if (!copied) throw new Error(`Missing copy source: ${rel}`);
     checkedPath(target, rel);
     fs.renameSync(temp, dest);
   } finally {
-    if (checkedPath(target, temporaryName)) fs.unlinkSync(temp);
+    cleanupTemp(target, temporaryName, temp);
   }
 }
 
@@ -293,10 +440,11 @@ export async function warmUpWorktree(
   }
   lease.assertHeld();
   const target = canonicalWorktreePath(lease.worktreePath, home);
+  const copyState = createCopyEntryState();
   const includes = readFile(repo, ".worktreeinclude")?.toString("utf8").split(/\r?\n/) ?? [];
   for (const line of includes) {
     const name = line.trim();
-    if (name && !name.startsWith("#")) copyEntry(repo, target, name);
+    if (name && !name.startsWith("#")) copyEntry(repo, target, name, copyState);
   }
   const fallback = slotEnvironment(lease, taskId, caller.PORT);
   const untrusted = {
@@ -315,7 +463,7 @@ export async function warmUpWorktree(
     return untrusted;
   }
 
-  for (const name of plan.config.copy) copyEntry(repo, target, name);
+  for (const name of plan.config.copy) copyEntry(repo, target, name, copyState);
   const dynamic = slotEnvironment(lease, taskId, caller.PORT, plan.config.basePort);
   const env = { ...plan.config.env, ...caller, ...dynamic };
   // A different base ref or an earlier setup command can change the bytes about to execute.
