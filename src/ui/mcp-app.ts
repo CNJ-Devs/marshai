@@ -125,9 +125,9 @@ export function registerDashboardMcpApp(
           "Optional initial status filter."
         ),
         view: z
-          .enum(["legions", "tasks", "stats"])
+          .enum(["legions", "tasks", "stats", "commanders"])
           .optional()
-          .describe("Optional initial view (legions, tasks, or stats)."),
+          .describe("Optional initial view (legions, tasks, stats, or commanders)."),
       },
       _meta: effectiveDashboardToolMeta,
     },

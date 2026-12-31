@@ -1311,7 +1311,7 @@ export class MarshaiDashboardService {
         if (control.action === "wargame_judge") {
           const res = await this.legionEngine.judgeWargame({
             legionId, judges: control.judges, judgeExecutor: control.judge_executor,
-            instructions: control.instructions, waitMs: control.wait_ms, timeoutMs: control.timeout_ms,
+            instructions: control.instructions, waitMs: control.wait_ms ?? 0, timeoutMs: control.timeout_ms,
           });
           return "verdict_id" in res ? { ...response, verdict: res } : { ...response, ...res };
         }

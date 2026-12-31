@@ -437,13 +437,15 @@ export const LegionMembersTab: React.FC<LegionMembersTabProps> = ({
                 <TerminalIcon size={10} /> Log
               </button>
             )}
-            <button
-              type="button"
-              className="mrow-act-btn"
-              onClick={() => onPingMember(m.name)}
-            >
-              <MessageIcon size={10} /> Ping
-            </button>
+            {canMutate && m.role !== "candidate" && m.status !== "killed" && (
+              <button
+                type="button"
+                className="mrow-act-btn"
+                onClick={() => onPingMember(m.name)}
+              >
+                <MessageIcon size={10} /> Ping
+              </button>
+            )}
             {controllable && (
               <MemberControls
                 key={activeTask}

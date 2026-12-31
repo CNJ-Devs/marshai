@@ -9,6 +9,7 @@ import { ChevronLeftIcon, ChevronRightIcon, CrownIcon, ShieldIcon, TerminalIcon 
 interface CommanderData {
   groups: DashboardCommanderSummary[];
   legions: Map<string, DashboardLegionListItem>;
+  tasks: Map<string, DashboardTaskItem>;
 }
 
 function activeTotal(group: DashboardCommanderSummary) {
@@ -28,16 +29,23 @@ export function useCommanders(client: DashboardClient | null) {
   const refresh = useCallback(async (options?: { silent: true }) => {
     if (!client || pending.current) return;
     if (!options?.silent) setRefreshing(true);
-    // Only the rollup covers the full history. Recent Legion details are optional.
-    const request = Promise.all([client.listCommanders(), client.listLegions(100).catch(() => null)]);
+    // Only the rollup covers the full history. Recent Legion and standalone task details are optional.
+    const request = Promise.all([
+      client.listCommanders(),
+      client.listLegions(100).catch(() => null),
+      client.listTasks({ status: "all", limit: 200 }).catch(() => null),
+    ]);
     pending.current = request;
     try {
-      const [summary, list] = await request;
+      const [summary, list, taskList] = await request;
       if (pending.current !== request) return;
-      setData({
+      setData(prev => ({
         groups: [...summary.commanders].sort((a, b) => order(a) - order(b)),
-        legions: new Map(list?.legions.map(item => [item.legion_id, item])),
-      });
+        legions: list ? new Map(list.legions.map(item => [item.legion_id, item])) : (prev?.legions ?? new Map()),
+        tasks: taskList
+          ? new Map(taskList.tasks.filter(task => !task.legion_id).map(task => [task.task_id, task]))
+          : (prev?.tasks ?? new Map()),
+      }));
       setError(null);
     } catch (err) {
       if (pending.current === request) setError(err instanceof Error ? err.message : String(err));
@@ -234,7 +242,6 @@ function Lane({ lane: { title, icon: Icon }, ids, details, nowMs, onJump }: Lane
 interface CommandersViewProps {
   data: CommanderData | null;
   error: string | null;
-  tasks: DashboardTaskItem[];
   nowMs: number;
   selectedKey: string | null;
   lobbyScrollTop: React.RefObject<number>;
@@ -244,7 +251,7 @@ interface CommandersViewProps {
 }
 
 export const CommandersView = React.memo(function CommandersView({
-  data, error, tasks, nowMs, selectedKey, lobbyScrollTop, onSelect, onLegion, onTask,
+  data, error, nowMs, selectedKey, lobbyScrollTop, onSelect, onLegion, onTask,
 }: CommandersViewProps) {
   const scrollRef = useRef<HTMLElement>(null);
   const selected = data?.groups.find(group => commanderKey(group) === selectedKey);
@@ -253,8 +260,6 @@ export const CommandersView = React.memo(function CommandersView({
     if (scrollRef.current) scrollRef.current.scrollTop = inDetail ? 0 : lobbyScrollTop.current;
   }, [inDetail, lobbyScrollTop]);
 
-  const standalone = React.useMemo(() =>
-    new Map(tasks.filter(task => !task.legion_id).map(task => [task.task_id, task])), [tasks]);
   return (
     <main ref={scrollRef} className="commanders-scroll" aria-label="Commanders">
       <div className="commanders-list">
@@ -276,7 +281,7 @@ export const CommandersView = React.memo(function CommandersView({
             {lanes.map(lane => {
               const taskLane = lane.ids === "standalone_task_ids";
               return <Lane key={lane.ids} lane={lane} ids={selected[lane.ids]} nowMs={nowMs}
-                details={taskLane ? standalone : data.legions}
+                details={taskLane ? data.tasks : data.legions}
                 onJump={id => (taskLane ? onTask : onLegion)(id, selectedKey)} />;
             })}
           </div>

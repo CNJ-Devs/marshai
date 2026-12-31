@@ -215,6 +215,7 @@ export const App: React.FC<{ client?: DashboardClient }> = ({ client: injectedCl
           setMobileShowDetail(true);
         } else {
           setSelection((prev) => prev?.source === "list" ? prev : null);
+          if (payload.initial_view !== "tasks") setMobileShowDetail(false);
         }
         if (payload.initial_view === "stats") {
           setStatsRefreshTick((v) => v + 1);
@@ -270,7 +271,7 @@ export const App: React.FC<{ client?: DashboardClient }> = ({ client: injectedCl
   const hasRunning = (snapshot?.status_counts.running ?? 0) > 0;
   const taskPollMs = hasRunning ? 2500 : 15000;
   const inCommanderDetail = view === "commanders" && selectedCommanderKey !== null;
-  useDashboardPolling(fetchTasks, !client ? null : view === "tasks" ? taskPollMs : inCommanderDetail ? 4000 : null);
+  useDashboardPolling(fetchTasks, !client ? null : view === "tasks" ? taskPollMs : null);
 
   const watchWorkers = view === "legions" && legionWorkingCount > 0;
   const [workerTasks, setWorkerTasks] = useState<DashboardTaskItem[] | null>(null);
@@ -364,10 +365,10 @@ export const App: React.FC<{ client?: DashboardClient }> = ({ client: injectedCl
   const openTab = (next: MainView) => {
     if (fromCommander) clearCommanderJump();
     setSelectedCommanderKey(null);
+    if (next !== "tasks") setMobileShowDetail(false);
     if (fromLegion && next === "legions") return returnToLegion();
     if (fromLegion && next === "commanders") {
       setSelection(null);
-      setMobileShowDetail(false);
     }
     setView(next);
   };
@@ -404,7 +405,6 @@ export const App: React.FC<{ client?: DashboardClient }> = ({ client: injectedCl
   const handleRefresh = useCallback(() => {
     if (view === "commanders") {
       void commanders.refresh();
-      if (inCommanderDetail) void fetchTasks({ silent: true });
     } else if (view === "legions") {
       setLegionRefreshTick((n) => n + 1);
       if (watchWorkers) void refreshWorkers();
@@ -415,7 +415,7 @@ export const App: React.FC<{ client?: DashboardClient }> = ({ client: injectedCl
     } else {
       void fetchTasks();
     }
-  }, [commanders.refresh, fetchTasks, inCommanderDetail, refreshWorkers, view, watchWorkers]);
+  }, [commanders.refresh, fetchTasks, refreshWorkers, view, watchWorkers]);
 
   const handleToggleFullscreen = useCallback(async () => {
     if (!client || !canToggleFullscreen) return;
@@ -446,7 +446,7 @@ export const App: React.FC<{ client?: DashboardClient }> = ({ client: injectedCl
       if (e.key === "r" && !e.metaKey && !e.ctrlKey) {
         e.preventDefault();
         handleRefresh();
-      } else if (e.key === "Escape" && isNarrow && mobileShowDetail) {
+      } else if (e.key === "Escape" && !e.defaultPrevented && !e.isComposing && view === "tasks" && isNarrow && mobileShowDetail) {
         e.preventDefault();
         returnToTaskList();
       } else if (e.key === "j" && tasks.length > 0 && view === "tasks") {
@@ -757,7 +757,6 @@ export const App: React.FC<{ client?: DashboardClient }> = ({ client: injectedCl
             onSelect={setSelectedCommanderKey}
             nowMs={inCommanderDetail ? nowMs : 0}
             error={commanders.error}
-            tasks={tasks}
             onLegion={handleJumpToLegion}
             onTask={handleJumpToTask}
           />

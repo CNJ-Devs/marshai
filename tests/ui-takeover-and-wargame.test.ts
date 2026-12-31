@@ -1341,8 +1341,11 @@ describe("Mission roster and raw inspection", () => {
   it("keeps mission actions away from candidates and prioritizes Wargame raw files", async () => {
     const { client, render } = harness(game());
     await render();
+    await click("Board");
+    expect(find(".board-composer")).toBeNull();
+    expect(find(".legion-board-pane").textContent).not.toContain("Will wake");
     await click("Members");
-    expect(find(".legion-members-pane").textContent).not.toMatch(/Take Over|Steer|Resume|Add Worker|Kill|Model/);
+    expect(find(".legion-members-pane").textContent).not.toMatch(/Take Over|Steer|Resume|Add Worker|Kill|Model|Ping/);
     await click("Raw");
     expect(find(".raw-files button.active").textContent).toBe("wargame.json");
     expect(client.getLegionRaw).toHaveBeenCalledWith("team", "wargame");
@@ -1350,6 +1353,20 @@ describe("Mission roster and raw inspection", () => {
     expect(client.getLegionRaw).toHaveBeenLastCalledWith("team", "verdict");
     expect(find(".legion-raw-pre").textContent).toBe("raw verdict");
     expect(client.runLegionAction).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { label: "finished mission", status: "finished" as const, mutable: true },
+    { label: "read-only active mission", status: "active" as const, mutable: false },
+  ])("hides Board composer and Members Ping on $label", async ({ status, mutable }) => {
+    const overview = mission([reply]);
+    overview.legion.status = status;
+    const { render } = harness(overview, mutable);
+    await render();
+    await click("Board");
+    expect(find(".board-composer")).toBeNull();
+    await click("Members");
+    expect(find(".legion-members-pane").textContent).not.toContain("Ping");
   });
 
   it("uses the compact height tokens for the banner, roster, matrix and feedback controls", async () => {

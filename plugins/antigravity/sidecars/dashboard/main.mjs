@@ -22,7 +22,16 @@ const VALID_STATUSES = new Set([
 ]);
 const VALID_KINDS = new Set(["run", "resume", "review"]);
 const VALID_LOG_MODES = new Set(["timeline", "raw", "both"]);
-const VALID_LEGION_RAW = new Set(["meta", "members", "board", "plan", "view"]);
+export const VALID_LEGION_RAW = new Set([
+  "meta",
+  "members",
+  "board",
+  "plan",
+  "view",
+  "dag",
+  "wargame",
+  "verdict",
+]);
 const VALID_LEGION_TAGS = new Set(["done", "checkpoint", "stall", "quota"]);
 
 export function parseOptionalInt(raw) {

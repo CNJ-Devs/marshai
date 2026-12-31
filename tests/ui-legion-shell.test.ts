@@ -389,3 +389,63 @@ it("pins on entry, layout settlement and channel changes, then follows visible n
   await render(4, "ops");
   expect(scroll).toHaveBeenCalledTimes(1);
 });
+
+it("closes the narrow Legion drawer on the first Escape after viewing a narrow Task detail", async () => {
+  vi.stubGlobal("innerWidth", 390);
+  const { client: legionClient } = await mount({ ids: ["alpha", "beta"] });
+  const item = {
+    task_id: "tsk_narrow_1", title: "Narrow task", status: "completed", kind: "run", adapter: "codex",
+    executor: "codex", cwd: "/repo", cwd_name: "repo", created_at: timestamp, updated_at: timestamp,
+    resume_children_count: 0, worktree: false, worktree_path: null, blockers_count: 0, changed_files_count: 0,
+    has_raw_output: false, log_path: "output.log", log_bytes: 0, last_activity_at: null,
+    liveness: "terminal", is_active: false, cancellable: false,
+  };
+  const client = {
+    ...legionClient,
+    capabilities: { canToggleFullscreen: false, canMutateLegions: true },
+    getDisplayMode: () => "inline",
+    onDisplayModeChange: vi.fn(),
+    onCapabilitiesChange: vi.fn(),
+    onBootstrap: vi.fn(),
+    dispose: vi.fn(),
+    listTasks: vi.fn(async () => ({
+      tasks: [item], total_matching: 1, corrupt_count: 0, generated_at: timestamp, server_mode: "http",
+      status_counts: { all: 1, running: 0, completed: 1, failed: 0, cancelled: 0, timed_out: 0 },
+      facets: { executors: ["codex"], cwds: [] },
+    })),
+    getTaskDetail: vi.fn(async () => ({ task: item, lineage: { parent: null, children: [] } })),
+    getTaskLog: vi.fn(async () => ({
+      task_id: item.task_id, status: "completed", is_active: false, exists: true, file_size: 0,
+      mtime_ms: null, start_byte: 0, end_byte: 0, next_cursor_byte: 0, has_more_before: false,
+      incremental: false, mode: "both", events: [], events_truncated: false, in_flight_count: 0,
+      raw_lines: [], raw_truncated: false,
+    })),
+  } as unknown as DashboardClient;
+  await act(async () => root.render(createElement(App, { client })));
+  await act(async () => { vi.advanceTimersByTime(1); });
+
+  const topbarTab = (label: string) =>
+    [...container.querySelectorAll<HTMLButtonElement>(".topbar-tabs button")].find((b) =>
+      b.textContent.includes(label)
+    )!;
+  await act(async () => topbarTab("Tasks").click());
+  await act(async () => find(".task-card").click());
+  expect(find(".detail-header")).toBeTruthy();
+
+  // An already-handled Escape inside Tasks must not exit mobile detail.
+  await act(async () => {
+    const handled = new KeyboardEvent("keydown", { key: "Escape", cancelable: true });
+    handled.preventDefault();
+    window.dispatchEvent(handled);
+  });
+  expect(find(".detail-header")).toBeTruthy();
+
+  // Switch to Legions, open the narrow drawer, and dismiss it with a single Escape.
+  await act(async () => topbarTab("Legions").click());
+  const trigger = await openDrawer();
+  await act(async () => {
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", cancelable: true }));
+  });
+  expect(trigger.getAttribute("aria-expanded")).toBe("false");
+  expect(find(".legion-sidebar").hasAttribute("inert")).toBe(true);
+});

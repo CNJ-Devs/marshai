@@ -992,7 +992,7 @@ export const LegionView: React.FC<LegionViewProps> = ({
                   initialChannel={boardChannel}
                   composerPrefill={composerPrefill}
                   onComposerPrefillConsumed={() => setComposerPrefill(undefined)}
-                  canMutate={canMutate}
+                  canMutate={canManageMission && overview.legion.status === "active"}
                   nowMs={nowMs}
                   onRefresh={() => refreshAll({ silent: true })}
                   onJumpToTask={onJumpToTask}
