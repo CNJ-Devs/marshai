@@ -94,11 +94,18 @@ function isAllowedSameOriginPost(req: http.IncomingMessage, listeningPort: numbe
 
 function isAllowedQuotaGet(req: http.IncomingMessage, listeningPort: number): boolean {
   const secFetchSite = req.headers["sec-fetch-site"];
-  if (typeof secFetchSite === "string" && secFetchSite.trim().toLowerCase() === "cross-site") {
-    return false;
+  if (typeof secFetchSite === "string") {
+    const normalized = secFetchSite.trim().toLowerCase();
+    if (normalized !== "same-origin" && normalized !== "none") {
+      return false;
+    }
   }
   const origin = req.headers.origin;
   if (origin && !isAllowedLoopbackOrigin(origin, listeningPort)) {
+    return false;
+  }
+  const referer = req.headers.referer;
+  if (referer && !isAllowedLoopbackOrigin(referer, listeningPort)) {
     return false;
   }
   return true;

@@ -72,9 +72,14 @@ function entryQuotaState(entry: ExecutorQuotaEntry): {
   }
   let maxUsed: number | undefined;
   let winExhausted = false;
+  let winNonExhausted = false;
   for (const win of entry.result.windows) {
     const { usedPct, exhausted } = resolveWindowPercents(win);
-    if (exhausted) winExhausted = true;
+    if (exhausted) {
+      winExhausted = true;
+    } else if (usedPct !== undefined) {
+      winNonExhausted = true;
+    }
     if (usedPct !== undefined) {
       maxUsed = maxUsed === undefined ? usedPct : Math.max(maxUsed, usedPct);
     }
@@ -82,7 +87,8 @@ function entryQuotaState(entry: ExecutorQuotaEntry): {
   const fullyExhausted =
     entry.result.exhausted === true ||
     (entry.result.exhausted === undefined && winExhausted);
-  const partiallyExhausted = entry.result.exhausted === false && winExhausted;
+  const partiallyExhausted =
+    entry.result.exhausted === false && winExhausted && winNonExhausted;
   const exhausted = fullyExhausted || partiallyExhausted;
   const warning = !exhausted && maxUsed !== undefined && maxUsed >= 80;
   return { exhausted, fullyExhausted, partiallyExhausted, warning, maxUsed };
@@ -103,7 +109,17 @@ export function sortQuotaEntries(entries: readonly ExecutorQuotaEntry[]): Execut
 }
 
 const STRICT_ISO_TIMESTAMP_RE =
-  /^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?$/i;
+  /^(\d{4})-(\d{2})-(\d{2})(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?$/i;
+
+function isValidCalendarDate(year: number, month: number, day: number): boolean {
+  if (month < 1 || month > 12 || day < 1 || day > 31) return false;
+  const check = new Date(Date.UTC(year, month - 1, day));
+  return (
+    check.getUTCFullYear() === year &&
+    check.getUTCMonth() === month - 1 &&
+    check.getUTCDate() === day
+  );
+}
 
 export function formatResetCountdown(resetsAt: string | undefined, nowMs: number): {
   label: string;
@@ -112,7 +128,11 @@ export function formatResetCountdown(resetsAt: string | undefined, nowMs: number
   if (!resetsAt) return null;
   const trimmed = resetsAt.trim();
   if (!trimmed) return null;
-  if (!STRICT_ISO_TIMESTAMP_RE.test(trimmed)) {
+  const isoMatch = STRICT_ISO_TIMESTAMP_RE.exec(trimmed);
+  if (
+    !isoMatch ||
+    !isValidCalendarDate(Number(isoMatch[1]), Number(isoMatch[2]), Number(isoMatch[3]))
+  ) {
     return {
       label: trimmed.toLowerCase().startsWith("resets") ? trimmed : `Resets ${trimmed}`,
       exactTitle: trimmed,

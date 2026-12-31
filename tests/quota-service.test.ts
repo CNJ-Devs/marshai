@@ -474,14 +474,84 @@ describe("Backend Quota Probing (probeQuotasForProfiles)", () => {
     const symlinkedCursorAgent = path.join(shimBinDir, "cursor-agent");
     fs.symlinkSync(realGrokHost, symlinkedCursorAgent);
 
+    // Double-symlink chain matching real Grok Build installer layout:
+    // ~/.local/bin/cursor-agent -> ~/.grok/bin/agent-host -> ../downloads/agent-host-2.0.31-macos-aarch64
+    const grokDownloadsDir = path.join(tmp, ".grok", "downloads");
+    fs.mkdirSync(grokDownloadsDir, { recursive: true });
+    const versionedHost = path.join(grokDownloadsDir, "agent-host-2.0.31-macos-aarch64");
+    fs.writeFileSync(versionedHost, "#!/bin/sh\n", { mode: 0o755 });
+    const intermediateLink = path.join(grokStoreDir, "agent-host-v2");
+    fs.symlinkSync(path.relative(grokStoreDir, versionedHost), intermediateLink);
+    const doubleSymlinkCursor = path.join(shimBinDir, "cursor-agent-v2");
+    fs.symlinkSync(intermediateLink, doubleSymlinkCursor);
+
     const realCursorAgent = path.join(plainCursorDir, "cursor-agent");
     fs.writeFileSync(realCursorAgent, "#!/bin/sh\n", { mode: 0o755 });
 
     expect(isGrokBuildCommand(symlinkedCursorAgent)).toBe(true);
+    expect(isGrokBuildCommand(doubleSymlinkCursor)).toBe(true);
     expect(isGrokBuildCommand("cursor-agent", { PATH: shimBinDir })).toBe(true);
     expect(isGrokBuildCommand("grokbuild", { PATH: "" })).toBe(true);
     expect(isGrokBuildCommand("/Users/grok/bin/agent", { PATH: "" })).toBe(false);
     expect(isGrokBuildCommand(realCursorAgent, { PATH: plainCursorDir })).toBe(false);
+
+    // P2-F: Bare command name with empty PATH must not call realpathSync against CWD.
+    const realpathSpy = vi.spyOn(fs.realpathSync, "native");
+    try {
+      expect(isGrokBuildCommand("cursor-agent", { PATH: "" })).toBe(false);
+      expect(realpathSpy).not.toHaveBeenCalledWith("cursor-agent");
+    } finally {
+      realpathSpy.mockRestore();
+    }
+
+    // P2-A: An EACCES error from PATH statSync on Cursor must not reject the quota batch.
+    const lockedDir = path.join(tmp, "locked-path-dir");
+    fs.mkdirSync(lockedDir, { mode: 0o755 });
+    let eaccesEnforced = false;
+    try {
+      if (process.platform !== "win32" && typeof process.getuid === "function" && process.getuid() !== 0) {
+        fs.chmodSync(lockedDir, 0o000);
+        try {
+          fs.statSync(path.join(lockedDir, "cursor-agent"), { throwIfNoEntry: false });
+        } catch (err) {
+          eaccesEnforced = (err as NodeJS.ErrnoException)?.code === "EACCES";
+        }
+      }
+      expect(isGrokBuildCommand("cursor-agent", { PATH: lockedDir })).toBe(false);
+      const batchProbe = vi.fn<QuotaProbeFn>(async (adapter) => makeQuotaResult(adapter));
+      const eaccesRes = await probeQuotasForProfiles(
+        {
+          cursor: {
+            adapter: "cursor",
+            enabled: true,
+            command: "cursor-agent",
+            env: { PATH: lockedDir },
+          },
+          codex: {
+            adapter: "codex",
+            enabled: true,
+            command: "/bin/codex",
+          },
+        },
+        { probeQuotaFn: batchProbe }
+      );
+      expect(eaccesRes.entries).toHaveLength(2);
+      const cursorEntry = eaccesRes.entries.find((e) => e.adapter === "cursor");
+      const codexEntry = eaccesRes.entries.find((e) => e.adapter === "codex");
+      expect(codexEntry?.result.status).toBe("ok");
+      if (eaccesEnforced) {
+        expect(cursorEntry?.result.status).toBe("error");
+        expect(cursorEntry?.result.error).toContain("EACCES");
+      } else {
+        expect(cursorEntry?.result.status).toBe("ok");
+      }
+    } finally {
+      try {
+        fs.chmodSync(lockedDir, 0o755);
+      } catch {
+        // Ignore cleanup chmod failures on non-POSIX filesystems.
+      }
+    }
 
     const probeQuotaFn: QuotaProbeFn = async (adapter) => makeQuotaResult(adapter);
     const res = await probeQuotasForProfiles(
@@ -794,6 +864,17 @@ describe("MarshaiDashboardService.getQuotas caching, coalescing, HTTP & MCP App 
         Origin: `http://localhost:${running.port + 1}`,
       });
       expect(wrongPortOrigin.status).toBe(403);
+
+      // P2-B: Block Sec-Fetch-Site: same-site (e.g. another port on localhost) and foreign Referer
+      const sameSiteOtherPort = await httpGetJson(running.port, "/api/quotas?force=true", {
+        "Sec-Fetch-Site": "same-site",
+      });
+      expect(sameSiteOtherPort.status).toBe(403);
+
+      const evilReferer = await httpGetJson(running.port, "/api/quotas?force=true", {
+        Referer: "https://evil.example/page",
+      });
+      expect(evilReferer.status).toBe(403);
       expect(callNum).toBe(callsBeforeCrossSite);
 
       // Same-origin browser request still succeeds

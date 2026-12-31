@@ -609,6 +609,14 @@ describe("QuotaControl & App Topbar Quota Panel UI", () => {
     expect(getQuotas).toHaveBeenCalledTimes(1);
     expect(trigger.classList.contains("severity-ok")).toBe(true);
 
+    // Open panel to also assert Refresh button stays disabled through queued follow-up (P2-G)
+    await act(async () => {
+      trigger.click();
+    });
+    const refreshBtn = () =>
+      container.querySelector<HTMLButtonElement>(".quota-refresh-btn")!;
+    expect(refreshBtn().disabled).toBe(false);
+
     // Drop 2 -> 1 triggers probe 2 (forced, deferred)
     await act(async () => {
       root.render(createElement(QuotaControl, { client, liveCount: 1 }));
@@ -618,6 +626,7 @@ describe("QuotaControl & App Topbar Quota Panel UI", () => {
     });
     expect(getQuotas).toHaveBeenCalledTimes(2);
     expect(getQuotas).toHaveBeenLastCalledWith({ force: true });
+    expect(refreshBtn().disabled).toBe(true);
 
     // While probe 2 is STILL pending, drop 1 -> 0 queues a pending follow-up force refresh
     await act(async () => {
@@ -627,8 +636,9 @@ describe("QuotaControl & App Topbar Quota Panel UI", () => {
       await vi.advanceTimersByTimeAsync(300);
     });
     expect(getQuotas).toHaveBeenCalledTimes(2);
+    expect(refreshBtn().disabled).toBe(true);
 
-    // Completing probe 2 immediately launches probe 3
+    // Completing probe 2 immediately launches probe 3; Refresh remains disabled until probe 3 settles
     await act(async () => {
       resolveProbe2(okPayload);
       await Promise.resolve();
@@ -636,13 +646,82 @@ describe("QuotaControl & App Topbar Quota Panel UI", () => {
     expect(getQuotas).toHaveBeenCalledTimes(3);
     expect(getQuotas).toHaveBeenLastCalledWith({ force: true });
     expect(trigger.classList.contains("severity-ok")).toBe(true);
+    expect(refreshBtn().disabled).toBe(true);
 
-    // Completing probe 3 transitions the topbar trigger to severity-err
+    // Completing probe 3 transitions the topbar trigger to severity-err and re-enables Refresh
     await act(async () => {
       resolveProbe3(exhaustedPayload);
       await Promise.resolve();
     });
     expect(trigger.classList.contains("severity-err")).toBe(true);
+    expect(refreshBtn().disabled).toBe(false);
+  });
+
+  it("runs queued forced follow-up even after a rejected probe and skips it after unmount (P2-G)", async () => {
+    const okPayload = makeQuotasPayload([]);
+    let rejectProbe2!: (err: Error) => void;
+    const probe2 = new Promise<DashboardQuotasResponse>((_res, rej) => {
+      rejectProbe2 = rej;
+    });
+    let resolveProbe3!: (val: DashboardQuotasResponse) => void;
+    const probe3 = new Promise<DashboardQuotasResponse>((res) => {
+      resolveProbe3 = res;
+    });
+    let resolveProbe4!: (val: DashboardQuotasResponse) => void;
+    const probe4 = new Promise<DashboardQuotasResponse>((res) => {
+      resolveProbe4 = res;
+    });
+
+    const getQuotas = vi
+      .fn<DashboardClient["getQuotas"]>()
+      .mockResolvedValueOnce(okPayload)
+      .mockImplementationOnce(() => probe2)
+      .mockImplementationOnce(() => probe3)
+      .mockImplementationOnce(() => probe4);
+    const client = makeMockAppClient(getQuotas);
+
+    await act(async () => {
+      root.render(createElement(QuotaControl, { client, liveCount: 3 }));
+    });
+    // Drop 3 -> 2 starts probe 2 (will reject); drop 2 -> 1 queues follow-up probe 3
+    await act(async () => {
+      root.render(createElement(QuotaControl, { client, liveCount: 2 }));
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(300);
+    });
+    await act(async () => {
+      root.render(createElement(QuotaControl, { client, liveCount: 1 }));
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(300);
+    });
+    expect(getQuotas).toHaveBeenCalledTimes(2);
+
+    // Rejecting probe 2 still launches queued probe 3
+    await act(async () => {
+      rejectProbe2(new Error("transient timeout"));
+      await Promise.resolve();
+    });
+    expect(getQuotas).toHaveBeenCalledTimes(3);
+
+    // Queue another follow-up while probe 3 is in flight, then unmount before probe 3 settles
+    await act(async () => {
+      root.render(createElement(QuotaControl, { client, liveCount: 0 }));
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(300);
+    });
+    await act(async () => {
+      root.unmount();
+    });
+    await act(async () => {
+      resolveProbe3(okPayload);
+      await Promise.resolve();
+    });
+    // Must not start probe 4 after unmount
+    expect(getQuotas).toHaveBeenCalledTimes(3);
+    void resolveProbe4;
   });
 
   it("distinguishes partial exhaustion, hides redundant single group title, aligns 80/95% bar tones, renders plan_only credits, hides zero credits, preserves non-ISO resetsAt, and keys duplicate OpenCode models cleanly (P2-4, P2-9, P2-10, P2-11, P2-12)", async () => {
@@ -655,6 +734,11 @@ describe("QuotaControl & App Topbar Quota Panel UI", () => {
     expect(formatResetCountdown("Resets next Monday", FIXED_NOW)).toEqual({
       label: "Resets next Monday",
       exactTitle: "Resets next Monday",
+    });
+    // P2-E: Impossible calendar date must not silently roll over to March 2
+    expect(formatResetCountdown("2026-02-30T10:00:00Z", FIXED_NOW)).toEqual({
+      label: "Resets 2026-02-30T10:00:00Z",
+      exactTitle: "2026-02-30T10:00:00Z",
     });
 
     const entries: ExecutorQuotaEntry[] = [
@@ -675,6 +759,23 @@ describe("QuotaControl & App Topbar Quota Panel UI", () => {
             { id: "gem", label: "Gemini 3 Pro", group: "Gemini Models", usedPercent: 10, remainingPercent: 90 },
             { id: "cld", label: "Claude Sonnet", group: "Claude and GPT models", usedPercent: 100, remainingPercent: 0 },
           ],
+        },
+      },
+      {
+        key: "cursor",
+        adapter: "cursor",
+        display_name: "Grok Build",
+        command: "grok",
+        isolated: false,
+        executors: ["cursor"],
+        result: {
+          adapter: "cursor",
+          status: "ok",
+          kind: "quota",
+          checkedAt: new Date(FIXED_NOW).toISOString(),
+          exhausted: false,
+          // P2-D: Single rounded-100% window with explicit exhausted: false must NOT say "Partially exhausted"
+          windows: [{ id: "monthly", label: "Monthly", usedPercent: 100, remainingPercent: 0 }],
         },
       },
       {
@@ -758,6 +859,11 @@ describe("QuotaControl & App Topbar Quota Panel UI", () => {
     expect(agyCard.classList.contains("is-exhausted")).toBe(true);
     expect(agyCard.querySelector(".quota-card-status")?.textContent).toContain("Partially exhausted");
     expect(agyCard.querySelectorAll(".quota-group-title")).toHaveLength(2);
+
+    // P2-D: Single rounded-100% window with exhausted: false displays Low rather than Partially exhausted
+    const grokCard = panel.querySelector('[data-quota-key="cursor"]')!;
+    expect(grokCard.querySelector(".quota-card-status")?.textContent).toContain("Low");
+    expect(grokCard.querySelector(".quota-card-status")?.textContent).not.toContain("Partially exhausted");
 
     const codexCard = panel.querySelector('[data-quota-key="codex"]')!;
     // Redundant single group matching adapter ("codex") is hidden

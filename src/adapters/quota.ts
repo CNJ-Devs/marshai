@@ -150,6 +150,7 @@ function computeQuotaSummary(entries: readonly ExecutorQuotaEntry[]): QuotaSumma
       if (result.kind === "quota") {
         let maxUsed: number | undefined;
         let windowExhausted = false;
+        let windowNonExhausted = false;
         for (const win of result.windows) {
           const hasRem =
             typeof win.remainingPercent === "number" && Number.isFinite(win.remainingPercent);
@@ -163,15 +164,21 @@ function computeQuotaSummary(entries: readonly ExecutorQuotaEntry[]): QuotaSumma
             usedPct = clampRoundPercent(100 - win.remainingPercent!);
           }
 
+          let thisWindowExhausted = false;
           if (hasRem && win.remainingPercent! <= 0) {
-            windowExhausted = true;
+            thisWindowExhausted = true;
             usedPct = usedPct === undefined ? 100 : Math.max(usedPct, 100);
           }
           if (usedPct !== undefined) {
             if (usedPct >= 100) {
-              windowExhausted = true;
+              thisWindowExhausted = true;
             }
             maxUsed = maxUsed === undefined ? usedPct : Math.max(maxUsed, usedPct);
+          }
+          if (thisWindowExhausted) {
+            windowExhausted = true;
+          } else if (usedPct !== undefined) {
+            windowNonExhausted = true;
           }
         }
 
@@ -179,7 +186,10 @@ function computeQuotaSummary(entries: readonly ExecutorQuotaEntry[]): QuotaSumma
           worstUsed = worstUsed === null ? maxUsed : Math.max(worstUsed, maxUsed);
         }
 
-        const isExhausted = result.exhausted === true || windowExhausted;
+        const isExhausted =
+          result.exhausted === true ||
+          (result.exhausted === undefined && windowExhausted) ||
+          (result.exhausted === false && windowExhausted && windowNonExhausted);
         if (isExhausted) {
           exhausted += 1;
         } else if (maxUsed !== undefined && maxUsed >= 80) {

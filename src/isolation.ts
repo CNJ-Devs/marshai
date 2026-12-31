@@ -16,9 +16,13 @@ function expandCommandPaths(
   if (command.includes("/") || command.includes("\\")) {
     candidates.push(command);
   } else {
-    const resolved = resolveExecutablePath(command, env);
+    let resolved: string | undefined;
+    try {
+      resolved = resolveExecutablePath(command, env);
+    } catch {
+      // Unreadable PATH entry (e.g. EACCES) must fail soft for display-name / isolation detection.
+    }
     if (resolved) candidates.push(resolved);
-    if (includeRawBare) candidates.push(command);
   }
   const seen = new Set<string>();
   const expanded: string[] = [];
@@ -37,8 +41,14 @@ function expandCommandPaths(
       // Keep original path when realpath cannot resolve.
     }
   }
+  if (includeRawBare && !command.includes("/") && !command.includes("\\") && !seen.has(command)) {
+    expanded.push(command);
+  }
   return expanded;
 }
+
+const GROK_INSTALL_PATH_RE =
+  /(?:^|\/)\.grok\/(?:[^/]+\/)*(?:agent|agent-host|grok)(?:[-.][^/]*)?$/;
 
 /** Detects whether a cursor-family command resolves (directly or via symlink realpath) to Grok Build. */
 export function isGrokBuildCommand(
@@ -52,7 +62,7 @@ export function isGrokBuildCommand(
       base === "grok" ||
       base.startsWith("grok-") ||
       base === "grokbuild" ||
-      /(?:^|\/)\.grok\/bin\/(?:agent|agent-host|grok)(?:\.(?:cmd|exe|bat))?$/.test(normalized) ||
+      GROK_INSTALL_PATH_RE.test(normalized) ||
       /(?:^|\/)(?:grok[- ]?build|grokbuild)(?:\.app)?(?:\/|$)/.test(normalized)
     ) {
       return true;
@@ -75,7 +85,7 @@ function isCursorOrGrokBuildAgentCommand(
       base === "grok" ||
       base.startsWith("grok-") ||
       base === "grokbuild" ||
-      /(?:^|\/)\.grok\/bin\/(?:agent|agent-host|grok)(?:\.(?:cmd|exe|bat))?$/.test(normalized) ||
+      GROK_INSTALL_PATH_RE.test(normalized) ||
       /(?:^|\/)(?:cursor-agent|grok[- ]?build|grokbuild|cursor)(?:\.app)?(?:\/|$)/.test(
         normalized
       )
