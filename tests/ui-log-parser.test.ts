@@ -176,5 +176,39 @@ describe("UI log parser", () => {
       status: "completed",
       title: "tool: readToolCall",
     });
+
+    // Unified grok 2.0 stream-json: thinking frames & incremental assistant deltas (timestamp_ms)
+    // must not create fake Final result rows or duplicate commentary rows, while camelCase usage is captured.
+    const grokStream = [
+      JSON.stringify({ type: "system", subtype: "init", session_id: "grok_ui_1" }),
+      JSON.stringify({ type: "user", message: { role: "user", content: [{ type: "text", text: "count" }] }, session_id: "grok_ui_1" }),
+      JSON.stringify({ type: "thinking", subtype: "delta", text: "secret chain of thought", session_id: "grok_ui_1", timestamp_ms: 1 }),
+      JSON.stringify({ type: "thinking", subtype: "completed", session_id: "grok_ui_1", timestamp_ms: 2 }),
+      JSON.stringify({ type: "reasoning_summary", text: "future frame", session_id: "grok_ui_1" }),
+      JSON.stringify({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "1 " }] }, session_id: "grok_ui_1", timestamp_ms: 3 }),
+      JSON.stringify({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "2" }] }, session_id: "grok_ui_1", timestamp_ms: 4 }),
+      JSON.stringify({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "1 2" }] }, session_id: "grok_ui_1" }),
+      JSON.stringify({
+        type: "result",
+        subtype: "success",
+        is_error: false,
+        result: "1 2",
+        session_id: "grok_ui_1",
+        usage: { inputTokens: 100, outputTokens: 12, cacheReadTokens: 40, cacheWriteTokens: 0 },
+      }),
+    ].join("\n");
+
+    const grokParsed = parseLogText(grokStream, { adapter: "cursor" });
+    expect(grokParsed.events.filter((e) => e.title.startsWith("Final result"))).toHaveLength(1);
+    expect(grokParsed.events.find((e) => e.title === "reasoning_summary")).toMatchObject({ kind: "raw" });
+    expect(grokParsed.events.filter((e) => e.kind === "commentary")).toHaveLength(1);
+    expect(grokParsed.events.find((e) => e.kind === "commentary")?.detail).toBe("1 2");
+    expect(JSON.stringify(grokParsed.events)).not.toContain("secret chain of thought");
+    expect(grokParsed.latest_usage).toMatchObject({
+      input_tokens: 100,
+      output_tokens: 12,
+      cached_input_tokens: 40,
+      total_tokens: 112,
+    });
   });
 });

@@ -5,10 +5,11 @@ import path from "node:path";
 import { PassThrough } from "node:stream";
 import { execFileSync, type ChildProcess } from "node:child_process";
 import { afterEach, describe, expect, inject, it, vi } from "vitest";
-import { getDefaultConfig, saveConfig } from "../src/config.js";
+import { saveConfig } from "../src/config.js";
 import { TaskRunner } from "../src/runner.js";
 import { CorruptTaskMetadataError, createTaskDir, loadTask, saveTask } from "../src/store.js";
 import type { SpawnFn } from "../src/types.js";
+import { isolatedDefaultConfig } from "./runner-lifecycle-fixture.js";
 
 const tempDirs: string[] = [];
 
@@ -67,7 +68,7 @@ function setupWorktreeRunner(onSpawn?: (cwd: string, env: NodeJS.ProcessEnv) => 
   const home = makeTempDir("marshai-home-");
   const repo = makeTempDir("marshai-repo-");
   const configPath = path.join(home, "config.json");
-  saveConfig(getDefaultConfig(), configPath);
+  saveConfig(isolatedDefaultConfig(), configPath);
   const spawnFn: SpawnFn = (_cmd, _args, opts) => {
     const child = new FakeChildProcess();
     onSpawn?.(String(opts.cwd), opts.env!);
@@ -95,7 +96,7 @@ describe("TaskRunner", () => {
     const home = makeTempDir("marshai-home-");
     const repo = makeTempDir("marshai-repo-");
     const configPath = path.join(home, "config.json");
-    saveConfig(getDefaultConfig(), configPath);
+    saveConfig(isolatedDefaultConfig(), configPath);
 
     let capturedStdin = "";
     let capturedEnv: NodeJS.ProcessEnv | undefined;
@@ -161,7 +162,7 @@ describe("TaskRunner", () => {
     const home = makeTempDir("marshai-home-");
     const repo = makeTempDir("marshai-repo-");
     const configPath = path.join(home, "config.json");
-    saveConfig(getDefaultConfig(), configPath);
+    saveConfig(isolatedDefaultConfig(), configPath);
 
     const fakeSpawn: SpawnFn = (_cmd, args) => {
       const child = new FakeChildProcess();
@@ -188,7 +189,7 @@ describe("TaskRunner", () => {
     const home = makeTempDir("marshai-home-");
     const repo = makeTempDir("marshai-repo-");
     const configPath = path.join(home, "config.json");
-    saveConfig(getDefaultConfig(), configPath);
+    saveConfig(isolatedDefaultConfig(), configPath);
 
     let spawnedChild!: FakeChildProcess;
     const fakeSpawn: SpawnFn = () => {
@@ -218,7 +219,7 @@ describe("TaskRunner", () => {
     const home = makeTempDir("marshai-home-");
     const repo = makeTempDir("marshai-repo-");
     const configPath = path.join(home, "config.json");
-    saveConfig(getDefaultConfig(), configPath);
+    saveConfig(isolatedDefaultConfig(), configPath);
 
     const calls: Array<{ args: readonly string[] }> = [];
     const fakeSpawn: SpawnFn = (_cmd, args) => {
@@ -262,7 +263,7 @@ describe("TaskRunner", () => {
     const home = makeTempDir("marshai-home-");
     const repo = makeTempDir("marshai-repo-");
     const configPath = path.join(home, "config.json");
-    saveConfig(getDefaultConfig(), configPath);
+    saveConfig(isolatedDefaultConfig(), configPath);
 
     const fakeSpawn: SpawnFn = () => {
       const child = new FakeChildProcess();
@@ -308,7 +309,7 @@ describe("TaskRunner", () => {
     const home = makeTempDir("marshai-home-");
     const repo = makeTempDir("marshai-repo-");
     const configPath = path.join(home, "config.json");
-    const cfg = getDefaultConfig();
+    const cfg = isolatedDefaultConfig();
     cfg.executors["codex-alt-home"] = {
       adapter: "codex",
       enabled: true,
@@ -393,7 +394,7 @@ describe("TaskRunner", () => {
   it("surfaces CorruptTaskMetadataError on direct status/resume while keeping list healthy", () => {
     const home = makeTempDir("marshai-home-");
     const configPath = path.join(home, "config.json");
-    saveConfig(getDefaultConfig(), configPath);
+    saveConfig(isolatedDefaultConfig(), configPath);
 
     const corruptId = "tsk_broken";
     const paths = createTaskDir(corruptId, home);
@@ -414,7 +415,7 @@ describe("TaskRunner", () => {
     const home = makeTempDir("marshai-home-");
     const repo = makeTempDir("marshai-repo-");
     const configPath = path.join(home, "config.json");
-    saveConfig(getDefaultConfig(), configPath);
+    saveConfig(isolatedDefaultConfig(), configPath);
 
     let spawnCount = 0;
     const fakeSpawn: SpawnFn = () => {
@@ -465,7 +466,7 @@ describe("TaskRunner", () => {
     const home = makeTempDir("marshai-home-");
     const repo = makeTempDir("marshai-repo-");
     const configPath = path.join(home, "config.json");
-    saveConfig(getDefaultConfig(), configPath);
+    saveConfig(isolatedDefaultConfig(), configPath);
 
     let capturedEnv: NodeJS.ProcessEnv | undefined;
     const fakeSpawn: SpawnFn = (_cmd, args, opts) => {
@@ -615,7 +616,7 @@ describe("TaskRunner", () => {
     const home = makeTempDir("marshai-runner-rev-guide-home-");
     const repo = makeTempDir("marshai-runner-rev-guide-repo-");
     const configPath = path.join(home, "config.json");
-    saveConfig(getDefaultConfig(), configPath);
+    saveConfig(isolatedDefaultConfig(), configPath);
 
     const capturedCalls: Array<{
       args: readonly string[];
@@ -704,7 +705,7 @@ describe("TaskRunner", () => {
     const home = makeTempDir("marshai-home-");
     const repo = makeTempDir("marshai-repo-");
     const configPath = path.join(home, "config.json");
-    const cfg = getDefaultConfig();
+    const cfg = isolatedDefaultConfig();
     cfg.executors.codex.effort = "high";
     saveConfig(cfg, configPath);
 
@@ -770,7 +771,7 @@ describe("TaskRunner", () => {
     const home = makeTempDir("marshai-home-");
     const repo = makeTempDir("marshai-repo-");
     const configPath = path.join(home, "config.json");
-    const cfg = getDefaultConfig();
+    const cfg = isolatedDefaultConfig();
     cfg.defaultTimeoutMs = 0;
     saveConfig(cfg, configPath);
 

@@ -68,7 +68,7 @@ export function resolveAdapterCommand(
   if (!builtin.resolveCommand || profile.command !== builtin.command) {
     return profile.command;
   }
-  // Omit command so Exogent resolves its default binary/alias chain (e.g. cursor-agent -> agent)
+  // Omit command so Exogent resolves its default binary/alias chain (e.g. cursor-agent -> agent -> grok)
   // without overriding an explicit custom wrapper command.
   return builtin.resolveCommand({ env: profile.env }, env);
 }
@@ -138,7 +138,7 @@ export abstract class CliAdapter<Run extends RunRequest = RunRequest> implements
     const ephemeral = "ephemeral" in req && !!req.ephemeral;
     if (ephemeral && !capabilities.ephemeral) {
       const reason = this.kind === "opencode" ? "opencode CLI always persists sessions"
-        : (this.kind === "antigravity" ? "agy" : "cursor-agent") + " CLI has no no-session-persistence flag";
+        : (this.kind === "antigravity" ? "agy" : "cursor-agent/grok") + " CLI has no no-session-persistence flag";
       throw new Error(`The "${this.kind}" adapter does not support "ephemeral: true" (${reason}). Omit ephemeral or use "codex" or "claude".`);
     }
     const effort = req.effort ?? profile.effort;

@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { getDefaultConfig, saveConfig } from "../src/config.js";
+import { saveConfig } from "../src/config.js";
 import { newDagNode } from "../src/legion/dag.js";
 import { LegionEngine } from "../src/legion/engine.js";
 import {
@@ -32,6 +32,7 @@ import {
   createTempTracker,
   gitCmd,
   initRepo,
+  isolatedDefaultConfig,
   isolatedRunnerEnv,
 } from "./runner-lifecycle-fixture.js";
 
@@ -100,7 +101,7 @@ describe("Issue #114: Legion state hardening invariants", () => {
     it("aborts and rolls back an inherited-workspace DAG reservation if the Mission finishes before launch", async () => {
       const home = fs.realpathSync.native(makeTempDir("marshai-114-dag-"));
       const cwd = configuredRepo();
-      saveConfig(getDefaultConfig(), path.join(home, "config.json"));
+      saveConfig(isolatedDefaultConfig(), path.join(home, "config.json"));
       const runner = new TaskRunner({ marshaiHome: home, env: {} });
       const run = vi.spyOn(runner, "run").mockImplementation(async (params) =>
         makeTask(home, params.cwd, { taskId: params.taskId, legionId: params.legionContext?.legionId, status: "running" })
@@ -144,7 +145,7 @@ describe("Issue #114: Legion state hardening invariants", () => {
     it("aborts and rolls back a worktree DAG reservation if the Mission finishes before launch", async () => {
       const home = fs.realpathSync.native(makeTempDir("marshai-114-dag-wt-"));
       const cwd = configuredRepo();
-      saveConfig(getDefaultConfig(), path.join(home, "config.json"));
+      saveConfig(isolatedDefaultConfig(), path.join(home, "config.json"));
       const runner = new TaskRunner({ marshaiHome: home, env: {} });
       const run = vi.spyOn(runner, "run").mockImplementation(async (params) =>
         makeTask(home, params.cwd, { taskId: params.taskId, legionId: params.legionContext?.legionId, status: "running" })
@@ -186,7 +187,7 @@ describe("Issue #114: Legion state hardening invariants", () => {
       const home = fs.realpathSync.native(makeTempDir("marshai-114-dag-rollback-"));
       const cwd = configuredRepo("marshai-114-dag-rollback-repo-");
       const altCwd = fs.realpathSync.native(makeTempDir("marshai-114-dag-alt-"));
-      saveConfig(getDefaultConfig(), path.join(home, "config.json"));
+      saveConfig(isolatedDefaultConfig(), path.join(home, "config.json"));
       const runner = new TaskRunner({ marshaiHome: home, env: {} });
       const run = vi.spyOn(runner, "run").mockImplementation(async (params) =>
         makeTask(home, params.cwd, {
@@ -305,7 +306,7 @@ describe("Issue #114: Legion state hardening invariants", () => {
     it("reflects direct takeover holds in active Mission counts and clears waiting_for_human on --no-continue release", async () => {
       const home = fs.realpathSync.native(makeTempDir("marshai-114-takeover-"));
       const cwd = configuredRepo();
-      saveConfig(getDefaultConfig(), path.join(home, "config.json"));
+      saveConfig(isolatedDefaultConfig(), path.join(home, "config.json"));
       const runner = new TaskRunner({ marshaiHome: home, env: {} });
       const run = vi.spyOn(runner, "run").mockImplementation(async (params) => {
         const taskId = params.taskId ?? createTaskId();
@@ -417,7 +418,7 @@ describe("Issue #114: Legion state hardening invariants", () => {
         `;
         saveConfig(
           {
-            ...getDefaultConfig(),
+            ...isolatedDefaultConfig(),
             defaultExecutor: "fixture",
             executors: {
               fixture: {
@@ -509,7 +510,7 @@ describe("Issue #114: Legion state hardening invariants", () => {
       const home = fs.realpathSync.native(makeTempDir("marshai-114-wg-promote-"));
       const repo = configuredRepo("marshai-114-wg-repo-");
       commitFile(repo, "base.txt", "base\n", "base");
-      saveConfig(getDefaultConfig(), path.join(home, "config.json"));
+      saveConfig(isolatedDefaultConfig(), path.join(home, "config.json"));
       const runner = new TaskRunner({ marshaiHome: home, env: {} });
       vi.spyOn(runner, "run").mockImplementation(async (input: RunTaskParams) => {
         const taskId = input.taskId!;
@@ -608,7 +609,7 @@ describe("Issue #114: Legion state hardening invariants", () => {
       const home = fs.realpathSync.native(makeTempDir("marshai-114-wg-verdict-"));
       const repo = configuredRepo("marshai-114-wg-verdict-repo-");
       commitFile(repo, "file.txt", "initial\n", "init");
-      saveConfig(getDefaultConfig(), path.join(home, "config.json"));
+      saveConfig(isolatedDefaultConfig(), path.join(home, "config.json"));
       const runner = new TaskRunner({ marshaiHome: home, env: {} });
       vi.spyOn(runner, "run").mockImplementation(async (input: RunTaskParams) => {
         if (!input.worktree) {
@@ -780,7 +781,7 @@ describe("Issue #114: Legion state hardening invariants", () => {
       const home = fs.realpathSync.native(makeTempDir("marshai-114-wg-unjudged-"));
       const repo = configuredRepo("marshai-114-wg-unjudged-repo-");
       commitFile(repo, "file.txt", "init\n", "init");
-      saveConfig(getDefaultConfig(), path.join(home, "config.json"));
+      saveConfig(isolatedDefaultConfig(), path.join(home, "config.json"));
       const runner = new TaskRunner({ marshaiHome: home, env: {} });
       let worktreeCount = 0;
       vi.spyOn(runner, "run").mockImplementation(async (input: RunTaskParams) => {
@@ -843,7 +844,7 @@ describe("Issue #114: Legion state hardening invariants", () => {
     it("clears pendingHandoff when fast detached completion arrives before runner.run returns", async () => {
       const home = fs.realpathSync.native(makeTempDir("marshai-114-handoff-"));
       const cwd = fs.realpathSync.native(makeTempDir("marshai-114-handoff-cwd-"));
-      saveConfig(getDefaultConfig(), path.join(home, "config.json"));
+      saveConfig(isolatedDefaultConfig(), path.join(home, "config.json"));
       const runner = new TaskRunner({ marshaiHome: home, env: {} });
       const restart = () => new LegionEngine({ marshaiHome: home, runner });
       const engine = restart();
@@ -899,7 +900,7 @@ describe("Issue #114: Legion state hardening invariants", () => {
     it("clears pendingHandoff in the already-linked wake branch even if taskIds was linked before return", async () => {
       const home = fs.realpathSync.native(makeTempDir("marshai-114-handoff-linked-"));
       const cwd = fs.realpathSync.native(makeTempDir("marshai-114-handoff-linked-cwd-"));
-      saveConfig(getDefaultConfig(), path.join(home, "config.json"));
+      saveConfig(isolatedDefaultConfig(), path.join(home, "config.json"));
       const runner = new TaskRunner({ marshaiHome: home, env: {} });
       const engine = new LegionEngine({ marshaiHome: home, runner });
       const { legion: { legionId } } = engine.createLegion({ title: "Already Linked Handoff", cwd });
@@ -948,7 +949,7 @@ describe("Issue #114: Legion state hardening invariants", () => {
     it("preserves an unused cross-executor pendingHandoff when a continuation completes on the old executor", async () => {
       const home = fs.realpathSync.native(makeTempDir("marshai-114-handoff-guard-"));
       const cwd = fs.realpathSync.native(makeTempDir("marshai-114-handoff-guard-cwd-"));
-      saveConfig(getDefaultConfig(), path.join(home, "config.json"));
+      saveConfig(isolatedDefaultConfig(), path.join(home, "config.json"));
       const runner = new TaskRunner({ marshaiHome: home, env: {} });
       const engine = new LegionEngine({ marshaiHome: home, runner });
       const { legion: { legionId } } = engine.createLegion({ title: "Preserve Handoff", cwd });
@@ -1121,7 +1122,7 @@ describe("Issue #114: Legion state hardening invariants", () => {
     it("tags usage limit, rate_limit, and RESOURCE_EXHAUSTED failures with [quota] consistently with quotaHit", async () => {
       const home = fs.realpathSync.native(makeTempDir("marshai-114-quota-"));
       const cwd = fs.realpathSync.native(makeTempDir("marshai-114-quota-cwd-"));
-      saveConfig(getDefaultConfig(), path.join(home, "config.json"));
+      saveConfig(isolatedDefaultConfig(), path.join(home, "config.json"));
       const runner = new TaskRunner({ marshaiHome: home, env: {} });
       const engine = new LegionEngine({ marshaiHome: home, runner });
       const { legion: { legionId } } = engine.createLegion({ title: "Quota Consistency", cwd });
@@ -1175,7 +1176,7 @@ else if (args[0] === "login") {
         sandbox: "workspace-write" as const,
       });
       const cfg = {
-        ...getDefaultConfig(),
+        ...isolatedDefaultConfig(),
         defaultExecutor: "acct-a",
         executors: { "acct-a": profile("alpha"), "acct-b": profile("beta") },
       };
@@ -1207,7 +1208,7 @@ else if (args[0] === "login") {
       const home = fs.realpathSync.native(makeTempDir("marshai-114-quota-clean-"));
       const cwd = configuredRepo("marshai-114-quota-clean-repo-");
       commitFile(cwd, "base.txt", "base\n", "base");
-      saveConfig(getDefaultConfig(), path.join(home, "config.json"));
+      saveConfig(isolatedDefaultConfig(), path.join(home, "config.json"));
       const runner = new TaskRunner({ marshaiHome: home, env: {} });
       const engine = new LegionEngine({ marshaiHome: home, runner });
 

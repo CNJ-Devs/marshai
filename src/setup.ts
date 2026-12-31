@@ -222,13 +222,17 @@ function looksLikeCursorOrGrokBuildBinary(filePath: string): boolean {
     if (
       base === "cursor-agent" ||
       base === "cursor" ||
+      base === "grok" ||
       base === "grok-build" ||
       base === "grokbuild"
     ) {
       return true;
     }
-    return /(?:^|\/)(?:cursor-agent|grok[- ]?build|grokbuild|cursor)(?:\.app)?(?:\/|$)/.test(
-      normalized
+    return (
+      /(?:^|\/)\.grok\/bin\/(?:agent|agent-host|grok)(?:\.exe)?$/.test(normalized) ||
+      /(?:^|\/)(?:cursor-agent|grok[- ]?build|grokbuild|cursor)(?:\.app)?(?:\/|$)/.test(
+        normalized
+      )
     );
   });
 }
@@ -2377,6 +2381,7 @@ export async function runSetup(
         const detected =
           commandLookup("cursor", env) !== null ||
           commandLookup("cursor-agent", env) !== null ||
+          commandLookup("grok", env) !== null ||
           commandLookup("grok-build", env) !== null ||
           (agentBin !== null && looksLikeCursorOrGrokBuildBinary(agentBin)) ||
           fs.existsSync(path.join(homeDir, ".cursor"));

@@ -8,12 +8,13 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { CreateTaskResultSchema, LoggingMessageNotificationSchema } from "@modelcontextprotocol/sdk/types.js";
 import { afterEach, describe, expect, inject, it, vi } from "vitest";
-import { getDefaultConfig, saveConfig } from "../src/config.js";
+import { saveConfig } from "../src/config.js";
 import { MarshaiMcpTaskStore } from "../src/hosts/mcp-tasks.js";
 import { LegionEngine } from "../src/legion/engine.js";
 import { TaskRunner } from "../src/runner.js";
 import { createMarshaiServer } from "../src/server.js";
 import type { SpawnFn } from "../src/types.js";
+import { isolatedDefaultConfig } from "./runner-lifecycle-fixture.js";
 
 const tempDirs: string[] = [];
 
@@ -103,7 +104,7 @@ describe("MarshAI MCP Server", () => {
     const home = makeTempDir("marshai-home-");
     const repo = makeTempDir("marshai-repo-");
     const configPath = path.join(home, "config.json");
-    saveConfig(getDefaultConfig(), configPath);
+    saveConfig(isolatedDefaultConfig(), configPath);
 
     const fakeSpawn: SpawnFn = (_cmd, args) => {
       const child = new FakeChildProcess();
@@ -277,7 +278,7 @@ describe("MarshAI MCP Server", () => {
     const home = makeTempDir("marshai-home-");
     const repo = makeTempDir("marshai-repo-");
     const configPath = path.join(home, "config.json");
-    saveConfig(getDefaultConfig(), configPath);
+    saveConfig(isolatedDefaultConfig(), configPath);
 
     let spawnCount = 0;
     const fakeSpawn: SpawnFn = () => {
@@ -343,7 +344,7 @@ describe("MarshAI MCP Server", () => {
     const home = makeTempDir("marshai-home-");
     const repo = makeTempDir("marshai-repo-");
     const configPath = path.join(home, "config.json");
-    saveConfig(getDefaultConfig(), configPath);
+    saveConfig(isolatedDefaultConfig(), configPath);
 
     const fakeSpawn: SpawnFn = (_cmd, args) => {
       const child = new FakeChildProcess();
@@ -441,7 +442,7 @@ describe("MarshAI MCP Server", () => {
     const home = makeTempDir("marshai-home-");
     const repo = makeTempDir("marshai-repo-");
     const configPath = path.join(home, "config.json");
-    saveConfig(getDefaultConfig(), configPath);
+    saveConfig(isolatedDefaultConfig(), configPath);
 
     let capturedSchemaArg: string | undefined;
     const fakeSpawn: SpawnFn = (_cmd, args) => {
@@ -551,7 +552,7 @@ describe("MarshAI MCP Server", () => {
       );
     }
     const configPath = path.join(home, "config.json");
-    saveConfig(getDefaultConfig(), configPath);
+    saveConfig(isolatedDefaultConfig(), configPath);
 
     const fakeSpawn: SpawnFn = (_cmd, _args, opts) => {
       const child = new FakeChildProcess();
@@ -623,7 +624,7 @@ describe("MarshAI MCP Server", () => {
     const home = makeTempDir("marshai-fw-home-");
     const repo = makeTempDir("marshai-fw-repo-");
     const configPath = path.join(home, "config.json");
-    saveConfig(getDefaultConfig(), configPath);
+    saveConfig(isolatedDefaultConfig(), configPath);
 
     let mode: "completed" | "blocked" = "completed";
     const fakeSpawn: SpawnFn = (_cmd, args) => {
@@ -712,7 +713,7 @@ describe("MarshAI MCP Server", () => {
   it("exposes strategy-neutral marshai_review schema and supports strategy: none on marshai_list", async () => {
     const home = makeTempDir("marshai-review-meta-home-");
     const configPath = path.join(home, "config.json");
-    const cfg = getDefaultConfig();
+    const cfg = isolatedDefaultConfig();
     cfg.strategy = "none";
     saveConfig(cfg, configPath);
 
@@ -770,7 +771,7 @@ describe("MarshAI MCP Server", () => {
     const repo = makeTempDir("marshai-home-only-repo-");
     const fakeBin = path.join(customHome, "fake-custom-only.sh");
     fs.writeFileSync(fakeBin, "#!/bin/sh\ncat >/dev/null\nexit 1\n", { mode: 0o755 });
-    const cfg = getDefaultConfig();
+    const cfg = isolatedDefaultConfig();
     cfg.defaultExecutor = "custom-only";
     cfg.executors["custom-only"] = {
       adapter: "codex",

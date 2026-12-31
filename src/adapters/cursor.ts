@@ -1,10 +1,14 @@
 import { cursorAdapter } from "exogent/adapters";
+import { CliEnvelopeReader } from "exogent/core";
 import {
   buildEnv,
   CliAdapter,
   resolveAdapterCommand,
+  splitExtras,
+  stripOptionBeforeTail,
   takeOption,
   takeToggle,
+  withEffort,
   type CliContext,
 } from "./cli.js";
 import type {
@@ -39,8 +43,52 @@ import {
 } from "./parse.js";
 
 function extractCursorSessionId(obj: Record<string, unknown>): string | undefined {
-  const raw = obj.session_id ?? obj.chat_id ?? obj.conversation_id;
+  const raw = obj.session_id ?? obj.sessionId ?? obj.chat_id ?? obj.conversation_id;
   return typeof raw === "string" && raw.length > 0 ? raw : undefined;
+}
+
+function extractAssistantDeltaText(obj: Record<string, unknown>): string {
+  let delta = "";
+  cursorAdapter.readEvent?.(obj, {
+    delta(chunk) { delta += chunk; },
+    message() {}, resultPart() {}, progress() {}, fail() {}, tool() {}, addUsage() {},
+  });
+  return delta;
+}
+
+function hasAssistantToolUseBlock(obj: Record<string, unknown>): boolean {
+  const content = (obj.message as { content?: unknown } | undefined)?.content;
+  return (
+    Array.isArray(content) &&
+    content.some((block) =>
+      Boolean(block && typeof block === "object" && (block as Record<string, unknown>).type === "tool_use")
+    )
+  );
+}
+
+function extractNonJsonDiagnosticText(text: string): string | undefined {
+  const reader = new CliEnvelopeReader();
+  const lines = text.split(/\r\n?|\n/).map((line) => line.trim());
+  const nonJsonLines: string[] = [];
+  let start = 0;
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index]!;
+    const res = reader.line(line);
+    if (res === undefined && index < lines.length - 1) continue;
+    if (res === "text") {
+      if (line) nonJsonLines.push(line);
+    } else if (res === "invalid" || res === undefined) {
+      // Keep only plain-text lines inside interrupted frames; never leak truncated JSON/thinking fragments.
+      for (let i = start; i <= index; i += 1) {
+        const candidate = lines[i]!;
+        if (candidate && !candidate.startsWith("{") && !parseJsonRecord(candidate)) {
+          nonJsonLines.push(candidate);
+        }
+      }
+    }
+    start = index + 1;
+  }
+  return nonJsonLines.length > 0 ? nonJsonLines.join("\n") : undefined;
 }
 
 function extractAssistantMessageText(obj: Record<string, unknown>): string | undefined {
@@ -52,13 +100,13 @@ function extractAssistantMessageText(obj: Record<string, unknown>): string | und
   })).filter(Boolean).join("\n") || undefined;
 }
 
-const CURSOR_API_KEY_ENV_VARS = ["CURSOR_API_KEY", "GROK_BUILD_API_KEY"] as const;
+const CURSOR_API_KEY_ENV_VARS = ["CURSOR_API_KEY", "GROK_BUILD_API_KEY", "XAI_API_KEY"] as const;
 const CURSOR_NO_LOGIN_PATTERN =
   /\b(?:not (?:logged in|authenticated)|(?:log ?in|sign in) required|please (?:run \/?login|log ?in|sign in))\b/i;
 const CURSOR_REJECTED_AUTH_PATTERN =
   /\b(?:http\s*40[13]|401|403|invalid (?:api )?(?:key|token|credentials?)|api key (?:is )?(?:invalid|expired|revoked|rejected)|bad (?:api )?key|authentication failed|auth(?:entication)? (?:error|rejected|denied)|failed to authenticate|unauthorized|unauthenticated|forbidden|access denied|permission denied|not authorized|revoked|expired)\b/i;
 const CURSOR_AUTH_HINT =
-  "Not logged in; run 'cursor-agent login' (or 'agent login') or set CURSOR_API_KEY / GROK_BUILD_API_KEY";
+  "Not logged in; run 'cursor-agent login' (or 'agent login' / 'grok login') or set CURSOR_API_KEY / GROK_BUILD_API_KEY / XAI_API_KEY";
 
 function findCursorApiKeyVar(env: NodeJS.ProcessEnv): string | undefined {
   return CURSOR_API_KEY_ENV_VARS.find(
@@ -192,12 +240,36 @@ export class CursorAdapter extends CliAdapter {
     const args = native.args.slice(0, -2);
     const trust = takeToggle(args, "--trust");
     const force = takeToggle(args, "--force", "-f");
-    const workspace = takeOption(args, "--workspace");
+    const cwdFlag = takeOption(args, "--cwd");
+    const workspace = cwdFlag.length ? cwdFlag : takeOption(args, "--workspace");
     const resume = takeOption(args, "--resume");
     const model = takeOption(args, "--model");
+    const reasoningEffort = takeOption(args, "--reasoning-effort");
+    const effort = reasoningEffort.length ? reasoningEffort : takeOption(args, "--effort");
     args.splice(args.indexOf("--output-format") + 2, 0, ...trust, ...workspace, ...resume);
     if (ctx.sandbox !== "read-only") args.push(...force);
-    args.push(...model, ...ctx.extraArgs, ...native.args.slice(-2));
+    args.push(...model);
+    let extra = ctx.extraArgs;
+    if (ctx.sandbox === "read-only" && extra.length) {
+      // Strip value-taking permission/sandbox overrides first so toggles never shift option values.
+      for (const flag of ["--permission-mode", "--mode", "--sandbox"]) {
+        extra = stripOptionBeforeTail(extra, flag);
+      }
+      const [before, tail] = splitExtras(extra);
+      const filtered = before.filter(
+        (arg) => !["-f", "--force", "--yolo", "--always-approve"].includes(arg.split("=", 1)[0]!)
+      );
+      extra = [...filtered, ...tail];
+    }
+    if (effort.length) {
+      // Unified grok 2.0 treats --effort as an alias for --reasoning-effort; strip the
+      // opposite alias before applying withEffort so request/profile effort wins cleanly.
+      const alias = effort[0] === "--reasoning-effort" ? "--effort" : "--reasoning-effort";
+      const cleanedExtra = stripOptionBeforeTail(extra, alias);
+      args.push(...withEffort(cleanedExtra, effort, [ctx.turn.prompt]));
+    } else {
+      args.push(...extra, ...native.args.slice(-2));
+    }
     return { args };
   }
 
@@ -218,10 +290,25 @@ export class CursorAdapter extends CliAdapter {
       input.stdoutTruncated && !input.stdoutTail && input.logPath
         ? readLogTailText(input.logPath)
         : null;
-    const scanText = logTail ? `${input.stdout}\n${logTail}` : input.stdout;
-    const envelopes = parseJsonEnvelopes(scanText);
+    const segments: string[] = [];
+    if (input.stdoutTruncated && input.stdoutTail) {
+      const head = input.stdout.endsWith(input.stdoutTail)
+        ? input.stdout.slice(0, input.stdout.length - input.stdoutTail.length)
+        : input.stdout;
+      if (head) segments.push(head);
+      segments.push(input.stdoutTail);
+    } else if (logTail) {
+      if (input.stdout) segments.push(input.stdout);
+      segments.push(logTail);
+    } else {
+      segments.push(input.stdout);
+    }
 
-    if (envelopes.length === 0) {
+    const segmentEnvelopes = segments.map((seg) => parseJsonEnvelopes(seg));
+    const totalEnvelopes = segmentEnvelopes.reduce((sum, list) => sum + list.length, 0);
+    const scanText = segments.join("\n");
+
+    if (totalEnvelopes === 0) {
       return parseJsonEnvelopeOutput(scanText);
     }
 
@@ -229,76 +316,116 @@ export class CursorAdapter extends CliAdapter {
     let tokensUsed: number | undefined;
     let resultText: string | undefined;
     let lastAssistantText: string | undefined;
+    const assistantDeltaChunks: string[] = [];
     let result: StructuredTaskResult | undefined;
     const deniedActions: string[] = [];
     let error: string | undefined;
     let sawSuccessResult = false;
+    let sawIgnoredStreamFrame = false;
 
-    for (const obj of envelopes) {
-      const sid = extractCursorSessionId(obj);
-      if (sid) sessionId = sid;
+    const flushAssistantDeltas = () => {
+      if (assistantDeltaChunks.length === 0) return;
+      const flushed = assistantDeltaChunks.join("").trim();
+      if (flushed) lastAssistantText = flushed;
+      assistantDeltaChunks.length = 0;
+    };
 
-      const u = extractTokensUsed(obj.usage);
-      if (u !== undefined) tokensUsed = u;
+    for (let segIdx = 0; segIdx < segmentEnvelopes.length; segIdx += 1) {
+      // Never concatenate unfinished incremental deltas across a stdout truncation gap.
+      if (segIdx > 0) assistantDeltaChunks.length = 0;
 
-      for (const label of extractDeniedActions(obj)) {
-        if (!deniedActions.includes(label)) {
-          deniedActions.push(label);
+      for (const obj of segmentEnvelopes[segIdx]!) {
+        const sid = extractCursorSessionId(obj);
+        if (sid) sessionId = sid;
+
+        const u = extractTokensUsed(obj.usage);
+        if (u !== undefined) tokensUsed = u;
+
+        for (const label of extractDeniedActions(obj)) {
+          if (!deniedActions.includes(label)) {
+            deniedActions.push(label);
+          }
         }
-      }
 
-      if (isStructuredTaskResult(obj.structured_output)) {
-        result = obj.structured_output;
-      } else if (isStructuredTaskResult(obj)) {
-        result = obj;
-      }
-
-      const type = typeof obj.type === "string" ? obj.type : undefined;
-      if (type === "assistant") {
-        const txt = extractAssistantMessageText(obj);
-        if (txt) lastAssistantText = txt;
-      } else if (type === "result") {
-        const currentResultText =
-          typeof obj.result === "string" && obj.result.trim()
-            ? obj.result.trim()
-            : undefined;
-        if (currentResultText) {
-          resultText = currentResultText;
+        if (isStructuredTaskResult(obj.structured_output)) {
+          result = obj.structured_output;
+        } else if (isStructuredTaskResult(obj)) {
+          result = obj;
         }
-        const envErr = extractExplicitEnvelopeError(obj, currentResultText);
-        if (envErr) {
-          error = envErr;
+
+        const type = typeof obj.type === "string" ? obj.type : undefined;
+        if (type === "thinking") {
+          // Unified grok 2.0 streams internal reasoning frames; never surface them as output or error.
+          sawIgnoredStreamFrame = true;
+          continue;
+        } else if (type === "assistant") {
+          if (typeof obj.timestamp_ms === "number") {
+            const chunk = extractAssistantDeltaText(obj);
+            if (chunk) assistantDeltaChunks.push(chunk);
+            if (hasAssistantToolUseBlock(obj)) flushAssistantDeltas();
+          } else {
+            const txt = extractAssistantMessageText(obj);
+            if (txt) {
+              lastAssistantText = txt;
+              assistantDeltaChunks.length = 0;
+            } else if (hasAssistantToolUseBlock(obj)) {
+              flushAssistantDeltas();
+            }
+          }
+        } else if (type === "result") {
+          const currentResultText =
+            typeof obj.result === "string" && obj.result.trim()
+              ? obj.result.trim()
+              : undefined;
+          if (currentResultText) {
+            resultText = currentResultText;
+          }
+          const envErr = extractExplicitEnvelopeError(obj, currentResultText);
+          if (envErr) {
+            error = envErr;
+            sawSuccessResult = false;
+          } else {
+            // A terminal non-error result event supersedes earlier transient errors.
+            error = undefined;
+            sawSuccessResult = true;
+          }
+        } else if (type === "tool_call" || type === "user" || type === "system") {
+          // Intermediate tool/system events (e.g., a failing test command during TDD)
+          // must not latch a fatal task error on their own.
+          sawIgnoredStreamFrame = true;
+          if (type === "tool_call" || type === "user") flushAssistantDeltas();
+          continue;
+        } else if (type === "error" || type === "turn.failed") {
+          error = extractExplicitEnvelopeError(obj);
           sawSuccessResult = false;
         } else {
-          // A terminal non-error result event supersedes earlier transient errors.
-          error = undefined;
-          sawSuccessResult = true;
-        }
-      } else if (type === "tool_call" || type === "user" || type === "system") {
-        // Intermediate tool/system events (e.g., a failing test command during TDD)
-        // must not latch a fatal task error on their own.
-        continue;
-      } else if (type === "error" || type === "turn.failed") {
-        error = extractExplicitEnvelopeError(obj);
-        sawSuccessResult = false;
-      } else {
-        const currentText =
-          (typeof obj.result === "string" && obj.result.trim()) ||
-          (typeof obj.response === "string" && obj.response.trim()) ||
-          undefined;
-        const envErr = !sawSuccessResult ? extractExplicitEnvelopeError(obj, currentText) : undefined;
-        if (envErr) {
-          error = envErr;
-        } else if (currentText) {
-          resultText = currentText;
+          const currentText =
+            (typeof obj.result === "string" && obj.result.trim()) ||
+            (typeof obj.response === "string" && obj.response.trim()) ||
+            (type === undefined && !sawSuccessResult && typeof obj.text === "string" && obj.text.trim()) ||
+            undefined;
+          const envErr = !sawSuccessResult ? extractExplicitEnvelopeError(obj, currentText) : undefined;
+          if (envErr) {
+            error = envErr;
+          } else if (type === undefined && currentText && !sawSuccessResult) {
+            resultText = currentText;
+          } else if (type !== undefined) {
+            sawIgnoredStreamFrame = true;
+          }
         }
       }
     }
 
+    const streamedAssistantText = assistantDeltaChunks.join("").trim() || undefined;
+    const assistantText = streamedAssistantText ?? lastAssistantText;
     const rawLastMessage =
       resultText ??
-      lastAssistantText ??
-      (error ? undefined : input.stdout.trim() || undefined);
+      assistantText ??
+      (error
+        ? undefined
+        : sawIgnoredStreamFrame
+          ? extractNonJsonDiagnosticText(scanText)
+          : input.stdout.trim() || undefined);
     if (!result && rawLastMessage) {
       result = tryParseStructuredFromText(rawLastMessage);
     }

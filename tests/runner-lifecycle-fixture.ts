@@ -128,6 +128,14 @@ export function createTempTracker() {
   return { makeTempDir, cleanupTempDirs };
 }
 
+export function isolatedDefaultConfig() {
+  const cfg = getDefaultConfig();
+  for (const executor of Object.values(cfg.executors)) {
+    executor.env = { ...executor.env, PATH: "" };
+  }
+  return cfg;
+}
+
 export function isolatedRunnerEnv(home: string): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env };
   env.HOME = home;

@@ -85,10 +85,12 @@ export function extractTokensUsed(usage: unknown, includeCache = true): number |
   if (!usage || typeof usage !== "object") return undefined;
   const { raw } = extractUsage({ usage });
   if (typeof raw.total_tokens === "number") return raw.total_tokens;
+  if (typeof raw.totalTokens === "number") return raw.totalTokens;
   return sumCounters(
-    raw.input_tokens, raw.output_tokens,
-    includeCache && raw.cache_creation_input_tokens,
-    includeCache && raw.cache_read_input_tokens,
+    raw.input_tokens ?? raw.inputTokens,
+    raw.output_tokens ?? raw.outputTokens,
+    includeCache && (raw.cache_creation_input_tokens ?? raw.cacheWriteInputTokens ?? raw.cacheWriteTokens),
+    includeCache && (raw.cache_read_input_tokens ?? raw.cacheReadInputTokens ?? raw.cacheReadTokens),
   );
 }
 
@@ -629,16 +631,48 @@ export interface BuildGitReviewPromptOptions {
   maxInlineBytes?: number;
 }
 
+function buildGitProbeEnv(env?: NodeJS.ProcessEnv): NodeJS.ProcessEnv | undefined {
+  if (!env) return undefined;
+  const pathEntries = Object.entries(env).filter(([key]) => key.toLowerCase() === "path");
+  let nonEmptyPath: string | undefined;
+  let hasEmptyPath = false;
+  for (const [, value] of pathEntries) {
+    if (typeof value === "string" && value.trim().length > 0) {
+      nonEmptyPath = value;
+    } else {
+      hasEmptyPath = true;
+    }
+  }
+  // Keep single non-empty PATH/Path entries untouched; normalize Windows mixed-casing or empty PATH overrides.
+  if (nonEmptyPath && !hasEmptyPath && pathEntries.length === 1) return env;
+  let hostPath = nonEmptyPath;
+  if (!hostPath) {
+    for (const [key, value] of Object.entries(process.env)) {
+      if (key.toLowerCase() === "path" && typeof value === "string" && value.trim().length > 0) {
+        hostPath = value;
+      }
+    }
+  }
+  if (!hostPath) return env;
+  const next: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(env)) {
+    if (key.toLowerCase() !== "path") next[key] = value;
+  }
+  next.PATH = hostPath;
+  return next;
+}
+
 /** Builds a read-only code review prompt for executors without a native review subcommand (or when honoring output schemas). */
 export function buildGitReviewPrompt(
   req: ReviewRequest,
   { env, noShell = false, maxInlineBytes = DEFAULT_MAX_INLINE_REVIEW_BYTES }: BuildGitReviewPromptOptions = {}
 ): string {
+  const gitEnv = buildGitProbeEnv(env);
   let targetClause: string;
   let inlineContext: string | undefined;
 
   if (req.base && noShell) {
-    const cleanEnv = stripGitLocationEnv(env ?? process.env);
+    const cleanEnv = stripGitLocationEnv(gitEnv ?? process.env);
     if (isGitRepository(req.cwd, cleanEnv)) {
       const options = { env: cleanEnv, maxDiffBytes: maxInlineBytes };
       let diff;
@@ -660,16 +694,16 @@ export function buildGitReviewPrompt(
       "--verify",
       "--end-of-options",
       `${req.base}^{commit}`,
-    ], env);
+    ], gitEnv);
     const mergeBase = baseCommit
-      ? tryResolveGitReviewRef(req.cwd, ["merge-base", baseCommit, "HEAD"], env)
+      ? tryResolveGitReviewRef(req.cwd, ["merge-base", baseCommit, "HEAD"], gitEnv)
       : null;
     if (mergeBase) {
       targetClause = `Review all changes relative to merge-base ${mergeBase} (base "${req.base}") by inspecting committed changes (git diff ${mergeBase}..HEAD), staged changes (git diff --cached), unstaged changes (git diff), and untracked files (git status) separately.`;
     } else if (baseCommit) {
       targetClause = `Review all changes relative to base commit ${baseCommit} (base "${req.base}"; no common merge-base was found — verify fetched history if shallow/diverged) by inspecting committed changes (git diff ${baseCommit}..HEAD), staged changes (git diff --cached), unstaged changes (git diff), and untracked files (git status) separately.`;
     } else {
-      if (isGitRepository(req.cwd, env)) {
+      if (isGitRepository(req.cwd, gitEnv)) {
         throw new Error(`Failed to resolve Git base ref "${req.base}" in "${req.cwd}".`);
       }
       const quotedBase = shellSingleQuote(req.base);
@@ -681,21 +715,21 @@ export function buildGitReviewPrompt(
       "--verify",
       "--end-of-options",
       `${req.commit}^{commit}`,
-    ], env);
+    ], gitEnv);
     if (commitSha) {
       if (noShell) {
         targetClause = `Review the changes introduced by commit ${commitSha}.`;
         inlineContext = collectInlineGitReviewContext(
           req.cwd,
           { kind: "commit", sha: commitSha },
-          env,
+          gitEnv,
           maxInlineBytes
         );
       } else {
         targetClause = `Review the changes introduced by commit ${commitSha} (e.g. git show ${commitSha}).`;
       }
     } else {
-      if (isGitRepository(req.cwd, env)) {
+      if (isGitRepository(req.cwd, gitEnv)) {
         throw new Error(`Failed to resolve Git commit ref "${req.commit}" in "${req.cwd}".`);
       }
       if (noShell) {
@@ -707,11 +741,11 @@ export function buildGitReviewPrompt(
     }
   } else if (noShell) {
     targetClause = "Review all uncommitted changes (staged, unstaged, and untracked files).";
-    if (isGitRepository(req.cwd, env)) {
+    if (isGitRepository(req.cwd, gitEnv)) {
       inlineContext = collectInlineGitReviewContext(
         req.cwd,
         { kind: "uncommitted" },
-        env,
+        gitEnv,
         maxInlineBytes
       );
     }

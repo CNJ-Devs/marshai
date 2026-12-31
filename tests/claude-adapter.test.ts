@@ -12,6 +12,8 @@ const profile: ExecutorProfileConfig = {
   sandbox: "workspace-write",
   useOutputSchema: true,
   extraArgs: ["--effort", "high"],
+  // Isolate synthetic unit specs from host-installed claude CLI binaries on PATH.
+  env: { PATH: "" },
 };
 
 const paths: TaskPaths = {
@@ -57,7 +59,7 @@ describe("ClaudeAdapter", () => {
   it("maps all sandbox modes and forwards profile env", () => {
     const profileWithEnv: ExecutorProfileConfig = {
       ...profile,
-      env: { CLAUDE_CONFIG_DIR: "/tmp/claude-alt" },
+      env: { ...profile.env, CLAUDE_CONFIG_DIR: "/tmp/claude-alt" },
     };
 
     const rwSpec = adapter.buildRunSpec(

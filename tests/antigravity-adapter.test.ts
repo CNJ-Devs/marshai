@@ -12,6 +12,8 @@ const profile: ExecutorProfileConfig = {
   model: "example-model",
   sandbox: "workspace-write",
   useOutputSchema: true,
+  // Isolate synthetic unit specs from host-installed agy CLI binaries on PATH.
+  env: { PATH: "" },
 };
 
 const paths: TaskPaths = {
@@ -56,7 +58,7 @@ describe("AntigravityAdapter", () => {
   it("maps workspace-write and danger-full-access modes, forwards env, and builds resume/review specs", () => {
     const profileWithEnv: ExecutorProfileConfig = {
       ...profile,
-      env: { ANTIGRAVITY_HOME: "/tmp/agy-alt" },
+      env: { ...profile.env, ANTIGRAVITY_HOME: "/tmp/agy-alt" },
     };
 
     const rwSpec = adapter.buildRunSpec(
@@ -158,6 +160,7 @@ describe("AntigravityAdapter", () => {
       enabled: true,
       command: "nonexistent-agy-test-bin",
       useOutputSchema: false,
+      env: { PATH: "" },
     };
     const inheritSpec = adapter.buildResumeSpec(
       { cwd: "/repo", sessionId: "conv-1", prompt: "Follow up" },

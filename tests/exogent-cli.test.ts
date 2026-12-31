@@ -43,7 +43,7 @@ describe("Exogent CLI compatibility", () => {
       effort: "low" as const, useOutputSchema: false,
     };
     const profile = {
-      command: "launcher", enabled: true,
+      command: "launcher", enabled: true, env: { PATH: "" },
       extraArgs: ["--effort", "--effort=high", "--model", "legacy", "--", "--effort=tail"],
     };
     const claude = getAdapter("claude").buildResumeSpec(req, { ...profile, adapter: "claude" }, paths);
@@ -98,7 +98,7 @@ describe("Exogent CLI compatibility", () => {
       const file = path.join(dir, "schema.json");
       fs.writeFileSync(file, "false\n");
       const adapter = new ClaudeAdapter(file);
-      const profile = { adapter: "claude" as const, command: "claude", enabled: true };
+      const profile = { adapter: "claude" as const, command: "claude", enabled: true, env: { PATH: "" } };
       const req = { cwd: dir, prompt: "test" };
       const { args } = adapter.buildRunSpec(req, profile, paths);
       expect(args.slice(-2)).toEqual(["--json-schema", "false"]);

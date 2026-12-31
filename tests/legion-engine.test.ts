@@ -8,7 +8,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { getDefaultConfig, saveConfig } from "../src/config.js";
+import { saveConfig } from "../src/config.js";
 import { TaskRunner } from "../src/runner.js";
 import { getTaskPaths, listTasks } from "../src/store.js";
 import { LegionEngine } from "../src/legion/engine.js";
@@ -17,7 +17,7 @@ import { MarshaiDashboardService } from "../src/ui/service.js";
 import { assertSafeLegionId, getLegionPaths, listLegions, saveLegion } from "../src/legion/store.js";
 import { removeManagedWorktreeSafe } from "../src/worktree.js";
 import type { SpawnFn } from "../src/types.js";
-import { initRepo } from "./runner-lifecycle-fixture.js";
+import { initRepo, isolatedDefaultConfig } from "./runner-lifecycle-fixture.js";
 
 const tempDirs: string[] = [];
 
@@ -128,7 +128,7 @@ describe("LegionEngine & store safety", () => {
   it("applies Commander settings without changing worker activity across monitor and dashboard reads", async () => {
     const home = makeTempDir();
     const configPath = path.join(home, "config.json");
-    saveConfig(getDefaultConfig(), configPath);
+    saveConfig(isolatedDefaultConfig(), configPath);
     const child = new FakeChildProcess();
     const runner = new TaskRunner({
       marshaiHome: home, configPath,
@@ -229,7 +229,7 @@ describe("LegionEngine & store safety", () => {
   it("monitors the current log while a long add wait is pending, ignoring runner timer ticks", async () => {
     const home = makeTempDir();
     const configPath = path.join(home, "config.json");
-    saveConfig(getDefaultConfig(), configPath);
+    saveConfig(isolatedDefaultConfig(), configPath);
     const child = new FakeChildProcess();
     const runner = new TaskRunner({
       marshaiHome: home, configPath, spawnFn: () => child as unknown as ChildProcess,
@@ -283,7 +283,7 @@ describe("LegionEngine & store safety", () => {
 
   it("preserves partial edits during dispatch and lets a waiting worker be configured without waking it", async () => {
     const home = makeTempDir();
-    saveConfig(getDefaultConfig(), path.join(home, "config.json"));
+    saveConfig(isolatedDefaultConfig(), path.join(home, "config.json"));
     const runner = new TaskRunner({ marshaiHome: home });
     const engine = new LegionEngine({ marshaiHome: home, runner });
     const { legion: { legionId } } = engine.createLegion({ title: "Race", cwd: home });
@@ -325,7 +325,7 @@ describe("LegionEngine & store safety", () => {
     fs.symlinkSync(outside, path.join(legionsRoot, "lgn_sym"));
 
     const configPath = path.join(home, "config.json");
-    saveConfig(getDefaultConfig(), configPath);
+    saveConfig(isolatedDefaultConfig(), configPath);
     const runner = new TaskRunner({ marshaiHome: home, configPath });
     const engine = new LegionEngine({ marshaiHome: home, configPath, runner });
     expect(() => engine.getStatus("lgn_sym")).toThrow(/symlink/i);
@@ -344,7 +344,7 @@ describe("LegionEngine & store safety", () => {
     const repo = makeTempDir("marshai-repo-");
     initGitRepo(repo);
     const configPath = path.join(home, "config.json");
-    saveConfig(getDefaultConfig(), configPath);
+    saveConfig(isolatedDefaultConfig(), configPath);
 
     const spawnedArgs: string[][] = [];
     const fakeSpawn: SpawnFn = (_cmd, args) => {
@@ -495,7 +495,7 @@ describe("LegionEngine & store safety", () => {
     const repo = makeTempDir("marshai-repo-dirty-");
     initGitRepo(repo);
     const configPath = path.join(home, "config.json");
-    saveConfig(getDefaultConfig(), configPath);
+    saveConfig(isolatedDefaultConfig(), configPath);
 
     const fakeSpawn: SpawnFn = () => {
       const child = new FakeChildProcess();
@@ -548,7 +548,7 @@ describe("LegionEngine & store safety", () => {
     const repo = makeTempDir("marshai-repo-hardened-");
     initGitRepo(repo);
     const configPath = path.join(home, "config.json");
-    saveConfig(getDefaultConfig(), configPath);
+    saveConfig(isolatedDefaultConfig(), configPath);
 
     const capturedPrompts: string[] = [];
     const capturedEnvs: NodeJS.ProcessEnv[] = [];

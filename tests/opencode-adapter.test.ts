@@ -15,6 +15,8 @@ const profile: ExecutorProfileConfig = {
   model: "openai/gpt-5",
   sandbox: "workspace-write",
   useOutputSchema: true,
+  // Isolate synthetic unit specs from host-installed opencode CLI binaries on PATH.
+  env: { PATH: "" },
 };
 
 const paths: TaskPaths = {
