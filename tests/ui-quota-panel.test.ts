@@ -4,7 +4,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "../ui/src/App";
 import { createDashboardClient, type DashboardClient } from "../ui/src/client";
-import { QuotaControl } from "../ui/src/components/QuotaPanel";
+import { formatResetCountdown, QuotaControl } from "../ui/src/components/QuotaPanel";
 import type { DashboardQuotasResponse, ExecutorQuotaEntry } from "../ui/src/types";
 import { mockMcpHost } from "./ui-mcp-host";
 
@@ -240,7 +240,21 @@ function makeMockAppClient(getQuotasImpl: DashboardClient["getQuotas"]): Dashboa
       legions: [],
     })),
     getLegionOverview: vi.fn(async () => ({ counts })),
-    getExecutors: vi.fn(async () => ({ executors: [], default_executor: "codex" })),
+    getExecutors: vi.fn(async () => ({
+      server: { version: "0.4.1", entrypoint: "", package_root: "", stale: false },
+      strategy: { name: "edd", definition_path: null, workspace_path: null, installed: false },
+      executors: [],
+      default_executor: "codex",
+    })),
+    getStats: vi.fn(async () => ({
+      summary: { total_tasks: 0, by_status: {}, by_kind: {}, duration_ms: {}, tokens: {}, reviews: {}, worktrees: {} },
+      by_executor: [],
+    })),
+    listCommanders: vi.fn(async () => ({
+      generated_at: new Date(FIXED_NOW).toISOString(),
+      server_mode: "http",
+      commanders: [],
+    })),
     getQuotas: getQuotasImpl,
   } as unknown as DashboardClient;
 }
@@ -532,5 +546,296 @@ describe("QuotaControl & App Topbar Quota Panel UI", () => {
     } finally {
       mcpClient.dispose();
     }
+  });
+
+  it("queues a follow-up forced probe when liveCount drops while a forced probe is already in flight (P1-1)", async () => {
+    const okPayload = makeQuotasPayload([
+      {
+        key: "codex",
+        adapter: "codex",
+        display_name: "Codex",
+        command: "codex",
+        isolated: false,
+        executors: ["codex"],
+        result: {
+          adapter: "codex",
+          status: "ok",
+          kind: "quota",
+          checkedAt: new Date(FIXED_NOW).toISOString(),
+          windows: [{ id: "5h", label: "5h", usedPercent: 30, remainingPercent: 70 }],
+        },
+      },
+    ]);
+    const exhaustedPayload = makeQuotasPayload([
+      {
+        key: "codex",
+        adapter: "codex",
+        display_name: "Codex",
+        command: "codex",
+        isolated: false,
+        executors: ["codex"],
+        result: {
+          adapter: "codex",
+          status: "ok",
+          kind: "quota",
+          checkedAt: new Date(FIXED_NOW).toISOString(),
+          exhausted: true,
+          windows: [{ id: "5h", label: "5h", usedPercent: 100, remainingPercent: 0 }],
+        },
+      },
+    ]);
+
+    let resolveProbe2!: (val: DashboardQuotasResponse) => void;
+    const probe2Promise = new Promise<DashboardQuotasResponse>((resolve) => {
+      resolveProbe2 = resolve;
+    });
+    let resolveProbe3!: (val: DashboardQuotasResponse) => void;
+    const probe3Promise = new Promise<DashboardQuotasResponse>((resolve) => {
+      resolveProbe3 = resolve;
+    });
+
+    const getQuotas = vi
+      .fn<DashboardClient["getQuotas"]>()
+      .mockResolvedValueOnce(okPayload)
+      .mockImplementationOnce(() => probe2Promise)
+      .mockImplementationOnce(() => probe3Promise);
+    const client = makeMockAppClient(getQuotas);
+
+    // Probe 1 on mount
+    await act(async () => {
+      root.render(createElement(QuotaControl, { client, liveCount: 2 }));
+    });
+    const trigger = container.querySelector<HTMLButtonElement>(".quota-trigger-pill")!;
+    expect(getQuotas).toHaveBeenCalledTimes(1);
+    expect(trigger.classList.contains("severity-ok")).toBe(true);
+
+    // Drop 2 -> 1 triggers probe 2 (forced, deferred)
+    await act(async () => {
+      root.render(createElement(QuotaControl, { client, liveCount: 1 }));
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(300);
+    });
+    expect(getQuotas).toHaveBeenCalledTimes(2);
+    expect(getQuotas).toHaveBeenLastCalledWith({ force: true });
+
+    // While probe 2 is STILL pending, drop 1 -> 0 queues a pending follow-up force refresh
+    await act(async () => {
+      root.render(createElement(QuotaControl, { client, liveCount: 0 }));
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(300);
+    });
+    expect(getQuotas).toHaveBeenCalledTimes(2);
+
+    // Completing probe 2 immediately launches probe 3
+    await act(async () => {
+      resolveProbe2(okPayload);
+      await Promise.resolve();
+    });
+    expect(getQuotas).toHaveBeenCalledTimes(3);
+    expect(getQuotas).toHaveBeenLastCalledWith({ force: true });
+    expect(trigger.classList.contains("severity-ok")).toBe(true);
+
+    // Completing probe 3 transitions the topbar trigger to severity-err
+    await act(async () => {
+      resolveProbe3(exhaustedPayload);
+      await Promise.resolve();
+    });
+    expect(trigger.classList.contains("severity-err")).toBe(true);
+  });
+
+  it("distinguishes partial exhaustion, hides redundant single group title, aligns 80/95% bar tones, renders plan_only credits, hides zero credits, preserves non-ISO resetsAt, and keys duplicate OpenCode models cleanly (P2-4, P2-9, P2-10, P2-11, P2-12)", async () => {
+    const consoleErr = vi.spyOn(console, "error").mockImplementation(() => undefined);
+
+    expect(formatResetCountdown("Jan 5, 3:00 PM", FIXED_NOW)).toEqual({
+      label: "Resets Jan 5, 3:00 PM",
+      exactTitle: "Jan 5, 3:00 PM",
+    });
+    expect(formatResetCountdown("Resets next Monday", FIXED_NOW)).toEqual({
+      label: "Resets next Monday",
+      exactTitle: "Resets next Monday",
+    });
+
+    const entries: ExecutorQuotaEntry[] = [
+      {
+        key: "antigravity",
+        adapter: "antigravity",
+        display_name: "Antigravity",
+        command: "agy",
+        isolated: false,
+        executors: ["antigravity"],
+        result: {
+          adapter: "antigravity",
+          status: "ok",
+          kind: "quota",
+          checkedAt: new Date(FIXED_NOW).toISOString(),
+          exhausted: false,
+          windows: [
+            { id: "gem", label: "Gemini 3 Pro", group: "Gemini Models", usedPercent: 10, remainingPercent: 90 },
+            { id: "cld", label: "Claude Sonnet", group: "Claude and GPT models", usedPercent: 100, remainingPercent: 0 },
+          ],
+        },
+      },
+      {
+        key: "codex",
+        adapter: "codex",
+        display_name: "Codex",
+        command: "codex",
+        isolated: false,
+        executors: ["codex"],
+        result: {
+          adapter: "codex",
+          status: "ok",
+          kind: "quota",
+          checkedAt: new Date(FIXED_NOW).toISOString(),
+          windows: [
+            { id: "w72", label: "5-hour limit", group: "codex", usedPercent: 72, remainingPercent: 28, resetsAt: "Jan 5, 3:00 PM" },
+            { id: "w84", label: "Weekly limit", group: "codex", usedPercent: 84, remainingPercent: 16 },
+            { id: "w96", label: "Monthly limit", group: "codex", usedPercent: 96, remainingPercent: 4 },
+          ],
+          credits: { hasCredits: false, unlimited: false, balance: "0" },
+        },
+      },
+      {
+        key: "claude",
+        adapter: "claude",
+        display_name: "Claude Code",
+        command: "claude",
+        isolated: false,
+        executors: ["claude"],
+        result: {
+          adapter: "claude",
+          status: "ok",
+          kind: "plan_only",
+          checkedAt: new Date(FIXED_NOW).toISOString(),
+          plan: "Max",
+          windows: [],
+          credits: { hasCredits: true, unlimited: false, balance: "18.5" },
+          note: "Plan detected.",
+        },
+      },
+      {
+        key: "opencode",
+        adapter: "opencode",
+        display_name: "OpenCode",
+        command: "opencode",
+        isolated: false,
+        executors: ["opencode"],
+        result: {
+          adapter: "opencode",
+          status: "ok",
+          kind: "usage_stats",
+          checkedAt: new Date(FIXED_NOW).toISOString(),
+          windows: [],
+          usageStats: {
+            periodDays: 7,
+            sessions: 4,
+            prompts: 19,
+            models: [
+              { provider: "openai", id: "gpt-5", costUsd: 1.25 },
+              { provider: "openrouter", id: "gpt-5", costUsd: 0.75 },
+            ],
+          },
+        },
+      },
+    ];
+
+    const getQuotas = vi.fn(async () => makeQuotasPayload(entries));
+    const client = makeMockAppClient(getQuotas);
+    await act(async () => {
+      root.render(createElement(QuotaControl, { client, liveCount: 0 }));
+    });
+    const trigger = container.querySelector<HTMLButtonElement>(".quota-trigger-pill")!;
+    expect(trigger.classList.contains("severity-err")).toBe(true);
+
+    await act(async () => {
+      trigger.click();
+    });
+
+    const panel = container.querySelector("#marshai-quota-panel")!;
+    const agyCard = panel.querySelector('[data-quota-key="antigravity"]')!;
+    expect(agyCard.classList.contains("is-exhausted")).toBe(true);
+    expect(agyCard.querySelector(".quota-card-status")?.textContent).toContain("Partially exhausted");
+    expect(agyCard.querySelectorAll(".quota-group-title")).toHaveLength(2);
+
+    const codexCard = panel.querySelector('[data-quota-key="codex"]')!;
+    // Redundant single group matching adapter ("codex") is hidden
+    expect(codexCard.querySelector(".quota-group-title")).toBeNull();
+    // Bar tone alignment: 72% -> ok, 84% -> warn, 96% -> err
+    const barFills = [...codexCard.querySelectorAll(".quota-bar-fill")];
+    expect(barFills[0]!.classList.contains("tone-ok")).toBe(true);
+    expect(barFills[1]!.classList.contains("tone-warn")).toBe(true);
+    expect(barFills[2]!.classList.contains("tone-err")).toBe(true);
+    // Non-ISO resetsAt displayed verbatim
+    expect(codexCard.textContent).toContain("Resets Jan 5, 3:00 PM");
+    expect(codexCard.textContent).not.toContain("Resets soon");
+    // Empty/zero credits omitted
+    expect(codexCard.querySelector(".quota-credits")).toBeNull();
+
+    // Plan-only credits rendered
+    const claudeCard = panel.querySelector('[data-quota-key="claude"]')!;
+    expect(claudeCard.querySelector(".quota-credits")?.textContent).toBe("Credits: $18.50");
+
+    // Duplicate model IDs across distinct providers render cleanly without React key warnings
+    const ocCard = panel.querySelector('[data-quota-key="opencode"]')!;
+    const modelIds = [...ocCard.querySelectorAll(".quota-model-id")].map((el) => el.textContent);
+    expect(modelIds).toEqual(["openai/gpt-5", "openrouter/gpt-5"]);
+    expect(consoleErr).not.toHaveBeenCalled();
+  });
+
+  it("does not trigger spurious quota refreshes when switching topbar views in App (P2-8)", async () => {
+    const getQuotas = vi.fn(async () => makeQuotasPayload([]));
+    const client = makeMockAppClient(getQuotas);
+    // Simulate a Commanders view with active items vs Legions/Tasks with 0 running
+    vi.mocked(client.listCommanders).mockResolvedValue({
+      generated_at: new Date(FIXED_NOW).toISOString(),
+      server_mode: "http",
+      commanders: [
+        {
+          id: "cmd_1",
+          is_current: true,
+          mission_ids: ["lgn_1"],
+          wargame_ids: [],
+          standalone_task_ids: [],
+          missions: 1,
+          wargames: 0,
+          standalone_tasks: 0,
+          active_missions: 1,
+          active_wargames: 0,
+          active_standalone_tasks: 0,
+          waiting_for_human_count: 0,
+          stalls_count: 0,
+        },
+      ],
+    });
+
+    await act(async () => {
+      root.render(createElement(App, { client }));
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1);
+    });
+    expect(getQuotas).toHaveBeenCalledTimes(1);
+
+    const clickTab = async (name: string) => {
+      const tab = [...container.querySelectorAll<HTMLButtonElement>(".topbar-tabs button")].find((b) =>
+        b.textContent?.includes(name)
+      )!;
+      expect(tab, name).toBeDefined();
+      await act(async () => {
+        tab.click();
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(350);
+      });
+    };
+
+    await clickTab("Commanders");
+    await clickTab("Tasks");
+    await clickTab("Stats");
+    await clickTab("Legions");
+
+    expect(getQuotas).toHaveBeenCalledTimes(1);
   });
 });

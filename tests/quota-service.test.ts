@@ -11,7 +11,7 @@ import type { QuotaProbeResult } from "exogent/adapters";
 import { probeQuotasForProfiles, type QuotaProbeFn } from "../src/adapters/index.js";
 import { getDefaultConfig, loadConfig, saveConfig } from "../src/config.js";
 import { READ_ONLY_ANNOTATIONS } from "../src/hosts/primitives.js";
-import { prepareIsolatedSignIn } from "../src/isolation.js";
+import { isGrokBuildCommand, prepareIsolatedSignIn } from "../src/isolation.js";
 import { TaskRunner } from "../src/runner.js";
 import { inspectServerRuntime } from "../src/runtime.js";
 import { createMarshaiServer } from "../src/server.js";
@@ -30,7 +30,8 @@ afterEach(() => {
 
 function httpGetJson(
   port: number,
-  reqPath: string
+  reqPath: string,
+  extraHeaders?: Record<string, string>
 ): Promise<{ status: number; body: Record<string, unknown> }> {
   return new Promise((resolve, reject) => {
     const req = http.request(
@@ -39,7 +40,10 @@ function httpGetJson(
         port,
         path: reqPath,
         method: "GET",
-        headers: { Host: `127.0.0.1:${port}` },
+        headers: {
+          Host: `127.0.0.1:${port}`,
+          ...extraHeaders,
+        },
       },
       (res) => {
         const chunks: Buffer[] = [];
@@ -419,6 +423,150 @@ describe("Backend Quota Probing (probeQuotasForProfiles)", () => {
       worst_used_percent: 100,
     });
   });
+
+  it("isolates host-workspace preflight errors per profile without rejecting sibling providers (P2-1)", async () => {
+    const brokenProfile: ExecutorProfileConfig = {
+      adapter: "cursor",
+      enabled: true,
+      command: "/bin/cursor-agent",
+    };
+    Object.defineProperty(brokenProfile, "env", {
+      enumerable: true,
+      get() {
+        throw Object.assign(new Error("EACCES: permission denied"), { code: "EACCES" });
+      },
+    });
+
+    const probeQuotaFn = vi.fn<QuotaProbeFn>(async (adapter) => makeQuotaResult(adapter));
+    const res = await probeQuotasForProfiles(
+      {
+        broken: brokenProfile,
+        codex: { adapter: "codex", enabled: true, command: "/bin/codex" },
+      },
+      { probeQuotaFn }
+    );
+
+    expect(probeQuotaFn).toHaveBeenCalledTimes(1);
+    const byKey = new Map(res.entries.map((e) => [e.key, e]));
+    expect(byKey.get("cursor")?.result).toMatchObject({
+      status: "error",
+      error: "EACCES: permission denied",
+      windows: [],
+    });
+    expect(byKey.get("codex")?.result).toMatchObject({
+      status: "ok",
+      kind: "quota",
+    });
+    expect(res.summary).toMatchObject({ total: 2, ok: 1, unavailable: 1 });
+  });
+
+  it("detects Grok Build via symlink realpath and grokbuild binary while staying hermetic on custom PATH (P2-5)", async () => {
+    const tmp = fs.realpathSync.native(makeTempDir("marshai-grok-realpath-"));
+    const grokStoreDir = path.join(tmp, ".grok", "bin");
+    const shimBinDir = path.join(tmp, "bin");
+    const plainCursorDir = path.join(tmp, "cursor-bin");
+    fs.mkdirSync(grokStoreDir, { recursive: true });
+    fs.mkdirSync(shimBinDir, { recursive: true });
+    fs.mkdirSync(plainCursorDir, { recursive: true });
+
+    const realGrokHost = path.join(grokStoreDir, "agent-host");
+    fs.writeFileSync(realGrokHost, "#!/bin/sh\n", { mode: 0o755 });
+    const symlinkedCursorAgent = path.join(shimBinDir, "cursor-agent");
+    fs.symlinkSync(realGrokHost, symlinkedCursorAgent);
+
+    const realCursorAgent = path.join(plainCursorDir, "cursor-agent");
+    fs.writeFileSync(realCursorAgent, "#!/bin/sh\n", { mode: 0o755 });
+
+    expect(isGrokBuildCommand(symlinkedCursorAgent)).toBe(true);
+    expect(isGrokBuildCommand("cursor-agent", { PATH: shimBinDir })).toBe(true);
+    expect(isGrokBuildCommand("grokbuild", { PATH: "" })).toBe(true);
+    expect(isGrokBuildCommand("/Users/grok/bin/agent", { PATH: "" })).toBe(false);
+    expect(isGrokBuildCommand(realCursorAgent, { PATH: plainCursorDir })).toBe(false);
+
+    const probeQuotaFn: QuotaProbeFn = async (adapter) => makeQuotaResult(adapter);
+    const res = await probeQuotasForProfiles(
+      {
+        "cursor-via-symlink": {
+          adapter: "cursor",
+          enabled: true,
+          command: symlinkedCursorAgent,
+        },
+        "cursor-via-path": {
+          adapter: "cursor",
+          enabled: true,
+          command: "cursor-agent",
+          env: { PATH: shimBinDir },
+        },
+        grokbuild: {
+          adapter: "cursor",
+          enabled: true,
+          command: "/opt/bin/grokbuild",
+        },
+        "plain-cursor": {
+          adapter: "cursor",
+          enabled: true,
+          command: "cursor-agent",
+          env: { PATH: plainCursorDir },
+        },
+      },
+      { probeQuotaFn }
+    );
+
+    const byExec = new Map(res.entries.map((e) => [e.executors[0]!, e]));
+    expect(byExec.get("cursor-via-symlink")?.display_name).toBe("Grok Build");
+    expect(byExec.get("cursor-via-path")?.display_name).toBe("Grok Build");
+    expect(byExec.get("grokbuild")?.display_name).toBe("Grok Build");
+    expect(byExec.get("plain-cursor")?.display_name).toBe("Cursor");
+  });
+
+  it("keeps distinct custom and isolated ACP profiles separate without merging cards (P2-6)", async () => {
+    const home = fs.realpathSync.native(makeTempDir("marshai-quota-custom-acp-"));
+    vi.stubEnv("MARSHAI_HOME", home);
+
+    const probeQuotaFn = vi.fn<QuotaProbeFn>(async (adapter) => makeQuotaResult(adapter));
+    const res = await probeQuotasForProfiles(
+      {
+        "tool-alpha": {
+          adapter: "custom",
+          enabled: true,
+          command: "npx",
+          runArgs: ["tool-alpha", "{{prompt}}"],
+        },
+        "tool-beta": {
+          adapter: "custom",
+          enabled: true,
+          command: "npx",
+          runArgs: ["tool-beta", "{{prompt}}"],
+        },
+        "acp-work": {
+          adapter: "acp",
+          enabled: true,
+          command: "acp-cli",
+          trustProfile: "isolated-app",
+          profileDir: path.join(home, "profiles", "acp-work"),
+        },
+        "acp-personal": {
+          adapter: "acp",
+          enabled: true,
+          command: "acp-cli",
+          trustProfile: "isolated-app",
+          profileDir: path.join(home, "profiles", "acp-personal"),
+        },
+      },
+      { probeQuotaFn }
+    );
+
+    expect(probeQuotaFn).not.toHaveBeenCalled();
+    expect(res.entries).toHaveLength(4);
+    expect(res.entries.map((e) => e.display_name)).toEqual([
+      "tool-alpha",
+      "tool-beta",
+      "acp-work",
+      "acp-personal",
+    ]);
+    expect(res.entries.every((e) => e.executors.length === 1)).toBe(true);
+    expect(new Set(res.entries.map((e) => e.key)).size).toBe(4);
+  });
 });
 
 describe("MarshaiDashboardService.getQuotas caching, coalescing, HTTP & MCP App wiring", () => {
@@ -629,6 +777,33 @@ describe("MarshaiDashboardService.getQuotas caching, coalescing, HTTP & MCP App 
       expect(r4.body.cached).toBe(false);
       expect((r4.body.summary as { worst_used_percent: number }).worst_used_percent).toBe(30);
 
+      // P2-7: Block cross-site GET /api/quotas?force=true without invoking probeQuotaFn
+      const callsBeforeCrossSite = callNum;
+      const crossSiteFetch = await httpGetJson(running.port, "/api/quotas?force=true", {
+        "Sec-Fetch-Site": "cross-site",
+      });
+      expect(crossSiteFetch.status).toBe(403);
+      expect(crossSiteFetch.body.error).toBe("Forbidden cross-origin quota request.");
+
+      const evilOrigin = await httpGetJson(running.port, "/api/quotas?force=true", {
+        Origin: "https://evil.example",
+      });
+      expect(evilOrigin.status).toBe(403);
+
+      const wrongPortOrigin = await httpGetJson(running.port, "/api/quotas?force=true", {
+        Origin: `http://localhost:${running.port + 1}`,
+      });
+      expect(wrongPortOrigin.status).toBe(403);
+      expect(callNum).toBe(callsBeforeCrossSite);
+
+      // Same-origin browser request still succeeds
+      const sameOrigin = await httpGetJson(running.port, "/api/quotas", {
+        Origin: `http://127.0.0.1:${running.port}`,
+        "Sec-Fetch-Site": "same-origin",
+      });
+      expect(sameOrigin.status).toBe(200);
+      expect(sameOrigin.body.cached).toBe(true);
+
       // Antigravity Sidecar route handler also exposes /api/quotas
       const sidecarMod = await import("../plugins/antigravity/sidecars/dashboard/main.mjs");
       const routes = sidecarMod.buildRouteHandlers(service);
@@ -675,6 +850,15 @@ describe("MarshaiDashboardService.getQuotas caching, coalescing, HTTP & MCP App 
     };
 
     const runner = new TaskRunner({ marshaiHome: home, configPath, spawnFn: fakeSpawn });
+    const unsubSpies: Array<ReturnType<typeof vi.fn>> = [];
+    const origAddListener = runner.addTerminalListener.bind(runner);
+    vi.spyOn(runner, "addTerminalListener").mockImplementation((listener) => {
+      const realUnsub = origAddListener(listener);
+      const wrappedUnsub = vi.fn(() => realUnsub());
+      unsubSpies.push(wrappedUnsub);
+      return wrappedUnsub;
+    });
+
     const server = createMarshaiServer({
       marshaiHome: home,
       configPath,
@@ -730,6 +914,12 @@ describe("MarshaiDashboardService.getQuotas caching, coalescing, HTTP & MCP App 
     } finally {
       await client.close();
       await server.close();
+    }
+
+    // P2-12: Closing the server cleanly unsubscribes all TaskRunner terminal listeners (including quota invalidation).
+    expect(unsubSpies.length).toBeGreaterThanOrEqual(2);
+    for (const unsub of unsubSpies) {
+      expect(unsub).toHaveBeenCalledTimes(1);
     }
   });
 });

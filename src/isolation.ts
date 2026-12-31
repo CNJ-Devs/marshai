@@ -7,44 +7,80 @@ import { createSession } from "exogent/session";
 import type { ExecutorProfileConfig } from "./types.js";
 import { isolationConfig } from "./config.js";
 
-function isCursorOrGrokBuildAgentCommand(
+function expandCommandPaths(
   command: string,
-  env?: Record<string, string>
-): boolean {
+  env?: NodeJS.ProcessEnv,
+  includeRawBare = false
+): string[] {
   const candidates: string[] = [];
   if (command.includes("/") || command.includes("\\")) {
     candidates.push(command);
   } else {
-    const resolved = resolveExecutablePath(
-      command,
-      env ? { ...process.env, ...env } : process.env
-    );
+    const resolved = resolveExecutablePath(command, env);
     if (resolved) candidates.push(resolved);
+    if (includeRawBare) candidates.push(command);
   }
+  const seen = new Set<string>();
+  const expanded: string[] = [];
   for (const candidate of candidates) {
-    const paths = [candidate];
+    if (!seen.has(candidate)) {
+      seen.add(candidate);
+      expanded.push(candidate);
+    }
     try {
       const real = fs.realpathSync.native(candidate);
-      if (real !== candidate) paths.push(real);
+      if (!seen.has(real)) {
+        seen.add(real);
+        expanded.push(real);
+      }
     } catch {
       // Keep original path when realpath cannot resolve.
     }
-    for (const p of paths) {
-      const normalized = p.replaceAll("\\", "/").toLowerCase();
-      const base = path.posix.basename(normalized).replace(/\.exe$/, "");
-      if (
-        base === "cursor-agent" ||
-        base === "cursor" ||
-        base === "grok" ||
-        base === "grok-build" ||
-        base === "grokbuild" ||
-        /(?:^|\/)\.grok\/bin\/(?:agent|agent-host|grok)(?:\.exe)?$/.test(normalized) ||
-        /(?:^|\/)(?:cursor-agent|grok[- ]?build|grokbuild|cursor)(?:\.app)?(?:\/|$)/.test(
-          normalized
-        )
-      ) {
-        return true;
-      }
+  }
+  return expanded;
+}
+
+/** Detects whether a cursor-family command resolves (directly or via symlink realpath) to Grok Build. */
+export function isGrokBuildCommand(
+  command: string,
+  env?: NodeJS.ProcessEnv
+): boolean {
+  for (const p of expandCommandPaths(command, env, true)) {
+    const normalized = p.replaceAll("\\", "/").toLowerCase();
+    const base = path.posix.basename(normalized).replace(/\.(?:cmd|exe|bat)$/i, "");
+    if (
+      base === "grok" ||
+      base.startsWith("grok-") ||
+      base === "grokbuild" ||
+      /(?:^|\/)\.grok\/bin\/(?:agent|agent-host|grok)(?:\.(?:cmd|exe|bat))?$/.test(normalized) ||
+      /(?:^|\/)(?:grok[- ]?build|grokbuild)(?:\.app)?(?:\/|$)/.test(normalized)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isCursorOrGrokBuildAgentCommand(
+  command: string,
+  env?: Record<string, string>
+): boolean {
+  const mergedEnv = env ? { ...process.env, ...env } : process.env;
+  for (const p of expandCommandPaths(command, mergedEnv, false)) {
+    const normalized = p.replaceAll("\\", "/").toLowerCase();
+    const base = path.posix.basename(normalized).replace(/\.(?:cmd|exe|bat)$/i, "");
+    if (
+      base === "cursor-agent" ||
+      base === "cursor" ||
+      base === "grok" ||
+      base.startsWith("grok-") ||
+      base === "grokbuild" ||
+      /(?:^|\/)\.grok\/bin\/(?:agent|agent-host|grok)(?:\.(?:cmd|exe|bat))?$/.test(normalized) ||
+      /(?:^|\/)(?:cursor-agent|grok[- ]?build|grokbuild|cursor)(?:\.app)?(?:\/|$)/.test(
+        normalized
+      )
+    ) {
+      return true;
     }
   }
   return false;

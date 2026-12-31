@@ -57,11 +57,18 @@ function resolveWindowPercents(win: QuotaWindow): {
 
 function entryQuotaState(entry: ExecutorQuotaEntry): {
   exhausted: boolean;
+  fullyExhausted: boolean;
+  partiallyExhausted: boolean;
   warning: boolean;
   maxUsed?: number;
 } {
   if (entry.result.status !== "ok" || entry.result.kind !== "quota") {
-    return { exhausted: false, warning: false };
+    return {
+      exhausted: false,
+      fullyExhausted: false,
+      partiallyExhausted: false,
+      warning: false,
+    };
   }
   let maxUsed: number | undefined;
   let winExhausted = false;
@@ -72,9 +79,13 @@ function entryQuotaState(entry: ExecutorQuotaEntry): {
       maxUsed = maxUsed === undefined ? usedPct : Math.max(maxUsed, usedPct);
     }
   }
-  const exhausted = entry.result.exhausted === true || winExhausted;
+  const fullyExhausted =
+    entry.result.exhausted === true ||
+    (entry.result.exhausted === undefined && winExhausted);
+  const partiallyExhausted = entry.result.exhausted === false && winExhausted;
+  const exhausted = fullyExhausted || partiallyExhausted;
   const warning = !exhausted && maxUsed !== undefined && maxUsed >= 80;
-  return { exhausted, warning, maxUsed };
+  return { exhausted, fullyExhausted, partiallyExhausted, warning, maxUsed };
 }
 
 function entrySortTier(entry: ExecutorQuotaEntry): number {
@@ -91,13 +102,29 @@ export function sortQuotaEntries(entries: readonly ExecutorQuotaEntry[]): Execut
     .map((item) => item.entry);
 }
 
+const STRICT_ISO_TIMESTAMP_RE =
+  /^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?$/i;
+
 export function formatResetCountdown(resetsAt: string | undefined, nowMs: number): {
   label: string;
   exactTitle: string;
 } | null {
   if (!resetsAt) return null;
-  const targetMs = Date.parse(resetsAt);
-  if (!Number.isFinite(targetMs)) return null;
+  const trimmed = resetsAt.trim();
+  if (!trimmed) return null;
+  if (!STRICT_ISO_TIMESTAMP_RE.test(trimmed)) {
+    return {
+      label: trimmed.toLowerCase().startsWith("resets") ? trimmed : `Resets ${trimmed}`,
+      exactTitle: trimmed,
+    };
+  }
+  const targetMs = Date.parse(trimmed);
+  if (!Number.isFinite(targetMs)) {
+    return {
+      label: trimmed.toLowerCase().startsWith("resets") ? trimmed : `Resets ${trimmed}`,
+      exactTitle: trimmed,
+    };
+  }
   const exactTitle = new Date(targetMs).toLocaleString();
   const diffMs = targetMs - nowMs;
   if (diffMs <= 0) {
@@ -123,6 +150,18 @@ export function formatResetCountdown(resetsAt: string | undefined, nowMs: number
     };
   }
   return { label: `Resets in ${mins}m`, exactTitle };
+}
+
+function hasDisplayableCredits(credits: QuotaCredits | undefined): credits is QuotaCredits {
+  if (!credits) return false;
+  if (credits.unlimited || credits.hasCredits) return true;
+  const raw = credits.balance?.trim();
+  if (!raw) return false;
+  if (/^\d+(?:\.\d+)?$/.test(raw)) {
+    const num = Number(raw);
+    return Number.isFinite(num) && num > 0;
+  }
+  return true;
 }
 
 function formatCreditsText(credits: QuotaCredits): string {
@@ -205,6 +244,7 @@ export const QuotaControl: React.FC<QuotaControlProps> = ({ client, liveCount })
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const dataRef = useRef<DashboardQuotasResponse | null>(null);
   const inFlightRef = useRef<{ seq: number; forced: boolean } | null>(null);
+  const pendingForceRef = useRef(false);
   const reqSeqRef = useRef(0);
   const mountedRef = useRef(true);
   const prevLiveCountRef = useRef<number | undefined>(liveCount);
@@ -214,6 +254,7 @@ export const QuotaControl: React.FC<QuotaControlProps> = ({ client, liveCount })
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      pendingForceRef.current = false;
       if (liveDropTimerRef.current !== null) {
         window.clearTimeout(liveDropTimerRef.current);
         liveDropTimerRef.current = null;
@@ -224,13 +265,18 @@ export const QuotaControl: React.FC<QuotaControlProps> = ({ client, liveCount })
   const fetchQuotas = useCallback(
     async (force = false) => {
       if (!client || typeof client.getQuotas !== "function") return;
-      if (inFlightRef.current && (!force || inFlightRef.current.forced)) {
-        return;
+      if (inFlightRef.current) {
+        if (!force) return;
+        if (inFlightRef.current.forced) {
+          pendingForceRef.current = true;
+          return;
+        }
       }
       const seq = ++reqSeqRef.current;
       inFlightRef.current = { seq, forced: force };
       if (!dataRef.current) setLoading(true);
       setRefreshing(true);
+      let shouldFollowUp = false;
       try {
         const res = await client.getQuotas(force ? { force: true } : undefined);
         if (!mountedRef.current || seq !== reqSeqRef.current) return;
@@ -244,9 +290,17 @@ export const QuotaControl: React.FC<QuotaControlProps> = ({ client, liveCount })
       } finally {
         if (mountedRef.current && inFlightRef.current?.seq === seq) {
           inFlightRef.current = null;
-          setLoading(false);
-          setRefreshing(false);
+          if (pendingForceRef.current) {
+            pendingForceRef.current = false;
+            shouldFollowUp = true;
+          } else {
+            setLoading(false);
+            setRefreshing(false);
+          }
         }
+      }
+      if (shouldFollowUp && mountedRef.current) {
+        void fetchQuotas(true);
       }
     },
     [client]
@@ -482,8 +536,11 @@ export const QuotaControl: React.FC<QuotaControlProps> = ({ client, liveCount })
                             )}
                           </div>
                           <div className="quota-card-status">
-                            {result.status === "ok" && result.kind === "quota" && state.exhausted && (
+                            {result.status === "ok" && result.kind === "quota" && state.fullyExhausted && (
                               <span className="quota-badge tone-err">Exhausted</span>
+                            )}
+                            {result.status === "ok" && result.kind === "quota" && state.partiallyExhausted && (
+                              <span className="quota-badge tone-err">Partially exhausted</span>
                             )}
                             {result.status === "ok" && result.kind === "quota" && state.warning && (
                               <span className="quota-badge tone-warn">Low</span>
@@ -519,74 +576,81 @@ export const QuotaControl: React.FC<QuotaControlProps> = ({ client, liveCount })
 
                         {result.status === "ok" && result.kind === "quota" && (
                           <div className="quota-windows">
-                            {windowGroups.map((group, gIdx) => (
-                              <div
-                                key={group.name ?? `group-${gIdx}`}
-                                className="quota-window-group"
-                              >
-                                {group.name && (
-                                  <div className="quota-group-title">{group.name}</div>
-                                )}
-                                {group.windows.map((win) => {
-                                  const { usedPct, remPct, exhausted } = resolveWindowPercents(win);
-                                  const barTone =
-                                    exhausted || (usedPct !== undefined && usedPct >= 90)
-                                      ? "err"
-                                      : usedPct !== undefined && usedPct >= 70
-                                        ? "warn"
-                                        : "ok";
-                                  const resetInfo = formatResetCountdown(win.resetsAt, nowMs);
-                                  return (
-                                    <div key={win.id} className="quota-window-row">
-                                      <div className="quota-window-meta">
-                                        <span className="quota-window-label">
-                                          {win.label || win.window || win.id}
-                                        </span>
-                                        <span
-                                          className={`quota-window-value mono tone-${barTone}`}
-                                          title={
-                                            usedPct !== undefined
-                                              ? `${formatPercent(usedPct)}% used`
-                                              : undefined
-                                          }
-                                        >
-                                          {exhausted
-                                            ? "Exhausted"
-                                            : remPct !== undefined
-                                              ? `${formatPercent(remPct)}% left`
-                                              : "—"}
-                                        </span>
-                                      </div>
-                                      {usedPct !== undefined && (
-                                        <div
-                                          className="quota-bar"
-                                          role="progressbar"
-                                          aria-valuenow={Math.round(usedPct)}
-                                          aria-valuemin={0}
-                                          aria-valuemax={100}
-                                          aria-label={`${win.label || win.id} used`}
-                                        >
+                            {windowGroups.map((group, gIdx) => {
+                              const hideGroupTitle =
+                                Boolean(group.name) &&
+                                windowGroups.length === 1 &&
+                                (group.name!.toLowerCase() === entry.adapter.toLowerCase() ||
+                                  group.name!.toLowerCase() === entry.display_name.toLowerCase());
+                              return (
+                                <div
+                                  key={group.name ?? `group-${gIdx}`}
+                                  className="quota-window-group"
+                                >
+                                  {group.name && !hideGroupTitle && (
+                                    <div className="quota-group-title">{group.name}</div>
+                                  )}
+                                  {group.windows.map((win) => {
+                                    const { usedPct, remPct, exhausted } = resolveWindowPercents(win);
+                                    const barTone =
+                                      exhausted || (usedPct !== undefined && usedPct >= 95)
+                                        ? "err"
+                                        : usedPct !== undefined && usedPct >= 80
+                                          ? "warn"
+                                          : "ok";
+                                    const resetInfo = formatResetCountdown(win.resetsAt, nowMs);
+                                    return (
+                                      <div key={win.id} className="quota-window-row">
+                                        <div className="quota-window-meta">
+                                          <span className="quota-window-label">
+                                            {win.label || win.window || win.id}
+                                          </span>
+                                          <span
+                                            className={`quota-window-value mono tone-${barTone}`}
+                                            title={
+                                              usedPct !== undefined
+                                                ? `${formatPercent(usedPct)}% used`
+                                                : undefined
+                                            }
+                                          >
+                                            {exhausted
+                                              ? "Exhausted"
+                                              : remPct !== undefined
+                                                ? `${formatPercent(remPct)}% left`
+                                                : "—"}
+                                          </span>
+                                        </div>
+                                        {usedPct !== undefined && (
                                           <div
-                                            className={`quota-bar-fill tone-${barTone}`}
-                                            style={{ width: `${usedPct}%` }}
-                                          />
-                                        </div>
-                                      )}
-                                      {resetInfo && (
-                                        <div
-                                          className="quota-window-reset muted xs"
-                                          title={resetInfo.exactTitle}
-                                        >
-                                          {resetInfo.label}
-                                        </div>
-                                      )}
-                                    </div>
-                                  );
-                                })}
-                              </div>
-                            ))}
+                                            className="quota-bar"
+                                            role="progressbar"
+                                            aria-valuenow={Math.round(usedPct)}
+                                            aria-valuemin={0}
+                                            aria-valuemax={100}
+                                            aria-label={`${win.label || win.id} used`}
+                                          >
+                                            <div
+                                              className={`quota-bar-fill tone-${barTone}`}
+                                              style={{ width: `${usedPct}%` }}
+                                            />
+                                          </div>
+                                        )}
+                                        {resetInfo && (
+                                          <div
+                                            className="quota-window-reset muted xs"
+                                            title={resetInfo.exactTitle}
+                                          >
+                                            {resetInfo.label}
+                                          </div>
+                                        )}
+                                      </div>
+                                    );
+                                  })}
+                                </div>
+                              );
+                            })}
 
-                            {result.credits && (
+                            {hasDisplayableCredits(result.credits) && (
                               <div className="quota-credits mono xs">
                                 {formatCreditsText(result.credits)}
                               </div>
@@ -599,10 +663,17 @@ export const QuotaControl: React.FC<QuotaControlProps> = ({ client, liveCount })
                         )}
 
                         {result.status === "ok" && result.kind === "plan_only" && (
-                          <div className="quota-note muted xs">
-                            {result.note ||
-                              "Subscription plan detected; CLI does not report remaining quota percentages."}
-                          </div>
+                          <>
+                            {hasDisplayableCredits(result.credits) && (
+                              <div className="quota-credits mono xs">
+                                {formatCreditsText(result.credits)}
+                              </div>
+                            )}
+                            <div className="quota-note muted xs">
+                              {result.note ||
+                                "Subscription plan detected; CLI does not report remaining quota percentages."}
+                            </div>
+                          </>
                         )}
 
                         {result.status === "ok" && result.kind === "usage_stats" && (
@@ -645,24 +716,36 @@ export const QuotaControl: React.FC<QuotaControlProps> = ({ client, liveCount })
                             )}
                             {result.usageStats?.models && result.usageStats.models.length > 0 && (
                               <div className="quota-models-list">
-                                {result.usageStats.models.slice(0, 3).map((model) => (
-                                  <div key={model.id} className="quota-model-row xs">
-                                    <span className="quota-model-id mono truncate" title={model.id}>
-                                      {model.id}
-                                    </span>
-                                    <span className="quota-model-meta mono muted">
-                                      {model.tokens !== undefined
-                                        ? formatTokens(model.tokens.total)
-                                        : ""}
-                                      {model.tokens !== undefined && model.costUsd !== undefined
-                                        ? " · "
-                                        : ""}
-                                      {model.costUsd !== undefined
-                                        ? formatUsd(model.costUsd)
-                                        : ""}
-                                    </span>
-                                  </div>
-                                ))}
+                                {result.usageStats.models.slice(0, 3).map((model) => {
+                                  const displayId =
+                                    model.provider && !model.id.startsWith(`${model.provider}/`)
+                                      ? `${model.provider}/${model.id}`
+                                      : model.id;
+                                  const titleId = model.variant
+                                    ? `${displayId} (${model.variant})`
+                                    : displayId;
+                                  return (
+                                    <div
+                                      key={`${model.provider ?? ""}:${model.id}:${model.variant ?? ""}`}
+                                      className="quota-model-row xs"
+                                    >
+                                      <span className="quota-model-id mono truncate" title={titleId}>
+                                        {displayId}
+                                      </span>
+                                      <span className="quota-model-meta mono muted">
+                                        {model.tokens !== undefined
+                                          ? formatTokens(model.tokens.total)
+                                          : ""}
+                                        {model.tokens !== undefined && model.costUsd !== undefined
+                                          ? " · "
+                                          : ""}
+                                        {model.costUsd !== undefined
+                                          ? formatUsd(model.costUsd)
+                                          : ""}
+                                      </span>
+                                    </div>
+                                  );
+                                })}
                               </div>
                             )}
                             {result.note && (

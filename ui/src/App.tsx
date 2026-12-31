@@ -575,6 +575,7 @@ export const App: React.FC<{ client?: DashboardClient }> = ({ client: injectedCl
   }, [tasks, workerTasks]);
 
   const liveCount = view === "commanders" ? commanders.active : legionWorkingCount || counts.running;
+  const quotaLiveCount = legionWorkingCount + counts.running;
   const liveLabel = view === "commanders" ? "active items" : legionWorkingCount ? "active workers" : "running tasks";
   const showListColumn = !isNarrow || !mobileShowDetail || view !== "tasks";
   const showDetailColumn = view === "tasks" && (!isNarrow || mobileShowDetail);
@@ -638,7 +639,7 @@ export const App: React.FC<{ client?: DashboardClient }> = ({ client: injectedCl
         </div>
 
         <div className="topbar-actions">
-          <QuotaControl client={client} liveCount={liveCount} />
+          <QuotaControl client={client} liveCount={quotaLiveCount} />
           <span
             className={`live-ping-pill ${liveCount ? "is-live" : "is-idle"}`}
             title={liveCount === undefined ? "Activity unknown" : liveCount ? `${liveCount} ${liveLabel}` : "Idle — watching automatically"}

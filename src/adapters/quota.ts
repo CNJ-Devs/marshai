@@ -1,5 +1,4 @@
 import { createHash } from "node:crypto";
-import path from "node:path";
 import {
   getBuiltinAdapter,
   probeQuota as exogentProbeQuota,
@@ -9,7 +8,7 @@ import {
   type QuotaProbeResult,
 } from "exogent/adapters";
 import { isolationConfig } from "../config.js";
-import { accountScope, prepareAccount } from "../isolation.js";
+import { accountScope, isGrokBuildCommand, prepareAccount } from "../isolation.js";
 import type { AdapterKind, ExecutorProfileConfig } from "../types.js";
 import { buildEnv, resolveAdapterCommand } from "./cli.js";
 
@@ -109,7 +108,8 @@ function allocateQuotaKey(
 function deriveDisplayName(
   adapter: AdapterKind,
   resolvedCommand: string,
-  executors: readonly string[]
+  executors: readonly string[],
+  env?: NodeJS.ProcessEnv
 ): string {
   switch (adapter) {
     case "codex":
@@ -120,16 +120,8 @@ function deriveDisplayName(
       return "Claude Code";
     case "opencode":
       return "OpenCode";
-    case "cursor": {
-      const base = path
-        .basename(resolvedCommand)
-        .toLowerCase()
-        .replace(/\.(?:cmd|exe|bat)$/i, "");
-      if (base === "grok" || base.startsWith("grok-")) {
-        return "Grok Build";
-      }
-      return "Cursor";
-    }
+    case "cursor":
+      return isGrokBuildCommand(resolvedCommand, env) ? "Grok Build" : "Cursor";
     case "custom":
       return executors[0] ?? "Custom";
     case "acp":
@@ -217,6 +209,7 @@ interface QuotaProbeTask {
   adapter: AdapterKind;
   profile: ExecutorProfileConfig;
   resolvedCommand: string;
+  resolvedEnv?: NodeJS.ProcessEnv;
   skipCommandOverride: boolean;
   isolated: boolean;
   executors: string[];
@@ -235,7 +228,7 @@ async function runSingleQuotaProbe(
     return {
       key: task.key,
       adapter: task.adapter,
-      display_name: deriveDisplayName(task.adapter, task.resolvedCommand, task.executors),
+      display_name: deriveDisplayName(task.adapter, task.resolvedCommand, task.executors, task.resolvedEnv),
       command: task.resolvedCommand,
       isolated: task.isolated,
       executors: [...task.executors],
@@ -254,7 +247,7 @@ async function runSingleQuotaProbe(
     return {
       key: task.key,
       adapter: task.adapter,
-      display_name: deriveDisplayName(task.adapter, task.resolvedCommand, task.executors),
+      display_name: deriveDisplayName(task.adapter, task.resolvedCommand, task.executors, task.resolvedEnv),
       command: task.resolvedCommand,
       isolated: task.isolated,
       executors: [...task.executors],
@@ -270,6 +263,7 @@ async function runSingleQuotaProbe(
   }
 
   let command = task.resolvedCommand;
+  let effectiveEnv = task.resolvedEnv;
   try {
     let probeOptions: QuotaProbeOptions = {
       timeoutMs,
@@ -279,6 +273,7 @@ async function runSingleQuotaProbe(
 
     if (task.isolated) {
       const prepared = prepareAccount(task.profile);
+      effectiveEnv = prepared.env;
       preScope = accountScope(task.profile);
       command = resolveAdapterCommand(task.adapter, task.profile, prepared.env, false);
       probeOptions = {
@@ -299,7 +294,7 @@ async function runSingleQuotaProbe(
       return {
         key: task.key,
         adapter: task.adapter,
-        display_name: deriveDisplayName(task.adapter, command, task.executors),
+        display_name: deriveDisplayName(task.adapter, command, task.executors, effectiveEnv),
         command,
         isolated: task.isolated,
         executors: [...task.executors],
@@ -317,7 +312,7 @@ async function runSingleQuotaProbe(
     return {
       key: task.key,
       adapter: task.adapter,
-      display_name: deriveDisplayName(task.adapter, command, task.executors),
+      display_name: deriveDisplayName(task.adapter, command, task.executors, effectiveEnv),
       command,
       isolated: task.isolated,
       executors: [...task.executors],
@@ -327,7 +322,7 @@ async function runSingleQuotaProbe(
     return {
       key: task.key,
       adapter: task.adapter,
-      display_name: deriveDisplayName(task.adapter, command, task.executors),
+      display_name: deriveDisplayName(task.adapter, command, task.executors, effectiveEnv),
       command,
       isolated: task.isolated,
       executors: [...task.executors],
@@ -367,21 +362,39 @@ export async function probeQuotasForProfiles(
     }
     const isolated = profile.trustProfile === "isolated-app";
     let resolvedCommand = profile.command;
+    let resolvedEnv: NodeJS.ProcessEnv | undefined;
     let skipCommandOverride = false;
     let fingerprint: string;
     let preflightError: string | undefined;
 
+    let envEntries: Array<[string, string]> = [];
     if (!isBuiltinQuotaKind(profile.adapter)) {
+      let isolationKey: unknown = null;
+      try {
+        envEntries = sortedEnvEntries(profile.env);
+        if (isolated) {
+          isolationKey = profile.profileDir ?? name;
+          isolationKey = isolationConfig(profile);
+        }
+      } catch (error) {
+        preflightError = error instanceof Error ? error.message : String(error);
+      }
       fingerprint = sha256([
         profile.adapter,
+        name,
         profile.command,
+        profile.runArgs ?? null,
         isolated ? "isolated-app" : "host-workspace",
+        isolationKey,
+        envEntries,
+        preflightError ? ["preflightError", name] : null,
       ]);
     } else if (isolated) {
-      const builtin = getBuiltinAdapter(profile.adapter);
-      skipCommandOverride = profile.command === builtin.command && Boolean(builtin.resolveCommand);
       let isolationKey: unknown = profile.profileDir ?? name;
       try {
+        envEntries = sortedEnvEntries(profile.env);
+        const builtin = getBuiltinAdapter(profile.adapter);
+        skipCommandOverride = profile.command === builtin.command && Boolean(builtin.resolveCommand);
         isolationKey = isolationConfig(profile);
       } catch (error) {
         preflightError = error instanceof Error ? error.message : String(error);
@@ -391,18 +404,26 @@ export async function probeQuotasForProfiles(
         profile.command,
         "isolated-app",
         isolationKey,
-        sortedEnvEntries(profile.env),
+        envEntries,
+        preflightError ? ["preflightError", name] : null,
       ]);
     } else {
-      const env = buildEnv(profile);
-      const builtin = getBuiltinAdapter(profile.adapter);
-      resolvedCommand = resolveAdapterCommand(profile.adapter, profile, env, false);
-      skipCommandOverride = profile.command === builtin.command && Boolean(builtin.resolveCommand);
+      try {
+        envEntries = sortedEnvEntries(profile.env);
+        const env = buildEnv(profile);
+        resolvedEnv = env;
+        const builtin = getBuiltinAdapter(profile.adapter);
+        resolvedCommand = resolveAdapterCommand(profile.adapter, profile, env, false);
+        skipCommandOverride = profile.command === builtin.command && Boolean(builtin.resolveCommand);
+      } catch (error) {
+        preflightError = error instanceof Error ? error.message : String(error);
+      }
       fingerprint = sha256([
         profile.adapter,
         resolvedCommand,
         "host-workspace",
-        sortedEnvEntries(profile.env),
+        envEntries,
+        preflightError ? ["preflightError", name] : null,
       ]);
     }
 
@@ -418,6 +439,7 @@ export async function probeQuotasForProfiles(
       adapter: profile.adapter,
       profile,
       resolvedCommand,
+      resolvedEnv,
       skipCommandOverride,
       isolated,
       executors: [name],
