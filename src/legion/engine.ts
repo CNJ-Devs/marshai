@@ -248,21 +248,51 @@ function isQuotaErrorText(text: string | undefined): boolean {
   );
 }
 
-function hasDirtyWorktree(worktreePath: string | null | undefined): boolean {
-  if (!worktreePath) return false;
+type WorktreeDirtiness =
+  | { state: "missing" }
+  | { state: "clean" }
+  | { state: "dirty" }
+  | { state: "unknown"; reason: string };
+
+function inspectWorktreeDirtiness(worktreePath: string | null | undefined): WorktreeDirtiness {
+  if (!worktreePath) return { state: "missing" };
   try {
     const stat = fs.lstatSync(worktreePath, { throwIfNoEntry: false });
-    if (!stat || stat.isSymbolicLink() || !stat.isDirectory()) return false;
-    const out = execFileSync("git", ["--no-optional-locks", "status", "--porcelain", "-uall"], {
-      cwd: worktreePath,
-      env: stripGitLocationEnv(process.env),
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "pipe"],
-      timeout: 5000,
-    });
-    return out.trim().length > 0;
-  } catch {
-    return false;
+    if (!stat) return { state: "missing" };
+    if (stat.isSymbolicLink() || !stat.isDirectory()) {
+      return { state: "unknown", reason: "managed worktree path is a symlink or non-directory" };
+    }
+    const dotGit = fs.lstatSync(path.join(worktreePath, ".git"), { throwIfNoEntry: false });
+    if (!dotGit || dotGit.isSymbolicLink() || (!dotGit.isFile() && !dotGit.isDirectory())) {
+      return { state: "unknown", reason: "managed worktree is missing valid .git metadata" };
+    }
+    const out = execFileSync(
+      "git",
+      ["--no-optional-locks", "status", "--porcelain=v1", "-uall", "--ignore-submodules=none"],
+      {
+        cwd: worktreePath,
+        env: stripGitLocationEnv(process.env),
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+        timeout: 5000,
+      }
+    );
+    return out.length > 0 ? { state: "dirty" } : { state: "clean" };
+  } catch (err) {
+    const failure = err as NodeJS.ErrnoException & { stderr?: Buffer | string };
+    let reason: string;
+    if (failure.code === "ETIMEDOUT") {
+      reason = "git status timed out";
+    } else if (failure.code === "ENOBUFS") {
+      reason = "git status output exceeded buffer limit";
+    } else {
+      const stderr =
+        typeof failure.stderr === "string"
+          ? failure.stderr.trim()
+          : failure.stderr?.toString("utf8").trim();
+      reason = stderr || (err instanceof Error ? err.message : String(err)) || "git status failed";
+    }
+    return { state: "unknown", reason };
   }
 }
 
@@ -2744,6 +2774,7 @@ export class LegionEngine {
     member: LegionMember;
     cancelled: boolean;
     worktreeCleaned: boolean;
+    worktreePreservedReason?: string;
     message: LegionBoardMessage;
   }> {
     const home = this.getHome();
@@ -2767,10 +2798,18 @@ export class LegionEngine {
         const role = activeWorktreeLease(current.worktreePath, home);
         if (role && role !== "agent") throw new WorktreeLeaseConflictError(role);
       }
-      if (current.worktreePath && !params.force && hasDirtyWorktree(current.worktreePath)) {
-        throw new Error(
-          `Refusing to kill "${params.name}": managed worktree "${current.worktreePath}" has uncommitted changes. Commit/stash them or pass force=true.`
-        );
+      if (current.worktreePath && !params.force) {
+        const dirtiness = inspectWorktreeDirtiness(current.worktreePath);
+        if (dirtiness.state === "dirty") {
+          throw new Error(
+            `Refusing to kill "${params.name}": managed worktree "${current.worktreePath}" has uncommitted changes. Commit/stash them or pass force=true.`
+          );
+        }
+        if (dirtiness.state === "unknown") {
+          throw new Error(
+            `Refusing to kill "${params.name}": unable to verify whether managed worktree "${current.worktreePath}" is clean (${dirtiness.reason}). Inspect it or pass force=true.`
+          );
+        }
       }
       activeTaskId = current.currentTaskId;
       worktreePath = current.worktreePath;
@@ -2804,19 +2843,43 @@ export class LegionEngine {
     }
 
     let worktreeCleaned = false;
+    let worktreePreservedReason: string | undefined;
     // Only remove the managed worktree once the active process has actually exited.
     if (
       worktreePath &&
       !taskStillRunning &&
       (!activeTaskId || !this.runner.isActive(activeTaskId))
     ) {
-      try {
-        worktreeCleaned = removeManagedWorktreeSafe(worktreePath, memberCwd, home);
-      } catch (err) {
+      const verifyCleanForRemoval = (targetPath: string): boolean => {
+        if (params.force) return true;
+        const dirtiness = inspectWorktreeDirtiness(targetPath);
+        if (dirtiness.state === "dirty") {
+          worktreePreservedReason = "managed worktree has uncommitted changes";
+          return false;
+        }
+        if (dirtiness.state === "unknown") {
+          worktreePreservedReason = `unable to verify worktree cleanliness (${dirtiness.reason})`;
+          return false;
+        }
+        return dirtiness.state === "clean";
+      };
+
+      if (verifyCleanForRemoval(worktreePath)) {
+        try {
+          worktreeCleaned = removeManagedWorktreeSafe(worktreePath, memberCwd, home, {
+            beforeRemove: params.force ? undefined : verifyCleanForRemoval,
+          });
+        } catch (err) {
+          console.error(
+            `[marshai-legion] failed to clean worktree for @${params.name}: ${
+              err instanceof Error ? err.message : String(err)
+            }`
+          );
+        }
+      }
+      if (worktreePreservedReason) {
         console.error(
-          `[marshai-legion] failed to clean worktree for @${params.name}: ${
-            err instanceof Error ? err.message : String(err)
-          }`
+          `[marshai-legion] preserving managed worktree "${worktreePath}" for @${params.name}: ${worktreePreservedReason}`
         );
       }
     }
@@ -2841,6 +2904,7 @@ export class LegionEngine {
       const details = [
         cancelled ? "active task cancelled" : null,
         worktreeCleaned ? "worktree removed" : null,
+        worktreePreservedReason ? `worktree preserved: ${worktreePreservedReason}` : null,
       ].filter(Boolean);
       message = appendBoardMessage(
         params.legionId,
@@ -2860,7 +2924,13 @@ export class LegionEngine {
       );
       this.touchLegion(freshLegion);
     });
-    return { member: updated, cancelled, worktreeCleaned, message };
+    return {
+      member: updated,
+      cancelled,
+      worktreeCleaned,
+      ...(worktreePreservedReason ? { worktreePreservedReason } : {}),
+      message,
+    };
   }
 
   manageChannel(params: ManageChannelParams): {
