@@ -66,6 +66,7 @@ export const App: React.FC<{ client?: DashboardClient }> = ({ client: injectedCl
   const [client, setClient] = useState<DashboardClient | null>(null);
   const [selectedView, setView] = useState<MainView | null>(null);
   const [selectedCommanderKey, setSelectedCommanderKey] = useState<string | null>(null);
+  const commanderLobbyScrollTop = useRef(0);
   const [fromCommander, setFromCommander] = useState<CommanderOrigin | null>(null);
   const view = selectedView ?? "legions";
   const [focusLegionRequest, setFocusLegionRequest] = useState<{
@@ -332,6 +333,11 @@ export const App: React.FC<{ client?: DashboardClient }> = ({ client: injectedCl
     setSelection(null);
   }, []);
 
+  const returnToTaskList = useCallback(() => {
+    setFromCommander(null);
+    setMobileShowDetail(false);
+  }, []);
+
   const selectTask = useCallback((taskId: string, source: TaskSource = "list", origin: CommanderOrigin | null = null) => {
     setFromCommander(origin);
     setSelection({ id: taskId, source });
@@ -442,7 +448,7 @@ export const App: React.FC<{ client?: DashboardClient }> = ({ client: injectedCl
         handleRefresh();
       } else if (e.key === "Escape" && isNarrow && mobileShowDetail) {
         e.preventDefault();
-        setMobileShowDetail(false);
+        returnToTaskList();
       } else if (e.key === "j" && tasks.length > 0 && view === "tasks") {
         e.preventDefault();
         const nextIdx = selectedIndex < tasks.length - 1 ? selectedIndex + 1 : 0;
@@ -455,7 +461,7 @@ export const App: React.FC<{ client?: DashboardClient }> = ({ client: injectedCl
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [handleRefresh, isNarrow, mobileShowDetail, selectedIndex, selectTask, tasks, view]);
+  }, [handleRefresh, isNarrow, mobileShowDetail, returnToTaskList, selectedIndex, selectTask, tasks, view]);
 
   const groupedTasks = useMemo(() => {
     if (groupMode !== "cwd") return null;
@@ -747,6 +753,7 @@ export const App: React.FC<{ client?: DashboardClient }> = ({ client: injectedCl
           <CommandersView
             data={commanders.data}
             selectedKey={selectedCommanderKey}
+            lobbyScrollTop={commanderLobbyScrollTop}
             onSelect={setSelectedCommanderKey}
             nowMs={inCommanderDetail ? nowMs : 0}
             error={commanders.error}
@@ -943,7 +950,7 @@ export const App: React.FC<{ client?: DashboardClient }> = ({ client: injectedCl
                 taskSummary={selectedTask}
                 nowMs={nowMs}
                 isNarrow={isNarrow}
-                onBack={() => setMobileShowDetail(false)}
+                onBack={returnToTaskList}
                 onBackToLegion={fromLegion ? returnToLegion : undefined}
                 returnToCommander={returnToCommander}
                 onPrev={

@@ -237,19 +237,26 @@ interface CommandersViewProps {
   tasks: DashboardTaskItem[];
   nowMs: number;
   selectedKey: string | null;
+  lobbyScrollTop: React.RefObject<number>;
   onSelect: (key: string | null) => void;
   onLegion: (id: string, commanderKey: string) => void;
   onTask: (id: string, commanderKey: string) => void;
 }
 
 export const CommandersView = React.memo(function CommandersView({
-  data, error, tasks, nowMs, selectedKey, onSelect, onLegion, onTask,
+  data, error, tasks, nowMs, selectedKey, lobbyScrollTop, onSelect, onLegion, onTask,
 }: CommandersViewProps) {
+  const scrollRef = useRef<HTMLElement>(null);
   const selected = data?.groups.find(group => commanderKey(group) === selectedKey);
+  const inDetail = !!selected;
+  useLayoutEffect(() => {
+    if (scrollRef.current) scrollRef.current.scrollTop = inDetail ? 0 : lobbyScrollTop.current;
+  }, [inDetail, lobbyScrollTop]);
+
   const standalone = React.useMemo(() =>
     new Map(tasks.filter(task => !task.legion_id).map(task => [task.task_id, task])), [tasks]);
   return (
-    <main className="commanders-scroll" aria-label="Commanders">
+    <main ref={scrollRef} className="commanders-scroll" aria-label="Commanders">
       <div className="commanders-list">
         {error && <div role="alert" className="callout err">Could not refresh Commanders. {error}</div>}
         {!data && !error && <div role="status" className="muted">Loading Commanders…</div>}
@@ -277,7 +284,10 @@ export const CommandersView = React.memo(function CommandersView({
           <div className="commander-lobby">
             {data?.groups.map(group => (
               <article key={commanderKey(group)} className={`commander-card${group.id && group.is_current ? " is-current" : ""}`}
-                onClick={() => onSelect(commanderKey(group))}>
+                onClick={() => {
+                  lobbyScrollTop.current = scrollRef.current?.scrollTop ?? 0;
+                  onSelect(commanderKey(group));
+                }}>
                 <Identity group={group} lobby />
                 <div className="commander-bottom">
                   <Metrics group={group} />

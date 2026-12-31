@@ -234,6 +234,51 @@ it("measures both scroll boundaries and keeps metric arrows from opening the ses
   expect(track.parentElement?.matches(".has-left, .has-right")).toBe(false);
 });
 
+it.each(["Back", "Escape"])("clears the Commander return path after narrow %s and widening", async exit => {
+  const { client } = fixture();
+  await mount(client, 390);
+  await tab();
+  await click(find(".commander-card.is-current"));
+  await click(find('[title="solo"]'));
+  expect(find(".detail-header .commander-return-capsule")).toBeTruthy();
+  expect(find(".detail-nav-right")).toBeNull();
+  if (exit === "Back") {
+    await click(find('[title="Back to list (Esc)"]'));
+  } else {
+    await act(async () => window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" })));
+  }
+  expect(find(".task-card-list")).toBeTruthy();
+  expect(find(".detail-header")).toBeNull();
+  await act(async () => window.happyDOM.setViewport({ width: 780 }));
+  expect(find(".detail-title").textContent).toBe("Solo run");
+  expect(find(".commander-return-capsule")).toBeNull();
+  expect(container.querySelectorAll(".detail-nav-right button")).toHaveLength(2);
+});
+
+it("opens the hero at the top and restores the lobby offset even after a Task round trip", async () => {
+  const { client } = fixture();
+  await mount(client, 390);
+  await tab();
+  const scroll = () => find(".commanders-scroll");
+  for (const [offset, visitTask] of [[125, false], [240, true]] as const) {
+    scroll().scrollTop = offset;
+    await click(find(".commander-card.is-current"));
+    expect(find(".commander-hero")).toBeTruthy();
+    expect(scroll().scrollTop).toBe(0);
+    scroll().scrollTop = 42;
+    await advance(4000);
+    expect(scroll().scrollTop).toBe(42);
+    if (visitTask) {
+      await click(find('[title="solo"]'));
+      await click(find(".commander-return-capsule"));
+      expect(scroll().scrollTop).toBe(0);
+    }
+    await click(find(".commander-back-row button"));
+    expect(find(".commander-lobby")).toBeTruthy();
+    expect(scroll().scrollTop).toBe(offset);
+  }
+});
+
 it("clears the return path on sidebar, task list and top-level navigation", async () => {
   const { client } = fixture();
   await mount(client);
