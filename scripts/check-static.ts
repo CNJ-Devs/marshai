@@ -180,7 +180,6 @@ function main(): void {
       fn: () => {
         const cliOnlyFiles = new Set([
           path.join(REPO_ROOT, "src", "index.ts"),
-          path.join(REPO_ROOT, "src", "setup.ts"),
         ]);
         const guardedFiles = listTsFiles(path.join(REPO_ROOT, "src")).filter(
           (absPath) => !cliOnlyFiles.has(absPath)
@@ -189,12 +188,15 @@ function main(): void {
           guardedFiles.length >= 40,
           `Expected stdio-stdout-safety to scan all stdio-critical src/**/*.ts modules, found ${guardedFiles.length}`
         );
+        const disallowedStdoutRe =
+          /\b(?:console\.(?:log|info|debug|dir|table)|process\.stdout\.write)\s*\(/;
         for (const absPath of guardedFiles) {
           const content = fs.readFileSync(absPath, "utf8");
+          const match = disallowedStdoutRe.exec(content);
           assert.equal(
-            /\bconsole\.log\s*\(/.test(content),
-            false,
-            `Disallowed console.log() in stdio-critical module ${path.relative(REPO_ROOT, absPath)} (use console.error instead)`
+            match,
+            null,
+            `Disallowed stdout write (${match?.[0]?.trim() ?? "stdout"}) in stdio-critical module ${path.relative(REPO_ROOT, absPath)} (use console.error instead)`
           );
         }
       },

@@ -72,7 +72,7 @@ function buildIsolatedEnv(
   const basePath = process.env.PATH ?? "/usr/bin:/bin";
   const result: Record<string, string> = {};
   for (const [key, val] of Object.entries(process.env)) {
-    if (typeof val === "string") {
+    if (typeof val === "string" && !key.startsWith("GIT_")) {
       result[key] = val;
     }
   }

@@ -5,7 +5,7 @@ import { promisify } from "node:util";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { updateCommanderIndex } from "../src/commanders.js";
+import { loadCommanderIndex, updateCommanderIndex } from "../src/commanders.js";
 import { LegionEngine } from "../src/legion/engine.js";
 import { getLegionPaths, loadLegion, saveLegion, saveMembers } from "../src/legion/store.js";
 import type { LegionRecord } from "../src/legion/types.js";
@@ -209,7 +209,50 @@ describe("Commander index", () => {
     expect(fs.existsSync(home)).toBe(false);
   });
 
-  it("removes temp homes cleanly across concurrent commanders/ writes and exiting detached supervisors", () => {
+  it("returns an empty index cleanly when home vanishes right before or during lock acquisition", () => {
+    const { home, service } = fixture();
+    const commandersRoot = path.join(home, "commanders");
+    const realMkdirSync = fs.mkdirSync;
+    let vanishedOnRoot = false;
+    const mkdirSpy = vi.spyOn(fs, "mkdirSync").mockImplementation((target, options) => {
+      if (target === commandersRoot && !vanishedOnRoot) {
+        vanishedOnRoot = true;
+        fs.rmSync(home, { recursive: true, force: true });
+      }
+      return realMkdirSync(target, options as fs.MakeDirectoryOptions);
+    });
+    try {
+      expect(service.listCommanders().commanders).toEqual([]);
+      expect(vanishedOnRoot).toBe(true);
+      expect(fs.existsSync(home)).toBe(false);
+    } finally {
+      mkdirSpy.mockRestore();
+    }
+
+    const secondHome = makeTempDir("marshai-vanish-pending-");
+    const secondRoot = path.join(secondHome, "commanders");
+    let vanishedOnPending = false;
+    const pendingSpy = vi.spyOn(fs, "mkdirSync").mockImplementation((target, options) => {
+      if (typeof target === "string" && path.dirname(target) === secondRoot && !vanishedOnPending) {
+        vanishedOnPending = true;
+        fs.rmSync(secondHome, { recursive: true, force: true });
+      }
+      return realMkdirSync(target, options as fs.MakeDirectoryOptions);
+    });
+    try {
+      expect(loadCommanderIndex(secondHome, { tasks: loadTask, legions: loadLegion })).toEqual({
+        version: 1,
+        commanders: [],
+        stamps: {},
+      });
+      expect(vanishedOnPending).toBe(true);
+      expect(fs.existsSync(secondHome)).toBe(false);
+    } finally {
+      pendingSpy.mockRestore();
+    }
+  });
+
+  it("removes temp homes cleanly across concurrent commanders/ writes and exiting detached supervisors", async () => {
     const raceDir = makeTempDir("marshai-rm-race-");
     const commandersDir = path.join(raceDir, "commanders");
     fs.mkdirSync(commandersDir, { recursive: true });
@@ -237,6 +280,7 @@ describe("Commander index", () => {
 
     const supervisorHome = makeTempDir("marshai-supervisor-race-");
     const sentinelDir = makeTempDir("marshai-supervisor-sentinel-");
+    const readyFile = path.join(sentinelDir, "ready");
     const sentinelFile = path.join(sentinelDir, "exited");
     const commanders = path.join(supervisorHome, "commanders");
     fs.mkdirSync(commanders, { recursive: true });
@@ -245,7 +289,8 @@ describe("Commander index", () => {
       [
         "-e",
         `const fs = require("node:fs"), path = require("node:path");
-         const [dir, sentinel] = process.argv.slice(1);
+         const [dir, ready, sentinel] = process.argv.slice(1);
+         fs.writeFileSync(ready, "ready");
          setTimeout(() => {
            try {
              if (fs.existsSync(dir)) {
@@ -257,6 +302,7 @@ describe("Commander index", () => {
            } catch {}
          }, 80);`,
         commanders,
+        readyFile,
         sentinelFile,
       ],
       { detached: true, stdio: "ignore" }
@@ -270,6 +316,7 @@ describe("Commander index", () => {
         JSON.stringify(task("tsk_detached_done", { detached: true, ownerPid: child.pid, status: "completed" })),
         "utf8"
       );
+      await vi.waitFor(() => expect(fs.existsSync(readyFile)).toBe(true), { timeout: 5000 });
       removeTempDir(supervisorHome);
       expect(fs.existsSync(sentinelFile)).toBe(true);
       expect(fs.existsSync(supervisorHome)).toBe(false);
@@ -282,7 +329,7 @@ describe("Commander index", () => {
         }
       }
     }
-  });
+  }, 15_000);
 });
 
 describe("Dashboard Commander attribution", () => {

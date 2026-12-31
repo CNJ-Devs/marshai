@@ -1,6 +1,6 @@
 # MarshAI Setup & Host Registration Guide
 
-MarshAI is packaged as a standard **stdio MCP Server** plus a **portable Agent Skill** so **any** MCP-compatible agent can act as Commander and delegate to **any** supported CLI Executor (`codex`, `claude`, `antigravity`, `opencode`, `cursor`, `custom`).
+MarshAI is packaged as a standard **stdio MCP Server** plus a **portable Agent Skill** so **any** MCP-compatible agent can act as Commander and delegate to **any** supported CLI Executor (`codex`, `claude`, `antigravity`, `opencode`, `cursor`, `custom`, `acp`).
 
 ---
 

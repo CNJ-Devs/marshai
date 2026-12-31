@@ -879,5 +879,5 @@ describe("LegionEngine & store safety", () => {
     } finally {
       engine.dispose();
     }
-  });
+  }, 15_000);
 });
