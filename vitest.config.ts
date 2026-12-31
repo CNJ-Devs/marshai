@@ -9,6 +9,7 @@ const workerCount = cpus <= 2 ? cpus : Math.min(Math.max(cpus - 1, 2), 8);
 // On a fresh checkout Vitest estimates duration by file size, which underestimates Git-heavy suites.
 const longSuites = new Set([
   "worktree-promote.test.ts", "steer.test.ts", "wargame.test.ts", "wargame-judge.test.ts", "takeover.test.ts",
+  "claude-channels-and-tasks.test.ts", "isolated-profiles.test.ts", "codex-host.test.ts", "antigravity-sidecar.test.ts",
 ]);
 
 class LongSuitesFirst extends BaseSequencer {

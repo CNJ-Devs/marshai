@@ -1,4 +1,3 @@
-import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -390,28 +389,9 @@ describe("CodexAdapter", () => {
 
     // Resolves special Git branch names to merge-base hex commit SHAs when cwd is a real Git repo
     const gitRepo = makeTempDir();
-    execFileSync("git", ["init"], { cwd: gitRepo });
-    fs.writeFileSync(path.join(gitRepo, "a.ts"), "export const a = 1;\n");
-    execFileSync("git", ["add", "."], { cwd: gitRepo });
-    execFileSync(
-      "git",
-      [
-        "-c",
-        "user.name=Test",
-        "-c",
-        "user.email=test@example.com",
-        "commit",
-        "-m",
-        "base",
-      ],
-      { cwd: gitRepo }
-    );
-    execFileSync("git", ["branch", "release/$channel"], { cwd: gitRepo });
-    const baseSha = execFileSync(
-      "git",
-      ["rev-parse", "--verify", "release/$channel^{commit}"],
-      { cwd: gitRepo, encoding: "utf8" }
-    ).trim();
+    initRepo(gitRepo);
+    gitCmd(gitRepo, "branch", "release/$channel");
+    const baseSha = gitCmd(gitRepo, "rev-parse", "--verify", "release/$channel^{commit}");
 
     const resolvedBaseSpec = adapter.buildReviewSpec(
       { cwd: gitRepo, base: "release/$channel", instructions: "Verify WT fix" },
@@ -442,12 +422,8 @@ describe("CodexAdapter", () => {
   it("resolves Git refs and rejects unknown refs using the profile environment", () => {
     const repo = makeTempDir();
     const cwd = makeTempDir();
-    execFileSync("git", ["init"], { cwd: repo });
-    execFileSync("git", [
-      "-c", "user.name=Test", "-c", "user.email=test@example.com",
-      "commit", "--allow-empty", "-m", "init",
-    ], { cwd: repo });
-    const head = execFileSync("git", ["rev-parse", "HEAD"], { cwd: repo, encoding: "utf8" }).trim();
+    initRepo(repo);
+    const head = gitCmd(repo, "rev-parse", "HEAD");
     const gitProfile = { ...profile, env: { GIT_DIR: path.join(repo, ".git"), GIT_WORK_TREE: repo } };
     const review = (ref: { base?: string; commit?: string }) =>
       adapter.buildReviewSpec({ cwd, ...ref }, gitProfile, paths);

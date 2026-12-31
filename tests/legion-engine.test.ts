@@ -17,6 +17,7 @@ import { MarshaiDashboardService } from "../src/ui/service.js";
 import { assertSafeLegionId, getLegionPaths, listLegions, saveLegion } from "../src/legion/store.js";
 import { removeManagedWorktreeSafe } from "../src/worktree.js";
 import type { SpawnFn } from "../src/types.js";
+import { initRepo } from "./runner-lifecycle-fixture.js";
 
 const tempDirs: string[] = [];
 
@@ -27,12 +28,7 @@ function makeTempDir(prefix = "marshai-legion-"): string {
 }
 
 function initGitRepo(dir: string): void {
-  execFileSync("git", ["init"], { cwd: dir, stdio: "ignore" });
-  execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: dir, stdio: "ignore" });
-  execFileSync("git", ["config", "user.name", "Test User"], { cwd: dir, stdio: "ignore" });
-  fs.writeFileSync(path.join(dir, "README.md"), "init\n", "utf8");
-  execFileSync("git", ["add", "README.md"], { cwd: dir, stdio: "ignore" });
-  execFileSync("git", ["commit", "-m", "init"], { cwd: dir, stdio: "ignore" });
+  initRepo(dir);
 }
 
 class FakeChildProcess extends EventEmitter {
@@ -883,5 +879,5 @@ describe("LegionEngine & store safety", () => {
     } finally {
       engine.dispose();
     }
-  });
+  }, 15_000);
 });

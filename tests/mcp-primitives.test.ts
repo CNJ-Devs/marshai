@@ -405,14 +405,13 @@ describe("Universal MCP Spec Primitives (PR #24)", () => {
     ];
     await client.sendRootsListChanged();
 
-    // Give notification handler a tick to finish refreshing
-    await new Promise((r) => setTimeout(r, 40));
-
-    const list2 = await client.callTool({ name: "marshai_list", arguments: {} });
-    const data2 = JSON.parse((list2.content[0] as { text: string }).text) as {
-      detected_roots: string[];
-    };
-    expect(data2.detected_roots).toEqual([path.resolve(repoB)]);
+    await vi.waitFor(async () => {
+      const list2 = await client.callTool({ name: "marshai_list", arguments: {} });
+      const data2 = JSON.parse((list2.content[0] as { text: string }).text) as {
+        detected_roots: string[];
+      };
+      expect(data2.detected_roots).toEqual([path.resolve(repoB)]);
+    }, { timeout: 3000 });
 
     await client.close();
     await server.close();
@@ -450,8 +449,9 @@ describe("Universal MCP Spec Primitives (PR #24)", () => {
     });
     expect(res.isError).not.toBe(true);
 
-    await new Promise((r) => setTimeout(r, 30));
-    expect(logs.length).toBeGreaterThanOrEqual(1);
+    await vi.waitFor(() => {
+      expect(logs.length).toBeGreaterThanOrEqual(1);
+    }, { timeout: 3000 });
     const runLog = logs.find((entry) => entry.logger === "marshai.runner");
     expect(runLog).toBeDefined();
     expect(JSON.stringify(runLog?.data)).not.toContain("SECRET_PROMPT_DO_NOT_LOG_12345");

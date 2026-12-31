@@ -96,26 +96,53 @@ function recoverClaim(lock: string) {
   }
 }
 
+class MissingCommanderHomeError extends Error {
+  constructor(home: string) {
+    super(`Commander home directory does not exist: ${home}`);
+    this.name = "MissingCommanderHomeError";
+  }
+}
+
 function withIndexLock<T>(home: string, fn: (file: string, publish: (index: Index) => void) => T): T {
-  directory(home);
+  const homeStat = directory(home);
+  if (!homeStat) throw new MissingCommanderHomeError(home);
   const root = path.join(home, "commanders");
   directory(root);
-  fs.mkdirSync(root, { recursive: true, mode: 0o700 });
-  const homeStat = directory(home)!;
-  const dir = directory(root)!;
+  try {
+    fs.mkdirSync(root, { mode: 0o700 });
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === "ENOENT") throw new MissingCommanderHomeError(home);
+    if (code !== "EEXIST") throw err;
+  }
+  const dir = directory(root);
+  if (!dir) {
+    if (!directory(home)) throw new MissingCommanderHomeError(home);
+    throw new Error("Commander directory changed.");
+  }
   const unchanged = () => sameFile(directory(home), homeStat) && sameFile(directory(root), dir);
   const lock = path.join(root, ".lock");
   const file = path.join(root, "index.json");
   const token = `${process.pid}-${randomUUID()}`;
   const pending = path.join(root, `.${token}.tmp`);
   const sleep = new Int32Array(new SharedArrayBuffer(4));
-  fs.mkdirSync(pending, { mode: 0o700 });
+  try {
+    fs.mkdirSync(pending, { mode: 0o700 });
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT" && !directory(home)) {
+      throw new MissingCommanderHomeError(home);
+    }
+    throw err;
+  }
   let acquired = false;
   try {
     fs.writeFileSync(path.join(pending, token), "", { flag: "wx", mode: 0o600 });
     for (let attempt = 0; !acquired; attempt++) {
       if (attempt >= 50) throw new Error("Commander index busy.");
-      if (!unchanged()) throw new Error("Commander directory changed.");
+      if (!unchanged()) {
+        if (!directory(home)) throw new MissingCommanderHomeError(home);
+        throw new Error("Commander directory changed.");
+      }
       if (directory(lock)) {
         recoverClaim(lock);
         if (directory(lock)) Atomics.wait(sleep, 0, 0, 10);
@@ -255,37 +282,43 @@ export function updateCommanderIndex(home: string, source: Source, id: string, l
 
 export function loadCommanderIndex(home: string, loaders: Record<Source, RecordLoader>): Index {
   home = path.resolve(home);
-  return withIndexLock(home, (file, publish) => {
-    const cached = readIndex(file);
-    const stamps: Record<string, string> = {};
-    const sources = ["legions", "tasks"] as const;
-    for (const source of sources) {
-      const root = path.join(home, source);
-      if (!directory(root)) continue;
-      for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
-        const id = entry.name;
-        if (!entry.isDirectory() || !(source === "tasks" ? TaskIdSchema : LegionIdSchema).safeParse(id).success) continue;
-        const version = stamp(home, source, id);
-        if (version) stamps[`${source}/${id}`] = version;
+  if (!directory(home)) return { version: 1, commanders: [], stamps: {} };
+  try {
+    return withIndexLock(home, (file, publish) => {
+      const cached = readIndex(file);
+      const stamps: Record<string, string> = {};
+      const sources = ["legions", "tasks"] as const;
+      for (const source of sources) {
+        const root = path.join(home, source);
+        if (!directory(root)) continue;
+        for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
+          const id = entry.name;
+          if (!entry.isDirectory() || !(source === "tasks" ? TaskIdSchema : LegionIdSchema).safeParse(id).success) continue;
+          const version = stamp(home, source, id);
+          if (version) stamps[`${source}/${id}`] = version;
+        }
       }
-    }
-    // Directory mtimes alone miss in-place edits and atomic replacements inside existing records.
-    const keys = Object.keys(stamps);
-    if (cached && keys.length === Object.keys(cached.stamps).length &&
-        keys.every(k => cached.stamps[k] === stamps[k])) return cached;
-    const groups = new Map<string, Group>();
-    for (const key of keys) {
-      const [source, id] = key.split("/");
-      try {
-        const record = loaders[source as Source](id, home);
-        if (record) addRecord(groups, record);
-      } catch {
-        // An unreadable record cannot establish ownership.
-        delete stamps[key];
+      // Directory mtimes alone miss in-place edits and atomic replacements inside existing records.
+      const keys = Object.keys(stamps);
+      if (cached && keys.length === Object.keys(cached.stamps).length &&
+          keys.every(k => cached.stamps[k] === stamps[k])) return cached;
+      const groups = new Map<string, Group>();
+      for (const key of keys) {
+        const [source, id] = key.split("/");
+        try {
+          const record = loaders[source as Source](id, home);
+          if (record) addRecord(groups, record);
+        } catch {
+          // An unreadable record cannot establish ownership.
+          delete stamps[key];
+        }
       }
-    }
-    const index: Index = { version: 1, commanders: [...groups.values()], stamps };
-    publish(index);
-    return index;
-  });
+      const index: Index = { version: 1, commanders: [...groups.values()], stamps };
+      publish(index);
+      return index;
+    });
+  } catch (err) {
+    if (err instanceof MissingCommanderHomeError) return { version: 1, commanders: [], stamps: {} };
+    throw err;
+  }
 }

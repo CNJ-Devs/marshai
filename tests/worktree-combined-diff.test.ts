@@ -5,7 +5,7 @@ import { buildGitReviewPrompt } from "../src/adapters/parse.js";
 import { loadTask } from "../src/store.js";
 import { inspectTaskGitDiff } from "../src/ui/git-diff.js";
 import { computeCombinedWorktreeDiff } from "../src/worktree.js";
-import { createTempTracker, gitCmd, setupWorktreeRunner } from "./runner-lifecycle-fixture.js";
+import { createTempTracker, gitCmd, initRepo, setupWorktreeRunner, useRepoTemplate } from "./runner-lifecycle-fixture.js";
 
 const { makeTempDir, cleanupTempDirs } = createTempTracker();
 afterEach(() => {
@@ -23,13 +23,14 @@ function commit(dir: string, message: string) {
   return gitCmd(dir, "rev-parse", "HEAD");
 }
 
-function initialCommit(repo: string) {
-  gitCmd(repo, "init", "-b", "main");
+const initialCommit = useRepoTemplate(repo => {
+  initRepo(repo);
+  gitCmd(repo, "branch", "-M", "main");
   write(repo, ".gitignore", "*.ignored\n");
   write(repo, "shared-main.ts", "original\n");
   write(repo, "edit.ts", "before\n");
   return commit(repo, "A");
-}
+});
 
 function watchIndex(dir: string) {
   const index = gitCmd(dir, "rev-parse", "--path-format=absolute", "--git-path", "index");
