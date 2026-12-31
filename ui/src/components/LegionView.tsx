@@ -316,6 +316,33 @@ export const LegionView: React.FC<LegionViewProps> = ({
   const [newGoal, setNewGoal] = useState("");
   const [newCwd, setNewCwd] = useState("");
   const [creating, setCreating] = useState(false);
+  const createTitleInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (!showCreate) return;
+    const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    createTitleInputRef.current?.focus();
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && !event.isComposing && !event.defaultPrevented) {
+        event.preventDefault();
+        event.stopPropagation();
+        setShowCreate(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown, true);
+      const validOpener =
+        opener &&
+        opener !== document.body &&
+        opener !== document.documentElement &&
+        opener.isConnected &&
+        !opener.hasAttribute("disabled") &&
+        !opener.closest("[inert]");
+      if (validOpener) opener.focus();
+      else if (triggerRef.current && !triggerRef.current.disabled) triggerRef.current.focus();
+    };
+  }, [showCreate]);
 
   const inFlightRef = useRef(false);
   const mountedRef = useRef(true);
@@ -1046,7 +1073,22 @@ export const LegionView: React.FC<LegionViewProps> = ({
       </section>
 
       {showCreate && (
-        <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Create Legion">
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Create Legion"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setShowCreate(false);
+          }}
+          onKeyDown={(e) => {
+            e.stopPropagation();
+            if (e.key === "Escape" && !e.nativeEvent.isComposing) {
+              e.preventDefault();
+              setShowCreate(false);
+            }
+          }}
+        >
           <form className="modal-card" onSubmit={(e) => void handleCreateLegion(e)}>
             <div className="modal-head">
               <div className="strong">New Legion</div>
@@ -1063,6 +1105,7 @@ export const LegionView: React.FC<LegionViewProps> = ({
               <label className="form-field">
                 <span className="xs muted">Title</span>
                 <input
+                  ref={createTitleInputRef}
                   type="text"
                   className="input sm"
                   placeholder="e.g. Release Readiness Audit"

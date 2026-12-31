@@ -2,6 +2,11 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { MARSHAI_VERSION } from "../src/runtime.js";
 import { createDashboardClient } from "../ui/src/client";
+import type {
+  DashboardBootstrapPayload,
+  DashboardLegionsResponse,
+  DashboardTasksResponse,
+} from "../ui/src/types";
 import { mockMcpHost } from "./ui-mcp-host";
 
 beforeEach(() => {
@@ -247,4 +252,95 @@ it("continues to prefer explicit sidecar transport over every iframe bridge", as
   expect(client.capabilities.mode).toBe("http");
   expect(postMessage).not.toHaveBeenCalled();
   client.dispose();
+});
+
+it("syncs canMutateLegions from /api/health on HTTP init and from payloads on MCP and OpenAI clients (#110)", async () => {
+  // Type-level verification of current_commander_id on all 3 UI response/payload types
+  const tasksPayload: DashboardTasksResponse = {
+    current_commander_id: "cmd_1",
+    generated_at: "2026-12-31T00:00:00Z",
+    server_mode: "http",
+    total_matching: 0,
+    status_counts: { all: 0, running: 0, completed: 0, failed: 0, cancelled: 0, timed_out: 0 },
+    facets: { executors: [], cwds: [] },
+    corrupt_count: 0,
+    tasks: [],
+  };
+  const legionsPayload: DashboardLegionsResponse = {
+    current_commander_id: "cmd_1",
+    generated_at: "2026-12-31T00:00:00Z",
+    server_mode: "mcp",
+    can_mutate_legions: true,
+    legions: [],
+  };
+  const bootstrapPayload: DashboardBootstrapPayload = {
+    current_commander_id: "cmd_1",
+    initial_view: "tasks",
+    initial_task_id: null,
+    initial_cwd: null,
+    initial_status: "all",
+    server_mode: "mcp",
+    can_mutate_legions: false,
+    snapshot: tasksPayload,
+  };
+
+  // 1. HTTP client syncs canMutateLegions during /api/health init
+  vi.stubGlobal(
+    "fetch",
+    vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({ ok: true, mode: "http", editor_scheme: "vscode", can_mutate_legions: true }),
+    })
+  );
+  const httpClient = await createDashboardClient();
+  try {
+    expect(httpClient.capabilities.mode).toBe("http");
+    expect(httpClient.capabilities.canMutateLegions).toBe(true);
+    expect(httpClient.capabilities.editorScheme).toBe("vscode");
+  } finally {
+    httpClient.dispose();
+  }
+  vi.unstubAllGlobals();
+
+  // 2. MCP App client syncs canMutateLegions from bootstrap and listLegions responses
+  const { request } = mockMcpHost({ bootstrap: bootstrapPayload });
+  const mcpClient = await createDashboardClient();
+  try {
+    expect(mcpClient.capabilities.mode).toBe("mcp");
+    expect(mcpClient.capabilities.canMutateLegions).toBe(false);
+    const onCap = vi.fn();
+    mcpClient.onCapabilitiesChange(onCap);
+    request.mockReturnValueOnce({ structuredContent: legionsPayload });
+    await mcpClient.listLegions();
+    expect(mcpClient.capabilities.canMutateLegions).toBe(true);
+    expect(onCap).toHaveBeenCalledWith(expect.objectContaining({ canMutateLegions: true }));
+  } finally {
+    mcpClient.dispose();
+  }
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+
+  // 3. OpenAI Widget client syncs canMutateLegions from initial toolOutput, set_globals, and listLegions
+  const callTool = vi.fn().mockResolvedValue({ structuredContent: legionsPayload });
+  const bridge = { callTool, toolOutput: bootstrapPayload };
+  vi.stubGlobal("openai", bridge);
+  const openaiClient = await createDashboardClient();
+  try {
+    expect(openaiClient.capabilities.mode).toBe("openai");
+    expect(openaiClient.capabilities.canMutateLegions).toBe(false);
+    const onCap = vi.fn();
+    openaiClient.onCapabilitiesChange(onCap);
+    await openaiClient.listLegions();
+    expect(openaiClient.capabilities.canMutateLegions).toBe(true);
+    expect(onCap).toHaveBeenCalledWith(expect.objectContaining({ canMutateLegions: true }));
+    window.dispatchEvent(
+      new CustomEvent("openai:set_globals", {
+        detail: { globals: { toolOutput: { ...bootstrapPayload, can_mutate_legions: false } } },
+      })
+    );
+    expect(openaiClient.capabilities.canMutateLegions).toBe(false);
+    expect(onCap).toHaveBeenLastCalledWith(expect.objectContaining({ canMutateLegions: false }));
+  } finally {
+    openaiClient.dispose();
+  }
 });

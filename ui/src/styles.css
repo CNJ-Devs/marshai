@@ -197,24 +197,6 @@ body,
   color: var(--marsh-accent);
 }
 
-.live-indicator {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  font-size: 11px;
-  font-weight: 600;
-  padding: 2px 8px;
-  border-radius: 999px;
-  background: var(--marsh-surface-2);
-  color: var(--marsh-text-muted);
-  white-space: nowrap;
-}
-
-.live-indicator.active {
-  background: var(--marsh-info-bg);
-  color: var(--marsh-info);
-}
-
 .ind-dot,
 .status-dot,
 .liveness-dot {
@@ -2356,22 +2338,6 @@ body,
   margin: 0;
 }
 
-.legion-header {
-  padding-bottom: 0;
-}
-
-.legion-tabs {
-  display: flex;
-  align-items: center;
-  gap: 2px;
-  overflow-x: auto;
-  scrollbar-width: none;
-}
-
-.legion-tabs::-webkit-scrollbar {
-  display: none;
-}
-
 .legion-title {
   margin: 0;
   font-size: 14px;
@@ -2452,28 +2418,6 @@ body,
   scrollbar-gutter: stable;
 }
 
-/* Shimmer strip */
-.shimmer-strip {
-  position: absolute;
-  top: 0;
-  left: 0;
-  right: 0;
-  height: 3px;
-  background: linear-gradient(
-    90deg,
-    transparent 0%,
-    var(--marsh-accent) 35%,
-    var(--marsh-info) 65%,
-    transparent 100%
-  );
-  background-size: 200% 100%;
-  animation: progressSweep 1.8s linear infinite;
-}
-
-.shimmer-strip.thin {
-  height: 2px;
-}
-
 /* Overview Tab */
 .legion-ov-scroll {
   flex: 1;
@@ -2485,342 +2429,12 @@ body,
   gap: 12px;
 }
 
-.legion-hero {
-  position: relative;
-  overflow: hidden;
-  flex-shrink: 0;
-  border-radius: 10px;
-  border: 1px solid var(--marsh-border);
-  background: linear-gradient(
-    135deg,
-    color-mix(in srgb, var(--marsh-accent-bg) 55%, var(--marsh-surface)),
-    var(--marsh-surface)
-  );
-  padding: 16px;
-}
-
-.legion-section {
-  flex-shrink: 0;
-}
-
-.legion-hero.is-running {
-  border-color: color-mix(in srgb, var(--marsh-accent) 42%, transparent);
-}
-
-.legion-hero-main {
-  display: flex;
-  align-items: flex-start;
-  gap: 14px;
-  flex-wrap: wrap;
-}
-
-.legion-ring-wrap {
-  position: relative;
-  width: 84px;
-  height: 84px;
-  flex-shrink: 0;
-}
-
-.ring-track {
-  stroke: var(--marsh-border-strong);
-}
-
-.ring-value {
-  stroke: var(--marsh-accent);
-  transition: stroke-dashoffset 0.35s ease;
-}
-
-.ring-value.is-done {
-  stroke: var(--marsh-ok);
-}
-
-.ring-value.is-active {
-  stroke: var(--marsh-info);
-}
-
-.legion-ring-label {
-  position: absolute;
-  inset: 0;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-}
-
-.ring-pct {
-  font-size: 17px;
-  font-weight: 700;
-  line-height: 1;
-}
-
-.ring-sub {
-  font-size: 9.5px;
-  color: var(--marsh-text-muted);
-  text-transform: uppercase;
-  letter-spacing: 0.05em;
-  margin-top: 2px;
-}
-
-.legion-hero-body {
-  flex: 1;
-  min-width: 185px;
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-}
-
-.legion-hero-kicker {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
-.legion-hero-goal {
-  font-size: 15px;
-  font-weight: 600;
-  line-height: 1.35;
-}
-
-.legion-stat-pills {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  margin-top: 2px;
-}
-
-.pill-stat {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 2px 8px;
-  border-radius: 999px;
-  border: 1px solid var(--marsh-border);
-  background: var(--marsh-bg);
-  color: var(--marsh-text-secondary);
-  font-size: 11px;
-  font-weight: 500;
-}
-
-.pill-stat .dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 999px;
-  background: currentColor;
-}
-
-.pill-stat.is-working {
-  color: var(--marsh-info);
-  border-color: color-mix(in srgb, var(--marsh-info) 40%, transparent);
-  background: var(--marsh-info-bg);
-}
-
-.pill-stat.is-waiting {
-  color: var(--marsh-ok);
-}
-
-.pill-stat.is-stopped {
-  color: var(--marsh-warn);
-}
-
-.pill-stat.is-killed {
-  color: var(--marsh-text-muted);
-}
-
-.pill-stat.is-done {
-  color: var(--marsh-ok);
-  background: var(--marsh-ok-bg);
-  border-color: transparent;
-}
-
-.pill-stat.link {
-  cursor: pointer;
-}
-
-.pill-stat.link:hover {
-  border-color: var(--marsh-accent);
-  color: var(--marsh-accent);
-}
-
-.legion-ov-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
-  gap: 12px;
-  flex-shrink: 0;
-}
-
-.legion-section-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  margin-bottom: 8px;
-}
-
-.section-title {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--marsh-text-primary);
-}
-
-.section-title.warn {
-  color: var(--marsh-warn);
-}
-
-.stall-list {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.stall-card {
-  border-radius: var(--marsh-radius);
-  border: 1px solid color-mix(in srgb, var(--marsh-warn) 40%, transparent);
-  background: var(--marsh-warn-bg);
-  padding: 9px 11px;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.stall-top {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.plan-steps {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.plan-step {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 6px 8px;
-  border-radius: 6px;
-  background: var(--marsh-bg);
-  border: 1px solid var(--marsh-border);
-}
-
-.plan-step-title {
-  flex: 1;
-  font-size: 12px;
-}
-
-.plan-step.status-done .plan-step-title {
-  color: var(--marsh-text-secondary);
-}
-
-.group-cards {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.group-card {
-  padding: 8px 10px;
-  border-radius: 6px;
-  border: 1px solid var(--marsh-border);
-  background: var(--marsh-bg);
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.group-card-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-}
-
-.group-card-label {
-  font-size: 12px;
-  font-weight: 600;
-}
-
-.group-member-chips {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 5px;
-}
-
-.member-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 2px 7px;
-  border-radius: 999px;
-  border: 1px solid var(--marsh-border);
-  background: var(--marsh-surface);
-  color: var(--marsh-text-primary);
-  font-size: 11px;
-  cursor: pointer;
-}
-
-.member-chip:hover {
-  border-color: var(--marsh-accent);
-}
-
-.member-chip.status-working .status-dot {
-  color: var(--marsh-info);
-}
-
-.member-chip.status-waiting .status-dot {
-  color: var(--marsh-ok);
-}
-
-.member-chip.status-stopped .status-dot {
-  color: var(--marsh-warn);
-}
-
-.member-chip.status-killed .status-dot {
-  color: var(--marsh-text-muted);
-}
-
 .screenshot-reel {
   display: flex;
   gap: 8px;
   overflow-x: auto;
   padding-bottom: 8px;
   margin-bottom: 8px;
-}
-
-.shot-card {
-  flex: 0 0 185px;
-  border: 1px solid var(--marsh-border);
-  border-radius: 7px;
-  background: var(--marsh-bg);
-  padding: 8px;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.shot-thumb {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 4px;
-  height: 60px;
-  border-radius: 5px;
-  background: var(--marsh-surface-2);
-  color: var(--marsh-accent);
-  padding: 4px;
-}
-
-.shot-caption {
-  font-size: 11px;
-  color: var(--marsh-text-secondary);
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
 }
 
 .milestone-list {
@@ -2836,11 +2450,6 @@ body,
   padding: 5px 8px;
   border-radius: 6px;
   background: var(--marsh-bg);
-}
-
-.milestone-tags {
-  display: inline-flex;
-  gap: 3px;
 }
 
 .milestone-text {
@@ -2884,32 +2493,6 @@ body,
   display: flex;
   flex-direction: column;
   gap: 8px;
-}
-
-.board-msg {
-  border-radius: var(--marsh-radius);
-  border: 1px solid var(--marsh-border);
-  background: var(--marsh-surface);
-  padding: 9px 12px;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.board-msg.kind-brief {
-  border-left: 3px solid var(--marsh-accent);
-}
-
-.board-msg.kind-completion {
-  border-left: 3px solid var(--marsh-ok);
-}
-
-.board-msg.kind-stall {
-  border-left: 3px solid var(--marsh-err);
-}
-
-.board-msg.kind-model_switch {
-  border-left: 3px solid var(--marsh-warn);
 }
 
 .board-msg-head {
@@ -3056,88 +2639,6 @@ body,
   gap: 6px;
 }
 
-.members-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(310px, 1fr));
-  gap: 10px;
-  flex-shrink: 0;
-}
-
-.member-card {
-  position: relative;
-  overflow: hidden;
-  flex-shrink: 0;
-  border-radius: var(--marsh-radius);
-  border: 1px solid var(--marsh-border);
-  background: var(--marsh-surface);
-  padding: 11px;
-  display: flex;
-  flex-direction: column;
-  gap: 7px;
-}
-
-.member-card.highlighted {
-  border-color: var(--marsh-accent);
-  box-shadow: 0 0 0 1px var(--marsh-accent);
-}
-
-.member-card.status-working .status-dot {
-  color: var(--marsh-info);
-}
-
-.member-card.status-waiting .status-dot {
-  color: var(--marsh-ok);
-}
-
-.member-card.status-stopped .status-dot {
-  color: var(--marsh-warn);
-}
-
-.member-card.status-killed {
-  opacity: 0.68;
-}
-
-.member-card-top {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: nowrap;
-  min-width: 0;
-}
-
-.member-card-top > .mono.muted.xs {
-  white-space: nowrap;
-  flex-shrink: 0;
-}
-
-.member-name {
-  font-size: 13px;
-  font-weight: 700;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.member-chips {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px;
-}
-
-.member-brief {
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
-}
-
-.member-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 5px;
-  margin-top: 2px;
-}
-
 .inline-popover {
   margin-top: 4px;
   padding: 8px;
@@ -3198,18 +2699,6 @@ body,
   accent-color: var(--marsh-accent);
 }
 
-.graph-stage {
-  flex: 1;
-  min-height: 220px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  background: var(--marsh-bg);
-  overflow: hidden;
-  padding: 8px;
-}
-
-.legion-canvas,
 .mentions-svg {
   width: 100%;
   height: auto;
@@ -3239,8 +2728,7 @@ body,
 }
 
 /* Keep KPI cards & narrow headers crisp */
-.kpi-value,
-.stat-value {
+.kpi-value {
   white-space: nowrap;
 }
 
@@ -3248,21 +2736,9 @@ body,
   .topbar-tabs button {
     padding: 0 7px;
   }
-  .legion-tabs .tab-btn {
-    padding: 6px 7px;
-    font-size: 11px;
-  }
-  .legion-header .legion-title {
-    max-width: 160px;
-    font-size: 13px;
-  }
-  .members-grid {
-    grid-template-columns: 1fr;
-  }
   .form-grid.compact {
     grid-template-columns: 1fr;
   }
-  .legion-canvas,
   .mentions-svg {
     aspect-ratio: 4 / 3;
   }
@@ -3275,55 +2751,38 @@ body,
 /* Eliminate unnecessary 1px wireframe boxes in favor of clean surface depth */
 .card,
 .task-card,
-.member-card,
-.board-msg,
 .kpi-card,
-.stall-card,
-.legion-hero,
 .modal-card {
   border-color: transparent;
 }
 
 .card,
 .task-card,
-.member-card,
-.board-msg,
 .kpi-card {
   border-radius: 10px;
 }
 
 :root[data-theme="light"] .card,
 :root[data-theme="light"] .task-card,
-:root[data-theme="light"] .member-card,
-:root[data-theme="light"] .board-msg,
 :root[data-theme="light"] .kpi-card {
   box-shadow: 0 1px 2px rgba(15, 23, 42, 0.05);
 }
 
-.plan-step,
-.group-card,
-.shot-card,
 .milestone-item,
 .cmd-row,
 .tl-head,
 .tl-detail,
 .file-chip,
 .id-chip,
-.lineage-link,
-.member-chip,
-.piece-pill {
+.lineage-link {
   border-color: transparent;
   background: var(--marsh-surface-2);
   border-radius: 8px;
 }
 
-.plan-step:hover,
-.group-card:hover,
 .milestone-item:hover,
 .tl-head.clickable:hover,
-.file-chip:hover,
-.member-chip:hover,
-.piece-pill:hover {
+.file-chip:hover {
   background: var(--marsh-surface-3);
 }
 
@@ -3341,7 +2800,6 @@ body,
 }
 
 .filter-chip,
-.pill-stat,
 .btn.ghost,
 .icon-btn.ghost {
   border-color: transparent;
@@ -3349,8 +2807,7 @@ body,
   border-radius: 8px;
 }
 
-.filter-chip,
-.pill-stat {
+.filter-chip {
   border-radius: 999px;
 }
 
@@ -3406,23 +2863,10 @@ body,
   box-shadow: inset 3px 0 0 var(--marsh-accent);
 }
 
-.member-card.highlighted {
-  border-color: transparent;
-  background: color-mix(in srgb, var(--marsh-accent) 10%, var(--marsh-surface));
-  box-shadow: inset 3px 0 0 var(--marsh-accent);
-}
-
 /* Borderless card headers & subtle tonal separation */
 .card-header,
 .card-header-btn[aria-expanded="true"] {
   border-bottom: none;
-}
-
-.board-msg.kind-brief,
-.board-msg.kind-completion,
-.board-msg.kind-stall,
-.board-msg.kind-model_switch {
-  border-left-width: 3px;
 }
 
 .raw-log-box {
@@ -3451,73 +2895,12 @@ body,
   flex-shrink: 0;
 }
 
-.legion-hero,
-.legion-hero.is-running {
-  border-color: transparent;
-  background: var(--marsh-surface);
-  border-radius: 12px;
-}
-
-.legion-ring-wrap.compact {
-  width: 62px;
-  height: 62px;
-}
-
-.ring-pct.compact {
-  font-size: 14px;
-  font-weight: 700;
-}
-
-.legion-hero-top {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
 .ov-kicker {
   font-size: 10.5px;
   font-weight: 600;
   text-transform: uppercase;
   letter-spacing: 0.05em;
   color: var(--marsh-text-muted);
-}
-
-.legion-metrics-line {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px 12px;
-  margin-top: 4px;
-  font-size: 11.5px;
-  color: var(--marsh-text-secondary);
-}
-
-.metric-item {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  white-space: nowrap;
-}
-
-.metric-item.is-working {
-  color: var(--marsh-info);
-  font-weight: 500;
-}
-
-.metric-item.is-stopped {
-  color: var(--marsh-warn);
-  font-weight: 500;
-}
-
-.metric-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 999px;
-  background: currentColor;
-}
-
-.metric-dot.pulse {
-  animation: pulseRing 1.7s ease-in-out infinite;
 }
 
 .metric-link {
@@ -3696,48 +3079,6 @@ body,
   animation: pulseRing 1.7s ease-in-out infinite;
 }
 
-/* Team Lead (King) + Crew Tile Strip */
-.team-section {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-
-.team-lead-card {
-  width: 100%;
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  padding: 10px 12px;
-  border: none;
-  border-radius: 10px;
-  background: color-mix(in srgb, var(--marsh-king) 8%, var(--marsh-surface-2));
-  color: var(--marsh-text-primary);
-  font: inherit;
-  text-align: left;
-  cursor: pointer;
-  transition: background 0.12s ease;
-}
-
-.team-lead-card:hover {
-  background: color-mix(in srgb, var(--marsh-king) 13%, var(--marsh-surface-2));
-}
-
-.team-lead-body {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-}
-
-.team-lead-head {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  min-width: 0;
-}
-
 .team-lead-name,
 .is-king-name {
   color: var(--marsh-king);
@@ -3753,54 +3094,6 @@ body,
   border-radius: 999px;
   background: var(--marsh-king-bg);
   color: var(--marsh-king);
-}
-
-.team-lead-note {
-  line-height: 1.4;
-}
-
-.team-crew-strip {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 10px 6px;
-  padding-top: 2px;
-}
-
-.crew-tile-btn {
-  width: 76px;
-  padding: 4px 2px;
-  border: none;
-  border-radius: 10px;
-  background: transparent;
-  color: var(--marsh-text-secondary);
-  font: inherit;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 5px;
-  cursor: pointer;
-  transition: color 0.12s ease, transform 0.12s ease;
-}
-
-.crew-tile-btn:hover {
-  color: var(--marsh-text-primary);
-}
-
-.crew-tile-btn:hover .piece-tile {
-  transform: translateY(-1px);
-  filter: brightness(1.06);
-}
-
-.crew-tile-btn.status-killed {
-  opacity: 0.55;
-}
-
-.crew-tile-name {
-  font-size: 10.5px;
-  max-width: 76px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 /* Crisp Plan Step Indicators & Workstream Status */
@@ -3847,47 +3140,6 @@ body,
   background: var(--marsh-surface-3);
 }
 
-.group-status-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 999px;
-  flex-shrink: 0;
-  background: var(--marsh-text-muted);
-}
-
-.group-status-dot.is-done {
-  background: var(--marsh-ok);
-}
-
-.group-status-dot.is-running {
-  background: var(--marsh-info);
-}
-
-.group-status-dot.is-blocked {
-  background: var(--marsh-warn);
-}
-
-.group-status-text {
-  font-weight: 500;
-  color: var(--marsh-text-muted);
-}
-
-.group-status-text.is-done {
-  color: var(--marsh-ok);
-}
-
-.group-status-text.is-running {
-  color: var(--marsh-info);
-}
-
-.group-status-text.is-blocked {
-  color: var(--marsh-warn);
-}
-
-.group-card-head {
-  gap: 7px;
-}
-
 .milestone-tag {
   font-weight: 600;
   padding: 0 5px;
@@ -3909,42 +3161,6 @@ body,
 .milestone-tag.err {
   color: var(--marsh-err);
   background: var(--marsh-err-bg);
-}
-
-/* Members Tab: Command & Crew Hierarchy */
-.members-command-section,
-.members-crew-section {
-  display: flex;
-  flex-direction: column;
-  gap: 7px;
-  flex-shrink: 0;
-}
-
-.members-section-kicker {
-  font-weight: 600;
-  text-transform: uppercase;
-  letter-spacing: 0.05em;
-  padding-left: 2px;
-}
-
-.member-card.is-commander {
-  background: color-mix(in srgb, var(--marsh-king) 7%, var(--marsh-surface));
-  box-shadow: inset 3px 0 0 var(--marsh-king);
-}
-
-.member-card-row {
-  display: flex;
-  align-items: flex-start;
-  gap: 11px;
-  min-width: 0;
-}
-
-.member-card-body {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
 }
 
 .member-status-label {
@@ -3971,46 +3187,11 @@ body,
   text-decoration: line-through;
 }
 
-.member-spec-line {
-  line-height: 1.35;
-}
-
-.member-wt {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  min-width: 0;
-  max-width: 100%;
-}
-
-.member-wt > svg {
-  flex-shrink: 0;
-}
-
-.member-wt > span {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-/* Board Message Avatar Grid */
-.board-msg-grid {
-  display: grid;
-  grid-template-columns: 28px minmax(0, 1fr);
-  column-gap: 10px;
-  align-items: start;
-}
-
 .board-msg-main {
   min-width: 0;
   display: flex;
   flex-direction: column;
   gap: 5px;
-}
-
-.board-msg.from-king {
-  background: color-mix(in srgb, var(--marsh-king) 5%, var(--marsh-surface));
 }
 
 .board-author {
@@ -4020,36 +3201,11 @@ body,
   color: var(--marsh-text-primary);
 }
 
-.finish-inline-btn {
-  margin-left: auto;
-}
-
-/* Tactical Chessboard Canvas & Tooltip */
-.chess-canvas-wrap {
-  position: relative;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-}
-
-.chess-canvas,
 .mentions-svg {
   border-color: transparent;
   border-radius: 12px;
   background: var(--marsh-surface);
   box-shadow: inset 0 0 0 1px var(--marsh-border);
-}
-
-.chess-tooltip {
-  position: absolute;
-  pointer-events: none;
-  padding: 6px 9px;
-  border-radius: 8px;
-  background: color-mix(in srgb, var(--marsh-surface-3) 94%, transparent);
-  color: var(--marsh-text-primary);
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
-  z-index: 10;
-  max-width: 190px;
 }
 
 .nowrap-row {
@@ -4070,32 +3226,6 @@ body,
   padding-top: 2px;
 }
 
-/* Sub-tab pills (clean tonal active state, zero clipped underline) */
-.legion-tabs {
-  gap: 4px;
-  padding: 2px 0 8px;
-}
-
-.legion-tabs .tab-btn {
-  border-bottom: none;
-  border-radius: 8px;
-  padding: 5px 10px;
-  color: var(--marsh-text-secondary);
-  background: transparent;
-  transition: background 0.12s, color 0.12s;
-}
-
-.legion-tabs .tab-btn:hover {
-  background: var(--marsh-surface-2);
-  color: var(--marsh-text-primary);
-}
-
-.legion-tabs .tab-btn.active {
-  background: color-mix(in srgb, var(--marsh-accent) 16%, var(--marsh-surface-2));
-  color: var(--marsh-accent);
-  font-weight: 600;
-}
-
 /* Tight narrow side-pane (360px - 520px) ergonomics */
 @media (max-width: 520px) {
   .topbar {
@@ -4105,52 +3235,16 @@ body,
   .brand-name {
     display: none;
   }
-  .live-indicator {
-    padding: 2px 6px;
-    font-size: 10.5px;
-  }
   .topbar-left {
     gap: 6px;
   }
   .topbar-actions {
     gap: 4px;
   }
-  .legion-header {
-    padding: 8px 10px 0;
-  }
-  .legion-header .detail-nav-row {
-    flex-wrap: nowrap;
-  }
-  .legion-header .detail-nav-left {
-    flex: 1;
-    min-width: 0;
-    flex-wrap: nowrap;
-  }
-  .legion-header .detail-nav-right {
-    flex-shrink: 0;
-    flex-wrap: nowrap;
-  }
-  .legion-tabs {
-    justify-content: space-between;
-    gap: 2px;
-  }
-  .legion-tabs .tab-btn {
-    flex: 1;
-    justify-content: center;
-    padding: 5px 4px;
-    font-size: 10.5px;
-    gap: 3px;
-  }
-  .legion-tabs .tab-btn .chip-count {
-    display: none;
-  }
   .legion-ov-scroll,
   .legion-members-pane,
   .board-feed {
     padding: 10px;
-  }
-  .legion-hero {
-    padding: 12px;
   }
   .graph-player {
     padding: 8px 10px;
@@ -4576,32 +3670,6 @@ body,
   padding: 10px 14px 20px;
 }
 
-.ov-goal {
-  padding: 10px 12px;
-  border-radius: 10px;
-  background: var(--marsh-surface);
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-}
-
-.ov-goal-head {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.ov-goal-title {
-  font-size: 13.5px;
-  font-weight: 600;
-  line-height: 1.35;
-  color: var(--marsh-text-primary);
-}
-
-.ov-goal-sub {
-  line-height: 1.4;
-}
-
 /* Top Living Command & Crew Strip (兵将棋阵) */
 .ov-formation {
   padding: 9px 10px;
@@ -4849,71 +3917,6 @@ body,
   transform: scale(0.97);
 }
 
-/* Compact 1-Row Expandable Progress Bar (Legion .o2-prog) */
-.ov-prog {
-  border-radius: 10px;
-  background: var(--marsh-surface);
-  overflow: hidden;
-}
-
-.ov-prog-head {
-  width: 100%;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 9px 12px;
-  border: 0;
-  background: transparent;
-  color: var(--marsh-text-secondary);
-  font: inherit;
-  font-size: 12.5px;
-  cursor: pointer;
-  transition: background-color 0.14s ease, color 0.14s ease;
-}
-
-.ov-prog-head:hover {
-  background: var(--marsh-surface-2);
-  color: var(--marsh-text-primary);
-}
-
-.ov-prog-text {
-  white-space: nowrap;
-  font-variant-numeric: tabular-nums;
-}
-
-.ov-prog-text strong {
-  color: var(--marsh-text-primary);
-  font-weight: 600;
-}
-
-.ov-prog-chips {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  flex-shrink: 0;
-}
-
-.ov-pchip {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  font-size: 11px;
-  color: var(--marsh-text-muted);
-  white-space: nowrap;
-}
-
-.ov-pchip > i {
-  width: 6px;
-  height: 6px;
-  border-radius: 999px;
-  background: currentColor;
-}
-
-.ov-pchip.warn {
-  color: var(--marsh-warn);
-  font-weight: 500;
-}
-
 .ov-chev {
   color: var(--marsh-text-muted);
   transition: transform 0.18s cubic-bezier(0.22, 1, 0.36, 1);
@@ -4922,43 +3925,6 @@ body,
 
 .ov-chev.open {
   transform: rotate(90deg);
-}
-
-.mini-ring {
-  flex: none;
-  transform: rotate(-90deg);
-}
-
-.mini-ring-trk {
-  stroke: var(--marsh-surface-3);
-}
-
-.mini-ring-seg.is-done {
-  stroke: var(--marsh-ok);
-}
-
-.mini-ring-seg.is-running {
-  stroke: var(--marsh-info);
-}
-
-.mini-ring-seg.is-blocked {
-  stroke: var(--marsh-warn);
-}
-
-.mini-ring-full {
-  width: 18px;
-  height: 18px;
-  border-radius: 999px;
-  display: inline-grid;
-  place-items: center;
-  background: var(--marsh-ok-bg);
-  color: var(--marsh-ok);
-  flex: none;
-}
-
-.ov-prog-body {
-  padding: 4px 12px 10px;
-  border-top: 1px solid var(--marsh-border);
 }
 
 .ov-step-list {
@@ -5443,15 +4409,6 @@ body,
 .ws-beam-orb.from-king {
   fill: #fef3c7;
   filter: drop-shadow(0 0 4px var(--marsh-king));
-}
-
-.ws-beam-tip {
-  fill: var(--marsh-info);
-  opacity: 0.85;
-}
-
-.ws-beam-tip.from-king {
-  fill: var(--marsh-king);
 }
 
 @keyframes beamFade {

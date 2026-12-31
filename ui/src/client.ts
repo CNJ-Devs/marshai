@@ -271,14 +271,30 @@ class HttpDashboardClient implements DashboardClient {
         ...(controller ? { signal: controller.signal } : {}),
       });
       if (!res.ok) return;
-      const health = (await res.json().catch(() => ({}))) as { editor_scheme?: unknown };
+      const health = (await res.json().catch(() => ({}))) as {
+        editor_scheme?: unknown;
+        can_mutate_legions?: unknown;
+      };
       const scheme = normalizeEditorScheme(health.editor_scheme);
+      const nextCaps = { ...this.capabilities };
+      let changed = false;
       if (scheme && scheme !== "antigravity-pane") {
-        this.capabilities = {
-          ...this.capabilities,
-          editorScheme: scheme,
-          canOpenFileInPane: scheme !== "copy" || Boolean(this.vscodeBridgeToken),
-        };
+        const canOpen = scheme !== "copy" || Boolean(this.vscodeBridgeToken);
+        if (nextCaps.editorScheme !== scheme || nextCaps.canOpenFileInPane !== canOpen) {
+          nextCaps.editorScheme = scheme;
+          nextCaps.canOpenFileInPane = canOpen;
+          changed = true;
+        }
+      }
+      if (
+        typeof health.can_mutate_legions === "boolean" &&
+        health.can_mutate_legions !== nextCaps.canMutateLegions
+      ) {
+        nextCaps.canMutateLegions = health.can_mutate_legions;
+        changed = true;
+      }
+      if (changed) {
+        this.capabilities = nextCaps;
         this.emitCapabilities();
       }
     } catch {
@@ -372,7 +388,10 @@ class HttpDashboardClient implements DashboardClient {
 
   async listLegions(limit = 50): Promise<DashboardLegionsResponse> {
     const res = await this.getJson<DashboardLegionsResponse>(`/api/legions?limit=${limit}`);
-    if (res.can_mutate_legions !== this.capabilities.canMutateLegions) {
+    if (
+      typeof res.can_mutate_legions === "boolean" &&
+      res.can_mutate_legions !== this.capabilities.canMutateLegions
+    ) {
       this.capabilities = { ...this.capabilities, canMutateLegions: res.can_mutate_legions };
       this.emitCapabilities();
     }
@@ -620,7 +639,7 @@ export function unwrapOpenAiToolResult<T>(name: string, raw: unknown, depth = 0)
 }
 
 abstract class AppToolDashboardClient {
-  abstract readonly capabilities: HostCapabilitiesSummary;
+  abstract capabilities: HostCapabilitiesSummary;
   protected abstract callAppTool<T>(name: string, args: Record<string, unknown>): Promise<T>;
 
   private bootstrapCb: ((payload: DashboardBootstrapPayload) => void) | null = null;
@@ -629,8 +648,29 @@ abstract class AppToolDashboardClient {
   protected readonly displayModeListeners = new Set<
     (mode: DisplayMode, canToggleFullscreen: boolean) => void
   >();
+  protected readonly capListeners = new Set<(caps: HostCapabilitiesSummary) => void>();
+
+  protected emitCapabilities(): void {
+    for (const cb of this.capListeners) {
+      cb(this.capabilities);
+    }
+  }
+
+  protected syncCanMutateLegions(value: unknown): void {
+    if (typeof value !== "boolean" || value === this.capabilities.canMutateLegions) return;
+    this.capabilities = { ...this.capabilities, canMutateLegions: value };
+    this.emitCapabilities();
+  }
+
+  onCapabilitiesChange(cb: (caps: HostCapabilitiesSummary) => void): () => void {
+    this.capListeners.add(cb);
+    return () => {
+      this.capListeners.delete(cb);
+    };
+  }
 
   protected deliverBootstrap(payload: DashboardBootstrapPayload): void {
+    this.syncCanMutateLegions(payload.can_mutate_legions);
     if (this.bootstrapCb) this.bootstrapCb(payload);
     else this.pendingBootstrap = payload;
   }
@@ -722,7 +762,9 @@ abstract class AppToolDashboardClient {
   }
 
   async listLegions(limit = 50): Promise<DashboardLegionsResponse> {
-    return this.callAppTool<DashboardLegionsResponse>("marshai_app_legions", { limit });
+    const res = await this.callAppTool<DashboardLegionsResponse>("marshai_app_legions", { limit });
+    this.syncCanMutateLegions(res.can_mutate_legions);
+    return res;
   }
 
   async getLegionOverview(legionId: string): Promise<LegionOverview> {
@@ -795,10 +837,6 @@ class OpenAiWidgetDashboardClient extends AppToolDashboardClient implements Dash
     if (initialMode) {
       this.displayMode = initialMode;
     }
-    if (isBootstrapPayload(bridge.toolOutput)) {
-      this.lastBootstrapRef = bridge.toolOutput;
-      this.deliverBootstrap(bridge.toolOutput);
-    }
     this.capabilities = {
       mode: "openai",
       editorScheme: "copy",
@@ -810,6 +848,10 @@ class OpenAiWidgetDashboardClient extends AppToolDashboardClient implements Dash
       canMutateLegions: true,
       canToggleFullscreen: typeof bridge.requestDisplayMode === "function",
     };
+    if (isBootstrapPayload(bridge.toolOutput)) {
+      this.lastBootstrapRef = bridge.toolOutput;
+      this.deliverBootstrap(bridge.toolOutput);
+    }
     if (typeof window !== "undefined") {
       window.addEventListener("openai:set_globals", this.onGlobalsEvent);
     }
@@ -861,10 +903,6 @@ class OpenAiWidgetDashboardClient extends AppToolDashboardClient implements Dash
     }
   }
 
-  onCapabilitiesChange(): () => void {
-    return () => undefined;
-  }
-
   async requestDisplayMode(mode: "inline" | "fullscreen"): Promise<DisplayMode | null> {
     if (!this.bridge.requestDisplayMode) return null;
     try {
@@ -885,6 +923,7 @@ class OpenAiWidgetDashboardClient extends AppToolDashboardClient implements Dash
     if (typeof window !== "undefined") {
       window.removeEventListener("openai:set_globals", this.onGlobalsEvent);
     }
+    this.capListeners.clear();
     this.displayModeListeners.clear();
   }
 }
@@ -960,7 +999,6 @@ class McpAppDashboardClient extends AppToolDashboardClient implements DashboardC
   private stopResize?: () => void;
   private nextMessageId = 0;
   private auxPaneSupported = true;
-  private readonly capListeners = new Set<(caps: HostCapabilitiesSummary) => void>();
   capabilities: HostCapabilitiesSummary = {
     mode: "mcp",
     editorScheme: "antigravity-pane",
@@ -976,12 +1014,6 @@ class McpAppDashboardClient extends AppToolDashboardClient implements DashboardC
   private constructor(app: EndogentClient) {
     super();
     this.app = app;
-  }
-
-  private emitCapabilities(): void {
-    for (const cb of this.capListeners) {
-      cb(this.capabilities);
-    }
   }
 
   private syncHostDisplayMode(ctx: Metadata): void {
@@ -1149,13 +1181,6 @@ class McpAppDashboardClient extends AppToolDashboardClient implements DashboardC
     } catch {
       return false;
     }
-  }
-
-  onCapabilitiesChange(cb: (caps: HostCapabilitiesSummary) => void): () => void {
-    this.capListeners.add(cb);
-    return () => {
-      this.capListeners.delete(cb);
-    };
   }
 
   async requestDisplayMode(mode: "inline" | "fullscreen"): Promise<DisplayMode | null> {

@@ -127,6 +127,14 @@ describe("MarshAI HTTP UI server", () => {
       expect(page.headers["content-security-policy"]).toContain("default-src 'none'");
       expect(page.body).toContain("Dashboard");
 
+      const healthRes = await requestWithHost(running.port, "/api/health");
+      expect(healthRes.status).toBe(200);
+      expect(JSON.parse(healthRes.body)).toMatchObject({
+        ok: true,
+        mode: "http",
+        can_mutate_legions: false,
+      });
+
       const tasksRes = await requestWithHost(running.port, "/api/tasks");
       expect(tasksRes.status).toBe(200);
       expect(JSON.parse(tasksRes.body).tasks[0].task_id).toBe(taskId);
@@ -201,6 +209,14 @@ describe("MarshAI HTTP UI server", () => {
       htmlLoader: () => "<!doctype html><html><body>Interactive</body></html>",
     });
     try {
+      const healthRes = await requestWithHost(running.port, "/api/health");
+      expect(healthRes.status).toBe(200);
+      expect(JSON.parse(healthRes.body)).toMatchObject({
+        ok: true,
+        mode: "http",
+        can_mutate_legions: true,
+      });
+
       const createRes = await requestWithHost(running.port, "/api/legions/action", {
         method: "POST",
         origin: `http://127.0.0.1:${running.port}`,

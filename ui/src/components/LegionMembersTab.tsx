@@ -186,6 +186,10 @@ export const LegionMembersTab: React.FC<LegionMembersTabProps> = ({
 
   const [confirmKillName, setConfirmKillName] = useState<string | null>(null);
   const [forceKill, setForceKill] = useState(false);
+  const [switchingBusy, setSwitchingBusy] = useState(false);
+  const switchingBusyRef = useRef(false);
+  const [killingBusy, setKillingBusy] = useState(false);
+  const killingBusyRef = useRef(false);
 
   const rowRefs = useRef<Record<string, HTMLElement | null>>({});
 
@@ -311,7 +315,17 @@ export const LegionMembersTab: React.FC<LegionMembersTabProps> = ({
   };
 
   const submitSwitchModel = async (m: LegionMember) => {
-    if (!swTarget || m.status === "working" || m.status === "waiting_for_human" || m.status === "killed") return;
+    if (
+      switchingBusyRef.current ||
+      !swTarget ||
+      m.status === "working" ||
+      m.status === "waiting_for_human" ||
+      m.status === "killed"
+    ) {
+      return;
+    }
+    switchingBusyRef.current = true;
+    setSwitchingBusy(true);
     try {
       await client.runLegionAction({
         action: "switch_model",
@@ -329,10 +343,16 @@ export const LegionMembersTab: React.FC<LegionMembersTabProps> = ({
       await onRefresh();
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), "error");
+    } finally {
+      switchingBusyRef.current = false;
+      setSwitchingBusy(false);
     }
   };
 
   const submitKill = async (memberName: string) => {
+    if (killingBusyRef.current) return;
+    killingBusyRef.current = true;
+    setKillingBusy(true);
     try {
       await client.runLegionAction({
         action: "kill_member",
@@ -347,6 +367,9 @@ export const LegionMembersTab: React.FC<LegionMembersTabProps> = ({
       await onRefresh();
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), "error");
+    } finally {
+      killingBusyRef.current = false;
+      setKillingBusy(false);
     }
   };
 
@@ -527,11 +550,16 @@ export const LegionMembersTab: React.FC<LegionMembersTabProps> = ({
                     <button
                       type="button"
                       className="btn xs primary"
-                      disabled={!swTarget || m.status === "working"}
+                      disabled={switchingBusy || !swTarget || m.status === "working"}
                       onClick={() => void submitSwitchModel(m)}
                     >
-                      {effect === "handoff" ? "Apply (handoff context)"
-                        : effect === "preserve" ? "Apply (keeps session)" : "Apply"}
+                      {switchingBusy
+                        ? "Applying…"
+                        : effect === "handoff"
+                          ? "Apply (handoff context)"
+                          : effect === "preserve"
+                            ? "Apply (keeps session)"
+                            : "Apply"}
                     </button>
                   </div>
                 </div>
@@ -568,9 +596,10 @@ export const LegionMembersTab: React.FC<LegionMembersTabProps> = ({
                     <button
                       type="button"
                       className="btn xs danger"
+                      disabled={killingBusy}
                       onClick={() => void submitKill(m.name)}
                     >
-                      Confirm Kill
+                      {killingBusy ? "Killing…" : "Confirm Kill"}
                     </button>
                   </div>
                 </div>
@@ -829,7 +858,7 @@ export const LegionMembersTab: React.FC<LegionMembersTabProps> = ({
               <em>{retiredWorkers.length}</em>
               <ChevronRightIcon size={12} className={`ov-chev ${showRetired ? "open" : ""}`} />
             </button>
-            <div className={`collapse-wrap ${showRetired ? "open" : ""}`}>
+            <div className={`collapse-wrap ${showRetired ? "open" : ""}`} inert={!showRetired}>
               <div className="collapse-inner">
                 <div className="mlist">{retiredWorkers.map((w) => renderRow(w, false))}</div>
               </div>

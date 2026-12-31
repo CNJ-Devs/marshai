@@ -449,3 +449,61 @@ it("closes the narrow Legion drawer on the first Escape after viewing a narrow T
   expect(trigger.getAttribute("aria-expanded")).toBe("false");
   expect(find(".legion-sidebar").hasAttribute("inert")).toBe(true);
 });
+
+it("handles Escape, backdrop close, keydown isolation, and focus restoration for the Create Legion modal (#110)", async () => {
+  const { client: legionClient } = await mount({ narrow: false, canMutate: true });
+  const client = {
+    ...legionClient,
+    capabilities: { canToggleFullscreen: false, canMutateLegions: true },
+    getDisplayMode: () => "inline",
+    onDisplayModeChange: vi.fn(),
+    onCapabilitiesChange: vi.fn(),
+    onBootstrap: vi.fn(),
+    dispose: vi.fn(),
+    listTasks: vi.fn(async () => ({
+      tasks: [], total_matching: 0, corrupt_count: 0, generated_at: timestamp, server_mode: "http",
+      status_counts: { all: 0, running: 0, completed: 0, failed: 0, cancelled: 0, timed_out: 0 },
+      facets: { executors: [], cwds: [] },
+    })),
+  } as unknown as DashboardClient;
+  await act(async () => root.render(createElement(App, { client })));
+  await act(async () => { vi.advanceTimersByTime(1); });
+
+  const newBtn = [...container.querySelectorAll<HTMLButtonElement>(".legion-sidebar-head button")].find(
+    (b) => b.textContent?.trim() === "New"
+  )!;
+  expect(newBtn).toBeDefined();
+  newBtn.focus();
+  await act(async () => newBtn.click());
+  const modal = find('.modal-backdrop[aria-label="Create Legion"]');
+  expect(modal).toBeTruthy();
+  expect(modal.contains(document.activeElement)).toBe(true);
+
+  // Pressing 'r' on a non-input button inside the modal must NOT trigger global refresh
+  vi.mocked(legionClient.listLegions).mockClear();
+  const cancelBtn = [...modal.querySelectorAll<HTMLButtonElement>("button")].find(
+    (b) => b.textContent?.trim() === "Cancel"
+  )!;
+  cancelBtn.focus();
+  await act(async () => {
+    cancelBtn.dispatchEvent(new KeyboardEvent("keydown", { key: "r", bubbles: true, cancelable: true }));
+  });
+  expect(legionClient.listLegions).not.toHaveBeenCalled();
+
+  // Clicking inside the modal card must not dismiss it
+  await act(async () => modal.querySelector<HTMLElement>(".modal-card")!.click());
+  expect(find('.modal-backdrop[aria-label="Create Legion"]')).toBeTruthy();
+
+  // Pressing Escape closes the modal and restores focus to New
+  await act(async () => {
+    cancelBtn.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+  });
+  expect(find('.modal-backdrop[aria-label="Create Legion"]')).toBeNull();
+  expect(document.activeElement).toBe(newBtn);
+
+  // Clicking the backdrop closes the modal and restores focus to New
+  await act(async () => newBtn.click());
+  await act(async () => find('.modal-backdrop[aria-label="Create Legion"]').click());
+  expect(find('.modal-backdrop[aria-label="Create Legion"]')).toBeNull();
+  expect(document.activeElement).toBe(newBtn);
+});

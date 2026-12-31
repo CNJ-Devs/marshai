@@ -448,7 +448,7 @@ export class MarshaiDashboardService {
   private readonly configPath?: string;
   private readonly runner?: TaskRunner;
   private readonly legionEngine?: LegionEngine;
-  private readonly canMutateLegions: boolean;
+  private readonly mutateLegions: boolean;
   private readonly mode: "mcp" | "http";
   private readonly runtimeInfoFn: () => ServerRuntimeInfo;
   private readonly editorSchemeFn?: () => EditorScheme;
@@ -463,11 +463,15 @@ export class MarshaiDashboardService {
     this.runner = options.runner;
     this.legionEngine = options.legionEngine;
     this.mode = options.mode;
-    this.canMutateLegions = Boolean(
+    this.mutateLegions = Boolean(
       (options.allowMutations ?? options.mode === "mcp") && options.legionEngine
     );
     this.runtimeInfoFn = options.runtimeInfoFn;
     this.editorSchemeFn = options.editorSchemeFn;
+  }
+
+  canMutateLegions(): boolean {
+    return this.mutateLegions;
   }
 
   private commanderItem({ id, host, clientName, label, pid }: CommanderAttribution): DashboardCommander {
@@ -1092,7 +1096,7 @@ export class MarshaiDashboardService {
       generated_at: new Date().toISOString(),
       server_mode: this.mode,
       editor_scheme: this.getEditorScheme(),
-      can_mutate_legions: this.canMutateLegions,
+      can_mutate_legions: this.mutateLegions,
       current_commander_id: this.getCommander?.().id,
       legions: items,
     };
@@ -1195,7 +1199,7 @@ export class MarshaiDashboardService {
   }
 
   async runLegionAction(req: LegionActionRequest): Promise<Record<string, unknown>> {
-    if (!this.canMutateLegions || !this.legionEngine) {
+    if (!this.mutateLegions || !this.legionEngine) {
       throw new Error(
         "Legion mutations are disabled in read-only mode. Run `marshai ui --interactive` or use the native MarshAI MCP App."
       );
@@ -1368,7 +1372,7 @@ export class MarshaiDashboardService {
       initial_status: initialStatus,
       server_mode: this.mode,
       editor_scheme: this.getEditorScheme(),
-      can_mutate_legions: this.canMutateLegions,
+      can_mutate_legions: this.mutateLegions,
       current_commander_id: this.getCommander?.().id,
       legions_summary: legionsSummary,
       snapshot,

@@ -311,3 +311,122 @@ it("keeps the newest stats window, refresh state and health feedback when older 
   expect(onRefreshingChange).toHaveBeenLastCalledWith(false);
   expect(onToast).not.toHaveBeenCalled();
 });
+
+it("guards switch_model and kill_member against double-clicks and sets inert on collapsed panels (#110)", async () => {
+  const { client } = await mountLegion(
+    [worker("dev", "waiting"), worker("retired", "killed")],
+    [{ owner: "dev", title: "build", status: "pending" }]
+  );
+
+  // Overview collapse-wrap panels (Horizon checklist + Workstream thread) start inert and clear inert when opened
+  const horizonBtn = find(".deck-horizon-btn");
+  const horizonWrap = horizonBtn.nextElementSibling as HTMLElement;
+  expect(horizonWrap.classList.contains("collapse-wrap")).toBe(true);
+  expect(horizonWrap.hasAttribute("inert")).toBe(true);
+  await click(horizonBtn);
+  expect(horizonWrap.hasAttribute("inert")).toBe(false);
+
+  const threadHead = find(".ov-thread-head");
+  const threadWrap = threadHead.closest(".ov-thread")!.querySelector<HTMLElement>(".collapse-wrap")!;
+  expect(threadWrap.hasAttribute("inert")).toBe(true);
+  await click(threadHead);
+  expect(threadWrap.hasAttribute("inert")).toBe(false);
+
+  // Members retired group collapse-wrap starts inert and clears inert when opened
+  await click("Members");
+  const retiredToggle = find(".mgroup-retired .mgroup-toggle");
+  const retiredWrap = retiredToggle.nextElementSibling as HTMLElement;
+  expect(retiredWrap.classList.contains("collapse-wrap")).toBe(true);
+  expect(retiredWrap.hasAttribute("inert")).toBe(true);
+  await click(retiredToggle);
+  expect(retiredWrap.hasAttribute("inert")).toBe(false);
+
+  // In-flight guard on switch_model
+  await click("Model");
+  const pendingSwitch = deferred<Record<string, unknown>>();
+  client.runLegionAction.mockReturnValueOnce(pendingSwitch.promise);
+  const applyBtn = button("Apply (keeps session)");
+  await act(async () => {
+    applyBtn.click();
+    applyBtn.click();
+  });
+  expect(client.runLegionAction).toHaveBeenCalledTimes(1);
+  expect(applyBtn.disabled).toBe(true);
+  await act(async () => pendingSwitch.resolve({}));
+
+  // In-flight guard on kill_member
+  await click("Kill");
+  const pendingKill = deferred<Record<string, unknown>>();
+  client.runLegionAction.mockReturnValueOnce(pendingKill.promise);
+  const confirmBtn = button("Confirm Kill");
+  await act(async () => {
+    confirmBtn.click();
+    confirmBtn.click();
+  });
+  expect(client.runLegionAction).toHaveBeenCalledTimes(2);
+  expect(confirmBtn.disabled).toBe(true);
+  await act(async () => pendingKill.resolve({}));
+
+  // Flow tab Options collapse-wrap and GIF Preview modal a11y
+  await click("Flow");
+  const optionsWrap = find(".graph-player .collapse-wrap");
+  expect(optionsWrap.hasAttribute("inert")).toBe(true);
+  await click("Options");
+  expect(optionsWrap.hasAttribute("inert")).toBe(false);
+
+  const origCreateObj = URL.createObjectURL;
+  const origRevokeObj = URL.revokeObjectURL;
+  URL.createObjectURL = vi.fn(() => "blob:mock-gif");
+  URL.revokeObjectURL = vi.fn();
+  const fakeCtx = {
+    clearRect: vi.fn(), fillRect: vi.fn(), save: vi.fn(), restore: vi.fn(), beginPath: vi.fn(),
+    roundRect: vi.fn(), fill: vi.fn(), stroke: vi.fn(), fillText: vi.fn(), translate: vi.fn(),
+    scale: vi.fn(), moveTo: vi.fn(), lineTo: vi.fn(), bezierCurveTo: vi.fn(), closePath: vi.fn(),
+    arc: vi.fn(), rect: vi.fn(), quadraticCurveTo: vi.fn(), setLineDash: vi.fn(),
+    measureText: vi.fn((text: string) => ({ width: text.length * 6 })),
+    getImageData: vi.fn((_x: number, _y: number, w: number, h: number) => ({
+      data: new Uint8ClampedArray(w * h * 4),
+    })),
+  };
+  const getContextSpy = vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(
+    fakeCtx as unknown as CanvasRenderingContext2D
+  );
+  const windowKeyDown = vi.fn();
+  window.addEventListener("keydown", windowKeyDown);
+  try {
+    const gifBtn = button("GIF");
+    gifBtn.focus();
+    await click(gifBtn);
+    const modal = find('.modal-backdrop[aria-label="Exported GIF"]');
+    expect(modal).toBeTruthy();
+    expect(modal.contains(document.activeElement)).toBe(true);
+
+    // keydown 'r' inside GIF modal does not bubble to window
+    await act(async () => {
+      document.activeElement!.dispatchEvent(new KeyboardEvent("keydown", { key: "r", bubbles: true, cancelable: true }));
+    });
+    expect(windowKeyDown).not.toHaveBeenCalled();
+
+    // Clicking inside modal-card keeps it open
+    await click(modal.querySelector<HTMLElement>(".modal-card")!);
+    expect(find('.modal-backdrop[aria-label="Exported GIF"]')).toBeTruthy();
+
+    // Escape closes GIF modal and restores focus to GIF button
+    await act(async () => {
+      document.activeElement!.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    });
+    expect(find('.modal-backdrop[aria-label="Exported GIF"]')).toBeNull();
+    expect(document.activeElement).toBe(gifBtn);
+
+    // Backdrop click closes GIF modal and restores focus
+    await click(gifBtn);
+    await click(find('.modal-backdrop[aria-label="Exported GIF"]'));
+    expect(find('.modal-backdrop[aria-label="Exported GIF"]')).toBeNull();
+    expect(document.activeElement).toBe(gifBtn);
+  } finally {
+    window.removeEventListener("keydown", windowKeyDown);
+    getContextSpy.mockRestore();
+    URL.createObjectURL = origCreateObj;
+    URL.revokeObjectURL = origRevokeObj;
+  }
+});
