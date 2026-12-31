@@ -421,14 +421,17 @@ describe("Human decisions", () => {
     overview.humanInterventions = [reply, auth, deep, fourth];
     await poll();
     const surviving = [...container.querySelectorAll<HTMLElement>(".decision-rail-card")];
+    // Card 2 leaves a 9px sliver inside the left fade; card 3 is fully visible.
     surviving.forEach((card, i) => {
-      const left = i === 3 ? 20 : -900 + i * 292;
+      const left = i === 3 ? 17 : i === 2 ? -275 : -900 + i * 292;
       vi.spyOn(card, "getBoundingClientRect").mockReturnValue(new DOMRect(left, 0, 284, 106));
     });
+    const scrollIntoView = vi.spyOn(surviving[3]!, "scrollIntoView");
     await click(close());
     expect(find(".decision-modal")).toBeNull();
     expect(document.activeElement).toBe(surviving[3]);
     expect(document.activeElement?.textContent).toContain("@qa4");
+    expect(scrollIntoView).not.toHaveBeenCalled();
   });
 
   it("announces copy, stale-hold and failed-action feedback inside the modal live regions", async () => {

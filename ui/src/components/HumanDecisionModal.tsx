@@ -85,16 +85,26 @@ const RETURN_FOCUS_SELECTORS = [
   ".detail-tabs button",
 ];
 
-function visibleRailCard(cards: NodeListOf<HTMLElement>): HTMLElement | undefined {
+function pickRailCard(cards: NodeListOf<HTMLElement>): { card?: HTMLElement; fullyVisible: boolean } {
   const track = cards[0]?.closest<HTMLElement>(".decision-rail-track");
-  if (!track) return undefined;
+  if (!track) return { fullyVisible: false };
   const trackRect = track.getBoundingClientRect();
-  if (trackRect.width <= 0) return undefined;
-  return [...cards].find((card) => {
-    if (card.hasAttribute("disabled")) return false;
+  if (trackRect.width <= 0) return { fullyVisible: false };
+  let best: HTMLElement | undefined;
+  let bestOverlap = 0;
+  for (const card of cards) {
+    if (card.hasAttribute("disabled")) continue;
     const rect = card.getBoundingClientRect();
-    return rect.right > trackRect.left && rect.left < trackRect.right;
-  });
+    if (rect.left >= trackRect.left && rect.right <= trackRect.right) {
+      return { card, fullyVisible: true };
+    }
+    const overlap = Math.min(rect.right, trackRect.right) - Math.max(rect.left, trackRect.left);
+    if (overlap > bestOverlap) {
+      bestOverlap = overlap;
+      best = card;
+    }
+  }
+  return { card: best, fullyVisible: false };
 }
 
 function focusFirstAvailable(scope: HTMLElement | null): void {
@@ -102,13 +112,13 @@ function focusFirstAvailable(scope: HTMLElement | null): void {
   const root: ParentNode = scope ?? document;
   for (const selector of RETURN_FOCUS_SELECTORS) {
     const matches = root.querySelectorAll<HTMLElement>(selector);
-    const preferred = selector === ".decision-rail-card" ? visibleRailCard(matches) : undefined;
-    const ordered = preferred ? [preferred, ...[...matches].filter((el) => el !== preferred)] : [...matches];
+    const pick = selector === ".decision-rail-card" ? pickRailCard(matches) : { fullyVisible: false };
+    const ordered = pick.card ? [pick.card, ...[...matches].filter((el) => el !== pick.card)] : [...matches];
     for (const match of ordered) {
       if (match.hasAttribute("disabled")) continue;
       match.focus({ preventScroll: true });
       if (document.activeElement === match) {
-        if (selector === ".decision-rail-card" && match !== preferred) {
+        if (selector === ".decision-rail-card" && !(pick.fullyVisible && match === pick.card)) {
           match.scrollIntoView?.({ block: "nearest", inline: "nearest" });
         }
         return;
