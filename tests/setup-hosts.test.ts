@@ -145,7 +145,7 @@ describe("setup host detection, upgrades, and rollbacks", () => {
       status: "would_create",
     });
 
-    // Unrelated substring path (`ngrok/agent`) must NOT falsely trigger Cursor host detection.
+    // Unrelated substring path (`ngrok/agent`) and arbitrary user home (`/Users/grok/bin/agent`) must NOT falsely trigger Cursor host detection.
     const ngrokBin = path.join(base, "ngrok");
     fs.mkdirSync(ngrokBin, { recursive: true });
     makeExecutable(path.join(ngrokBin, "agent"), "#!/bin/sh\n");
@@ -161,6 +161,26 @@ describe("setup host detection, upgrades, and rollbacks", () => {
     });
     expect(ngrokReport.ok).toBe(true);
     expect(ngrokReport.hosts.find((h) => h.host === "cursor")).toMatchObject({
+      host: "cursor",
+      detected: false,
+      status: "not_detected",
+    });
+
+    const userGrokBin = path.join(base, "Users", "grok", "bin");
+    fs.mkdirSync(userGrokBin, { recursive: true });
+    makeExecutable(path.join(userGrokBin, "agent"), "#!/bin/sh\n");
+    const userGrokReport = await runSetup({
+      homeDir,
+      packageRoot,
+      entrypoint,
+      nodePath: "/node",
+      env: { PATH: userGrokBin },
+      dryRun: true,
+      skipDoctor: true,
+      skipSkill: true,
+    });
+    expect(userGrokReport.ok).toBe(true);
+    expect(userGrokReport.hosts.find((h) => h.host === "cursor")).toMatchObject({
       host: "cursor",
       detected: false,
       status: "not_detected",

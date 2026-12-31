@@ -38,7 +38,8 @@ function isCursorOrGrokBuildAgentCommand(
         base === "grok" ||
         base === "grok-build" ||
         base === "grokbuild" ||
-        /(?:^|\/)(?:\.?grok|cursor-agent|grok[- ]?build|grokbuild|cursor)(?:\.app)?(?:\/|$)/.test(
+        /(?:^|\/)\.grok\/bin\/(?:agent|agent-host|grok)(?:\.exe)?$/.test(normalized) ||
+        /(?:^|\/)(?:cursor-agent|grok[- ]?build|grokbuild|cursor)(?:\.app)?(?:\/|$)/.test(
           normalized
         )
       ) {

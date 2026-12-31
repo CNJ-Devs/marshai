@@ -398,7 +398,22 @@ if (args.includes("--help")) {
 
       const legacyRo = adapter.buildRunSpec(
         { cwd: legacyDir, prompt: "Audit", sandbox: "read-only", useOutputSchema: false },
-        { ...legacyProfile, extraArgs: ["--force", "--always-approve", "--debug"] },
+        {
+          ...legacyProfile,
+          extraArgs: [
+            "--mode",
+            "agent",
+            "--mode=agent",
+            "--sandbox",
+            "disabled",
+            "--sandbox=disabled",
+            "--permission-mode",
+            "bypassPermissions",
+            "--force",
+            "--always-approve",
+            "--debug",
+          ],
+        },
         paths
       );
       expect(legacyRo.args).toEqual([
@@ -494,7 +509,24 @@ Options:
 
       const grokRo = adapter.buildRunSpec(
         { cwd: grokDir, prompt: "Inspect", sandbox: "read-only", useOutputSchema: false },
-        { ...grokProfile, extraArgs: ["--always-approve", "--force", "-f", "--yolo", "--debug"] },
+        {
+          ...grokProfile,
+          extraArgs: [
+            "--permission-mode=bypassPermissions",
+            "--permission-mode",
+            "bypassPermissions",
+            "--sandbox",
+            "disabled",
+            "--sandbox=disabled",
+            "--mode",
+            "agent",
+            "--always-approve",
+            "--force",
+            "-f",
+            "--yolo",
+            "--debug",
+          ],
+        },
         paths
       );
       expect(grokRo.args).toEqual([
@@ -512,6 +544,35 @@ Options:
         "grok-4.7",
         "--debug",
         "--",
+        "Inspect",
+      ]);
+
+      // Read-only stripping preserves literal flags positioned after `--`.
+      const grokRoTail = adapter.buildRunSpec(
+        { cwd: grokDir, prompt: "Inspect", sandbox: "read-only", effort: "low", useOutputSchema: false },
+        {
+          ...grokProfile,
+          extraArgs: ["--permission-mode", "bypassPermissions", "--sandbox=disabled", "--", "--sandbox=disabled"],
+        },
+        paths
+      );
+      expect(grokRoTail.args).toEqual([
+        "-p",
+        "--output-format",
+        "stream-json",
+        "--cwd",
+        grokDir,
+        "--permission-mode",
+        "plan",
+        "--sandbox",
+        "enabled",
+        "--include-partial-messages",
+        "--model",
+        "grok-4.7",
+        "--reasoning-effort",
+        "low",
+        "--",
+        "--sandbox=disabled",
         "Inspect",
       ]);
 
@@ -691,10 +752,85 @@ if (process.argv.includes("--help")) {
     });
     expect(multiParsed.rawLastMessage).toBe("All clear.");
 
-    // 5. Thinking-only stream never leaks thinking text into rawLastMessage or error.
+    // 5. Turn boundaries flush deltas on `user` frames and `assistant` `tool_use` blocks too.
+    const userBoundaryDeltas = [
+      JSON.stringify({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "Turn 1 draft" }] }, timestamp_ms: 1 }),
+      JSON.stringify({ type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: "tu_1", content: "ok" }] } }),
+      JSON.stringify({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "Turn 2 " }] }, timestamp_ms: 5 }),
+      JSON.stringify({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "answer." }] }, timestamp_ms: 6 }),
+    ].join("\n");
+    expect(
+      adapter.parseFinalOutput({ stdout: userBoundaryDeltas, stderr: "", outputPath: paths.outputPath }).rawLastMessage
+    ).toBe("Turn 2 answer.");
+
+    const toolUseBoundaryDeltas = [
+      JSON.stringify({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "Reading file..." }] }, timestamp_ms: 1 }),
+      JSON.stringify({ type: "assistant", message: { role: "assistant", content: [{ type: "tool_use", id: "tu_2", name: "read", input: {} }] } }),
+      JSON.stringify({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "Final " }] }, timestamp_ms: 8 }),
+      JSON.stringify({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "reply." }] }, timestamp_ms: 9 }),
+    ].join("\n");
+    expect(
+      adapter.parseFinalOutput({ stdout: toolUseBoundaryDeltas, stderr: "", outputPath: paths.outputPath }).rawLastMessage
+    ).toBe("Final reply.");
+
+    // 6. Truncated streams never concatenate head deltas across a gap with tail deltas, while keeping head sessionId and tail result/usage.
+    const headChunk = [
+      JSON.stringify({ type: "system", subtype: "init", session_id: "grok-trunc-1" }),
+      JSON.stringify({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "HEAD_TORN " }] }, timestamp_ms: 1 }),
+    ].join("\n");
+    const tailChunk = [
+      JSON.stringify({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "TAIL_" }] }, timestamp_ms: 98 }),
+      JSON.stringify({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "ONLY" }] }, timestamp_ms: 99 }),
+    ].join("\n");
+    const truncParsed = adapter.parseFinalOutput({
+      stdout: `${headChunk}\n${tailChunk}`,
+      stdoutTail: tailChunk,
+      stdoutTruncated: true,
+      stderr: "",
+      outputPath: paths.outputPath,
+    });
+    expect(truncParsed.sessionId).toBe("grok-trunc-1");
+    expect(truncParsed.rawLastMessage).toBe("TAIL_ONLY");
+
+    // 7. Unknown future frame types cannot leak text, outrank assistant output, or overwrite a completed terminal result.
+    const unknownFrameStream = [
+      JSON.stringify({ type: "system", subtype: "init", session_id: "grok-unk-1" }),
+      JSON.stringify({ type: "reasoning_summary", text: "INTERNAL_SUMMARY_DO_NOT_LEAK", result: "NOOP_RESULT", response: "NOOP_RESP" }),
+    ].join("\n");
+    const unknownOnly = adapter.parseFinalOutput({
+      stdout: unknownFrameStream,
+      stderr: "",
+      outputPath: paths.outputPath,
+    });
+    expect(unknownOnly.rawLastMessage).toBeUndefined();
+    expect(unknownOnly.error).toBeUndefined();
+
+    const unknownAfterAssistant = [
+      JSON.stringify({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "REAL_ANSWER" }] } }),
+      JSON.stringify({ type: "future_meta", result: "META_RESULT", response: "META_RESPONSE" }),
+    ].join("\n");
+    expect(
+      adapter.parseFinalOutput({ stdout: unknownAfterAssistant, stderr: "", outputPath: paths.outputPath }).rawLastMessage
+    ).toBe("REAL_ANSWER");
+
+    const afterSuccessStream = [
+      JSON.stringify({ type: "result", subtype: "success", is_error: false, result: "FINAL_OK", session_id: "grok-unk-2" }),
+      JSON.stringify({ type: "future_telemetry", text: "TRACE_NOISE", result: "NOOP" }),
+      JSON.stringify({ text: "TRAILING_UNTYPED_NOISE" }),
+    ].join("\n");
+    const afterSuccess = adapter.parseFinalOutput({
+      stdout: afterSuccessStream,
+      stderr: "",
+      outputPath: paths.outputPath,
+    });
+    expect(afterSuccess.rawLastMessage).toBe("FINAL_OK");
+
+    // 8. Thinking-only JSON streams (single-line or pretty-printed) never leak thinking text,
+    // while system/user frames paired with plain-text diagnostics still preserve the non-JSON diagnostic lines.
     const thinkingOnly = [
       JSON.stringify({ type: "system", subtype: "init", session_id: "grok-think-only" }),
       JSON.stringify({ type: "thinking", subtype: "delta", text: "internal draft", timestamp_ms: 1, status: "failed" }),
+      JSON.stringify({ type: "thinking", subtype: "delta", text: "multiline secret" }, null, 2),
     ].join("\n");
     const thinkingParsed = adapter.parseFinalOutput({
       stdout: thinkingOnly,
@@ -705,7 +841,20 @@ if (process.argv.includes("--help")) {
     expect(thinkingParsed.rawLastMessage).toBeUndefined();
     expect(thinkingParsed.error).toBeUndefined();
 
-    // 6. Single-object --output-format json response ({ text, sessionId, usage }).
+    const mixedDiagnostics = [
+      JSON.stringify({ type: "system", subtype: "init", session_id: "grok-diag-1" }),
+      JSON.stringify({ type: "user", message: { role: "user", content: [{ type: "text", text: "run" }] } }),
+      "fatal: upstream connection reset",
+    ].join("\n");
+    const mixedParsed = adapter.parseFinalOutput({
+      stdout: mixedDiagnostics,
+      stderr: "",
+      outputPath: paths.outputPath,
+    });
+    expect(mixedParsed.sessionId).toBe("grok-diag-1");
+    expect(mixedParsed.rawLastMessage).toBe("fatal: upstream connection reset");
+
+    // 9. Single-object --output-format json response ({ text, sessionId, usage }).
     const singleJsonParsed = adapter.parseFinalOutput({
       stdout: JSON.stringify({
         text: "JSON_DONE",

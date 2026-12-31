@@ -10,7 +10,7 @@ import { MAX_PROBE_OUTPUT_BYTES, runCliProbe } from "../src/adapters/healthcheck
 import { getAdapter, registerAdapter } from "../src/adapters/index.js";
 import { OpenCodeAdapter } from "../src/adapters/opencode.js";
 import { parseJsonEnvelopeOutput, tryParseJsonObject } from "../src/adapters/parse.js";
-import { getDefaultConfig, saveConfig } from "../src/config.js";
+import { saveConfig } from "../src/config.js";
 import { BoundedStreamCapture, TaskRunner } from "../src/runner.js";
 import type { ExecutorAdapter, SpawnFn } from "../src/types.js";
 import {
@@ -18,18 +18,11 @@ import {
   createTempTracker,
   FakeChildProcess,
   initRepo,
+  isolatedDefaultConfig,
   isolatedRunnerEnv,
 } from "./runner-lifecycle-fixture.js";
 
 const { makeTempDir, cleanupTempDirs } = createTempTracker();
-
-function isolatedDefaultConfig() {
-  const cfg = getDefaultConfig();
-  for (const executor of Object.values(cfg.executors)) {
-    executor.env = { ...executor.env, PATH: "" };
-  }
-  return cfg;
-}
 
 afterEach(() => {
   vi.restoreAllMocks();

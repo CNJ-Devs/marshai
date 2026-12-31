@@ -633,11 +633,26 @@ export interface BuildGitReviewPromptOptions {
 
 function buildGitProbeEnv(env?: NodeJS.ProcessEnv): NodeJS.ProcessEnv | undefined {
   if (!env) return undefined;
-  const hasPath = Object.entries(env).some(
-    ([key, value]) => key.toLowerCase() === "path" && typeof value === "string" && value.trim().length > 0
-  );
-  if (hasPath) return env;
-  const hostPath = process.env.PATH ?? process.env.Path;
+  const pathEntries = Object.entries(env).filter(([key]) => key.toLowerCase() === "path");
+  let nonEmptyPath: string | undefined;
+  let hasEmptyPath = false;
+  for (const [, value] of pathEntries) {
+    if (typeof value === "string" && value.trim().length > 0) {
+      nonEmptyPath = value;
+    } else {
+      hasEmptyPath = true;
+    }
+  }
+  // Keep single non-empty PATH/Path entries untouched; normalize Windows mixed-casing or empty PATH overrides.
+  if (nonEmptyPath && !hasEmptyPath && pathEntries.length === 1) return env;
+  let hostPath = nonEmptyPath;
+  if (!hostPath) {
+    for (const [key, value] of Object.entries(process.env)) {
+      if (key.toLowerCase() === "path" && typeof value === "string" && value.trim().length > 0) {
+        hostPath = value;
+      }
+    }
+  }
   if (!hostPath) return env;
   const next: NodeJS.ProcessEnv = {};
   for (const [key, value] of Object.entries(env)) {

@@ -88,20 +88,36 @@ function singleLine(value: string, maxChars = MAX_TITLE_CHARS): string {
 function parseUsage(raw: unknown): TimelineUsage | undefined {
   if (!raw || typeof raw !== "object") return undefined;
   const u = raw as Record<string, unknown>;
-  const input = typeof u.input_tokens === "number" ? u.input_tokens : undefined;
-  const output = typeof u.output_tokens === "number" ? u.output_tokens : undefined;
+  const input =
+    typeof u.input_tokens === "number"
+      ? u.input_tokens
+      : typeof u.inputTokens === "number"
+        ? u.inputTokens
+        : undefined;
+  const output =
+    typeof u.output_tokens === "number"
+      ? u.output_tokens
+      : typeof u.outputTokens === "number"
+        ? u.outputTokens
+        : undefined;
   const cached =
     typeof u.cached_input_tokens === "number"
       ? u.cached_input_tokens
       : typeof u.cache_read_input_tokens === "number"
         ? u.cache_read_input_tokens
-        : undefined;
+        : typeof u.cacheReadTokens === "number"
+          ? u.cacheReadTokens
+          : typeof u.cacheReadInputTokens === "number"
+            ? u.cacheReadInputTokens
+            : undefined;
   const total =
     typeof u.total_tokens === "number"
       ? u.total_tokens
-      : input !== undefined || output !== undefined
-        ? (input ?? 0) + (output ?? 0)
-        : undefined;
+      : typeof u.totalTokens === "number"
+        ? u.totalTokens
+        : input !== undefined || output !== undefined
+          ? (input ?? 0) + (output ?? 0)
+          : undefined;
   if (
     input === undefined &&
     output === undefined &&
@@ -511,8 +527,15 @@ function parseJsonLine(
     }
   }
 
+  // Unified grok 2.0 streams internal reasoning frames with session_id; ignore them so they
+  // never spam the timeline or fall through to the generic Final result envelope branch.
+  if (type === "thinking") {
+    return [];
+  }
+
   // Cursor Agent stream-json tool_call events
-  if (type === "tool_call" && asObject(obj.tool_call)) {
+  if (type === "tool_call") {
+    if (!asObject(obj.tool_call)) return [];
     const tc = obj.tool_call as Record<string, unknown>;
     const subtype = asString(obj.subtype);
     const tcKeys = Object.keys(tc);
@@ -533,7 +556,7 @@ function parseJsonLine(
     ];
   }
 
-  // Claude stream-json events
+  // Claude / Cursor stream-json events
   if (type === "system") {
     const subtype = asString(obj.subtype) ?? "init";
     const sid = asString(obj.session_id) ?? asString(obj.conversation_id);
@@ -547,15 +570,19 @@ function parseJsonLine(
       },
     ];
   }
-  if (type === "assistant" && asObject(obj.message)) {
+  if (type === "assistant") {
+    if (!asObject(obj.message)) return [];
     const msg = obj.message as Record<string, unknown>;
+    // Unified grok 2.0 --include-partial-messages emits per-token assistant deltas with timestamp_ms
+    // before the assembled assistant frame without timestamp_ms; skip text deltas to avoid row spam.
+    const isPartialDelta = typeof obj.timestamp_ms === "number";
     const content = Array.isArray(msg.content) ? msg.content : [];
     const out: TimelineEvent[] = [];
     for (let i = 0; i < content.length; i += 1) {
       const block = asObject(content[i]);
       if (!block) continue;
       const bType = asString(block.type);
-      if (bType === "text" && asString(block.text)?.trim()) {
+      if (bType === "text" && !isPartialDelta && asString(block.text)?.trim()) {
         const txt = (block.text as string).trim();
         const trunc = truncateText(txt, MAX_DETAIL_CHARS);
         out.push({
@@ -585,7 +612,8 @@ function parseJsonLine(
     }
     return out;
   }
-  if (type === "user" && asObject(obj.message)) {
+  if (type === "user") {
+    if (!asObject(obj.message)) return [];
     const msg = obj.message as Record<string, unknown>;
     const content = Array.isArray(msg.content) ? msg.content : [];
     const out: TimelineEvent[] = [];
@@ -616,9 +644,10 @@ function parseJsonLine(
   // Claude / Antigravity final JSON envelope
   if (
     type === "result" ||
-    "structured_output" in obj ||
-    "conversation_id" in obj ||
-    "session_id" in obj
+    (type === undefined &&
+      ("structured_output" in obj ||
+        "conversation_id" in obj ||
+        "session_id" in obj))
   ) {
     const usage = parseUsage(obj.usage);
     if (usage) onUsage(usage);

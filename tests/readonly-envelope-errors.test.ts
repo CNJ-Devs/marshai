@@ -14,13 +14,13 @@ import { CodexAdapter } from "../src/adapters/codex.js";
 import { CursorAdapter } from "../src/adapters/cursor.js";
 import { CustomAdapter } from "../src/adapters/custom.js";
 import { OpenCodeAdapter } from "../src/adapters/opencode.js";
-import { parseJsonEnvelopeOutput } from "../src/adapters/parse.js";
+import { buildGitReviewPrompt, parseJsonEnvelopeOutput } from "../src/adapters/parse.js";
 import { getDefaultConfig, saveConfig } from "../src/config.js";
 import { TaskRunner } from "../src/runner.js";
 import { createMarshaiServer } from "../src/server.js";
 import type { ExecutorProfileConfig, SpawnFn, TaskPaths } from "../src/types.js";
 import { parseLogText } from "../src/ui/log-parser.js";
-import { initRepo, useRepoTemplate } from "./runner-lifecycle-fixture.js";
+import { initRepo, isolatedDefaultConfig, useRepoTemplate } from "./runner-lifecycle-fixture.js";
 
 const tempDirs: string[] = [];
 
@@ -95,14 +95,6 @@ function createSampleGitRepo(): { repo: string; baseSha: string; headSha: string
   fs.writeFileSync(path.join(repo, "untracked.ts"), "export const u = 1;\n", "utf8");
 
   return { repo, baseSha: baseSha!, headSha: headSha! };
-}
-
-function isolatedDefaultConfig() {
-  const cfg = getDefaultConfig();
-  for (const executor of Object.values(cfg.executors)) {
-    executor.env = { ...executor.env, PATH: "" };
-  }
-  return cfg;
 }
 
 const dummyPaths: TaskPaths = {
@@ -416,6 +408,27 @@ describe("Issue #32 and sibling adapter error / read-only plan-mode reliability"
     );
     expect(cursorSpec.args.at(-1)).toMatch(/Do NOT invoke Bash or shell commands/i);
     expect(cursorSpec.args.at(-1)).toContain("staged.ts");
+
+    // Windows mixed-case Path + empty PATH override (and later non-empty PATH overriding earlier Path)
+    // still lets read-only git inspection run cleanly using the winning PATH entry.
+    const mixedPathCursorSpec = cursorAdapter.buildReviewSpec(
+      { cwd: repo, uncommitted: true },
+      {
+        ...cfg.executors["cursor-readonly"]!,
+        env: { Path: process.env.PATH ?? "", PATH: "" },
+      },
+      dummyPaths
+    );
+    expect(mixedPathCursorSpec.args.at(-1)).toContain("staged.ts");
+
+    const overriddenMixedPathPrompt = buildGitReviewPrompt(
+      { cwd: repo, uncommitted: true },
+      {
+        noShell: true,
+        env: { Path: "/nonexistent-first-path-entry", PATH: process.env.PATH ?? "" },
+      }
+    );
+    expect(overriddenMixedPathPrompt).toContain("staged.ts");
 
     const opencodeSpec = opencodeAdapter.buildReviewSpec(
       { cwd: repo, uncommitted: true },

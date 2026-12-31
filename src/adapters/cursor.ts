@@ -1,4 +1,5 @@
 import { cursorAdapter } from "exogent/adapters";
+import { CliEnvelopeReader } from "exogent/core";
 import {
   buildEnv,
   CliAdapter,
@@ -53,6 +54,41 @@ function extractAssistantDeltaText(obj: Record<string, unknown>): string {
     message() {}, resultPart() {}, progress() {}, fail() {}, tool() {}, addUsage() {},
   });
   return delta;
+}
+
+function hasAssistantToolUseBlock(obj: Record<string, unknown>): boolean {
+  const content = (obj.message as { content?: unknown } | undefined)?.content;
+  return (
+    Array.isArray(content) &&
+    content.some((block) =>
+      Boolean(block && typeof block === "object" && (block as Record<string, unknown>).type === "tool_use")
+    )
+  );
+}
+
+function extractNonJsonDiagnosticText(text: string): string | undefined {
+  const reader = new CliEnvelopeReader();
+  const lines = text.split(/\r\n?|\n/).map((line) => line.trim());
+  const nonJsonLines: string[] = [];
+  let start = 0;
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index]!;
+    const res = reader.line(line);
+    if (res === undefined && index < lines.length - 1) continue;
+    if (res === "text") {
+      if (line) nonJsonLines.push(line);
+    } else if (res === "invalid" || res === undefined) {
+      // Keep only plain-text lines inside interrupted frames; never leak truncated JSON/thinking fragments.
+      for (let i = start; i <= index; i += 1) {
+        const candidate = lines[i]!;
+        if (candidate && !candidate.startsWith("{") && !parseJsonRecord(candidate)) {
+          nonJsonLines.push(candidate);
+        }
+      }
+    }
+    start = index + 1;
+  }
+  return nonJsonLines.length > 0 ? nonJsonLines.join("\n") : undefined;
 }
 
 function extractAssistantMessageText(obj: Record<string, unknown>): string | undefined {
@@ -215,6 +251,10 @@ export class CursorAdapter extends CliAdapter {
     args.push(...model);
     let extra = ctx.extraArgs;
     if (ctx.sandbox === "read-only" && extra.length) {
+      // Strip value-taking permission/sandbox overrides first so toggles never shift option values.
+      for (const flag of ["--permission-mode", "--mode", "--sandbox"]) {
+        extra = stripOptionBeforeTail(extra, flag);
+      }
       const [before, tail] = splitExtras(extra);
       const filtered = before.filter(
         (arg) => !["-f", "--force", "--yolo", "--always-approve"].includes(arg.split("=", 1)[0]!)
@@ -250,10 +290,25 @@ export class CursorAdapter extends CliAdapter {
       input.stdoutTruncated && !input.stdoutTail && input.logPath
         ? readLogTailText(input.logPath)
         : null;
-    const scanText = logTail ? `${input.stdout}\n${logTail}` : input.stdout;
-    const envelopes = parseJsonEnvelopes(scanText);
+    const segments: string[] = [];
+    if (input.stdoutTruncated && input.stdoutTail) {
+      const head = input.stdout.endsWith(input.stdoutTail)
+        ? input.stdout.slice(0, input.stdout.length - input.stdoutTail.length)
+        : input.stdout;
+      if (head) segments.push(head);
+      segments.push(input.stdoutTail);
+    } else if (logTail) {
+      if (input.stdout) segments.push(input.stdout);
+      segments.push(logTail);
+    } else {
+      segments.push(input.stdout);
+    }
 
-    if (envelopes.length === 0) {
+    const segmentEnvelopes = segments.map((seg) => parseJsonEnvelopes(seg));
+    const totalEnvelopes = segmentEnvelopes.reduce((sum, list) => sum + list.length, 0);
+    const scanText = segments.join("\n");
+
+    if (totalEnvelopes === 0) {
       return parseJsonEnvelopeOutput(scanText);
     }
 
@@ -275,78 +330,88 @@ export class CursorAdapter extends CliAdapter {
       assistantDeltaChunks.length = 0;
     };
 
-    for (const obj of envelopes) {
-      const sid = extractCursorSessionId(obj);
-      if (sid) sessionId = sid;
+    for (let segIdx = 0; segIdx < segmentEnvelopes.length; segIdx += 1) {
+      // Never concatenate unfinished incremental deltas across a stdout truncation gap.
+      if (segIdx > 0) assistantDeltaChunks.length = 0;
 
-      const u = extractTokensUsed(obj.usage);
-      if (u !== undefined) tokensUsed = u;
+      for (const obj of segmentEnvelopes[segIdx]!) {
+        const sid = extractCursorSessionId(obj);
+        if (sid) sessionId = sid;
 
-      for (const label of extractDeniedActions(obj)) {
-        if (!deniedActions.includes(label)) {
-          deniedActions.push(label);
-        }
-      }
+        const u = extractTokensUsed(obj.usage);
+        if (u !== undefined) tokensUsed = u;
 
-      if (isStructuredTaskResult(obj.structured_output)) {
-        result = obj.structured_output;
-      } else if (isStructuredTaskResult(obj)) {
-        result = obj;
-      }
-
-      const type = typeof obj.type === "string" ? obj.type : undefined;
-      if (type === "thinking") {
-        // Unified grok 2.0 streams internal reasoning frames; never surface them as output or error.
-        sawIgnoredStreamFrame = true;
-        continue;
-      } else if (type === "assistant") {
-        if (typeof obj.timestamp_ms === "number") {
-          const chunk = extractAssistantDeltaText(obj);
-          if (chunk) assistantDeltaChunks.push(chunk);
-        } else {
-          const txt = extractAssistantMessageText(obj);
-          if (txt) {
-            lastAssistantText = txt;
-            assistantDeltaChunks.length = 0;
+        for (const label of extractDeniedActions(obj)) {
+          if (!deniedActions.includes(label)) {
+            deniedActions.push(label);
           }
         }
-      } else if (type === "result") {
-        const currentResultText =
-          typeof obj.result === "string" && obj.result.trim()
-            ? obj.result.trim()
-            : undefined;
-        if (currentResultText) {
-          resultText = currentResultText;
+
+        if (isStructuredTaskResult(obj.structured_output)) {
+          result = obj.structured_output;
+        } else if (isStructuredTaskResult(obj)) {
+          result = obj;
         }
-        const envErr = extractExplicitEnvelopeError(obj, currentResultText);
-        if (envErr) {
-          error = envErr;
+
+        const type = typeof obj.type === "string" ? obj.type : undefined;
+        if (type === "thinking") {
+          // Unified grok 2.0 streams internal reasoning frames; never surface them as output or error.
+          sawIgnoredStreamFrame = true;
+          continue;
+        } else if (type === "assistant") {
+          if (typeof obj.timestamp_ms === "number") {
+            const chunk = extractAssistantDeltaText(obj);
+            if (chunk) assistantDeltaChunks.push(chunk);
+            if (hasAssistantToolUseBlock(obj)) flushAssistantDeltas();
+          } else {
+            const txt = extractAssistantMessageText(obj);
+            if (txt) {
+              lastAssistantText = txt;
+              assistantDeltaChunks.length = 0;
+            } else if (hasAssistantToolUseBlock(obj)) {
+              flushAssistantDeltas();
+            }
+          }
+        } else if (type === "result") {
+          const currentResultText =
+            typeof obj.result === "string" && obj.result.trim()
+              ? obj.result.trim()
+              : undefined;
+          if (currentResultText) {
+            resultText = currentResultText;
+          }
+          const envErr = extractExplicitEnvelopeError(obj, currentResultText);
+          if (envErr) {
+            error = envErr;
+            sawSuccessResult = false;
+          } else {
+            // A terminal non-error result event supersedes earlier transient errors.
+            error = undefined;
+            sawSuccessResult = true;
+          }
+        } else if (type === "tool_call" || type === "user" || type === "system") {
+          // Intermediate tool/system events (e.g., a failing test command during TDD)
+          // must not latch a fatal task error on their own.
+          sawIgnoredStreamFrame = true;
+          if (type === "tool_call" || type === "user") flushAssistantDeltas();
+          continue;
+        } else if (type === "error" || type === "turn.failed") {
+          error = extractExplicitEnvelopeError(obj);
           sawSuccessResult = false;
         } else {
-          // A terminal non-error result event supersedes earlier transient errors.
-          error = undefined;
-          sawSuccessResult = true;
-        }
-      } else if (type === "tool_call" || type === "user" || type === "system") {
-        // Intermediate tool/system events (e.g., a failing test command during TDD)
-        // must not latch a fatal task error on their own.
-        sawIgnoredStreamFrame = true;
-        if (type === "tool_call") flushAssistantDeltas();
-        continue;
-      } else if (type === "error" || type === "turn.failed") {
-        error = extractExplicitEnvelopeError(obj);
-        sawSuccessResult = false;
-      } else {
-        const currentText =
-          (typeof obj.result === "string" && obj.result.trim()) ||
-          (typeof obj.response === "string" && obj.response.trim()) ||
-          (typeof obj.text === "string" && obj.text.trim()) ||
-          undefined;
-        const envErr = !sawSuccessResult ? extractExplicitEnvelopeError(obj, currentText) : undefined;
-        if (envErr) {
-          error = envErr;
-        } else if (currentText) {
-          resultText = currentText;
+          const currentText =
+            (typeof obj.result === "string" && obj.result.trim()) ||
+            (typeof obj.response === "string" && obj.response.trim()) ||
+            (type === undefined && !sawSuccessResult && typeof obj.text === "string" && obj.text.trim()) ||
+            undefined;
+          const envErr = !sawSuccessResult ? extractExplicitEnvelopeError(obj, currentText) : undefined;
+          if (envErr) {
+            error = envErr;
+          } else if (type === undefined && currentText && !sawSuccessResult) {
+            resultText = currentText;
+          } else if (type !== undefined) {
+            sawIgnoredStreamFrame = true;
+          }
         }
       }
     }
@@ -356,7 +421,11 @@ export class CursorAdapter extends CliAdapter {
     const rawLastMessage =
       resultText ??
       assistantText ??
-      (error || sawIgnoredStreamFrame ? undefined : input.stdout.trim() || undefined);
+      (error
+        ? undefined
+        : sawIgnoredStreamFrame
+          ? extractNonJsonDiagnosticText(scanText)
+          : input.stdout.trim() || undefined);
     if (!result && rawLastMessage) {
       result = tryParseStructuredFromText(rawLastMessage);
     }

@@ -272,12 +272,14 @@ if (args[0] === "models" && args.includes("--help")) {
     const tmp = fs.realpathSync.native(makeTempDir());
     const unrelatedDir = path.join(tmp, "other-bin");
     const ngrokDir = path.join(tmp, "ngrok");
+    const userGrokBinDir = path.join(tmp, "Users", "grok", "bin");
     const cursorBinDir = path.join(tmp, "cursor-bin");
     const cursorStoreDir = path.join(tmp, "share", "cursor-agent", "v1");
     const grokBinDir = path.join(tmp, "grok-bin");
     const grokStoreDir = path.join(tmp, ".grok", "bin");
     fs.mkdirSync(unrelatedDir, { recursive: true });
     fs.mkdirSync(ngrokDir, { recursive: true });
+    fs.mkdirSync(userGrokBinDir, { recursive: true });
     fs.mkdirSync(cursorBinDir, { recursive: true });
     fs.mkdirSync(cursorStoreDir, { recursive: true });
     fs.mkdirSync(grokBinDir, { recursive: true });
@@ -288,6 +290,8 @@ if (args[0] === "models" && args.includes("--help")) {
     fs.writeFileSync(unrelatedAgentHost, "#!/bin/sh\n", { mode: 0o755 });
     const ngrokAgent = path.join(ngrokDir, "agent");
     fs.writeFileSync(ngrokAgent, "#!/bin/sh\n", { mode: 0o755 });
+    const userGrokAgent = path.join(userGrokBinDir, "agent");
+    fs.writeFileSync(userGrokAgent, "#!/bin/sh\n", { mode: 0o755 });
     const realCursorAgent = path.join(cursorStoreDir, "cursor-agent");
     fs.writeFileSync(realCursorAgent, "#!/bin/sh\n", { mode: 0o755 });
     const symlinkedAgent = path.join(cursorBinDir, "agent");
@@ -317,12 +321,14 @@ if (args[0] === "models" && args.includes("--help")) {
     expect(isolationKind(mk("acp", "agent", { PATH: grokBinDir }))).toBe("cursor");
     expect(isolationKind(mk("acp", symlinkedAgent))).toBe("cursor");
     expect(isolationKind(mk("acp", "agent", { PATH: cursorBinDir }))).toBe("cursor");
-    // Unrelated generic `agent` / `agent-host` binaries must stay "custom" (never falsely trigger Cursor Keychain isolation).
+    // Unrelated generic `agent` / `agent-host` binaries (including arbitrary `/Users/grok/bin/agent`) must stay "custom".
     expect(isolationKind(mk("acp", unrelatedAgent))).toBe("custom");
     expect(isolationKind(mk("acp", unrelatedAgentHost))).toBe("custom");
     expect(isolationKind(mk("acp", ngrokAgent))).toBe("custom");
+    expect(isolationKind(mk("acp", userGrokAgent))).toBe("custom");
     expect(isolationKind(mk("acp", "agent", { PATH: unrelatedDir }))).toBe("custom");
     expect(isolationKind(mk("acp", "agent", { PATH: ngrokDir }))).toBe("custom");
+    expect(isolationKind(mk("acp", "agent", { PATH: userGrokBinDir }))).toBe("custom");
     expect(isolationKind(mk("acp", "other-acp-agent"))).toBe("custom");
     expect(isolationKind(mk("custom", symlinkedAgent))).toBe("custom");
     expect(isolationKind(mk("custom", symlinkedGrokAgent))).toBe("custom");

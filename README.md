@@ -134,7 +134,7 @@ For the Codex Desktop sidebar, run `marshai setup --host codex --plugin` with a 
               ├── claude       claude -p / --resume / --json-schema
               ├── antigravity  agy -p / --resume / --json-schema
               ├── opencode     opencode run
-              ├── cursor       cursor-agent / agent -p
+              ├── cursor       cursor-agent / agent / grok -p
               └── custom       configured CLI templates
 ```
 
@@ -232,7 +232,7 @@ Set `effort` in a routing rule, profile, or task override to `low`, `medium`, `h
 | `claude` | Available | `claude` | `-p`, `--resume`, `--no-session-persistence`, `--permission-mode` (`plan` / `auto` / `bypassPermissions`), `--effort`, `--json-schema`. Reviews use plan mode. `skip_git_repo_check` has no effect. |
 | `antigravity` | Available | `agy` | `-p`, `--resume`, `--mode` (`plan` / `auto --sandbox` / `auto`), `--effort` (elided when model embeds a matching tier suffix), `--json-schema`, `--model`. Reviews use plan mode. Rejects `ephemeral: true`. |
 | `opencode` | Available | `opencode` | `run --format json`, `--agent build/plan`, `--auto` (v2) / `--standalone` (isolated v2), `-s` resume, `-m` model. OpenCode v2 encodes effort as `provider/model#variant` (requiring a model); v1 forwards `--variant`. |
-| `cursor` | Available | `cursor-agent` / `agent` | Cursor / Grok Build CLI (`-p --output-format stream-json --trust --workspace`, `--mode plan` / `--sandbox`, `--force`, `--resume`, `--model`). Resolves `agent` when `cursor-agent` is absent and accepts `CURSOR_API_KEY` or `GROK_BUILD_API_KEY`. Ignores `effort`. |
+| `cursor` | Available | `cursor-agent` / `agent` / `grok` | Cursor / Grok Build CLI (`-p --output-format stream-json`). Unified `grok 2.0` uses `--cwd`, `--permission-mode` (`plan` / `auto` / `bypassPermissions`), `--sandbox`, `--reasoning-effort`, `--include-partial-messages`; legacy `cursor-agent` uses `--trust --workspace`, `--mode plan`, `--sandbox`, `--force` (and silently ignores `effort` when unsupported). Resolves `cursor-agent` → `agent` → `grok` and accepts `CURSOR_API_KEY`, `GROK_BUILD_API_KEY`, or `XAI_API_KEY`. |
 | `custom` | Available | Any CLI | Declarative `runArgs`/`resumeArgs`/`reviewArgs` placeholder templates (`{{prompt}}`, `{{cwd}}`, `{{model}}`, `{{effort}}`, `{{session_id}}`) + runtime `registerAdapter()` |
 
 To configure executor profiles and routing rules in `~/.config/marshai/config.json`, see the [multi-profile configuration example](./skills/marshai/references/setup-guide.md#5-customizing-multi-executor-profiles--routing-policy-configmarshaiconfigjson).
@@ -316,9 +316,9 @@ MarshAI is a local developer MCP server designed for **trusted local hosts**, no
 - **Trusted Host Assumption**: MarshAI spawns configured CLI binaries under your local OS user permissions. Attach it only to trusted Commander hosts (never expose it to untrusted MCP clients).
 - **Working Directory (`cwd`)**: MarshAI validates that `cwd` exists and is a directory (`assertValidCwd`), without enforcing a path allowlist.
 - **Sandbox & Permission Modes**:
-  - `read-only`: Maps to Codex `-s read-only` (sandbox policy for model-generated shell commands), Claude `--permission-mode plan`, and Antigravity `--mode plan`.
-  - `workspace-write`: Maps to Codex `-s workspace-write`, Claude `--permission-mode auto`, Antigravity `--mode auto --sandbox`, OpenCode `--agent build --auto` (v2), and Cursor / Grok Build `--sandbox enabled --force --trust`.
-  - `danger-full-access`: Maps to Codex `-s danger-full-access` (disables Codex command sandboxing), Claude `--permission-mode bypassPermissions` (bypasses permission prompts), and Antigravity `--mode auto`. Use only in trusted or externally isolated environments.
+  - `read-only`: Maps to Codex `-s read-only` (sandbox policy for model-generated shell commands), Claude `--permission-mode plan`, Antigravity `--mode plan`, OpenCode `--agent plan`, and Cursor / Grok Build `--permission-mode plan` (grok 2.0) / `--mode plan` (legacy `cursor-agent`).
+  - `workspace-write`: Maps to Codex `-s workspace-write`, Claude `--permission-mode auto`, Antigravity `--mode auto --sandbox`, OpenCode `--agent build --auto` (v2), and Cursor / Grok Build `--permission-mode auto --sandbox enabled` (grok 2.0) / `--sandbox enabled --force --trust` (legacy `cursor-agent`).
+  - `danger-full-access`: Maps to Codex `-s danger-full-access` (disables Codex command sandboxing), Claude `--permission-mode bypassPermissions` (bypasses permission prompts), Antigravity `--mode auto`, and Cursor / Grok Build `--permission-mode bypassPermissions --sandbox disabled` (grok 2.0) / `--sandbox disabled --force --trust` (legacy `cursor-agent`). Use only in trusted or externally isolated environments.
 - **Profile `env` and `extraArgs`**: Profiles in `~/.config/marshai/config.json` can supply arbitrary environment variables (`env`) and CLI arguments (`extraArgs`); treat `config.json` as trusted executable configuration.
 - **Recursion Guard**: MarshAI stamps spawned executor processes with `MARSHAI_ROLE=executor`, `MARSHAI_TASK_ID`, and `MARSHAI_DEPTH` (overriding profile `env` on those keys) and blocks nested delegation when `MARSHAI_DEPTH >= MARSHAI_MAX_DEPTH` (default `1`).
 - **Strategy & Workspace Isolation**: Strategy definitions live under `<MARSHAI_HOME>/strategies/<name>/`, separate from mutable strategy artifacts under `<MARSHAI_HOME>/workspaces/<name>/`. Keeping `<MARSHAI_HOME>` in its default user-config location keeps target repositories clean and prevents `workspace-write` executors scoped to repository `cwd` from modifying `<MARSHAI_HOME>/workspaces/<name>/` (never place `MARSHAI_HOME` inside a target repository).

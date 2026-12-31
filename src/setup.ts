@@ -228,8 +228,11 @@ function looksLikeCursorOrGrokBuildBinary(filePath: string): boolean {
     ) {
       return true;
     }
-    return /(?:^|\/)(?:\.?grok|cursor-agent|grok[- ]?build|grokbuild|cursor)(?:\.app)?(?:\/|$)/.test(
-      normalized
+    return (
+      /(?:^|\/)\.grok\/bin\/(?:agent|agent-host|grok)(?:\.exe)?$/.test(normalized) ||
+      /(?:^|\/)(?:cursor-agent|grok[- ]?build|grokbuild|cursor)(?:\.app)?(?:\/|$)/.test(
+        normalized
+      )
     );
   });
 }
