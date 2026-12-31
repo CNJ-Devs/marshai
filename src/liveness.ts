@@ -347,12 +347,21 @@ export class TaskStateLockContentionError extends Error {
   }
 }
 
-function tryRecoverStaleTaskLock(lockPath: string, existing: fs.Stats): boolean {
+function isPositivePid(pid: unknown): pid is number {
+  return typeof pid === "number" && Number.isInteger(pid) && pid > 0 && pid <= 0x7fffffff;
+}
+
+function tryRecoverStaleTaskLock(
+  lockPath: string,
+  existing: fs.Stats,
+  lastProbe: Map<string, number>
+): boolean {
   if (existing.isSymbolicLink() || !existing.isFile() || existing.nlink !== 1) {
     return false;
   }
   const ageMs = Math.max(0, Date.now() - existing.mtimeMs);
   let parsedPid: number | undefined;
+  let parsedStartedAt: string | undefined;
   let fd: number | undefined;
   try {
     fd = fs.openSync(
@@ -363,8 +372,11 @@ function tryRecoverStaleTaskLock(lockPath: string, existing: fs.Stats): boolean 
     if (!stat.isFile() || stat.dev !== existing.dev || stat.ino !== existing.ino) return false;
     const raw = fs.readFileSync(fd, "utf8").trim();
     if (raw) {
-      const parsed = JSON.parse(raw) as { pid?: unknown };
-      if (isValidPid(parsed.pid)) parsedPid = parsed.pid;
+      const parsed = JSON.parse(raw) as { pid?: unknown; startedAt?: unknown };
+      if (isPositivePid(parsed.pid)) parsedPid = parsed.pid;
+      if (typeof parsed.startedAt === "string" && parsed.startedAt.trim()) {
+        parsedStartedAt = parsed.startedAt.trim();
+      }
     }
   } catch {
     // Unparseable or vanished; fall back to age check below.
@@ -380,15 +392,48 @@ function tryRecoverStaleTaskLock(lockPath: string, existing: fs.Stats): boolean 
 
   let canUnlink = false;
   if (parsedPid !== undefined) {
-    if (parsedPid === process.pid) return false;
-    try {
-      process.kill(parsedPid, 0);
-      // PID exists; only break if old enough and confirmed dead (e.g. zombie).
-      if (ageMs > LOCK_STALE_MS) {
-        canUnlink = !probeLocalProcess(parsedPid).alive;
+    if (parsedPid === process.pid) {
+      if (parsedStartedAt) {
+        const self = captureCurrentProcessIdentity();
+        if (self.startedAt && self.startedAt !== parsedStartedAt) {
+          canUnlink = true;
+        }
       }
-    } catch (err) {
-      canUnlink = (err as NodeJS.ErrnoException)?.code === "ESRCH";
+    } else {
+      const probeKey = `${existing.dev}:${existing.ino}:${parsedPid}:${parsedStartedAt ?? ""}`;
+      let pidExists = true;
+      let permissionDenied = false;
+      try {
+        process.kill(parsedPid, 0);
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (code === "ESRCH") {
+          pidExists = false;
+          canUnlink = true;
+        } else if (code === "EPERM") {
+          permissionDenied = true;
+        } else {
+          pidExists = false;
+        }
+      }
+      if (pidExists && (!permissionDenied || parsedStartedAt !== undefined)) {
+        const now = Date.now();
+        const prev = lastProbe.get(probeKey);
+        const shouldProbe =
+          parsedStartedAt !== undefined
+            ? prev === undefined || now - prev >= 500
+            : ageMs > LOCK_STALE_MS && (prev === undefined || now - prev >= 500);
+        if (shouldProbe) {
+          lastProbe.set(probeKey, now);
+          const probed = probeLocalProcess(parsedPid, parsedStartedAt);
+          if (
+            !probed.alive ||
+            (parsedStartedAt && probed.startedAt && probed.startedAt !== parsedStartedAt)
+          ) {
+            canUnlink = true;
+          }
+        }
+      }
     }
   } else if (ageMs > LOCK_STALE_MS) {
     canUnlink = true;
@@ -415,6 +460,7 @@ export function acquireTaskStateLock(
   const lockPath = path.join(taskDir, RECONCILE_LOCK_FILENAME);
   const waitMs = Math.max(0, options?.waitMs ?? TASK_LOCK_WAIT_MS);
   const deadline = Date.now() + waitMs;
+  const lastProbe = new Map<string, number>();
   let backoff = LOCK_RETRY_INITIAL_MS;
 
   for (;;) {
@@ -428,7 +474,16 @@ export function acquireTaskStateLock(
       );
       createdLock = true;
       const stat = fs.fstatSync(fd);
-      fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, at: nowMs }), "utf8");
+      const self = captureCurrentProcessIdentity();
+      fs.writeFileSync(
+        fd,
+        JSON.stringify({
+          pid: self.pid,
+          ...(self.startedAt ? { startedAt: self.startedAt } : {}),
+          at: nowMs,
+        }),
+        "utf8"
+      );
       fs.closeSync(fd);
       fd = undefined;
       return {
@@ -482,7 +537,7 @@ export function acquireTaskStateLock(
         };
       }
       const existing = fs.lstatSync(lockPath, { throwIfNoEntry: false });
-      if (existing && tryRecoverStaleTaskLock(lockPath, existing)) {
+      if (existing && tryRecoverStaleTaskLock(lockPath, existing, lastProbe)) {
         continue;
       }
       const remaining = deadline - Date.now();

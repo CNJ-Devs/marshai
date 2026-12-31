@@ -29,6 +29,7 @@ import {
   isLiveProcess,
   isValidPid,
   reconcileStaleRunningTask,
+  TaskStateLockContentionError,
   withTaskStateLock,
   type DeadProcessReason,
   type ProcessProbeFn,
@@ -350,12 +351,13 @@ const MAX_LINE_BUFFER_CHARS = 256 * 1024;
 const MAX_LAST_STDERR_CHARS = 4096;
 
 /** Captures a bounded prefix + bounded rolling tail in O(1) memory and amortized O(1) time. */
-class BoundedStreamCapture {
+export class BoundedStreamCapture {
   private readonly headParts: string[] = [];
   private headLen = 0;
   private tailParts: string[] = [];
   private tailHeadIdx = 0;
   private tailLen = 0;
+  private tailStartsMidLine = false;
   truncated = false;
 
   constructor(
@@ -379,8 +381,13 @@ class BoundedStreamCapture {
     }
 
     if (rest.length >= this.tailMax) {
-      if (this.tailLen > 0 || rest.length > this.tailMax) {
+      if (rest.length > this.tailMax) {
         this.truncated = true;
+        this.tailStartsMidLine = rest.charCodeAt(rest.length - this.tailMax - 1) !== 0x0a;
+      } else if (this.tailLen > 0) {
+        this.truncated = true;
+        const prev = this.tailParts[this.tailParts.length - 1]!;
+        this.tailStartsMidLine = prev.charCodeAt(prev.length - 1) !== 0x0a;
       }
       this.tailParts = [rest.slice(rest.length - this.tailMax)];
       this.tailHeadIdx = 0;
@@ -394,18 +401,26 @@ class BoundedStreamCapture {
     if (this.tailLen > this.tailMax) {
       this.truncated = true;
       let overflow = this.tailLen - this.tailMax;
+      let lastDroppedCode = -1;
       while (overflow > 0 && this.tailHeadIdx < this.tailParts.length) {
         const front = this.tailParts[this.tailHeadIdx]!;
         if (front.length <= overflow) {
+          if (front.length > 0) {
+            lastDroppedCode = front.charCodeAt(front.length - 1);
+          }
           overflow -= front.length;
           this.tailLen -= front.length;
           this.tailParts[this.tailHeadIdx] = "";
           this.tailHeadIdx += 1;
         } else {
+          lastDroppedCode = front.charCodeAt(overflow - 1);
           this.tailParts[this.tailHeadIdx] = front.slice(overflow);
           this.tailLen -= overflow;
           overflow = 0;
         }
+      }
+      if (lastDroppedCode !== -1) {
+        this.tailStartsMidLine = lastDroppedCode !== 0x0a;
       }
       if (this.tailHeadIdx >= 64 && this.tailHeadIdx * 2 >= this.tailParts.length) {
         this.tailParts = this.tailParts.slice(this.tailHeadIdx);
@@ -422,13 +437,18 @@ class BoundedStreamCapture {
     }
     const lastHeadNl = head.lastIndexOf("\n");
     const cleanHead = lastHeadNl >= 0 ? head.slice(0, lastHeadNl) : head;
-    const firstTailNl = tail.indexOf("\n");
-    const cleanTail =
-      firstTailNl >= 0 && firstTailNl < tail.length - 1
-        ? tail.slice(firstTailNl + 1)
-        : tail;
+    let cleanTail: string;
+    if (!this.tailStartsMidLine) {
+      // Tail already starts on a clean line boundary; keep its complete first line.
+      cleanTail = tail;
+    } else {
+      const firstTailNl = tail.indexOf("\n");
+      // Drop the mid-line leading fragment up through its terminating newline;
+      // if no newline exists in tail at all, preserve the raw suffix.
+      cleanTail = firstTailNl >= 0 ? tail.slice(firstTailNl + 1) : tail;
+    }
     return {
-      text: cleanHead ? `${cleanHead}\n${cleanTail}` : cleanTail,
+      text: cleanHead && cleanTail ? `${cleanHead}\n${cleanTail}` : cleanHead || cleanTail,
       tail: cleanTail,
       truncated: true,
     };
@@ -607,6 +627,42 @@ function updateStreamErrorState(
       typeof obj.result === "string" && obj.result.trim() ? obj.result.trim() : undefined;
     state.fatalError = extractExplicitEnvelopeError(obj, fallbackText);
     state.sawTurnCompleted = false;
+  }
+}
+
+function hasNonEmptyOutputFile(filePath: string): boolean {
+  if (!filePath) return false;
+  let fd: number | undefined;
+  try {
+    const stat = fs.lstatSync(filePath, { throwIfNoEntry: false });
+    if (!stat || stat.isSymbolicLink() || !stat.isFile() || stat.size <= 0) return false;
+    fd = fs.openSync(
+      filePath,
+      fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0)
+    );
+    const opened = fs.fstatSync(fd);
+    if (!opened.isFile() || opened.dev !== stat.dev || opened.ino !== stat.ino || opened.size <= 0) {
+      return false;
+    }
+    const buf = Buffer.allocUnsafe(Math.min(opened.size, 4096));
+    let offset = 0;
+    while (offset < opened.size) {
+      const n = fs.readSync(fd, buf, 0, Math.min(buf.length, opened.size - offset), offset);
+      if (n <= 0) break;
+      if (buf.subarray(0, n).toString("utf8").trim().length > 0) return true;
+      offset += n;
+    }
+    return false;
+  } catch {
+    return false;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // Ignore close errors.
+      }
+    }
   }
 }
 
@@ -890,28 +946,48 @@ export class TaskRunner {
     return task;
   }
 
-  private failReservedStartup(taskId: string, error: unknown, rollbackWorktree: boolean): TaskRecord | null {
+  private failReservedStartup(
+    taskId: string,
+    error: unknown,
+    rollbackWorktree: boolean
+  ): { record: TaskRecord | null; skipDiscard: boolean } {
     const home = this.home();
-    return withTaskStateLock(taskId, home, () => {
-      const current = loadTask(taskId, home);
-      if (!current || current.status !== "running" || current.ownerPid !== process.pid) return current;
-      const now = new Date().toISOString();
-      const failed: TaskRecord = {
-        ...current,
-        status: "failed",
-        error: error instanceof Error ? error.message : String(error),
-        updatedAt: now,
-        completedAt: now,
-        ...(rollbackWorktree ? { worktreePath: null, worktreePathVerified: false } : {}),
-      };
-      try {
-        saveTask(failed, home);
-        clearDeadObservedMarker(taskId, home);
-      } catch {
-        this.recordUnsavedTerminal(failed);
+    try {
+      const record = withTaskStateLock(taskId, home, () => {
+        const current = loadTask(taskId, home);
+        if (!current || current.status !== "running" || current.ownerPid !== process.pid) return current;
+        const now = new Date().toISOString();
+        const failed: TaskRecord = {
+          ...current,
+          status: "failed",
+          error: error instanceof Error ? error.message : String(error),
+          updatedAt: now,
+          completedAt: now,
+          ...(rollbackWorktree ? { worktreePath: null, worktreePathVerified: false } : {}),
+        };
+        try {
+          saveTask(failed, home);
+          clearDeadObservedMarker(taskId, home);
+        } catch {
+          this.recordUnsavedTerminal(failed);
+        }
+        return failed;
+      });
+      return { record, skipDiscard: false };
+    } catch (lockErr) {
+      if (lockErr instanceof TaskStateLockContentionError) {
+        console.error(
+          `[marshai] failed to acquire task state lock while failing reserved startup for "${taskId}": ${lockErr.message}`
+        );
+        return { record: null, skipDiscard: true };
       }
-      return failed;
-    });
+      console.error(
+        `[marshai] failed to mark reserved startup "${taskId}" as failed: ${
+          lockErr instanceof Error ? lockErr.message : String(lockErr)
+        }`
+      );
+      return { record: null, skipDiscard: Boolean(resolveSafeTaskFile(taskId, "meta.json", home)) };
+    }
   }
 
   /** Inspects whether a task's recorded OS process is still alive and verified. */
@@ -1225,13 +1301,16 @@ export class TaskRunner {
     } catch (err) {
       if (!spawned) {
         let reserved: TaskRecord | null = null;
+        let skipDiscard = false;
         try {
           // Once a DAG task is visible to other reconcilers it cannot disappear
           // on startup rollback, even when the launching Commander has exited.
           if (paths && params.taskId && params.legionContext) {
-            reserved = this.failReservedStartup(taskId, err, !!allocation?.rollback);
+            const failed = this.failReservedStartup(taskId, err, !!allocation?.rollback);
+            reserved = failed.record;
+            skipDiscard = failed.skipDiscard;
           }
-          if (paths && !reserved) discardUnstartedTask(paths);
+          if (paths && !reserved && !skipDiscard) discardUnstartedTask(paths);
         } finally {
           if (allocation) {
             try { allocation.rollback?.(); } finally { allocation.lease.release(); }
@@ -2193,9 +2272,9 @@ export class TaskRunner {
 
       const completedAtMs = Date.now();
       const completedIso = new Date(completedAtMs).toISOString();
+      const outputPath = resolveSafeTaskFile(input.taskId, "last-message.txt", home) ?? "";
       let parsedFinal: ParsedFinalOutput;
       try {
-        const outputPath = resolveSafeTaskFile(input.taskId, "last-message.txt", home) ?? "";
         parsedFinal = sessionResult ?? (input.adapter.parseFinalOutput
           ? input.adapter.parseFinalOutput({
               stdout: stdoutOutput.text,
@@ -2212,7 +2291,12 @@ export class TaskRunner {
         parsedFinal = { error: err instanceof Error ? err.message : String(err) };
       }
 
-      if (!sessionResult && !parsedFinal.error && stdoutTruncated) {
+      const parsedFromDedicatedOutputFile =
+        !sessionResult &&
+        (!input.adapter.parseFinalOutput || input.adapter.kind === "custom") &&
+        hasNonEmptyOutputFile(outputPath);
+
+      if (!sessionResult && !parsedFinal.error && stdoutTruncated && !parsedFromDedicatedOutputFile) {
         const hasOutputContent = Boolean(parsedFinal.result || parsedFinal.rawLastMessage);
         const recoveredError =
           streamErrorState.fatalError ??

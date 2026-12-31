@@ -19,12 +19,14 @@ import {
 } from "../src/legion/store.js";
 import {
   acquireTaskStateLock,
+  captureCurrentProcessIdentity,
   TaskStateLockContentionError,
   withTaskStateLock,
 } from "../src/liveness.js";
 import { TaskRunner } from "../src/runner.js";
 import {
   createTaskDir,
+  createTaskId,
   loadTask,
   saveTask,
   saveTaskPrompt,
@@ -684,4 +686,172 @@ describe("Issue #112 — Expired waitForTask() calls retain zero listeners", () 
     expect(isActive).toBe(false);
     expect(entry.waiters.size).toBe(0);
   }, 15_000);
+});
+
+describe("Issue #112 — Review P2 hardening (PID reuse startedAt, orphan sweep, non-masking release, failReservedStartup)", () => {
+  it("recovers stale legion and task locks carrying process.pid when startedAt mismatches (PID reuse / container restart)", async () => {
+    const self = captureCurrentProcessIdentity();
+    // Skip only on exotic platforms where OS start-time fingerprinting is unavailable.
+    if (!self.startedAt) return;
+
+    const home = makeTempDir("marshai-112-pidreuse-");
+    const legionId = "pid_reuse_legion";
+    const paths = getLegionPaths(legionId, home);
+    fs.mkdirSync(paths.lockPath, { recursive: true });
+
+    // 1. Legion lock carrying current process.pid with a stale mismatched startedAt must be recovered.
+    const recycledToken = `${process.pid}-44444444-4444-4444-8444-444444444444`;
+    fs.writeFileSync(
+      path.join(paths.lockPath, recycledToken),
+      JSON.stringify({ pid: process.pid, startedAt: "recycled-previous-boot", at: Date.now() }),
+      { mode: 0o600 }
+    );
+    expect(
+      withLegionFileLockSync(legionId, () => "recovered-legion-lock", home, { waitMs: 200 })
+    ).toBe("recovered-legion-lock");
+    expect(fs.existsSync(paths.lockPath)).toBe(false);
+
+    // 2. Legion lock carrying current process.pid with matching startedAt must NOT be broken.
+    fs.mkdirSync(paths.lockPath, { recursive: true });
+    const liveToken = `${process.pid}-55555555-5555-4555-8555-555555555555`;
+    const liveTokenPath = path.join(paths.lockPath, liveToken);
+    fs.writeFileSync(
+      liveTokenPath,
+      JSON.stringify({ pid: process.pid, startedAt: self.startedAt, at: Date.now() }),
+      { mode: 0o600 }
+    );
+    const oldTime = new Date(Date.now() - 120_000);
+    fs.utimesSync(liveTokenPath, oldTime, oldTime);
+    fs.utimesSync(paths.lockPath, oldTime, oldTime);
+    expect(() =>
+      withLegionFileLockSync(legionId, () => "should-not-enter", home, { waitMs: 60 })
+    ).toThrow(/Timed out acquiring legion state lock/);
+    fs.rmSync(paths.lockPath, { recursive: true, force: true });
+
+    // 3. Task .reconcile.lock carrying current process.pid with a stale mismatched startedAt must be recovered.
+    const taskId = "tsk_pid_reuse_lock";
+    const rec = makeTaskRecord(home, taskId);
+    saveTask(rec, home);
+    const taskDir = path.join(home, "tasks", taskId);
+    const reconcileLock = path.join(taskDir, ".reconcile.lock");
+    fs.writeFileSync(
+      reconcileLock,
+      JSON.stringify({ pid: process.pid, startedAt: "recycled-previous-boot", at: Date.now() }),
+      "utf8"
+    );
+    const acquired = acquireTaskStateLock(taskDir, Date.now(), { waitMs: 200 });
+    expect(acquired.status).toBe("acquired");
+    if (acquired.status === "acquired") acquired.release();
+    expect(fs.existsSync(reconcileLock)).toBe(false);
+  });
+
+  it("sweeps stale dead .lock.*.tmp orphan dirs while keeping live pending dirs and never masks callback results/errors on release failure", async () => {
+    const home = makeTempDir("marshai-112-orphan-");
+    const legionId = "orphan_sweep";
+    const paths = getLegionPaths(legionId, home);
+    fs.mkdirSync(paths.legionDir, { recursive: true });
+
+    // Seed a stale dead orphan pending dir (>30s old) and a live pending dir (current PID).
+    const deadToken = `999999999-66666666-6666-4666-8666-666666666666`;
+    const deadPending = path.join(paths.legionDir, `.lock.${deadToken}.tmp`);
+    fs.mkdirSync(deadPending, { mode: 0o700 });
+    const deadTokenPath = path.join(deadPending, deadToken);
+    fs.writeFileSync(deadTokenPath, JSON.stringify({ pid: 999999999, at: Date.now() - 120_000 }));
+    const oldTime = new Date(Date.now() - 120_000);
+    fs.utimesSync(deadTokenPath, oldTime, oldTime);
+    fs.utimesSync(deadPending, oldTime, oldTime);
+
+    const self = captureCurrentProcessIdentity();
+    const liveToken = `${process.pid}-77777777-7777-4777-8777-777777777777`;
+    const livePending = path.join(paths.legionDir, `.lock.${liveToken}.tmp`);
+    fs.mkdirSync(livePending, { mode: 0o700 });
+    const liveTokenPath = path.join(livePending, liveToken);
+    fs.writeFileSync(
+      liveTokenPath,
+      JSON.stringify({ pid: process.pid, ...(self.startedAt ? { startedAt: self.startedAt } : {}), at: Date.now() })
+    );
+    fs.utimesSync(liveTokenPath, oldTime, oldTime);
+    fs.utimesSync(livePending, oldTime, oldTime);
+
+    const value = withLegionFileLockSync(legionId, () => "swept", home, { waitMs: 500 });
+    expect(value).toBe("swept");
+    expect(fs.existsSync(deadPending)).toBe(false);
+    expect(fs.existsSync(livePending)).toBe(true);
+    fs.rmSync(livePending, { recursive: true, force: true });
+
+    // Non-masking release: unexpected EIO during rmdirSync must log to console.error without masking return or thrown error.
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const rawRmdir = fs.rmdirSync;
+    const rmdirSpy = vi.spyOn(fs, "rmdirSync").mockImplementation((target) => {
+      if (String(target) === paths.lockPath) {
+        throw Object.assign(new Error("EIO: simulated release failure"), { code: "EIO" });
+      }
+      rawRmdir(target);
+    });
+    try {
+      expect(withLegionFileLockSync(legionId, () => "success-value", home, { waitMs: 200 })).toBe(
+        "success-value"
+      );
+      expect(errSpy).toHaveBeenCalledWith(expect.stringMatching(/failed to release legion state lock.*EIO/i));
+      // Clean up the empty lock dir left by the mocked EIO failure.
+      rawRmdir(paths.lockPath);
+
+      await expect(
+        withLegionFileLock(
+          legionId,
+          async () => {
+            throw new Error("primary callback failure");
+          },
+          home,
+          { waitMs: 200 }
+        )
+      ).rejects.toThrow("primary callback failure");
+      rawRmdir(paths.lockPath);
+    } finally {
+      rmdirSpy.mockRestore();
+      errSpy.mockRestore();
+    }
+  });
+
+  it("preserves original startup error when failReservedStartup encounters TaskStateLockContentionError", async () => {
+    const home = makeTempDir("marshai-112-reserved-home-");
+    const repo = makeTempDir("marshai-112-reserved-repo-");
+    const configPath = path.join(home, "config.json");
+    saveConfig(getDefaultConfig(), configPath);
+
+    const taskId = createTaskId();
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const runner = new TaskRunner({
+      marshaiHome: home,
+      configPath,
+      env: isolatedRunnerEnv(home),
+      spawnFn: () => {
+        // By the time spawnFn runs, meta.json has already been persisted by spawnSpec().
+        // Simulate a peer reconciler holding .reconcile.lock right when spawn fails.
+        const lockPath = path.join(home, "tasks", taskId, ".reconcile.lock");
+        fs.writeFileSync(lockPath, JSON.stringify({ pid: process.pid, at: Date.now() }), "utf8");
+        throw new Error("primary spawn failure");
+      },
+    });
+
+    try {
+      await expect(
+        runner.run({
+          taskId,
+          cwd: repo,
+          prompt: "Reserved DAG task",
+          legionContext: { legionId: "lgn_test", memberName: "worker" },
+          waitMs: 0,
+        })
+      ).rejects.toThrow("primary spawn failure");
+
+      expect(errSpy).toHaveBeenCalledWith(
+        expect.stringMatching(/failed to acquire task state lock while failing reserved startup/i)
+      );
+      // Task metadata directory must remain intact (not deleted out from under the contending reconciler).
+      expect(loadTask(taskId, home)?.taskId).toBe(taskId);
+    } finally {
+      errSpy.mockRestore();
+    }
+  }, 10_000);
 });

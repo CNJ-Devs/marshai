@@ -11,7 +11,7 @@ import { getAdapter, registerAdapter } from "../src/adapters/index.js";
 import { OpenCodeAdapter } from "../src/adapters/opencode.js";
 import { parseJsonEnvelopeOutput, tryParseJsonObject } from "../src/adapters/parse.js";
 import { getDefaultConfig, saveConfig } from "../src/config.js";
-import { TaskRunner } from "../src/runner.js";
+import { BoundedStreamCapture, TaskRunner } from "../src/runner.js";
 import type { ExecutorAdapter, SpawnFn } from "../src/types.js";
 import {
   cleanupRepoTemplate,
@@ -742,5 +742,119 @@ describe("Issue #113 — Exogent parseCliEnvelopes framing alignment", () => {
     });
     expect(cursorParsed.sessionId).toBe("cur_pretty_1");
     expect(cursorParsed.error).toBe("Cursor auth expired");
+  });
+});
+
+describe("Issue #113 — Review P2 hardening (custom output-file precedence & BoundedStreamCapture boundaries)", () => {
+  it("preserves custom adapter file-sourced result on truncated stdout without overriding from stdout noise", async () => {
+    const home = makeTempDir("marshai-113-fileprec-home-");
+    const repo = makeTempDir("marshai-113-fileprec-repo-");
+    const configPath = path.join(home, "config.json");
+    const cfg = getDefaultConfig();
+    cfg.executors["custom-file"] = {
+      adapter: "custom",
+      enabled: true,
+      command: "custom-cli",
+      runArgs: ["--out", "{{output_path}}", "--prompt", "{{prompt}}"],
+      outputFormat: "jsonl",
+    };
+    saveConfig(cfg, configPath);
+
+    const filler = `${JSON.stringify({ type: "tool_call", data: "z".repeat(32_000) })}\n`;
+    const spawnFn: SpawnFn = (_cmd, args) => {
+      const outputPath = args[args.indexOf("--out") + 1]!;
+      const child = new FakeChildProcess();
+      queueMicrotask(() => {
+        fs.writeFileSync(
+          outputPath,
+          JSON.stringify({
+            status: "completed",
+            summary: "Dedicated output file succeeded",
+            changed_files: ["src/a.ts"],
+            commands_run: [],
+            blockers: [],
+            next_steps: [],
+          }),
+          "utf8"
+        );
+        // Emit >2.5 MiB stdout noise including a mid-stream error line; dedicated output file takes precedence.
+        for (let i = 0; i < 45; i += 1) child.stdout.write(filler);
+        child.stdout.write(`${JSON.stringify({ type: "error", message: "transient stdout noise" })}\n`);
+        for (let i = 0; i < 45; i += 1) child.stdout.write(filler);
+        child.stdout.end();
+        child.stderr.end();
+        child.emit("close", 0);
+      });
+      return child as unknown as ChildProcess;
+    };
+
+    const runner = new TaskRunner({
+      marshaiHome: home,
+      configPath,
+      env: isolatedRunnerEnv(home),
+      spawnFn,
+    });
+    const record = await runner.run({
+      cwd: repo,
+      executor: "custom-file",
+      prompt: "Write result to file",
+      waitMs: 10_000,
+    });
+    expect(record.status).toBe("completed");
+    expect(record.error).toBeUndefined();
+    expect(record.result?.summary).toBe("Dedicated output file succeeded");
+  });
+
+  it("trims BoundedStreamCapture tail precisely by line boundary without dropping complete first lines or keeping trailing partial garbage", () => {
+    // 1. Tail already starts right after '\n' -> keeps complete first line intact.
+    const aligned = new BoundedStreamCapture(10, 20);
+    aligned.append("HEAD0\nHEAD"); // 10 chars (fills head)
+    aligned.append("dropped\n"); // 8 chars (will be discarded; ends with '\n')
+    aligned.append("FIRST\nSECOND\nTHIRD!\n"); // 20 chars (exact tailMax -> drops "dropped\n")
+    expect(aligned.toOutput()).toEqual({
+      text: "HEAD0\nFIRST\nSECOND\nTHIRD!\n",
+      tail: "FIRST\nSECOND\nTHIRD!\n",
+      truncated: true,
+    });
+
+    // 2. Single chunk larger than tailMax whose cut lands right after '\n' -> keeps complete first line.
+    const singleAligned = new BoundedStreamCapture(5, 12);
+    singleAligned.append("HEAD\n");
+    singleAligned.append("skip_me\nLINE1\nLINE2\n"); // 20 chars; last 12 = "LINE1\nLINE2\n", preceded by '\n'
+    expect(singleAligned.toOutput()).toEqual({
+      text: "HEAD\nLINE1\nLINE2\n",
+      tail: "LINE1\nLINE2\n",
+      truncated: true,
+    });
+
+    // 3. Tail starts mid-line and its ONLY '\n' is the trailing character -> drops partial garbage fragment cleanly.
+    const trailingPartial = new BoundedStreamCapture(5, 10);
+    trailingPartial.append("HEAD\n");
+    trailingPartial.append("0123456789abcdefghij\n"); // last 10 = "bcdefghij\n", preceded by 'a' (mid-line)
+    expect(trailingPartial.toOutput()).toEqual({
+      text: "HEAD",
+      tail: "",
+      truncated: true,
+    });
+
+    // 4. Tail starts mid-line with multiple lines -> drops only the partial leading fragment.
+    const midLineMulti = new BoundedStreamCapture(5, 16);
+    midLineMulti.append("HEAD\n");
+    midLineMulti.append("discard_part\nGOOD_TAIL\n"); // 23 chars; last 16 = "_part\nGOOD_TAIL\n", preceded by 'd'
+    expect(midLineMulti.toOutput()).toEqual({
+      text: "HEAD\nGOOD_TAIL\n",
+      tail: "GOOD_TAIL\n",
+      truncated: true,
+    });
+
+    // 5. Tail starts mid-line with zero newlines anywhere -> preserves raw suffix.
+    const noNewline = new BoundedStreamCapture(5, 8);
+    noNewline.append("HEAD_");
+    noNewline.append("0123456789ABCDEF");
+    expect(noNewline.toOutput()).toEqual({
+      text: "HEAD_\n89ABCDEF",
+      tail: "89ABCDEF",
+      truncated: true,
+    });
   });
 });
