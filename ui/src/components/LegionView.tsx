@@ -271,7 +271,8 @@ export const LegionView: React.FC<LegionViewProps> = ({
   const finishing = finishingId !== null && finishingId === selectedId;
   const finishBtnRef = useRef<HTMLButtonElement>(null);
   const finishPopoverRef = useRef<HTMLDivElement>(null);
-  const restoreFinishFocusRef = useRef(false);
+  const tablistRef = useRef<HTMLElement>(null);
+  const pendingFinishFocusRef = useRef<"finish-btn" | "active-tab" | null>(null);
 
   const sidebarId = useId();
   const [drawerOpen, setDrawerOpen] = useState(false);
@@ -402,7 +403,7 @@ export const LegionView: React.FC<LegionViewProps> = ({
     setComposerPrefill(undefined);
     setHighlightedMember(null);
     setDecisionModalTaskId(null);
-    restoreFinishFocusRef.current = false;
+    pendingFinishFocusRef.current = null;
     setConfirmFinish(false);
     setFinishOutcome("completed");
     setError(null);
@@ -547,15 +548,20 @@ export const LegionView: React.FC<LegionViewProps> = ({
   const showFinishConfirm = canManageMission && overview?.legion.status === "active" && confirmFinish;
 
   useEffect(() => {
-    if (!showFinishConfirm) {
-      if (restoreFinishFocusRef.current) {
-        restoreFinishFocusRef.current = false;
-        finishBtnRef.current?.focus();
-      }
+    if (showFinishConfirm) {
+      finishPopoverRef.current?.querySelector<HTMLButtonElement>('[role="radio"][aria-checked="true"]')?.focus();
       return;
     }
-    finishPopoverRef.current?.querySelector<HTMLButtonElement>('[role="radio"][aria-checked="true"]')?.focus();
-  }, [showFinishConfirm]);
+    if (finishing) return;
+    const target = pendingFinishFocusRef.current;
+    if (!target) return;
+    pendingFinishFocusRef.current = null;
+    if (target === "finish-btn" && finishBtnRef.current && !finishBtnRef.current.disabled) {
+      finishBtnRef.current.focus();
+    } else {
+      tablistRef.current?.querySelector<HTMLButtonElement>('[role="tab"][aria-selected="true"]')?.focus();
+    }
+  }, [showFinishConfirm, finishing, overview?.legion.status]);
 
   useEffect(() => {
     if (!showFinishConfirm) return;
@@ -563,7 +569,7 @@ export const LegionView: React.FC<LegionViewProps> = ({
       if (event.key !== "Escape" || event.isComposing || event.defaultPrevented) return;
       if (showCreate || popover || drawerOpen || decisionModalTaskId) return;
       event.preventDefault();
-      restoreFinishFocusRef.current = true;
+      pendingFinishFocusRef.current = "finish-btn";
       setConfirmFinish(false);
     };
     window.addEventListener("keydown", onKeyDown);
@@ -572,23 +578,30 @@ export const LegionView: React.FC<LegionViewProps> = ({
 
   const handleFinish = async () => {
     if (!selectedId || finishing || !showFinishConfirm) return;
+    const targetLegionId = selectedId;
     const chosenOutcome = finishOutcome;
-    setFinishingId(selectedId);
-    restoreFinishFocusRef.current = false;
+    setFinishingId(targetLegionId);
+    pendingFinishFocusRef.current = null;
     setConfirmFinish(false);
     try {
       await client.runLegionAction({
         action: "finish",
-        legion_id: selectedId,
+        legion_id: targetLegionId,
         outcome: chosenOutcome,
         summary: `Marked ${chosenOutcome} from MarshAI dashboard`,
       });
       onToast(`Legion marked ${legionOutcomeLabel("finished", chosenOutcome).toLowerCase()}`, "success");
+      if (mountedRef.current && selectedIdRef.current === targetLegionId) {
+        pendingFinishFocusRef.current = "active-tab";
+      }
       await refreshAll({ silent: true });
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), "error");
+      if (mountedRef.current && selectedIdRef.current === targetLegionId) {
+        pendingFinishFocusRef.current = "finish-btn";
+      }
     } finally {
-      setFinishingId((id) => id === selectedId ? null : id);
+      setFinishingId((id) => (id === targetLegionId ? null : id));
     }
   };
 
@@ -998,6 +1011,7 @@ export const LegionView: React.FC<LegionViewProps> = ({
                         key={opt.value}
                         type="button"
                         role="radio"
+                        tabIndex={finishOutcome === opt.value ? 0 : -1}
                         aria-checked={finishOutcome === opt.value}
                         className={finishOutcome === opt.value ? "active" : ""}
                         onClick={() => setFinishOutcome(opt.value)}
@@ -1012,7 +1026,7 @@ export const LegionView: React.FC<LegionViewProps> = ({
                     type="button"
                     className="btn xs ghost"
                     onClick={() => {
-                      restoreFinishFocusRef.current = true;
+                      pendingFinishFocusRef.current = "finish-btn";
                       setConfirmFinish(false);
                     }}
                   >
@@ -1026,7 +1040,7 @@ export const LegionView: React.FC<LegionViewProps> = ({
             )}
 
             {overview && (
-              <nav className="legion-underline-tabs" role="tablist" aria-label="Legion views">
+              <nav ref={tablistRef} className="legion-underline-tabs" role="tablist" aria-label="Legion views">
                 {(
                   [
                     { id: "overview", label: "Overview" },

@@ -241,11 +241,13 @@ it("dismisses the drawer on Escape, backdrop and resize, reusing the desktop car
   expect(find(".legion-card.selected .task-card-title").textContent).toBe("beta");
 });
 
-it("requires confirmation to finish, lets user pick outcome, supports Escape, and warns about working members", async () => {
+it("requires confirmation to finish, lets user pick outcome with roving tabIndex, supports Escape/focus recovery, and warns about working members", async () => {
   const { client } = await mount({ narrow: false });
   await click("Finish");
   expect(find('[role="alert"]').textContent).toContain("1 member is still working");
+  const radios = () => [...container.querySelectorAll<HTMLButtonElement>('[role="radiogroup"][aria-label="Finish outcome"] [role="radio"]')];
   expect(find('[role="radio"][aria-checked="true"]').textContent).toBe("Completed");
+  expect(radios().map((r) => r.tabIndex)).toEqual([0, -1, -1]);
 
   // Escape closes confirmation and restores focus to Finish without firing an action.
   await act(async () => {
@@ -259,17 +261,30 @@ it("requires confirmation to finish, lets user pick outcome, supports Escape, an
   await click("Cancel");
   expect(client.runLegionAction).not.toHaveBeenCalled();
 
-  // Pick Cancelled via click and confirm.
+  // Failed finish restores focus to the re-enabled Finish button.
+  client.runLegionAction.mockRejectedValueOnce(new Error("finish failed"));
   await click("Finish");
   await click("Cancelled");
-  expect(find('[role="radio"][aria-checked="true"]').textContent).toBe("Cancelled");
+  expect(radios().map((r) => r.tabIndex)).toEqual([-1, -1, 0]);
   await click("Confirm Finish");
   expect(client.runLegionAction).toHaveBeenCalledWith(
     expect.objectContaining({ action: "finish", legion_id: "alpha", outcome: "cancelled" })
   );
+  expect(document.activeElement?.textContent?.trim()).toBe("Finish");
+  expect((document.activeElement as HTMLButtonElement).disabled).toBe(false);
 
-  // Pick Partial via ArrowRight keyboard navigation from default Completed and confirm.
+  // Pick Partial via ArrowRight keyboard navigation (updating roving tabIndex) and confirm success:
+  // when Finish unmounts on finished overview, focus moves to the active tab rather than document.body.
   client.runLegionAction.mockClear();
+  client.getLegionOverview.mockResolvedValueOnce({
+    legion: { legionId: "alpha", title: "alpha", status: "finished", outcome: "partial", channels },
+    counts: { total: 1, working: 0, waiting: 1, stopped: 0, killed: 0, messages: 432, doneCount: 0 },
+    progressPct: 0,
+    members: [{ name: "worker", role: "worker", status: "waiting", taskIds: [] }],
+    recentScreenshots: [],
+    latestMessages: [],
+    stalls: [],
+  });
   await click("Finish");
   const radioGroup = find('[role="radiogroup"][aria-label="Finish outcome"]');
   expect(find('[role="radio"][aria-checked="true"]').textContent).toBe("Completed");
@@ -277,10 +292,13 @@ it("requires confirmation to finish, lets user pick outcome, supports Escape, an
     radioGroup.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true, cancelable: true }));
   });
   expect(find('[role="radio"][aria-checked="true"]').textContent).toBe("Partial");
+  expect(radios().map((r) => r.tabIndex)).toEqual([-1, 0, -1]);
   await click("Confirm Finish");
   expect(client.runLegionAction).toHaveBeenCalledExactlyOnceWith(
     expect.objectContaining({ action: "finish", legion_id: "alpha", outcome: "partial" })
   );
+  expect(document.activeElement?.getAttribute("role")).toBe("tab");
+  expect(document.activeElement?.getAttribute("aria-selected")).toBe("true");
 });
 
 it("displays terminal outcome badges and truthful progress in LegionView sidebar and header", async () => {

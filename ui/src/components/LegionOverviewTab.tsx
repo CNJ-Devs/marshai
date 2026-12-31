@@ -310,20 +310,31 @@ export const LegionOverviewTab: React.FC<LegionOverviewTabProps> = ({
     return activeFilter ? raw.filter((s) => s.owner === activeFilter) : raw;
   }, [activeFilter, plan]);
 
-  const hasPlan = Boolean(plan && plan.steps.length > 0);
-  const hasPlanSteps = planSteps.length > 0;
+  const allPlanProgress = useMemo(() => planProgress(plan?.steps ?? []), [plan]);
+  const filteredPlanProgress = useMemo(() => planProgress(planSteps), [planSteps]);
+  const hasPlan = allPlanProgress !== null;
+  const activePlanMetrics = filteredPlanProgress ?? (finished ? allPlanProgress : null);
   const checklist = useMemo(() => finished ? planSteps : planSteps.filter(stepComplete), [finished, planSteps]);
   const queuedSteps = useMemo(() => finished ? [] : planSteps.filter((s) => s.status === "pending"), [finished, planSteps]);
-  const { total: totalSteps, done: doneCount, active, stopped } = planProgress(planSteps) ?? {
+  const { total: totalSteps, done: doneCount, active, stopped } = activePlanMetrics ?? {
     ...progress, stopped: progress.stopped + progress.human,
   };
-  const percent = (count: number) => (totalSteps ? Math.round((count / totalSteps) * 100) : 0);
-  const pctDone =
-    !activeFilter && !hasPlan && typeof overview.progressPct === "number"
+  const truthfulPercent = (count: number, total: number) => {
+    if (total <= 0) return 0;
+    if (count >= total) return 100;
+    return Math.min(99, Math.round((count / total) * 100));
+  };
+  const allowFullPlanless =
+    finished && legion.outcome !== "partial" && legion.outcome !== "cancelled";
+  const pctDone = activePlanMetrics
+    ? truthfulPercent(doneCount, totalSteps)
+    : !activeFilter && typeof overview.progressPct === "number"
       ? overview.progressPct
-      : percent(doneCount);
-  const pctRun = finished ? 0 : Math.min(100 - pctDone, percent(active));
-  const pctBlk = finished ? 0 : Math.min(100 - pctDone - pctRun, percent(stopped));
+      : !finished || allowFullPlanless
+        ? truthfulPercent(doneCount, totalSteps)
+        : Math.min(99, truthfulPercent(doneCount, totalSteps));
+  const pctRun = finished ? 0 : Math.min(100 - pctDone, truthfulPercent(active, totalSteps));
+  const pctBlk = finished ? 0 : Math.min(100 - pctDone - pctRun, truthfulPercent(stopped, totalSteps));
 
   // Distinct runtime engines participating in this legion (compact 1-row summary)
   const executorSummary = useMemo(() => {
@@ -372,9 +383,15 @@ export const LegionOverviewTab: React.FC<LegionOverviewTabProps> = ({
         const gSteps = planSteps.filter((s) => s.owner && names.includes(s.owner));
         const workerStats = memberProgress(gMembers);
         const group = planProgress(gSteps) ?? { ...workerStats, stopped: workerStats.stopped + workerStats.human };
+        const allowWorkerDone =
+          !finished ||
+          (legion.outcome !== "cancelled" &&
+            legion.outcome !== "partial" &&
+            (!hasPlan || (allPlanProgress !== null && allPlanProgress.done === allPlanProgress.total)));
         let status = g.status;
         if (finished) {
-          status = group.total > 0 && group.done >= group.total ? "done" : "pending";
+          const canBeDone = gSteps.length > 0 || allowWorkerDone;
+          status = canBeDone && group.total > 0 && group.done >= group.total ? "done" : "pending";
         } else if (activeFilter) {
           if (group.active) status = "active";
           else if (group.stopped) status = "blocked";
@@ -456,7 +473,7 @@ export const LegionOverviewTab: React.FC<LegionOverviewTabProps> = ({
             <div className="deck-horizon-top">
               <span className="deck-horizon-stat mono">
                 <strong>{pctDone}%</strong>
-                {(hasPlanSteps || !finished) && (
+                {(hasPlan || !finished) && (
                   <span className="deck-horizon-frac">
                     {doneCount}/{totalSteps} done
                   </span>
@@ -796,9 +813,9 @@ export const LegionOverviewTab: React.FC<LegionOverviewTabProps> = ({
                         : th.status === "active"
                           ? "Moving"
                           : "Queued";
-                const donePct = th.totN > 0 ? (th.doneN / th.totN) * 100 : 0;
-                const runPct = finished || th.totN === 0 ? 0 : (th.runN / th.totN) * 100;
-                const blkPct = finished || th.totN === 0 ? 0 : (th.blkN / th.totN) * 100;
+                const donePct = truthfulPercent(th.doneN, th.totN);
+                const runPct = finished ? 0 : Math.min(100 - donePct, truthfulPercent(th.runN, th.totN));
+                const blkPct = finished ? 0 : Math.min(100 - donePct - runPct, truthfulPercent(th.blkN, th.totN));
                 const thMembers = th.members
                   .map((n) => memberByName.get(n))
                   .filter((x): x is LegionMember => Boolean(x));

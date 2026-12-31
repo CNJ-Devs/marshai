@@ -213,6 +213,105 @@ it("displays overview.progressPct cleanly for planless finished completed vs can
   expect(find(".deck-horizon-track .is-done")).toBeNull();
 });
 
+it.each(["cancelled" as const, "partial" as const])(
+  "keeps truthful legion plan progress when filtering a settled worker with no owned steps (%s)",
+  (outcome) => {
+    const unownedSixStepPlan: LegionPlan = {
+      goal: "Unowned steps",
+      updatedAt: now,
+      steps: Array.from({ length: 6 }, (_, i) => ({
+        title: `Step ${i + 1}`,
+        status: "pending",
+      })),
+    };
+    const overview = makeOverview([], "finished", [], {
+      outcome,
+      plan: unownedSixStepPlan,
+      progressPct: 0,
+    });
+    overview.members.push({
+      name: "dev",
+      role: "worker",
+      status: "waiting",
+      taskIds: ["t1"],
+      lastTaskId: "t1",
+      cwd: "/repo",
+      workspaceMode: "branch",
+      createdAt: now,
+      updatedAt: now,
+    });
+    overview.counts = { ...overview.counts, total: 1, waiting: 1, waitingForHuman: 0 };
+    act(() => root.render(createElement(LegionOverviewTab, {
+      client: {} as DashboardClient, canMutate: false, isNarrow: false, overview, nowMs: Date.parse(now), liveByTaskId: {},
+      onRefresh: vi.fn(), onJumpToBoard: vi.fn(), onJumpToMember: vi.fn(), onJumpToTask: vi.fn(), onToast: vi.fn(),
+    })));
+    expect(find(".deck-horizon-btn").textContent).toContain("0%");
+    expect(find(".deck-horizon-btn").textContent).toContain("0/6 done");
+    expect(find(".deck-horizon-track .is-done")).toBeNull();
+    expect(find(".ov-thread-state").textContent).toBe("Incomplete");
+
+    // Clicking @dev (who owns 0 plan steps but ran task t1) must NOT fall back to 1/1 = 100%.
+    act(() => find('[title^="Filter by @dev"]').click());
+    expect(find(".deck-horizon-btn").textContent).toContain("0%");
+    expect(find(".deck-horizon-btn").textContent).toContain("0/6 done");
+    expect(find(".deck-horizon-btn").textContent).not.toContain("100%");
+    expect(find(".deck-horizon-track .is-done")).toBeNull();
+    expect(find(".ov-thread-state").textContent).toBe("Incomplete");
+  }
+);
+
+it.each(["cancelled" as const, "partial" as const])(
+  "keeps the 99% cap when filtering a settled worker on a planless %s legion",
+  (outcome) => {
+    const overview = makeOverview([], "finished", [], {
+      outcome,
+      plan: null,
+      progressPct: 99,
+    });
+    overview.members.push({
+      name: "dev",
+      role: "worker",
+      status: "waiting",
+      taskIds: ["t1"],
+      lastTaskId: "t1",
+      cwd: "/repo",
+      workspaceMode: "branch",
+      createdAt: now,
+      updatedAt: now,
+    });
+    overview.counts = { ...overview.counts, total: 1, waiting: 1, waitingForHuman: 0 };
+    act(() => root.render(createElement(LegionOverviewTab, {
+      client: {} as DashboardClient, canMutate: false, isNarrow: false, overview, nowMs: Date.parse(now), liveByTaskId: {},
+      onRefresh: vi.fn(), onJumpToBoard: vi.fn(), onJumpToMember: vi.fn(), onJumpToTask: vi.fn(), onToast: vi.fn(),
+    })));
+    expect(find(".deck-horizon-btn").textContent).toContain("99%");
+    expect(find(".deck-horizon-btn").textContent).not.toContain("100%");
+
+    act(() => find('[title^="Filter by @dev"]').click());
+    expect(find(".deck-horizon-btn").textContent).toContain("99%");
+    expect(find(".deck-horizon-btn").textContent).not.toContain("100%");
+  }
+);
+
+it("never rounds an incomplete 199/200 plan to 100% in Overview", () => {
+  const nearlyDone: LegionPlan = {
+    goal: "200 steps",
+    updatedAt: now,
+    steps: Array.from({ length: 200 }, (_, i) => ({
+      title: `Step ${i + 1}`,
+      status: i < 199 ? "done" : "pending",
+      owner: "dev",
+    })),
+  };
+  render([prompt], "finished", [], { outcome: "partial", plan: nearlyDone, progressPct: 99 });
+  const horizon = find(".deck-horizon-btn");
+  expect(horizon.textContent).toContain("99%");
+  expect(horizon.textContent).toContain("199/200 done");
+  expect(horizon.textContent).not.toContain("100%");
+  expect(find(".deck-horizon-track .is-done").style.width).toBe("99%");
+  expect(find(".ov-thread-state").textContent).toBe("Incomplete");
+});
+
 it("counts only live deep takeovers, including when filtering workers", () => {
   render([prompt, deep]);
   expect(find(".deck-mini-tag").textContent).toBe("1 waiting for human");

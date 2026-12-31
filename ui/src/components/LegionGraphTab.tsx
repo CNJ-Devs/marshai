@@ -1193,7 +1193,12 @@ export const LegionGraphTab: React.FC<LegionGraphTabProps> = ({
                 <div className="ws-cluster-grid" ref={clusterGridRef}>
                   {clusters.map((cl) => {
                     const isSel = selectedClusterId === cl.id;
-                    const pct = cl.totalN > 0 ? Math.min(100, Math.round((cl.doneN / cl.totalN) * 100)) : 0;
+                    const pct =
+                      cl.totalN <= 0
+                        ? 0
+                        : cl.doneN >= cl.totalN
+                          ? 100
+                          : Math.min(99, Math.round((cl.doneN / cl.totalN) * 100));
                     const hasActive = cl.members.some((m) => m.status === "working");
                     const hasStopped = cl.members.some((m) => m.status === "stopped" || m.status === "waiting_for_human");
                     const tone = finished

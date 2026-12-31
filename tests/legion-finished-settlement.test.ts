@@ -458,4 +458,25 @@ describe("Finished Legion settlement", () => {
       expect(readLegionOverview(fin, home).progressPct).toBe(99);
     }
   });
+
+  it("caps incomplete high-step-count plans at 99% (199/200 -> 99, 200/200 -> 100)", () => {
+    const { home, engine, legionId } = fixture();
+    const nearlyDone: LegionPlan = {
+      goal: "Large migration",
+      updatedAt: old,
+      steps: Array.from({ length: 200 }, (_, i) => ({
+        title: `Step ${i + 1}`,
+        status: i < 199 ? "done" : "in_progress",
+      })),
+    };
+    savePlan(legionId, nearlyDone, home);
+    expect(readLegionOverview(loadLegion(legionId, home)!, home).progressPct).toBe(99);
+
+    const finishedPartial = engine.finishLegion(legionId, "199/200 done", "partial");
+    expect(readLegionOverview(finishedPartial, home).progressPct).toBe(99);
+
+    nearlyDone.steps[199]!.status = "done";
+    savePlan(legionId, nearlyDone, home);
+    expect(readLegionOverview(finishedPartial, home).progressPct).toBe(100);
+  });
 });
