@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -40,12 +40,12 @@ function relativeName(name: string): string {
 // Checking only the final realpath would allow an intermediate symlink back into the tree.
 function checkedPath(root: string, name: string) {
   let file = root;
-  let stat = fs.lstatSync(root);
+  let stat = fs.lstatSync(root, { bigint: true });
   if (!stat.isDirectory() || fs.realpathSync.native(root) !== root) throw new Error("Unsafe root directory.");
   const rel = relativeName(name);
   for (const part of rel ? rel.split("/") : []) {
     file = path.join(file, part);
-    const entry = fs.lstatSync(file, { throwIfNoEntry: false });
+    const entry = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
     if (!entry) return undefined;
     if ((!entry.isFile() && !entry.isDirectory()) || fs.realpathSync.native(file) !== file) {
       throw new Error(`Refusing symlink or unsafe file: ${rel}`);
@@ -55,17 +55,227 @@ function checkedPath(root: string, name: string) {
   return { file, stat };
 }
 
-function withFile<T>(root: string, name: string, read: (fd: number) => T): T | undefined {
+const COPY_BUFFER_BYTES = 256 * 1024;
+const DARWIN_CLONEFILE_MIN_BYTES = 512 * 1024;
+const DARWIN_CLONEFILE_TIMEOUT_MS = 10_000;
+const FICLONE_FLAGS = fs.constants.COPYFILE_FICLONE_FORCE | fs.constants.COPYFILE_EXCL;
+const FICLONE_GLOBAL_BREAK_ERRORS = new Set(["ENOSYS", "ENOTSUP", "EOPNOTSUPP"]);
+const DARWIN_CLONE_TRIGGERS = new Set(["ENOSYS", "ENOTSUP", "EOPNOTSUPP"]);
+
+export interface CopyEntryState {
+  ficloneSupported: boolean;
+  darwinCloneEligible: boolean;
+  darwinCloneSupported: boolean;
+  exdevPairs: Set<string>;
+  umask?: number;
+  copyBuffer?: Buffer;
+}
+
+export interface CopyEntryOptions {
+  platform?: NodeJS.Platform;
+  darwinCloneMinBytes?: number;
+  copyFileSync?: (src: string, dest: string, mode?: number) => void;
+  darwinCloneFile?: (src: string, dest: string) => boolean;
+  spawnSync?: typeof spawnSync;
+}
+
+interface PathSegmentSnapshot {
+  file: string;
+  dev: bigint;
+  ino: bigint;
+  ctimeNs: bigint;
+  isDir: boolean;
+}
+
+export function createCopyEntryState(): CopyEntryState {
+  return {
+    ficloneSupported: true,
+    darwinCloneEligible: false,
+    darwinCloneSupported: true,
+    exdevPairs: new Set<string>(),
+  };
+}
+
+function errorCode(err: unknown): string | undefined {
+  return typeof err === "object" && err !== null && "code" in err && typeof err.code === "string"
+    ? err.code
+    : undefined;
+}
+
+function cachedUmask(state: CopyEntryState): number {
+  return (state.umask ??= typeof process.umask === "function" ? process.umask() : 0);
+}
+
+function cleanupTemp(target: string, temporaryName: string, temp: string): void {
+  const parentDir = path.posix.dirname(temporaryName);
+  if (!checkedPath(target, parentDir)) return;
+  const stat = fs.lstatSync(temp, { throwIfNoEntry: false });
+  if (stat && !stat.isDirectory()) fs.unlinkSync(temp);
+}
+
+function runDarwinCloneFile(
+  src: string,
+  dest: string,
+  spawnImpl: typeof spawnSync = spawnSync
+): boolean {
+  const result = spawnImpl("/bin/cp", ["-c", "-P", "-n", "--", src, dest], {
+    stdio: "ignore",
+    timeout: DARWIN_CLONEFILE_TIMEOUT_MS,
+  });
+  return !result.error && result.status === 0;
+}
+
+// Kernel ctimeNs on ancestor directories and the leaf cannot be backdated by unprivileged callers,
+// so snapshotting every path segment defeats swap-and-restore races around pathname-based clones.
+function snapshotPathSegments(root: string, rel: string): PathSegmentSnapshot[] | undefined {
+  let file = root;
+  const rootStat = fs.lstatSync(root, { bigint: true });
+  if (!rootStat.isDirectory() || fs.realpathSync.native(root) !== root) {
+    throw new Error("Unsafe root directory.");
+  }
+  const segments: PathSegmentSnapshot[] = [{
+    file,
+    dev: rootStat.dev,
+    ino: rootStat.ino,
+    ctimeNs: rootStat.ctimeNs,
+    isDir: true,
+  }];
+  for (const part of rel ? rel.split("/") : []) {
+    file = path.join(file, part);
+    const stat = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
+    if (!stat) return undefined;
+    if (!stat.isFile() && !stat.isDirectory()) {
+      throw new Error(`Refusing symlink or unsafe file: ${rel}`);
+    }
+    let real: string;
+    try {
+      real = fs.realpathSync.native(file);
+    } catch (err) {
+      if (errorCode(err) === "ENOENT") return undefined;
+      throw err;
+    }
+    if (real !== file) {
+      throw new Error(`Refusing symlink or unsafe file: ${rel}`);
+    }
+    segments.push({
+      file,
+      dev: stat.dev,
+      ino: stat.ino,
+      ctimeNs: stat.ctimeNs,
+      isDir: stat.isDirectory(),
+    });
+  }
+  return segments;
+}
+
+function snapshotsMatch(before: PathSegmentSnapshot[], after: PathSegmentSnapshot[]): boolean {
+  if (before.length !== after.length) return false;
+  for (let i = 0; i < before.length; i += 1) {
+    const a = before[i]!;
+    const b = after[i]!;
+    if (a.file !== b.file || a.dev !== b.dev || a.ino !== b.ino ||
+        a.ctimeNs !== b.ctimeNs || a.isDir !== b.isDir) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function adjustClonedMode(
+  temp: string,
+  rel: string,
+  tempBig: fs.BigIntStats,
+  expectedMode: number
+): boolean {
+  if ((Number(tempBig.mode) & 0o7777) === expectedMode) return true;
+  // Use O_NOFOLLOW + fchmodSync instead of pathname chmodSync to avoid symlink races.
+  let fd: number;
+  try {
+    fd = fs.openSync(temp, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+  } catch (err) {
+    const code = errorCode(err);
+    if (code === "ELOOP") throw new Error(`Refusing symlink or unsafe file: ${rel}`);
+    if (code === "EACCES" || code === "EPERM" || code === "ENOTSUP" || code === "EOPNOTSUPP") return true;
+    return false;
+  }
+  try {
+    const st = fs.fstatSync(fd, { bigint: true });
+    if (!st.isFile() || st.dev !== tempBig.dev || st.ino !== tempBig.ino) return false;
+    try {
+      fs.fchmodSync(fd, expectedMode);
+    } catch (err) {
+      const code = errorCode(err);
+      if (code !== "EPERM" && code !== "ENOTSUP" && code !== "EOPNOTSUPP") return false;
+    }
+    return true;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function verifyClonedFile(
+  source: string,
+  rel: string,
+  sourceStatBig: fs.BigIntStats,
+  fd: number,
+  target: string,
+  temporaryName: string,
+  temp: string,
+  state: CopyEntryState,
+  beforeSegments?: PathSegmentSnapshot[]
+): boolean {
+  const afterSegments = beforeSegments ? snapshotPathSegments(source, rel) : undefined;
+  if (!beforeSegments) checkedPath(source, rel);
+  const tempEntry = checkedPath(target, temporaryName);
+
+  if (beforeSegments && (!afterSegments || !snapshotsMatch(beforeSegments, afterSegments))) {
+    return false;
+  }
+  const afterFd = fs.fstatSync(fd, { bigint: true });
+  if (!afterFd.isFile() || afterFd.dev !== sourceStatBig.dev ||
+      afterFd.ino !== sourceStatBig.ino || afterFd.size !== sourceStatBig.size ||
+      afterFd.ctimeNs !== sourceStatBig.ctimeNs) {
+    return false;
+  }
+  if (!tempEntry) return false;
+  const tempBig = tempEntry.stat;
+  if (!tempBig.isFile() || tempBig.nlink !== 1n ||
+      tempBig.size !== sourceStatBig.size ||
+      (tempBig.dev === sourceStatBig.dev && tempBig.ino === sourceStatBig.ino)) {
+    return false;
+  }
+  const expectedMode = (Number(sourceStatBig.mode) & 0o777) & ~cachedUmask(state);
+  return adjustClonedMode(temp, rel, tempBig, expectedMode);
+}
+
+function copyFromFd(fd: number, temp: string, mode: number, state: CopyEntryState): void {
+  const output = fs.openSync(temp, "wx", mode);
+  try {
+    const buffer = (state.copyBuffer ??= Buffer.allocUnsafe(COPY_BUFFER_BYTES));
+    let count: number;
+    while ((count = fs.readSync(fd, buffer)) > 0) {
+      fs.writeFileSync(output, buffer.subarray(0, count));
+    }
+  } finally {
+    fs.closeSync(output);
+  }
+}
+
+function withFile<T>(
+  root: string,
+  name: string,
+  read: (fd: number, stat: fs.BigIntStats, file: string) => T
+): T | undefined {
   const entry = checkedPath(root, name);
   if (!entry) return undefined;
   if (!entry.stat.isFile()) throw new Error(`Expected regular file: ${name}`);
   const fd = fs.openSync(entry.file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
   try {
-    const stat = fs.fstatSync(fd);
+    const stat = fs.fstatSync(fd, { bigint: true });
     if (!stat.isFile() || stat.dev !== entry.stat.dev || stat.ino !== entry.stat.ino) {
       throw new Error(`File changed during read: ${name}`);
     }
-    return read(fd);
+    return read(fd, stat, entry.file);
   } finally {
     fs.closeSync(fd);
   }
@@ -75,7 +285,13 @@ function readFile(root: string, name: string) {
   return withFile(root, name, fd => fs.readFileSync(fd));
 }
 
-function copyEntry(source: string, target: string, name: string): void {
+export function copyEntry(
+  source: string,
+  target: string,
+  name: string,
+  state: CopyEntryState = createCopyEntryState(),
+  options: CopyEntryOptions = {}
+): void {
   const rel = relativeName(name);
   if (!rel) throw new Error("Refusing to copy the repository root.");
   const entry = checkedPath(source, rel);
@@ -87,33 +303,98 @@ function copyEntry(source: string, target: string, name: string): void {
   checkedPath(target, rel);
   if (entry.stat.isDirectory()) {
     fs.mkdirSync(dest, { recursive: true });
-    for (const child of fs.readdirSync(entry.file)) copyEntry(source, target, `${rel}/${child}`);
+    for (const child of fs.readdirSync(entry.file)) copyEntry(source, target, `${rel}/${child}`, state, options);
     return;
   }
   fs.mkdirSync(path.dirname(dest), { recursive: true });
   checkedPath(target, rel);
+  const destParent = checkedPath(target, path.posix.dirname(rel));
+  if (!destParent?.stat.isDirectory()) throw new Error(`Invalid copy destination: ${rel}`);
+  const destParentBig = destParent.stat;
   // Replace the directory entry so a pre-existing hard link cannot redirect the write.
   const temporaryName = path.posix.join(path.posix.dirname(rel), `.${randomUUID()}.tmp`);
   const temp = path.join(target, temporaryName);
+  const platform = options.platform ?? process.platform;
+  const darwinCloneMinBytes = options.darwinCloneMinBytes ?? DARWIN_CLONEFILE_MIN_BYTES;
+  const copyFile = options.copyFileSync ?? fs.copyFileSync;
+  const darwinClone = options.darwinCloneFile ?? ((src: string, dst: string) => runDarwinCloneFile(src, dst, options.spawnSync));
   try {
-    const copied = withFile(source, rel, fd => {
-      const output = fs.openSync(temp, "wx", entry.stat.mode & 0o777);
-      try {
-        const buffer = Buffer.allocUnsafe(64 * 1024);
-        let count: number;
-        while ((count = fs.readSync(fd, buffer)) > 0) {
-          fs.writeFileSync(output, buffer.subarray(0, count));
+    const copied = withFile(source, rel, (fd, sourceStatBig, sourceFile) => {
+      // Keep the O_NOFOLLOW fd open to pin the source inode and fall back cleanly to copyFromFd on any mismatch.
+      const devicePairKey = `${sourceStatBig.dev}:${destParentBig.dev}`;
+      let ficloneAttemptedAndSucceeded = false;
+      if (state.ficloneSupported && !state.exdevPairs.has(devicePairKey)) {
+        const cloneViaFd = platform === "linux";
+        const beforeSegments = cloneViaFd ? undefined : snapshotPathSegments(source, rel);
+        const leaf = beforeSegments?.at(-1);
+        const canClone = cloneViaFd || (
+          leaf !== undefined && !leaf.isDir &&
+          leaf.dev === sourceStatBig.dev && leaf.ino === sourceStatBig.ino &&
+          leaf.ctimeNs === sourceStatBig.ctimeNs
+        );
+        if (canClone) {
+          try {
+            // On Linux, /proc/self/fd/<fd> clones directly from the pinned fd without re-opening a pathname.
+            // Force CoW-only so libuv never silently falls back to a path-based copy that could follow a symlink.
+            copyFile(cloneViaFd ? `/proc/self/fd/${fd}` : sourceFile, temp, FICLONE_FLAGS);
+            ficloneAttemptedAndSucceeded = true;
+          } catch (err) {
+            cleanupTemp(target, temporaryName, temp);
+            const code = errorCode(err);
+            if (code && FICLONE_GLOBAL_BREAK_ERRORS.has(code)) {
+              state.ficloneSupported = false;
+              if (DARWIN_CLONE_TRIGGERS.has(code)) state.darwinCloneEligible = true;
+            } else if (code === "EXDEV") {
+              state.exdevPairs.add(devicePairKey);
+            }
+          }
+          if (ficloneAttemptedAndSucceeded) {
+            if (verifyClonedFile(source, rel, sourceStatBig, fd, target, temporaryName, temp, state, beforeSegments)) {
+              return true;
+            }
+            cleanupTemp(target, temporaryName, temp);
+          }
         }
-        return true;
-      } finally {
-        fs.closeSync(output);
       }
+
+      if (!ficloneAttemptedAndSucceeded && platform === "darwin" && !state.ficloneSupported &&
+          state.darwinCloneEligible && state.darwinCloneSupported &&
+          !state.exdevPairs.has(devicePairKey) &&
+          sourceStatBig.dev === destParentBig.dev &&
+          sourceStatBig.size >= BigInt(darwinCloneMinBytes)) {
+        // libuv omits macOS clonefile(2) (returning ENOSYS for FICLONE_FORCE); use /bin/cp -c -P -n for large same-device files.
+        const beforeSegments = snapshotPathSegments(source, rel);
+        const leaf = beforeSegments?.at(-1);
+        if (beforeSegments && leaf && !leaf.isDir &&
+            leaf.dev === sourceStatBig.dev && leaf.ino === sourceStatBig.ino &&
+            leaf.ctimeNs === sourceStatBig.ctimeNs &&
+            !fs.lstatSync(temp, { throwIfNoEntry: false })) {
+          let ok = false;
+          try {
+            ok = darwinClone(sourceFile, temp);
+          } catch {
+            ok = false;
+          }
+          if (ok) {
+            if (verifyClonedFile(source, rel, sourceStatBig, fd, target, temporaryName, temp, state, beforeSegments)) {
+              return true;
+            }
+            cleanupTemp(target, temporaryName, temp);
+          } else {
+            cleanupTemp(target, temporaryName, temp);
+            state.darwinCloneSupported = false;
+          }
+        }
+      }
+
+      copyFromFd(fd, temp, Number(sourceStatBig.mode) & 0o777, state);
+      return true;
     });
     if (!copied) throw new Error(`Missing copy source: ${rel}`);
     checkedPath(target, rel);
     fs.renameSync(temp, dest);
   } finally {
-    if (checkedPath(target, temporaryName)) fs.unlinkSync(temp);
+    cleanupTemp(target, temporaryName, temp);
   }
 }
 
@@ -187,7 +468,7 @@ function readTrust(home: string): z.infer<typeof TrustStore> {
   if (!root) return {};
   const entry = checkedPath(root, TRUST_FILE);
   if (!entry) return {};
-  if (entry.stat.nlink !== 1) throw new Error("Unsafe setup trust store.");
+  if (entry.stat.nlink !== 1n) throw new Error("Unsafe setup trust store.");
   return TrustStore.parse(JSON.parse(readFile(root, TRUST_FILE)!.toString("utf8")));
 }
 
@@ -293,10 +574,11 @@ export async function warmUpWorktree(
   }
   lease.assertHeld();
   const target = canonicalWorktreePath(lease.worktreePath, home);
+  const copyState = createCopyEntryState();
   const includes = readFile(repo, ".worktreeinclude")?.toString("utf8").split(/\r?\n/) ?? [];
   for (const line of includes) {
     const name = line.trim();
-    if (name && !name.startsWith("#")) copyEntry(repo, target, name);
+    if (name && !name.startsWith("#")) copyEntry(repo, target, name, copyState);
   }
   const fallback = slotEnvironment(lease, taskId, caller.PORT);
   const untrusted = {
@@ -315,7 +597,7 @@ export async function warmUpWorktree(
     return untrusted;
   }
 
-  for (const name of plan.config.copy) copyEntry(repo, target, name);
+  for (const name of plan.config.copy) copyEntry(repo, target, name, copyState);
   const dynamic = slotEnvironment(lease, taskId, caller.PORT, plan.config.basePort);
   const env = { ...plan.config.env, ...caller, ...dynamic };
   // A different base ref or an earlier setup command can change the bytes about to execute.
