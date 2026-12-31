@@ -3,7 +3,14 @@ import { ChessPieceIcon, ChessPieceTile } from "../chess-pieces";
 import { RefTile, useRefControls } from "../context-refs";
 import type { LegionHumanIntervention, LegionMember, LegionOverview, LegionPlanStep, LegionStallFinding, LegionViewGroup } from "../types";
 import type { LegionActionProps } from "../useLegionAction";
-import { copyText, formatRelativeAge } from "../utils";
+import {
+  canMarkWorkerWorkstreamDone,
+  copyText,
+  formatRelativeAge,
+  legionOutcomeChipClass,
+  legionOutcomeLabel,
+  truthfulProgressPercent,
+} from "../utils";
 import {
   AlertIcon,
   CheckIcon,
@@ -310,15 +317,32 @@ export const LegionOverviewTab: React.FC<LegionOverviewTabProps> = ({
     return activeFilter ? raw.filter((s) => s.owner === activeFilter) : raw;
   }, [activeFilter, plan]);
 
-  const checklist = useMemo(() => finished ? planSteps : planSteps.filter(stepComplete), [finished, planSteps]);
+  const allPlanProgress = useMemo(() => planProgress(plan?.steps ?? []), [plan]);
+  const filteredPlanProgress = useMemo(() => planProgress(planSteps), [planSteps]);
+  const hasPlan = allPlanProgress !== null;
+  const activePlanMetrics = filteredPlanProgress ?? (finished ? allPlanProgress : null);
+  const visiblePlanSteps = useMemo(
+    () => (finished && filteredPlanProgress === null && hasPlan ? (plan?.steps ?? []) : planSteps),
+    [filteredPlanProgress, finished, hasPlan, plan, planSteps]
+  );
+  const checklist = useMemo(
+    () => (finished ? visiblePlanSteps : planSteps.filter(stepComplete)),
+    [finished, planSteps, visiblePlanSteps]
+  );
   const queuedSteps = useMemo(() => finished ? [] : planSteps.filter((s) => s.status === "pending"), [finished, planSteps]);
-  const { total: totalSteps, done: doneCount, active, stopped } = planProgress(planSteps) ?? {
+  const { total: totalSteps, done: doneCount, active, stopped } = activePlanMetrics ?? {
     ...progress, stopped: progress.stopped + progress.human,
   };
-  const percent = (count: number) => (totalSteps ? Math.round((count / totalSteps) * 100) : 0);
-  const pctDone = finished ? 100 : percent(doneCount);
-  const pctRun = Math.min(100 - pctDone, percent(active));
-  const pctBlk = Math.min(100 - pctDone - pctRun, percent(stopped));
+  const allowFullPlanless =
+    finished && legion.outcome !== "partial" && legion.outcome !== "cancelled";
+  const pctDone = activePlanMetrics
+    ? truthfulProgressPercent(doneCount, totalSteps)
+    : !activeFilter && typeof overview.progressPct === "number"
+      ? overview.progressPct
+      : truthfulProgressPercent(doneCount, totalSteps, !finished || allowFullPlanless);
+  const pctRun = finished ? 0 : Math.min(100 - pctDone, truthfulProgressPercent(active, totalSteps));
+  const pctBlk = finished ? 0 : Math.min(100 - pctDone - pctRun, truthfulProgressPercent(stopped, totalSteps));
+  const allowWorkerDone = canMarkWorkerWorkstreamDone(legion, plan);
 
   // Distinct runtime engines participating in this legion (compact 1-row summary)
   const executorSummary = useMemo(() => {
@@ -331,7 +355,7 @@ export const LegionOverviewTab: React.FC<LegionOverviewTabProps> = ({
   }, [crew]);
 
   const threads = useMemo<
-    Array<LegionViewGroup & { doneN: number; runN: number; blkN: number; totN: number; nowLine: string }>
+    Array<LegionViewGroup & { doneN: number; runN: number; blkN: number; totN: number; canBeDone: boolean; nowLine: string }>
   >(() => {
     const base: LegionViewGroup[] =
       view && view.groups.length > 0
@@ -367,9 +391,11 @@ export const LegionOverviewTab: React.FC<LegionOverviewTabProps> = ({
         const gSteps = planSteps.filter((s) => s.owner && names.includes(s.owner));
         const workerStats = memberProgress(gMembers);
         const group = planProgress(gSteps) ?? { ...workerStats, stopped: workerStats.stopped + workerStats.human };
+        const canBeDone = gSteps.length > 0 || allowWorkerDone;
         let status = g.status;
-        if (finished) status = "done";
-        else if (activeFilter) {
+        if (finished) {
+          status = canBeDone && group.total > 0 && group.done >= group.total ? "done" : "pending";
+        } else if (activeFilter) {
           if (group.active) status = "active";
           else if (group.stopped) status = "blocked";
           else status = group.done === group.total ? "done" : "pending";
@@ -377,12 +403,12 @@ export const LegionOverviewTab: React.FC<LegionOverviewTabProps> = ({
         const activeMem = gMembers.find((m) => m.status === "working") ?? gMembers[0];
         const nowLine = liveActivityOf(activeMem);
         return {
-          ...g, members: names, status, nowLine,
+          ...g, members: names, status, canBeDone, nowLine,
           doneN: group.done, runN: group.active, blkN: group.stopped, totN: Math.max(1, group.total),
         };
       });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeFilter, crew, finished, lastPostByAuthor, liveByTaskId, memberByName, planSteps, view]);
+  }, [activeFilter, allPlanProgress, allowWorkerDone, crew, finished, lastPostByAuthor, legion.outcome, liveByTaskId, memberByName, planSteps, view]);
 
   const milestones = useMemo(
     () =>
@@ -450,10 +476,17 @@ export const LegionOverviewTab: React.FC<LegionOverviewTabProps> = ({
             <div className="deck-horizon-top">
               <span className="deck-horizon-stat mono">
                 <strong>{pctDone}%</strong>
-                <span className="deck-horizon-frac">
-                  {finished ? "Finished" : `${doneCount}/${totalSteps} done`}
-                </span>
+                {(hasPlan || !finished) && (
+                  <span className="deck-horizon-frac">
+                    {doneCount}/{totalSteps} done
+                  </span>
+                )}
               </span>
+              {finished && (
+                <span className={legionOutcomeChipClass(legion.status, legion.outcome)}>
+                  {legionOutcomeLabel(legion.status, legion.outcome)}
+                </span>
+              )}
               <span className="meta-spacer" />
               {!finished && activeCount > 0 && (
                 <span className="deck-mini-tag is-live">{activeCount} active</span>
@@ -537,7 +570,7 @@ export const LegionOverviewTab: React.FC<LegionOverviewTabProps> = ({
               <ChessPieceTile
                 member={{
                   ...coordinator,
-                  status: activeCount > 0 ? "working" : coordinator.status,
+                  status: !finished && activeCount > 0 ? "working" : coordinator.status,
                 }}
                 size="md"
                 showStatusDot={false}
@@ -774,16 +807,19 @@ export const LegionOverviewTab: React.FC<LegionOverviewTabProps> = ({
               {threads.map((th) => {
                 const isOpen = !!openThreads[th.id];
                 const stateLabel =
-                  finished ? "Finished" : th.status === "done"
+                  th.status === "done"
                     ? "Done"
-                    : th.status === "blocked"
-                      ? "Attention"
-                      : th.status === "active"
-                        ? "Moving"
-                        : "Queued";
-                const donePct = finished ? 100 : (th.doneN / th.totN) * 100;
-                const runPct = finished ? 0 : (th.runN / th.totN) * 100;
-                const blkPct = finished ? 0 : (th.blkN / th.totN) * 100;
+                    : finished
+                      ? "Incomplete"
+                      : th.status === "blocked"
+                        ? "Attention"
+                        : th.status === "active"
+                          ? "Moving"
+                          : "Queued";
+                const donePct =
+                  finished && !th.canBeDone ? 0 : truthfulProgressPercent(th.doneN, th.totN);
+                const runPct = finished ? 0 : Math.min(100 - donePct, truthfulProgressPercent(th.runN, th.totN));
+                const blkPct = finished ? 0 : Math.min(100 - donePct - runPct, truthfulProgressPercent(th.blkN, th.totN));
                 const thMembers = th.members
                   .map((n) => memberByName.get(n))
                   .filter((x): x is LegionMember => Boolean(x));
@@ -808,7 +844,7 @@ export const LegionOverviewTab: React.FC<LegionOverviewTabProps> = ({
                         {runPct > 0 && <i className="is-running" style={{ width: `${runPct}%` }} />}
                         {blkPct > 0 && <i className="is-blocked" style={{ width: `${blkPct}%` }} />}
                       </span>
-                      {!finished && <span className="mono muted xs">{th.doneN}/{th.totN}</span>}
+                      <span className="mono muted xs">{th.doneN}/{th.totN}</span>
                       <ChevronRightIcon size={12} className={`ov-chev ${isOpen ? "open" : ""}`} />
                     </button>
 

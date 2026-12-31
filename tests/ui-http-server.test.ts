@@ -251,6 +251,31 @@ describe("MarshAI HTTP UI server", () => {
 
       const badRaw = await requestWithHost(running.port, `/api/legions/${legionId}/raw?file=secret`);
       expect(badRaw.status).toBe(400);
+
+      const badOutcome = await requestWithHost(running.port, "/api/legions/action", {
+        method: "POST",
+        body: { action: "finish", legion_id: legionId, outcome: "invalid_state" },
+      });
+      expect(badOutcome.status).toBe(400);
+
+      const finishRes = await requestWithHost(running.port, "/api/legions/action", {
+        method: "POST",
+        body: { action: "finish", legion_id: legionId, outcome: "cancelled", summary: "Superseded" },
+      });
+      expect(finishRes.status).toBe(200);
+      expect(JSON.parse(finishRes.body).legion).toMatchObject({
+        status: "finished",
+        outcome: "cancelled",
+      });
+
+      const listAfter = await requestWithHost(running.port, "/api/legions");
+      expect(listAfter.status).toBe(200);
+      expect(JSON.parse(listAfter.body).legions[0]).toMatchObject({
+        legion_id: legionId,
+        status: "finished",
+        outcome: "cancelled",
+        progress_pct: 0,
+      });
     } finally {
       await running.close();
     }

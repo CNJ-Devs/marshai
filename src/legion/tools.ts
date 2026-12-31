@@ -15,6 +15,7 @@ import { InterventionTier } from "../takeover-store.js";
 import { DagNodeInputSchema } from "./dag.js";
 import type { LegionEngine } from "./engine.js";
 import { formatMemberAction } from "./intervention.js";
+import { LegionOutcomeSchema } from "./store.js";
 import { WargameConfigSchema, WargameProfileSchema } from "./wargame.js";
 
 function jsonResult(payload: unknown, isError = false) {
@@ -170,6 +171,9 @@ export function registerLegionTools(
         node_id: z.string().min(1).optional().describe("Node to retry with optional brief, executor, model, effort, sandbox, cwd, workspace or timeout_ms overrides."),
         view_groups: z.array(ViewGroupSchema).optional().describe("Optional UI overview groups when action='plan'."),
         summary: z.string().optional().describe("Summary message for finish or view."),
+        outcome: LegionOutcomeSchema.optional().describe(
+          'Terminal outcome when action="finish": "completed" (default), "partial", or "cancelled".'
+        ),
         force: z.boolean().optional().describe("Force kill even when managed worktree has uncommitted changes."),
         failover: z.boolean().optional().describe("For switch_model after quota exhaustion, select a ready isolated sibling account."),
         wake: z.boolean().optional().describe("For switch_model: automatically wake the switched member with handoff context."),
@@ -467,10 +471,11 @@ export function registerLegionTools(
           case "finish": {
             engine.assertCommanderAllowed();
             if (!args.legion_id) throw new Error('action="finish" requires "legion_id".');
-            const finished = engine.finishLegion(args.legion_id, args.summary);
+            const finished = engine.finishLegion(args.legion_id, args.summary, args.outcome);
             options?.onLifecycleLog?.("info", {
               event: "legion_finish",
               legion_id: finished.legionId,
+              outcome: finished.outcome,
             });
             return jsonResult({ legion: finished });
           }

@@ -1,4 +1,10 @@
-import type { DashboardTaskItem, EditorScheme, LivenessState, TaskStatus } from "./types";
+import type {
+  DashboardTaskItem,
+  EditorScheme,
+  LegionOutcome,
+  LivenessState,
+  TaskStatus,
+} from "./types";
 
 export function shortTaskId(taskId: string): string {
   const parts = taskId.split("_");
@@ -69,6 +75,77 @@ export function formatTokens(tokens?: number | null): string {
 export function formatRate(rate: number | null): string {
   if (rate === null || !Number.isFinite(rate)) return "—";
   return `${(rate * 100).toFixed(1)}%`;
+}
+
+export type LegionStatusTone = "active" | "ok" | "warn" | "subtle";
+
+export function legionOutcomeLabel(
+  status: "active" | "finished",
+  outcome?: LegionOutcome
+): string {
+  if (status !== "finished") return "Active";
+  switch (outcome) {
+    case "completed":
+      return "Completed";
+    case "partial":
+      return "Partial";
+    case "cancelled":
+      return "Cancelled";
+    default:
+      return "Finished";
+  }
+}
+
+export function legionOutcomeTone(
+  status: "active" | "finished",
+  outcome?: LegionOutcome
+): LegionStatusTone {
+  if (status !== "finished") return "active";
+  switch (outcome) {
+    case "completed":
+      return "ok";
+    case "partial":
+      return "warn";
+    case "cancelled":
+    default:
+      return "subtle";
+  }
+}
+
+export function legionOutcomeChipClass(
+  status: "active" | "finished",
+  outcome?: LegionOutcome
+): string {
+  const tone = legionOutcomeTone(status, outcome);
+  return tone === "active" ? "chip running" : `chip ${tone}`;
+}
+
+export function legionOutcomeDotColor(outcome?: LegionOutcome): string {
+  switch (outcome) {
+    case "completed":
+      return "var(--marsh-ok)";
+    case "partial":
+      return "var(--marsh-warn)";
+    case "cancelled":
+    default:
+      return "var(--marsh-text-muted)";
+  }
+}
+
+export function truthfulProgressPercent(done: number, total: number, allowFull = true): number {
+  if (total <= 0) return 0;
+  if (done >= total) return allowFull ? 100 : 99;
+  return Math.min(99, Math.round((done / total) * 100));
+}
+
+export function canMarkWorkerWorkstreamDone(
+  legion: { status: "active" | "finished"; outcome?: LegionOutcome } | undefined,
+  plan: { steps: ReadonlyArray<{ status: string }> } | null | undefined
+): boolean {
+  if (legion?.status !== "finished") return true;
+  if (legion.outcome === "cancelled" || legion.outcome === "partial") return false;
+  if (!plan || plan.steps.length === 0) return true;
+  return plan.steps.every((step) => step.status === "done" || step.status === "skipped");
 }
 
 export function statusLabel(status: TaskStatus | "all"): string {

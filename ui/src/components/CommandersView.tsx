@@ -2,7 +2,13 @@ import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from
 import type { DashboardClient } from "../client";
 import type { DashboardCommanderSummary, DashboardLegionListItem, DashboardTaskItem } from "../types";
 import { useDashboardPolling } from "../useDashboardPolling";
-import { formatDurationMs, getTaskElapsedMs, statusLabel } from "../utils";
+import {
+  formatDurationMs,
+  getTaskElapsedMs,
+  legionOutcomeChipClass,
+  legionOutcomeLabel,
+  statusLabel,
+} from "../utils";
 import type { CommanderOrigin } from "./CommanderReturnCapsule";
 import { ChevronLeftIcon, ChevronRightIcon, CrownIcon, ShieldIcon, TerminalIcon } from "./Icons";
 
@@ -211,7 +217,7 @@ function LegionSummary({ item }: { item: DashboardLegionListItem }) {
       </span>
       <span className="commander-summary">
         {item.status === "active" && waiting > 0 ? <span className="chip warn">{waiting} waiting for human</span>
-          : <span className={item.status === "active" ? "chip ok" : "chip subtle"}>{item.status}</span>}
+          : <span className={legionOutcomeChipClass(item.status, item.outcome)}>{legionOutcomeLabel(item.status, item.outcome)}</span>}
         {item.kind === "wargame" && <span>{item.counts.total} {item.counts.total === 1 ? "candidate" : "candidates"}</span>}
       </span>
     </>

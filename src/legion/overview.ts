@@ -48,6 +48,12 @@ export function readBoardStats(
   return { members, counts, stalls, latestMessages: board.latestMessages, recentScreenshots: board.recentScreenshots };
 }
 
+function computeProgressPct(done: number, total: number, allowFull = true): number {
+  if (total <= 0) return 0;
+  if (done >= total) return allowFull ? 100 : 99;
+  return Math.min(99, Math.round((done / total) * 100));
+}
+
 export function readLegionSummary(legion: LegionRecord, home: string) {
   const { legionId } = legion;
   const members = loadMembers(legionId, home);
@@ -55,14 +61,16 @@ export function readLegionSummary(legion: LegionRecord, home: string) {
   const stats = readBoardStats(legion, home, members);
   const { counts } = stats;
   let progressPct = 0;
-  if (legion.status === "finished") {
-    progressPct = 100;
-  } else if (plan && plan.steps.length > 0) {
+  if (plan && plan.steps.length > 0) {
     const done = plan.steps.filter(s => s.status === "done" || s.status === "skipped").length;
-    progressPct = Math.round((done / plan.steps.length) * 100);
+    progressPct = computeProgressPct(done, plan.steps.length, true);
   } else if (counts.total > 0) {
     const inactive = counts.waiting + counts.stopped + counts.killed;
-    progressPct = Math.min(99, Math.round((inactive / counts.total) * 100));
+    const allowFull =
+      legion.status === "finished" &&
+      legion.outcome !== "partial" &&
+      legion.outcome !== "cancelled";
+    progressPct = computeProgressPct(inactive, counts.total, allowFull);
   }
   return { legion, plan, ...stats, progressPct };
 }

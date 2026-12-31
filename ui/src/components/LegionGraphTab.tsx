@@ -21,6 +21,12 @@ import type {
   LegionOverview,
   LegionViewGroup,
 } from "../types";
+import {
+  canMarkWorkerWorkstreamDone,
+  legionOutcomeChipClass,
+  legionOutcomeLabel,
+  truthfulProgressPercent,
+} from "../utils";
 import { DropdownSelect } from "./DropdownSelect";
 import {
   ChevronLeftIcon,
@@ -58,6 +64,7 @@ interface WorkstreamCluster {
   members: LegionMember[];
   doneN: number;
   totalN: number;
+  canBeDone: boolean;
 }
 
 interface RenderedBeam {
@@ -491,6 +498,9 @@ export const LegionGraphTab: React.FC<LegionGraphTabProps> = ({
     return set;
   }, [coordinator, isLive, memberByName, slicedMessages, visibleMembers]);
 
+  const finished = overview.legion?.status === "finished";
+  const allowWorkerDone = canMarkWorkerWorkstreamDone(overview.legion, overview.plan);
+
   const clusters = useMemo<WorkstreamCluster[]>(() => {
     const workers = visibleMembers.filter((m) => m !== coordinator);
     const groups: LegionViewGroup[] =
@@ -529,22 +539,39 @@ export const LegionGraphTab: React.FC<LegionGraphTabProps> = ({
         steps.length > 0
           ? steps.filter((s) => s.status === "done" || s.status === "skipped").length
           : ms.filter((m) => m.status === "waiting" && m.taskIds.length > 0).length;
-      return { id: g.id, label: g.label, status: g.status, members: ms, doneN, totalN };
+      const canBeDone = steps.length > 0 || allowWorkerDone;
+      const status: LegionViewGroup["status"] = finished
+        ? canBeDone && totalN > 0 && doneN >= totalN
+          ? "done"
+          : "pending"
+        : g.status;
+      return { id: g.id, label: g.label, status, members: ms, doneN, totalN, canBeDone };
     });
 
     const rest = workers.filter((w) => !placed.has(w.name));
     if (rest.length > 0) {
+      const doneN = rest.filter((w) => w.status === "waiting" && w.taskIds.length > 0).length;
+      const totalN = rest.length;
       out.push({
         id: "_other",
         label: "Other",
-        status: rest.some((w) => w.status === "working") ? "active" : "done",
+        status: finished
+          ? allowWorkerDone && doneN >= totalN
+            ? "done"
+            : "pending"
+          : rest.some((w) => w.status === "working")
+            ? "active"
+            : doneN >= totalN
+              ? "done"
+              : "pending",
         members: rest,
-        doneN: rest.filter((w) => w.status === "waiting").length,
-        totalN: rest.length,
+        doneN,
+        totalN,
+        canBeDone: allowWorkerDone,
       });
     }
     return out;
-  }, [coordinator, memberByName, overview.plan, overview.view, visibleMembers]);
+  }, [allowWorkerDone, coordinator, finished, memberByName, overview.plan, overview.view, visibleMembers]);
 
   const selectedCluster = useMemo(
     () => clusters.find((c) => c.id === selectedClusterId) ?? null,
@@ -826,9 +853,12 @@ export const LegionGraphTab: React.FC<LegionGraphTabProps> = ({
     }
   };
 
-  const totalSteps = overview.plan?.steps.length ?? Math.max(1, visibleMembers.length - 1);
-  const doneSteps = overview.plan
-    ? overview.plan.steps.filter((s) => s.status === "done" || s.status === "skipped").length
+  const hasPlanSteps = Boolean(overview.plan && overview.plan.steps.length > 0);
+  const totalSteps = hasPlanSteps
+    ? overview.plan!.steps.length
+    : Math.max(1, visibleMembers.length - (coordinator ? 1 : 0));
+  const doneSteps = hasPlanSteps
+    ? overview.plan!.steps.filter((s) => s.status === "done" || s.status === "skipped").length
     : overview.counts.doneCount;
 
   const togglePinMember = (name: string) => {
@@ -1140,7 +1170,7 @@ export const LegionGraphTab: React.FC<LegionGraphTabProps> = ({
                       <ChessPieceTile
                         member={{
                           ...coordinator,
-                          status: overview.counts.working > 0 ? "working" : coordinator.status,
+                          status: !finished && overview.counts.working > 0 ? "working" : coordinator.status,
                         }}
                         size="md"
                         showStatusDot={false}
@@ -1149,9 +1179,19 @@ export const LegionGraphTab: React.FC<LegionGraphTabProps> = ({
                         <div className="ws-hub-top">
                           <span className="team-lead-name mono">@{coordinator.name}</span>
                           <span className="lead-role-tag">Commander</span>
+                          {finished && overview.legion && (
+                            <span className={legionOutcomeChipClass(overview.legion.status, overview.legion.outcome)}>
+                              {legionOutcomeLabel(overview.legion.status, overview.legion.outcome)}
+                            </span>
+                          )}
                         </div>
                         <div className="xs muted mono">
-                          {doneSteps} of {totalSteps} done · {overview.counts.working} working
+                          {hasPlanSteps
+                            ? `${doneSteps} of ${totalSteps} done`
+                            : finished && typeof overview.progressPct === "number"
+                              ? `${overview.progressPct}%`
+                              : `${doneSteps} of ${totalSteps} done`}
+                          {!finished && ` · ${overview.counts.working} working`}
                         </div>
                       </div>
                     </RefTile>
@@ -1162,16 +1202,23 @@ export const LegionGraphTab: React.FC<LegionGraphTabProps> = ({
                 <div className="ws-cluster-grid" ref={clusterGridRef}>
                   {clusters.map((cl) => {
                     const isSel = selectedClusterId === cl.id;
-                    const pct = cl.totalN > 0 ? Math.min(100, Math.round((cl.doneN / cl.totalN) * 100)) : 0;
+                    const pct =
+                      finished && !cl.canBeDone
+                        ? 0
+                        : truthfulProgressPercent(cl.doneN, cl.totalN);
                     const hasActive = cl.members.some((m) => m.status === "working");
                     const hasStopped = cl.members.some((m) => m.status === "stopped" || m.status === "waiting_for_human");
-                    const tone = hasStopped
-                      ? "blocked"
-                      : hasActive
-                        ? "active"
-                        : cl.status === "done"
-                          ? "done"
-                          : "pending";
+                    const tone = finished
+                      ? cl.canBeDone && cl.totalN > 0 && cl.doneN >= cl.totalN
+                        ? "done"
+                        : "pending"
+                      : hasStopped
+                        ? "blocked"
+                        : hasActive
+                          ? "active"
+                          : cl.status === "done"
+                            ? "done"
+                            : "pending";
                     return (
                       <div
                         key={cl.id}

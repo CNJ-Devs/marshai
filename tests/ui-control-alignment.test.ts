@@ -127,6 +127,9 @@ it.each([390, 550, 1024])("aligns the topbar, Legion header and kind filter at %
   aligned(".topbar", "26px", ".topbar-tabs", ".live-ping-pill", ".theme-switcher", ".topbar-refresh-btn");
   aligned(".legion-compact-row", "26px", ".legion-menu-trigger", ".btn.xs");
   aligned(".legion-sidebar", "26px", ".legion-kind-filter");
+  await click("Finish");
+  aligned(".inline-popover", "26px", ".segmented.xs", ".btn.xs");
+  await click("Cancel");
   for (const style of styles(".legion-menu-trigger, .topbar-refresh-btn")) {
     expect(style.width).toBe("26px");
   }
