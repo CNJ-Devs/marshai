@@ -278,9 +278,29 @@ describe("Dashboard & Hosts hardening (#115)", () => {
     expect(resolveEditorScheme(registry, { explicitHost: "VS Code Insiders" })).toBe("vscode-insiders");
     expect(resolveEditorScheme(registry, { explicitHost: "VS Code" })).toBe("vscode");
 
-    // Endogent canonical precedence prevents Codex/Cursor VS Code extensions from misrouting to vscode
+    // Endogent canonical precedence and lower fallback score prevent Codex/Cursor/Windsurf from misrouting to vscode
     expect(registry.resolve({ clientInfo: { name: "OpenAI Codex VS Code" }, env: {} }).id).toBe("codex");
     expect(registry.resolve({ clientInfo: { name: "Cursor VS Code" }, env: {} }).id).toBe("cursor");
+    expect(registry.resolve({ clientInfo: { name: "Windsurf VS Code" }, env: {} }).id).toBe("windsurf");
+
+    // VS Code Insiders terminal env (TERM_PROGRAM=vscode + TERM_PROGRAM_VERSION=...-insider) resolves vscode-insiders
+    const insidersEnvDesc = registry.describe({
+      env: { TERM_PROGRAM: "vscode", TERM_PROGRAM_VERSION: "1.99.0-insider" },
+    });
+    expect(insidersEnvDesc.id).toBe("vscode");
+    expect(insidersEnvDesc.editor_scheme).toBe("vscode-insiders");
+    expect(
+      resolveEditorScheme(registry, {
+        clientInfo: { name: "VS Code" },
+        env: { TERM_PROGRAM: "vscode", TERM_PROGRAM_VERSION: "1.99.0-insider" },
+      })
+    ).toBe("vscode-insiders");
+    expect(
+      resolveEditorScheme(registry, {
+        explicitHost: "vscode",
+        env: { TERM_PROGRAM: "vscode", TERM_PROGRAM_VERSION: "1.99.0-insider" },
+      })
+    ).toBe("vscode");
 
     // End-to-end MCP initialize handshake with clientInfo.name="VS Code" surfaces vscode editor_scheme
     const home = makeTempDir("marshai-115-mcp-vscode-");
@@ -418,6 +438,30 @@ describe("Dashboard & Hosts hardening (#115)", () => {
         },
       },
     });
+
+    // Dry-run validates compiled Endogent entry and surfaces invalid paths (e.g. `..` segment) as error
+    const invalidDryHome = path.join(base, "invalid-dry-home");
+    fs.mkdirSync(invalidDryHome, { recursive: true });
+    const invalidDryReport = await runSetup({
+      homeDir: invalidDryHome,
+      packageRoot,
+      entrypoint,
+      hosts: ["opencode"],
+      nodePath: "/custom/../node22",
+      dryRun: true,
+      env: { PATH: binDir },
+      skipSkill: true,
+      skipDoctor: true,
+    });
+    expect(invalidDryReport.ok).toBe(false);
+    expect(invalidDryReport.hosts[0]).toMatchObject({
+      host: "opencode",
+      detected: true,
+      status: "error",
+    });
+    expect(fs.existsSync(path.join(invalidDryHome, ".config", "opencode", "opencode.json"))).toBe(
+      false
+    );
   });
 
   it("5. enforces expected_status precondition in marshai_app_cancel (match, mismatch, and omitted)", async () => {
@@ -544,6 +588,53 @@ describe("Dashboard & Hosts hardening (#115)", () => {
         signal_sent: true,
       });
       expect(child2.killedSignals.length).toBeGreaterThan(0);
+
+      // Reconciles a dead/exited on-disk "running" task before comparing expected_status
+      const deadId = "tsk_20260301T000001Z_dead1";
+      saveTask(
+        {
+          taskId: deadId,
+          kind: "run",
+          executor: "codex",
+          adapter: "codex",
+          cwd: repo,
+          status: "running",
+          pid: 999991,
+          createdAt: "2026-03-01T00:00:01.000Z",
+          updatedAt: "2026-03-01T00:00:01.000Z",
+          logPath: path.join(home, "tasks", deadId, "output.log"),
+          outputPath: path.join(home, "tasks", deadId, "last-message.txt"),
+        },
+        home
+      );
+      const deadRunner = new TaskRunner({
+        marshaiHome: home,
+        configPath,
+        spawnFn: fakeSpawn,
+        staleGraceMs: 0,
+        probeFn: () => ({ alive: false, state: "exited", canSignal: false }),
+      });
+      const deadCancelSpy = vi.spyOn(deadRunner, "cancel");
+      const deadService = new MarshaiDashboardService({
+        marshaiHome: home,
+        configPath,
+        runner: deadRunner,
+        mode: "mcp",
+        runtimeInfoFn: inspectServerRuntime,
+      });
+      try {
+        await expect(deadService.cancelTask(deadId, true, "running")).rejects.toMatchObject({
+          name: "TaskStatusMismatchError",
+          code: "status_mismatch",
+          taskId: deadId,
+          expectedStatus: "running",
+          actualStatus: "failed",
+        });
+        expect(deadCancelSpy).not.toHaveBeenCalled();
+        expect(loadTask(deadId, home)?.status).toBe("failed");
+      } finally {
+        deadCancelSpy.mockRestore();
+      }
     } finally {
       cancelSpy.mockRestore();
       await Promise.all([client.close(), server.close()]);

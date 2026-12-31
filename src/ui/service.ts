@@ -1005,10 +1005,11 @@ export class MarshaiDashboardService {
       );
     }
     if (expectedStatus !== undefined) {
-      const current = loadTask(safeId, home);
-      if (!current) {
+      const rawCurrent = loadTask(safeId, home);
+      if (!rawCurrent) {
         throw new Error(`Task not found: ${safeId}`);
       }
+      const current = this.maybeReconcileTask(rawCurrent);
       if (current.status !== expectedStatus) {
         throw new TaskStatusMismatchError(safeId, expectedStatus, current.status);
       }

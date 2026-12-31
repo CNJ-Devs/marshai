@@ -308,10 +308,12 @@ export const vscodeHostAdapter: HostAdapter = {
     if (
       name.includes("visual studio code") ||
       name.includes("vscode") ||
-      /(?<![a-z0-9])vs[\s._-]+code(?![a-z0-9])/.test(name) ||
       name.includes("copilot")
     ) {
       return 100;
+    }
+    if (/(?<![a-z0-9])vs[\s._-]+code(?![a-z0-9])/.test(name)) {
+      return 95;
     }
     return envHostOf(signals) === "vscode" ? 80 : false;
   },
@@ -331,10 +333,14 @@ export const vscodeHostAdapter: HostAdapter = {
       ""
     ).toLowerCase();
     const termProgram = (signals.env?.TERM_PROGRAM ?? "").trim().toLowerCase();
+    const termVersion = (signals.env?.TERM_PROGRAM_VERSION ?? "").trim().toLowerCase();
     if (name.includes("insiders") || explicitRaw.includes("insiders")) {
       return "vscode-insiders";
     }
-    if (!explicitRaw && !name && termProgram.includes("insiders")) {
+    if (
+      !explicitRaw &&
+      (termProgram.includes("insiders") || termVersion.includes("insider"))
+    ) {
       return "vscode-insiders";
     }
     return "vscode";

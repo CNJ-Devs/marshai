@@ -774,6 +774,24 @@ function setupConfig(options: {
   }
 }
 
+function stringRecordsEqual(
+  actual: unknown,
+  expected: Record<string, string> | undefined
+): boolean {
+  if (expected === undefined) {
+    return actual === undefined;
+  }
+  if (!isPlainObject(actual)) {
+    return false;
+  }
+  const actualKeys = Object.keys(actual);
+  const expectedKeys = Object.keys(expected);
+  return (
+    actualKeys.length === expectedKeys.length &&
+    expectedKeys.every((key) => actual[key] === expected[key])
+  );
+}
+
 function matchesExpectedOpenCodeServer(
   entry: unknown,
   nodePath: string,
@@ -875,16 +893,6 @@ function configureOpenCodeHost(params: {
     };
   }
 
-  if (dryRun) {
-    return {
-      host: "opencode",
-      detected,
-      status: hadMarshai ? "would_update" : "would_create",
-      target: configFilePath,
-      restartRequired: true,
-    };
-  }
-
   const mergedEnv = mergeLaunchEnv(
     isPlainObject(existingMarshai) ? existingMarshai.environment : undefined,
     explicitMarshaiHome,
@@ -902,10 +910,16 @@ function configureOpenCodeHost(params: {
       "opencode"
     );
     const compiled = JSON.parse(standalone.content) as { mcp?: Record<string, unknown> };
-    if (!isPlainObject(compiled.mcp?.marshai)) {
+    const candidate = compiled.mcp?.marshai;
+    if (
+      !isPlainObject(candidate) ||
+      candidate.enabled !== true ||
+      !matchesExpectedOpenCodeServer(candidate, nodePath, entrypoint, explicitMarshaiHome) ||
+      !stringRecordsEqual(candidate.environment, mergedEnv)
+    ) {
       throw new Error("Endogent OpenCode config compiler returned an unexpected server entry.");
     }
-    freshMarshai = compiled.mcp.marshai;
+    freshMarshai = candidate;
   } catch (err) {
     return {
       host: "opencode",
@@ -913,6 +927,16 @@ function configureOpenCodeHost(params: {
       status: "error",
       target: configFilePath,
       message: err instanceof Error ? err.message : String(err),
+    };
+  }
+
+  if (dryRun) {
+    return {
+      host: "opencode",
+      detected,
+      status: hadMarshai ? "would_update" : "would_create",
+      target: configFilePath,
+      restartRequired: true,
     };
   }
 
