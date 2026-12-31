@@ -1,3 +1,6 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { ClaudeAdapter } from "../src/adapters/claude.js";
 import type { ExecutorProfileConfig, TaskPaths } from "../src/types.js";
@@ -63,7 +66,7 @@ describe("ClaudeAdapter", () => {
       paths
     );
     expect(rwSpec.args[rwSpec.args.indexOf("--permission-mode") + 1]).toBe(
-      "acceptEdits"
+      "auto"
     );
     expect(rwSpec.env.CLAUDE_CONFIG_DIR).toBe("/tmp/claude-alt");
 
@@ -158,5 +161,36 @@ describe("ClaudeAdapter", () => {
     });
     expect(parsed.sessionId).toBe("1bc169a9-d090-4c24-b521-4545d0a70860");
     expect(parsed.error).toBe("Not logged in · Please run /login");
+  });
+
+  it("fails fast for headless workspace-write when probed Claude CLI lacks permission-mode auto", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "marshai-claude-noauto-"));
+    try {
+      const legacyBin = path.join(dir, "claude-legacy");
+      fs.writeFileSync(
+        legacyBin,
+        `#!/bin/sh\necho '  --permission-mode <mode>  Permission mode (choices: "acceptEdits", "bypassPermissions", "plan")'\n`,
+        { mode: 0o755 }
+      );
+      const legacyProfile: ExecutorProfileConfig = {
+        adapter: "claude",
+        enabled: true,
+        command: legacyBin,
+        sandbox: "workspace-write",
+        useOutputSchema: false,
+      };
+      expect(() =>
+        adapter.buildRunSpec({ cwd: dir, prompt: "Edit" }, legacyProfile, paths)
+      ).toThrow(/does not support --permission-mode auto/i);
+
+      const roSpec = adapter.buildRunSpec(
+        { cwd: dir, prompt: "Inspect", sandbox: "read-only" },
+        legacyProfile,
+        paths
+      );
+      expect(roSpec.args[roSpec.args.indexOf("--permission-mode") + 1]).toBe("plan");
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

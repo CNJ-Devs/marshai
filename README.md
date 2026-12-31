@@ -134,7 +134,7 @@ For the Codex Desktop sidebar, run `marshai setup --host codex --plugin` with a 
               ├── claude       claude -p / --resume / --json-schema
               ├── antigravity  agy -p / --resume / --json-schema
               ├── opencode     opencode run
-              ├── cursor       cursor-agent -p
+              ├── cursor       cursor-agent / agent -p
               └── custom       configured CLI templates
 ```
 
@@ -159,7 +159,7 @@ On POSIX hosts that allow detached processes, each stdio task has its own superv
 
 | Tool | Purpose |
 | :--- | :--- |
-| `marshai_list` | List configured executor profiles (`role`, `tags`, `model`, `effort`), persistent routing `policy`, active `strategy` & isolated `workspace_path`, default executor, and optional auth-aware CLI health checks (`ready`, `needs_auth`, `unavailable`) |
+| `marshai_list` | List configured executor profiles (`role`, `tags`, `model`, `effort`), persistent routing `policy`, active `strategy` & isolated `workspace_path`, default executor, optional auth-aware CLI health checks (`ready`, `needs_auth`, `unavailable`), and optional deduplicated live CLI model discovery (`include_models: true`) |
 | `marshai_run` | Dispatch a deterministic task spec (`cwd`, `prompt`, `executor`, `model`, `effort`, `worktree`, `sandbox`, `wait_ms`); returns verified `worktree_path` and objective `git_snapshot` facts |
 | `marshai_status` | Check a `task_id`'s status, structured result, and log tail — optionally waiting up to `wait_ms` for completion — or list recent tasks (omits `log_tail` and `raw_last_message` on clean structured completions unless `tail_lines` / `include_raw` is set) |
 | `marshai_resume` | Resume a prior session by `task_id` (or `session_id`) with rework instructions (`executor` overrides must match the parent adapter and session-isolation env) |
@@ -229,10 +229,10 @@ Set `effort` in a routing rule, profile, or task override to `low`, `medium`, `h
 | Adapter | Status | Backing CLI | Notes |
 | :--- | :--- | :--- | :--- |
 | `codex` | Available | `codex` | `exec`, `resume`, read-only review, [structured output](./schemas/task-result.schema.json) via `--output-schema`, effort via `model_reasoning_effort` |
-| `claude` | Available | `claude` | `-p`, `--resume`, `--no-session-persistence`, `--permission-mode`, `--effort`, `--json-schema`. Reviews use plan mode. `skip_git_repo_check` has no effect. |
-| `antigravity` | Available | `agy` | `-p`, `--resume`, `--mode`, `--effort`, `--json-schema`, `--model`. Reviews use plan mode. The adapter rejects `ephemeral: true`. |
-| `opencode` | Available | `opencode` | `run --format json`, `--agent build/plan`, `-s` resume, `-m` model. Effort is forwarded as `--variant`, so check the selected model’s variants. |
-| `cursor` | Available | `cursor-agent` | `-p --output-format stream-json --trust --workspace`, `--mode plan` / `--sandbox`, `--resume`, `--model`. The adapter ignores `effort`. |
+| `claude` | Available | `claude` | `-p`, `--resume`, `--no-session-persistence`, `--permission-mode` (`plan` / `auto` / `bypassPermissions`), `--effort`, `--json-schema`. Reviews use plan mode. `skip_git_repo_check` has no effect. |
+| `antigravity` | Available | `agy` | `-p`, `--resume`, `--mode` (`plan` / `auto --sandbox` / `auto`), `--effort` (elided when model embeds a matching tier suffix), `--json-schema`, `--model`. Reviews use plan mode. Rejects `ephemeral: true`. |
+| `opencode` | Available | `opencode` | `run --format json`, `--agent build/plan`, `--auto` (v2) / `--standalone` (isolated v2), `-s` resume, `-m` model. OpenCode v2 encodes effort as `provider/model#variant` (requiring a model); v1 forwards `--variant`. |
+| `cursor` | Available | `cursor-agent` / `agent` | Cursor / Grok Build CLI (`-p --output-format stream-json --trust --workspace`, `--mode plan` / `--sandbox`, `--force`, `--resume`, `--model`). Resolves `agent` when `cursor-agent` is absent and accepts `CURSOR_API_KEY` or `GROK_BUILD_API_KEY`. Ignores `effort`. |
 | `custom` | Available | Any CLI | Declarative `runArgs`/`resumeArgs`/`reviewArgs` placeholder templates (`{{prompt}}`, `{{cwd}}`, `{{model}}`, `{{effort}}`, `{{session_id}}`) + runtime `registerAdapter()` |
 
 To configure executor profiles and routing rules in `~/.config/marshai/config.json`, see the [multi-profile configuration example](./skills/marshai/references/setup-guide.md#5-customizing-multi-executor-profiles--routing-policy-configmarshaiconfigjson).
@@ -317,7 +317,7 @@ MarshAI is a local developer MCP server designed for **trusted local hosts**, no
 - **Working Directory (`cwd`)**: MarshAI validates that `cwd` exists and is a directory (`assertValidCwd`), without enforcing a path allowlist.
 - **Sandbox & Permission Modes**:
   - `read-only`: Maps to Codex `-s read-only` (sandbox policy for model-generated shell commands), Claude `--permission-mode plan`, and Antigravity `--mode plan`.
-  - `workspace-write`: Maps to Codex `-s workspace-write`, Claude `--permission-mode acceptEdits`, and Antigravity `--mode accept-edits`.
+  - `workspace-write`: Maps to Codex `-s workspace-write`, Claude `--permission-mode auto`, Antigravity `--mode auto --sandbox`, OpenCode `--agent build --auto` (v2), and Cursor / Grok Build `--sandbox enabled --force --trust`.
   - `danger-full-access`: Maps to Codex `-s danger-full-access` (disables Codex command sandboxing), Claude `--permission-mode bypassPermissions` (bypasses permission prompts), and Antigravity `--mode auto`. Use only in trusted or externally isolated environments.
 - **Profile `env` and `extraArgs`**: Profiles in `~/.config/marshai/config.json` can supply arbitrary environment variables (`env`) and CLI arguments (`extraArgs`); treat `config.json` as trusted executable configuration.
 - **Recursion Guard**: MarshAI stamps spawned executor processes with `MARSHAI_ROLE=executor`, `MARSHAI_TASK_ID`, and `MARSHAI_DEPTH` (overriding profile `env` on those keys) and blocks nested delegation when `MARSHAI_DEPTH >= MARSHAI_MAX_DEPTH` (default `1`).

@@ -4,7 +4,12 @@ import fs from "node:fs";
 import path from "node:path";
 import { threadId } from "node:worker_threads";
 import { accountScope, isolationKind } from "../isolation.js";
-import { getAdapter } from "../adapters/index.js";
+import {
+  discoverModelsForProfiles,
+  getAdapter,
+  type DiscoveredModelsEntry,
+  type ListModelsFn,
+} from "../adapters/index.js";
 import type { CommanderAttribution } from "../commanders.js";
 import { getConfigPath, getMarshaiHome, loadConfig, resolveExecutorProfile } from "../config.js";
 import type { WargameDispatchContext } from "../detached.js";
@@ -125,6 +130,7 @@ export interface LegionEngineOptions {
   marshaiHome?: string;
   configPath?: string;
   runner: TaskRunner;
+  listModelsFn?: ListModelsFn;
   defaultMaxAutoWakeHops?: number;
   onBoardEvent?: (event: LegionBoardEvent) => void;
 }
@@ -594,6 +600,7 @@ export class LegionEngine {
   private readonly marshaiHomeOverride?: string;
   private readonly configPathOverride?: string;
   private readonly runner: TaskRunner;
+  private readonly listModelsFn?: ListModelsFn;
   private readonly defaultMaxAutoWakeHops: number;
   private readonly watchers = new Set<Promise<void>>();
   private readonly legionLocks = new Map<string, Promise<void>>();
@@ -604,6 +611,7 @@ export class LegionEngine {
     this.marshaiHomeOverride = options.marshaiHome;
     this.configPathOverride = options.configPath;
     this.runner = options.runner;
+    this.listModelsFn = options.listModelsFn;
     this.getCommander = options.getCommander;
     this.defaultMaxAutoWakeHops = options.defaultMaxAutoWakeHops ?? 4;
     if (options.onBoardEvent) {
@@ -850,7 +858,11 @@ export class LegionEngine {
     );
   }
 
-  async listModels(options?: { checkHealth?: boolean }): Promise<{
+  async listModels(options?: {
+    checkHealth?: boolean;
+    includeModels?: boolean;
+    listModelsFn?: ListModelsFn;
+  }): Promise<{
     default_executor: string;
     default_timeout_ms: number;
     executors: Array<{
@@ -865,33 +877,53 @@ export class LegionEngine {
       tags?: string[];
       description?: string;
       health?: AdapterHealth;
+      models_key?: string;
     }>;
+    discovered_models?: Record<string, DiscoveredModelsEntry>;
   }> {
     const cfg = loadConfig(this.getConfigPath(), this.getHome());
-    const entries = await Promise.all(
-      Object.entries(cfg.executors).map(async ([name, profile]) => {
-        const health = options?.checkHealth
-          ? await getAdapter(profile.adapter).healthcheck(profile)
-          : undefined;
-        return {
-          name,
-          adapter: profile.adapter,
-          enabled: profile.enabled,
-          command: profile.command,
-          model: profile.model,
-          effort: profile.effort,
-          sandbox: profile.sandbox,
-          role: profile.role,
-          tags: profile.tags,
-          description: profile.description,
-          ...(health ? { health } : {}),
-        };
-      })
-    );
+    const [entries, modelDiscovery] = await Promise.all([
+      Promise.all(
+        Object.entries(cfg.executors).map(async ([name, profile]) => {
+          const health = options?.checkHealth
+            ? await getAdapter(profile.adapter).healthcheck(profile)
+            : undefined;
+          return {
+            name,
+            adapter: profile.adapter,
+            enabled: profile.enabled,
+            command: profile.command,
+            model: profile.model,
+            effort: profile.effort,
+            sandbox: profile.sandbox,
+            role: profile.role,
+            tags: profile.tags,
+            description: profile.description,
+            ...(health ? { health } : {}),
+          };
+        })
+      ),
+      options?.includeModels
+        ? discoverModelsForProfiles(cfg.executors, {
+            listModelsFn: options.listModelsFn ?? this.listModelsFn,
+          })
+        : Promise.resolve(undefined),
+    ]);
+    const executors = modelDiscovery
+      ? entries.map((entry) => ({
+          ...entry,
+          ...(modelDiscovery.byExecutor[entry.name]
+            ? { models_key: modelDiscovery.byExecutor[entry.name] }
+            : {}),
+        }))
+      : entries;
     return {
       default_executor: cfg.defaultExecutor,
       default_timeout_ms: cfg.defaultTimeoutMs,
-      executors: entries,
+      executors,
+      ...(modelDiscovery
+        ? { discovered_models: modelDiscovery.discovered }
+        : {}),
     };
   }
 

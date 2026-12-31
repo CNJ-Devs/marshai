@@ -178,6 +178,10 @@ export function registerLegionTools(
         instruction: z.string().optional().describe("Required direction for steer or optional reply for resume_takeover."),
         continue_run: z.boolean().optional().describe("Set false to resolve a takeover without launching another task."),
         check_health: z.boolean().optional().describe("For models: run live CLI auth & quota healthchecks."),
+        include_models: z
+          .boolean()
+          .optional()
+          .describe("For models: query live CLI model catalogs via Exogent (deduplicated per adapter/profile)."),
         auto_monitor: z.boolean().optional().describe("For create: enable active background stall monitor alerts."),
         monitor_interval_ms: z.number().int().min(1000).optional().describe("For create: stall monitor check interval in ms."),
         limit: z.number().int().min(1).max(100).optional().describe("Max legions to return for list."),
@@ -202,7 +206,10 @@ export function registerLegionTools(
             return jsonResult({ legions: engine.listLegions(args.limit ?? 50, "mission") });
           case "models":
             return jsonResult(
-              await engine.listModels({ checkHealth: args.check_health })
+              await engine.listModels({
+                checkHealth: args.check_health,
+                includeModels: args.include_models,
+              })
             );
           case "create": {
             engine.assertCommanderAllowed();

@@ -68,13 +68,13 @@ describe("Exogent CLI compatibility", () => {
     const cursor = getAdapter("cursor").buildResumeSpec(req, { ...profile, adapter: "cursor" }, paths);
     expect(cursor.args).toEqual([
       "-p", "--output-format", "stream-json", "--trust", "--workspace", req.cwd, "--resume", "--resume",
-      "--sandbox", "enabled", "-f", "--model", "--model", ...profile.extraArgs, "--", req.prompt,
+      "--sandbox", "enabled", "--force", "--model", "--model", ...profile.extraArgs, "--", req.prompt,
     ]);
     const openCode = getAdapter("opencode").buildResumeSpec(req, {
       ...profile, adapter: "opencode", extraArgs: ["--variant", "--", "--variant=tail"],
     }, paths);
     expect(openCode.args).toEqual([
-      "run", "--format", "json", "-s", "--resume", "-m", "--model", "--variant", "low",
+      "run", "--format", "json", "-s", "--resume", "-m", "--model#low",
       "--", "--variant=tail", req.prompt,
     ]);
   });

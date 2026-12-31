@@ -84,6 +84,10 @@ function lightweight(kind: AdapterKind, reasonCode: "needs_auth" | "workspace_tr
   const command = auth ? policy.authCommand : policy.trustCommand;
   const message = kind === "custom" || kind === "acp"
     ? `Check the configured executor with marshai doctor, then follow its ${auth ? "sign-in" : "workspace trust"} instructions.`
+    : kind === "cursor"
+      ? (auth
+        ? `Run ${command} (or agent login, or set CURSOR_API_KEY / GROK_BUILD_API_KEY) and sign in to the executor, then retry.`
+        : `Review the checkout first. If you trust it, run ${command} (or agent --trust --workspace .) in that directory and confirm workspace trust.`)
     : auth ? `Run ${command} and sign in to the executor, then retry.`
     : `Review the checkout first. If you trust it, run ${command} in that directory and confirm workspace trust.`;
   return { tier: "lightweight_auth_trust", reasonCode, remediation: { command, message } };
@@ -187,7 +191,7 @@ function detectPrompt(task: TaskRecord, home: string): Intervention | undefined 
   const authRequired = directOnly
     ? /^(?:auth(?:entication)?|sign[ -]?in) required(?:$|\s*[.:!?,;—·(-]|\s+(?:to|for|before)\b)/i
     : /\b(?:auth(?:entication)?|sign[ -]?in) required\b/i;
-  if (authFailure || matches(authRequired) || matches(/\b(?:needs_auth|not authenticated|not signed in|please (?:log in|sign in|authenticate)|no credentials (?:found|configured)|0 credentials)\b/i)) {
+  if (authFailure || matches(authRequired) || matches(/\b(?:needs_auth|not authenticated|not signed in|please (?:log in|sign in|authenticate)|no credentials (?:found|configured)|0 credentials|no authenticated integrations?)\b/i)) {
     return lightweight(task.adapter, "needs_auth");
   }
   if (blocked || matches(/\b(?:please (?:confirm|approve|clarify)|(?:confirmation|approval|user input|human input) (?:required|needed)|waiting for (?:your |user )?(?:confirmation|approval|input))\b/i) ||

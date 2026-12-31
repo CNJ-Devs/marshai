@@ -1,5 +1,13 @@
-import { opencodeAdapter } from "exogent/adapters";
-import { buildEnv, CliAdapter, takeOption, withEffort, type CliContext } from "./cli.js";
+import { opencodeAdapter, probeCliHelpSync } from "exogent/adapters";
+import {
+  buildEnv,
+  CliAdapter,
+  stripOptionBeforeTail,
+  takeOption,
+  takeToggle,
+  withEffort,
+  type CliContext,
+} from "./cli.js";
 import type {
   AdapterHealth,
   ExecutorProfileConfig,
@@ -11,6 +19,7 @@ import {
   checkCliVersion,
   isolatedHealth,
   firstNonEmptyLine,
+  isAuthFailureText,
   isTransientProbeError,
   runCliProbe,
 } from "./healthcheck.js";
@@ -92,6 +101,9 @@ export class OpenCodeAdapter extends CliAdapter {
     const authText = `${authProbe.stdout}\n${authProbe.stderr}`.trim();
     const credMatch = /(\d+)\s+credentials?/i.exec(authText);
     const credCount = credMatch ? Number.parseInt(credMatch[1]!, 10) : null;
+    const hasNoAuthText =
+      /\b0\s+credentials?\b/i.test(authText) ||
+      /\bno\s+authenticated\s+integrations?\b/i.test(authText);
 
     if (authProbe.exitCode === 0 && credCount !== null && credCount > 0) {
       return {
@@ -99,6 +111,21 @@ export class OpenCodeAdapter extends CliAdapter {
         available: true,
         version: ver.version,
         message: `Authenticated (${credCount} credential${credCount === 1 ? "" : "s"})`,
+      };
+    }
+
+    if (
+      authProbe.exitCode === 0 &&
+      credCount === null &&
+      !hasNoAuthText &&
+      authText.length > 0 &&
+      !isAuthFailureText(authText)
+    ) {
+      return {
+        status: "ready",
+        available: true,
+        version: ver.version,
+        message: `Authenticated (${firstNonEmptyLine(authText) ?? "integrations configured"})`,
       };
     }
 
@@ -112,11 +139,18 @@ export class OpenCodeAdapter extends CliAdapter {
     }
 
     // Check if a local/custom provider (e.g. ollama, lmstudio, openrouter) is configured in opencode.json.
+    const modelsArgs = ["models"];
+    if (this.spawnFn === undefined) {
+      const help = probeCliHelpSync(profile.command, ["models", "--help"], { env });
+      if (help && /(?:^|[\s,])--standalone\b/.test(help.text)) {
+        modelsArgs.push("--standalone");
+      }
+    }
     const modelsProbe = await runCliProbe(
       profile.command,
-      ["models"],
+      modelsArgs,
       env,
-      5000,
+      modelsArgs.includes("--standalone") ? 10_000 : 5000,
       this.spawnFn
     );
     if (modelsProbe.exitCode === 0) {
@@ -151,7 +185,7 @@ export class OpenCodeAdapter extends CliAdapter {
       available: false,
       version: ver.version,
       message:
-        "No credentials configured (0 credentials); run 'opencode auth login' or configure a provider API key",
+        "No credentials configured (0 credentials / no authenticated integrations); run 'opencode auth login' or configure a provider API key",
     };
   }
 
@@ -163,10 +197,19 @@ export class OpenCodeAdapter extends CliAdapter {
     const model = takeOption(args, "--model");
     const session = takeOption(args, "--session");
     const agent = takeOption(args, "--agent");
+    const auto = takeToggle(args, "--auto");
+    const standalone = takeToggle(args, "--standalone");
     if (session.length) args.push("-s", session[1]);
-    if (!ctx.inheritSandbox) args.push(...agent);
+    if (!ctx.inheritSandbox) args.push(...agent, ...auto);
+    if (standalone.length) args.push(...standalone);
     if (model.length) args.push("-m", model[1]);
-    args.push(...withEffort(ctx.extraArgs, effort, [ctx.turn.prompt]));
+    // OpenCode v2 encodes effort into --model provider/model#variant instead of --variant;
+    // strip stale v1 --variant flags from profile extraArgs when effort was already encoded.
+    const baseExtra =
+      ctx.effort && effort.length === 0
+        ? stripOptionBeforeTail(ctx.extraArgs, "--variant")
+        : ctx.extraArgs;
+    args.push(...withEffort(baseExtra, effort, [ctx.turn.prompt]));
     return { args };
   }
 

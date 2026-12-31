@@ -33,6 +33,27 @@ describe("setup host detection, upgrades, and rollbacks", () => {
     expect(emptyReport.skills).toHaveLength(1);
     expect(emptyReport.skills[0]?.target).toBe(path.join(homeDir, ".agents", "skills", "marshai"));
 
+    // Auto-detect recognizes Grok Build / Cursor `agent` alias even when `cursor` / `cursor-agent` are absent.
+    const agentOnlyBin = path.join(base, "bin-agent-only");
+    fs.mkdirSync(agentOnlyBin, { recursive: true });
+    makeExecutable(path.join(agentOnlyBin, "agent"), "#!/bin/sh\n");
+    const agentOnlyReport = await runSetup({
+      homeDir,
+      packageRoot,
+      entrypoint,
+      nodePath: "/node",
+      env: { PATH: agentOnlyBin },
+      dryRun: true,
+      skipDoctor: true,
+      skipSkill: true,
+    });
+    expect(agentOnlyReport.ok).toBe(true);
+    expect(agentOnlyReport.hosts.find((h) => h.host === "cursor")).toMatchObject({
+      host: "cursor",
+      detected: true,
+      status: "would_create",
+    });
+
     // Explicit --host codex fails when codex is missing
     const explicitMissing = await runSetup({
       homeDir,

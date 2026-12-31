@@ -216,7 +216,7 @@ export function getDefaultConfig(): MarshaiConfig {
         sandbox: "workspace-write",
         useOutputSchema: true,
         description:
-          "Claude Code CLI executor (acceptEdits, structured JSON result)",
+          "Claude Code CLI executor (--permission-mode auto, structured JSON result)",
       },
       "claude-readonly": {
         adapter: "claude",
@@ -238,7 +238,7 @@ export function getDefaultConfig(): MarshaiConfig {
         sandbox: "workspace-write",
         useOutputSchema: true,
         description:
-          "Antigravity CLI executor (accept-edits, structured JSON result)",
+          "Antigravity CLI executor (--mode auto --sandbox, structured JSON result)",
       },
       "antigravity-readonly": {
         adapter: "antigravity",
@@ -260,7 +260,7 @@ export function getDefaultConfig(): MarshaiConfig {
         sandbox: "workspace-write",
         useOutputSchema: true,
         description:
-          "OpenCode CLI executor (build agent, JSONL event stream)",
+          "OpenCode CLI executor (build agent, --auto on v2, JSONL event stream)",
       },
       "opencode-readonly": {
         adapter: "opencode",
@@ -277,23 +277,23 @@ export function getDefaultConfig(): MarshaiConfig {
         adapter: "cursor",
         enabled: true,
         command: "cursor-agent",
-        role: "Cursor Agent workspace executor",
+        role: "Cursor / Grok Build Agent workspace executor",
         tags: ["implementation", "refactor", "cursor"],
         sandbox: "workspace-write",
         useOutputSchema: true,
         description:
-          "Cursor Agent CLI executor (sandboxed workspace-write, stream-json)",
+          "Cursor / Grok Build Agent CLI executor (sandboxed workspace-write, --force --trust, stream-json)",
       },
       "cursor-readonly": {
         adapter: "cursor",
         enabled: true,
         command: "cursor-agent",
-        role: "Read-only Cursor Agent planner & reviewer",
+        role: "Read-only Cursor / Grok Build Agent planner & reviewer",
         tags: ["review", "audit", "readonly"],
         sandbox: "read-only",
         useOutputSchema: true,
         description:
-          "Read-only Cursor Agent CLI profile (plan mode, stream-json: no file edits; shell commands restricted without -f)",
+          "Read-only Cursor / Grok Build Agent CLI profile (plan mode, stream-json: no file edits; shell commands restricted without --force)",
       },
     },
     policy: getDefaultPolicy(),

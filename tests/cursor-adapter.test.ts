@@ -1,4 +1,7 @@
 import { EventEmitter } from "node:events";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { PassThrough } from "node:stream";
 import type { ChildProcess } from "node:child_process";
 import { describe, expect, it } from "vitest";
@@ -76,11 +79,13 @@ describe("CursorAdapter", () => {
       "/repo",
       "--sandbox",
       "enabled",
-      "-f",
+      "--force",
       "--model",
       "gpt-5",
       "--",
     ]);
+    expect(rwSpec.args.filter((a) => a === "--trust")).toHaveLength(1);
+    expect(rwSpec.args.filter((a) => a === "--force" || a === "-f")).toEqual(["--force"]);
     expect(rwSpec.args.at(-1)).toContain("Fix bug");
     expect(rwSpec.args.at(-1)).toContain("[MarshAI Output Format:");
 
@@ -92,6 +97,8 @@ describe("CursorAdapter", () => {
     expect(roSpec.args).toContain("--mode");
     expect(roSpec.args).toContain("plan");
     expect(roSpec.args).not.toContain("-f");
+    expect(roSpec.args).not.toContain("--force");
+    expect(roSpec.args.filter((a) => a === "--trust")).toHaveLength(1);
 
     const fullSpec = adapter.buildRunSpec(
       { cwd: "/repo", prompt: "Run", sandbox: "danger-full-access", useOutputSchema: false },
@@ -99,7 +106,7 @@ describe("CursorAdapter", () => {
       paths
     );
     expect(fullSpec.args[fullSpec.args.indexOf("--sandbox") + 1]).toBe("disabled");
-    expect(fullSpec.args).toContain("-f");
+    expect(fullSpec.args.filter((a) => a === "--force" || a === "-f")).toEqual(["--force"]);
 
     const resumeSpec = adapter.buildResumeSpec(
       {
@@ -182,19 +189,54 @@ describe("CursorAdapter", () => {
     expect(singleErr.rawLastMessage).toBeUndefined();
   });
 
-  it("classifies Cursor healthcheck for CURSOR_API_KEY, logged-in, and Not logged in", async () => {
+  it("classifies Cursor healthcheck for CURSOR_API_KEY, GROK_BUILD_API_KEY, explicit auth rejection, logged-in, and Not logged in", async () => {
     const keyAdapter = new CursorAdapter(
-      makeFakeSpawn([{ exitCode: 0, stdout: "2026.02.13-41ac335\n" }])
+      makeFakeSpawn([
+        { exitCode: 0, stdout: "2026.02.13-41ac335\n" },
+        { exitCode: 1, stdout: "Not logged in\n" },
+      ])
     );
     const keyRes = await keyAdapter.healthcheck({
       ...profile,
-      env: { CURSOR_API_KEY: "crs_live_123" },
+      env: { CURSOR_API_KEY: "crs_live_123", GROK_BUILD_API_KEY: "" },
     });
     expect(keyRes).toMatchObject({
       status: "ready",
       available: true,
       version: "2026.02.13-41ac335",
+      message: "Authenticated (CURSOR_API_KEY)",
     });
+
+    const grokKeyAdapter = new CursorAdapter(
+      makeFakeSpawn([
+        { exitCode: 0, stdout: "2026.12.29-c9d2c23\n" },
+        { exitCode: 1, stdout: "Not logged in\n" },
+      ])
+    );
+    const grokKeyRes = await grokKeyAdapter.healthcheck({
+      ...profile,
+      env: { CURSOR_API_KEY: "", GROK_BUILD_API_KEY: "gb_live_456" },
+    });
+    expect(grokKeyRes).toMatchObject({
+      status: "ready",
+      available: true,
+      version: "2026.12.29-c9d2c23",
+      message: "Authenticated (GROK_BUILD_API_KEY)",
+    });
+
+    // Fail-closed: an explicit auth rejection stays needs_auth even when an API key env var is set.
+    const rejectedKeyAdapter = new CursorAdapter(
+      makeFakeSpawn([
+        { exitCode: 0, stdout: "2026.12.29-c9d2c23\n" },
+        { exitCode: 1, stderr: "Error: HTTP 401 Invalid API key\n" },
+      ])
+    );
+    const rejectedRes = await rejectedKeyAdapter.healthcheck({
+      ...profile,
+      env: { CURSOR_API_KEY: "bad-key", GROK_BUILD_API_KEY: "bad-grok-key" },
+    });
+    expect(rejectedRes.status).toBe("needs_auth");
+    expect(rejectedRes.available).toBe(false);
 
     const loggedOutAdapter = new CursorAdapter(
       makeFakeSpawn([
@@ -207,11 +249,13 @@ describe("CursorAdapter", () => {
     );
     const loggedOut = await loggedOutAdapter.healthcheck({
       ...profile,
-      env: { CURSOR_API_KEY: "" },
+      env: { CURSOR_API_KEY: "", GROK_BUILD_API_KEY: "" },
     });
     expect(loggedOut.status).toBe("needs_auth");
     expect(loggedOut.available).toBe(false);
     expect(loggedOut.message).toContain("Not logged in");
+    expect(loggedOut.message).toContain("agent login");
+    expect(loggedOut.message).toContain("GROK_BUILD_API_KEY");
     expect(loggedOut.message).not.toContain("\x1b");
 
     const loggedInAdapter = new CursorAdapter(
@@ -222,9 +266,56 @@ describe("CursorAdapter", () => {
     );
     const loggedIn = await loggedInAdapter.healthcheck({
       ...profile,
-      env: { CURSOR_API_KEY: "" },
+      env: { CURSOR_API_KEY: "", GROK_BUILD_API_KEY: "" },
     });
     expect(loggedIn.status).toBe("ready");
     expect(loggedIn.message).toContain("dev@example.com");
+  });
+
+  it("falls back from cursor-agent to agent when only agent is on PATH without overriding explicit custom commands", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "marshai-cursor-agent-fallback-"));
+    try {
+      const agentBin = path.join(dir, "agent");
+      fs.writeFileSync(
+        agentBin,
+        `#!${process.execPath}
+const args = process.argv.slice(2);
+if (args.includes("--version")) console.log("2026.12.29-grok");
+else if (args.includes("--help")) console.log("Usage: agent --output-format --sandbox --workspace --force --trust");
+else if (args[0] === "status") console.log("Logged in as grok@example.com");
+`,
+        { mode: 0o755 }
+      );
+      const onlyAgentEnv = { PATH: dir, CURSOR_API_KEY: "", GROK_BUILD_API_KEY: "" };
+
+      const resolvedSpec = adapter.buildRunSpec(
+        { cwd: dir, prompt: "Fix bug", useOutputSchema: false },
+        { ...profile, command: "cursor-agent", env: onlyAgentEnv },
+        paths
+      );
+      expect(resolvedSpec.command).toBe("agent");
+      expect(resolvedSpec.args.filter((a) => a === "--trust")).toHaveLength(1);
+      expect(resolvedSpec.args.filter((a) => a === "--force" || a === "-f")).toEqual(["--force"]);
+
+      const health = await adapter.healthcheck({
+        ...profile,
+        command: "cursor-agent",
+        env: onlyAgentEnv,
+      });
+      expect(health).toMatchObject({
+        status: "ready",
+        available: true,
+        version: "2026.12.29-grok",
+      });
+
+      const customWrapperSpec = adapter.buildRunSpec(
+        { cwd: dir, prompt: "Fix bug", useOutputSchema: false },
+        { ...profile, command: "/custom/cursor-wrapper", env: onlyAgentEnv },
+        paths
+      );
+      expect(customWrapperSpec.command).toBe("/custom/cursor-wrapper");
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

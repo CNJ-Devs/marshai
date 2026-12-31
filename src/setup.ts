@@ -2351,6 +2351,7 @@ export async function runSetup(
         const detected =
           commandLookup("cursor", env) !== null ||
           commandLookup("cursor-agent", env) !== null ||
+          commandLookup("agent", env) !== null ||
           fs.existsSync(path.join(homeDir, ".cursor"));
         hosts.push(
           configureJsonMcpHost({

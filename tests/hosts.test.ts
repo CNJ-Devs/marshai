@@ -106,6 +106,21 @@ describe("HostAdapterRegistry & 3-tier host routing", () => {
     expect(detectEnvHost({ CLAUDECODE: "1", CURSOR_TRACE_ID: "1" })).toBe("cursor");
     expect(detectEnvHost({ WINDSURF_PID: "1", VSCODE_PID: "2" })).toBe("windsurf");
     expect(detectEnvHost({ TERM_PROGRAM: "zed", VSCODE_PID: "2" })).toBe("zed");
+
+    // Grok Build rebrand aliases flow through Endogent into canonical "cursor" host routing.
+    expect(registry.resolve({ explicitHost: "grok-build" }).id).toBe("cursor");
+    expect(registry.resolve({ explicitHost: "grokbuild" }).id).toBe("cursor");
+    expect(registry.resolve({ clientInfo: { name: "Grok Build" } }).id).toBe("cursor");
+    expect(registry.resolve({ clientInfo: { name: "grok-build-cli" } }).id).toBe("cursor");
+    expect(registry.resolve({ clientInfo: { name: "Grok Build Desktop 2.0" } }).id).toBe("cursor");
+    expect(detectEnvHost({ GROK_BUILD_TRACE_ID: "gb_1" })).toBe("cursor");
+    expect(detectEnvHost({ GROK_BUILD_AGENT: "1" })).toBe("cursor");
+    expect(detectEnvHost({ GROK_BUILD_CLI: "1" })).toBe("cursor");
+    expect(detectEnvHost({ GROK_BUILD_SESSION_ID: "s1" })).toBe("cursor");
+    expect(detectEnvHost({ CLAUDECODE: "1", GROK_BUILD_AGENT: "1" })).toBe("cursor");
+    expect(detectEnvHost({ CLAUDECODE: "1", GROK_BUILD_TRACE_ID: "gb_2" })).toBe("cursor");
+    // Static API keys alone must not misclassify an unrelated shell as Cursor / Grok Build.
+    expect(detectEnvHost({ GROK_BUILD_API_KEY: "gb_secret" })).toBeUndefined();
   });
 
   it("routes partial registries by score and registration order despite missing or failing adapters", () => {

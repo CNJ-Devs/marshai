@@ -11,7 +11,14 @@ export function isolationKind(profile: ExecutorProfileConfig) {
   if (profile.adapter !== "acp") return profile.adapter;
   const command = path.basename(profile.command).toLowerCase().replace(/\.exe$/, "");
   if (command === "agy") return "antigravity";
-  if (command === "cursor-agent" || command === "cursor") return "cursor";
+  if (
+    command === "cursor-agent" ||
+    command === "cursor" ||
+    command === "agent" ||
+    command === "grok-build"
+  ) {
+    return "cursor";
+  }
   if (command === "opencode" || command === "claude" || command === "codex") return command;
   return "custom";
 }
@@ -35,7 +42,12 @@ export function prepareIsolatedSignIn(profile: ExecutorProfileConfig) {
   const kind = isolationKind(profile);
   const config = isolationConfig(profile);
   prepareAccount(profile);
-  const spec = createIsolatedSignInSpec(kind, config, { command: profile.command, env: profile.env });
+  const adapter = getBuiltinAdapter(kind);
+  const command =
+    profile.command === adapter.command && adapter.resolveCommand
+      ? undefined
+      : profile.command;
+  const spec = createIsolatedSignInSpec(kind, config, { command, env: profile.env });
   const pending = path.join(config.profileDir, loginPending);
   fs.writeFileSync(pending, "", { flag: "wx", mode: 0o600 });
   return {
@@ -72,8 +84,13 @@ export function accountScope(profile: ExecutorProfileConfig, purpose: "session" 
 // its workspace, unmanaged-flag and MCP checks without submitting a turn or launching a child.
 export function checkIsolatedLaunch(profile: ExecutorProfileConfig, cwd: string): void {
   if (profile.trustProfile !== "isolated-app" || profile.adapter === "acp" || profile.executionMode === "session") return;
-  const session = createSession(getBuiltinAdapter(profile.adapter), {
-    cwd, profile: { command: profile.command, env: profile.env, extraArgs: profile.extraArgs },
+  const adapter = getBuiltinAdapter(profile.adapter);
+  const command =
+    profile.command === adapter.command && adapter.resolveCommand
+      ? undefined
+      : profile.command;
+  const session = createSession(adapter, {
+    cwd, profile: { command, env: profile.env, extraArgs: profile.extraArgs },
     options: { executionMode: "oneshot", trustProfile: "isolated-app", attachMcpServers: profile.mcpServers },
     isolation: isolationConfig(profile),
   });
