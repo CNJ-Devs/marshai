@@ -12,6 +12,7 @@ This repository follows [OFIDD](https://github.com/CNJ-Devs/ofidd). When writing
 - Keep stdout clean in stdio-critical modules (`src/server.ts`, `src/runner.ts`, `src/store.ts`, `src/adapters/*`, `src/ui/*`, `src/legion/*`): never call `console.log()` there.
 - Keep third-party runtime `dependencies` strictly minimal. Allow lightweight, pure protocol SDKs and first-party shared foundations in `dependencies` when the CLI or MCP server needs them at runtime. Keep UI packages and build, bundling, and test tooling in `devDependencies`.
 - Enforce path-traversal and symlink containment under `MARSHAI_HOME` for all task, log, and legion state access.
+- Delegate CLI capability probing, dynamic model discovery, and host detection to `exogent` and `endogent`: never maintain hardcoded model catalogs in MarshAI source, never duplicate Exogent-managed permission flags in MarshAI wrappers, and isolate adapter unit tests from live host `PATH` binaries.
 
 ## Verification Commands
 
