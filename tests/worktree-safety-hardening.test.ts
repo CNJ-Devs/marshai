@@ -42,6 +42,12 @@ function git(cwd: string, ...args: string[]): string {
   }).trim();
 }
 
+function initConfiguredRepo(cwd: string): void {
+  initRepo(cwd);
+  git(cwd, "config", "user.name", "Test");
+  git(cwd, "config", "user.email", "test@example.com");
+}
+
 function commitFile(cwd: string, file: string, contents = file): string {
   fs.writeFileSync(path.join(cwd, file), `${contents}\n`, "utf8");
   git(cwd, "add", "--", file);
@@ -361,7 +367,7 @@ describe("CNJ-Devs/marshai#111 worktree safety hardening", () => {
       const home = fs.realpathSync.native(makeTempDir("marshai-home-p1-"));
       const repo = path.join(home, "repo");
       fs.mkdirSync(repo, { recursive: true });
-      initRepo(repo);
+      initConfiguredRepo(repo);
       const base = commitFile(repo, "base.txt", "base");
       const wtA = createManagedWorktree(repo, "task-a", home).worktreePath;
       const headA = commitFile(wtA, "a.txt", "from-a");
@@ -828,7 +834,7 @@ describe("CNJ-Devs/marshai#111 worktree safety hardening", () => {
       const home = fs.realpathSync.native(makeTempDir("marshai-home-p2-merged-"));
       const repo = path.join(home, "repo");
       fs.mkdirSync(repo, { recursive: true });
-      initRepo(repo);
+      initConfiguredRepo(repo);
       commitFile(repo, "base.txt", "base");
 
       // Case A: Worktree merged via non-ff merge commit (worktree_head is strict ancestor of target_head).
