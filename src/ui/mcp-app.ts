@@ -14,7 +14,11 @@ import { MARSHAI_VERSION } from "../runtime.js";
 import { loadDashboardHtml } from "./html.js";
 import { getMarshaiMcpIcons } from "./icons.js";
 import {
-  dashboardControlFields, LEGION_RAW_FILES, type MarshaiDashboardService, type LegionActionRequest,
+  dashboardControlFields,
+  LEGION_RAW_FILES,
+  TaskStatusMismatchError,
+  type MarshaiDashboardService,
+  type LegionActionRequest,
 } from "./service.js";
 
 export const DASHBOARD_RESOURCE_URI = "ui://marshai/dashboard.html";
@@ -330,14 +334,29 @@ export function registerDashboardMcpApp(
       },
       _meta: appOnlyMeta,
     },
-    async ({ task_id, confirm }) => {
+    async ({ task_id, confirm, expected_status }) => {
       try {
-        const data = await service.cancelTask(task_id, confirm);
+        const data = await service.cancelTask(task_id, confirm, expected_status);
         return appStructuredResult(
           data.message,
           data as unknown as Record<string, unknown>
         );
       } catch (err) {
+        if (err instanceof TaskStatusMismatchError) {
+          return appStructuredResult(
+            err.message,
+            {
+              ok: false,
+              signal_sent: false,
+              error: err.message,
+              code: err.code,
+              task_id: err.taskId,
+              expected_status: err.expectedStatus,
+              actual_status: err.actualStatus,
+            },
+            true
+          );
+        }
         return appErrorResult(err);
       }
     }

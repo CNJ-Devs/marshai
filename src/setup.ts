@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { compilePluginBundle } from "endogent/plugins";
+import { compilePluginBundle, formatStandaloneMcpConfig } from "endogent/plugins";
 import { getAdapter } from "./adapters/index.js";
 import { runCliProbe } from "./adapters/healthcheck.js";
 import {
@@ -774,6 +774,24 @@ function setupConfig(options: {
   }
 }
 
+function stringRecordsEqual(
+  actual: unknown,
+  expected: Record<string, string> | undefined
+): boolean {
+  if (expected === undefined) {
+    return actual === undefined;
+  }
+  if (!isPlainObject(actual)) {
+    return false;
+  }
+  const actualKeys = Object.keys(actual);
+  const expectedKeys = Object.keys(expected);
+  return (
+    actualKeys.length === expectedKeys.length &&
+    expectedKeys.every((key) => actual[key] === expected[key])
+  );
+}
+
 function matchesExpectedOpenCodeServer(
   entry: unknown,
   nodePath: string,
@@ -875,6 +893,43 @@ function configureOpenCodeHost(params: {
     };
   }
 
+  const mergedEnv = mergeLaunchEnv(
+    isPlainObject(existingMarshai) ? existingMarshai.environment : undefined,
+    explicitMarshaiHome,
+    "opencode"
+  );
+  let freshMarshai: Record<string, unknown>;
+  try {
+    const standalone = formatStandaloneMcpConfig(
+      "marshai",
+      {
+        command: nodePath,
+        args: [entrypoint],
+        ...(mergedEnv ? { env: mergedEnv } : {}),
+      },
+      "opencode"
+    );
+    const compiled = JSON.parse(standalone.content) as { mcp?: Record<string, unknown> };
+    const candidate = compiled.mcp?.marshai;
+    if (
+      !isPlainObject(candidate) ||
+      candidate.enabled !== true ||
+      !matchesExpectedOpenCodeServer(candidate, nodePath, entrypoint, explicitMarshaiHome) ||
+      !stringRecordsEqual(candidate.environment, mergedEnv)
+    ) {
+      throw new Error("Endogent OpenCode config compiler returned an unexpected server entry.");
+    }
+    freshMarshai = candidate;
+  } catch (err) {
+    return {
+      host: "opencode",
+      detected,
+      status: "error",
+      target: configFilePath,
+      message: err instanceof Error ? err.message : String(err),
+    };
+  }
+
   if (dryRun) {
     return {
       host: "opencode",
@@ -891,17 +946,7 @@ function configureOpenCodeHost(params: {
   delete nextMarshai.url;
   delete nextMarshai.headers;
   delete nextMarshai.oauth;
-  nextMarshai.type = "local";
-  nextMarshai.command = [nodePath, entrypoint];
-  nextMarshai.enabled = true;
-  const mergedEnv = mergeLaunchEnv(
-    isPlainObject(existingMarshai) ? existingMarshai.environment : undefined,
-    explicitMarshaiHome,
-    "opencode"
-  );
-  if (mergedEnv) {
-    nextMarshai.environment = mergedEnv;
-  }
+  Object.assign(nextMarshai, freshMarshai);
 
   if (!root.$schema) {
     root.$schema = "https://opencode.ai/config.json";

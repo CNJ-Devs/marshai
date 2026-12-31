@@ -32,6 +32,16 @@ export function normalizeHostId(raw: string | undefined): HostId | undefined {
   return undefined;
 }
 
+/** Resolves an Endogent-recognized host ID from MCP `clientInfo.name`, ignoring `"universal"`. */
+export function detectClientHost(signals: HostSignals = {}): HostId | undefined {
+  const name = signals.clientInfo?.name?.trim();
+  if (!name) {
+    return undefined;
+  }
+  const host = normalizeEndogentHostId(name);
+  return host && host !== "universal" ? host : undefined;
+}
+
 export function detectEnvHost(env: NodeJS.ProcessEnv = process.env): HostId | undefined {
   const explicit = normalizeHostId(env[MARSHAI_HOST_ENV]);
   if (explicit) {
