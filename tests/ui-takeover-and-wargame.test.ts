@@ -1241,6 +1241,37 @@ describe("Wargame matrix and verdict", () => {
     expect(button("Run Blind Judge").disabled).toBe(true);
     expect(find(".wargame-verdict")).toBeNull();
   });
+
+  it("guards against duplicate blind-judge clicks while running and resets when a new verdict arrives", async () => {
+    const overview = game();
+    const { client, render, onToast } = harness(overview);
+    await render();
+    client.runLegionAction.mockResolvedValueOnce({
+      ok: true,
+      action: "wargame_judge",
+      status: "running",
+      legion_id: "team",
+      task_ids: ["judge-1", "judge-2"],
+    });
+    await click("Run Blind Judge");
+    expect(onToast).toHaveBeenCalledExactlyOnceWith("Blind judge running (2 judges)…", "success");
+    expect(find(".matrix-heading").textContent).toContain("Blind judge running (2 judges)…");
+    const pendingBtn = button("Judging…");
+    expect(pendingBtn.disabled).toBe(true);
+    await click(pendingBtn);
+    expect(client.runLegionAction).toHaveBeenCalledTimes(1);
+
+    overview.wargame!.verdict = verdict();
+    await poll();
+    expect(find(".matrix-heading").textContent).not.toContain("Blind judge running");
+    const rejudge = button("Re-judge");
+    expect(rejudge.disabled).toBe(false);
+
+    client.runLegionAction.mockRejectedValueOnce(new Error("Judge panel failed"));
+    await click(rejudge);
+    expect(button("Re-judge").disabled).toBe(false);
+    expect(onToast).toHaveBeenLastCalledWith("Judge panel failed", "error");
+  });
 });
 
 describe("Mission roster and raw inspection", () => {

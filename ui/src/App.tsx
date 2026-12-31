@@ -350,7 +350,7 @@ export const App: React.FC<{ client?: DashboardClient }> = ({ client: injectedCl
     setLegionWorkingCount(working);
   }, []);
 
-  const commanders = useCommanders(view === "commanders" ? client : null);
+  const commanders = useCommanders(view === "commanders" ? client : null, selectedCommanderKey !== null);
 
   const originFor = useCallback((key?: string) => {
     const group = commanders.data?.groups.find(group => commanderKey(group) === key);

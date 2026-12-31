@@ -130,7 +130,7 @@ describe("Unified editor_scheme File-Jump, Cursor/OpenCode/VS Code IDE Packs (PR
       const healthRes = await fetch(`${httpSrv.url}/api/health`);
       expect(healthRes.status).toBe(200);
       const body = (await healthRes.json()) as { ok: boolean; mode: string; editor_scheme: string };
-      expect(body).toEqual({ ok: true, mode: "http", editor_scheme: "vscode-insiders" });
+      expect(body).toEqual({ ok: true, mode: "http", editor_scheme: "vscode-insiders", can_mutate_legions: false });
     } finally {
       await httpSrv.close();
     }

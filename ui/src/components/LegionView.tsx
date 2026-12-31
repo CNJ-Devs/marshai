@@ -317,6 +317,7 @@ export const LegionView: React.FC<LegionViewProps> = ({
   const [newCwd, setNewCwd] = useState("");
   const [creating, setCreating] = useState(false);
   const createTitleInputRef = useRef<HTMLInputElement>(null);
+  const workspaceRef = useRef<HTMLElement>(null);
 
   useEffect(() => {
     if (!showCreate) return;
@@ -332,15 +333,34 @@ export const LegionView: React.FC<LegionViewProps> = ({
     window.addEventListener("keydown", onKeyDown, true);
     return () => {
       window.removeEventListener("keydown", onKeyDown, true);
-      const validOpener =
-        opener &&
-        opener !== document.body &&
-        opener !== document.documentElement &&
-        opener.isConnected &&
-        !opener.hasAttribute("disabled") &&
-        !opener.closest("[inert]");
-      if (validOpener) opener.focus();
-      else if (triggerRef.current && !triggerRef.current.disabled) triggerRef.current.focus();
+      const isFocusable = (el: HTMLElement | null): el is HTMLElement =>
+        Boolean(
+          el &&
+            el !== document.body &&
+            el !== document.documentElement &&
+            el.isConnected &&
+            !el.hasAttribute("disabled") &&
+            !el.closest("[inert]")
+        );
+      if (isFocusable(opener)) {
+        opener.focus();
+        if (document.activeElement === opener) return;
+      }
+      if (isFocusable(triggerRef.current)) {
+        triggerRef.current.focus();
+        if (document.activeElement === triggerRef.current) return;
+      }
+      const root = workspaceRef.current;
+      if (root) {
+        const candidates = root.querySelectorAll<HTMLElement>(
+          'button:not([disabled]), [tabindex]:not([tabindex="-1"]), a[href], input:not([disabled])'
+        );
+        for (const el of candidates) {
+          if (el.closest(".modal-backdrop") || !isFocusable(el)) continue;
+          el.focus();
+          if (document.activeElement === el) return;
+        }
+      }
     };
   }, [showCreate]);
 
@@ -565,7 +585,7 @@ export const LegionView: React.FC<LegionViewProps> = ({
   const options = (values: string[]) => values.map((value) => ({ value, label: value }));
 
   return (
-    <main className={`workspace legion-workspace ${isNarrow ? "narrow" : "split"}`}>
+    <main ref={workspaceRef} className={`workspace legion-workspace ${isNarrow ? "narrow" : "split"}`}>
       {isNarrow && (
         <div
           className={`legion-drawer-backdrop ${drawerOpen ? "open" : ""}`}

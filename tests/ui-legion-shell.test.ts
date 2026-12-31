@@ -506,4 +506,19 @@ it("handles Escape, backdrop close, keydown isolation, and focus restoration for
   await act(async () => find('.modal-backdrop[aria-label="Create Legion"]').click());
   expect(find('.modal-backdrop[aria-label="Create Legion"]')).toBeNull();
   expect(document.activeElement).toBe(newBtn);
+
+  // On desktop when the opener is unavailable (e.g. body focus / detached opener) and triggerRef is disabled,
+  // closing the modal restores focus to an enabled control inside the Legion workspace instead of document.body.
+  newBtn.blur();
+  expect(document.activeElement).toBe(document.body);
+  await act(async () => newBtn.click());
+  await act(async () => {
+    find('.modal-backdrop[aria-label="Create Legion"] input').dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })
+    );
+  });
+  expect(find('.modal-backdrop[aria-label="Create Legion"]')).toBeNull();
+  expect(document.activeElement).not.toBe(document.body);
+  expect(find(".legion-workspace").contains(document.activeElement)).toBe(true);
+  expect((document.activeElement as HTMLButtonElement).disabled).toBe(false);
 });

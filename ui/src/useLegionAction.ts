@@ -16,6 +16,7 @@ export function useLegionAction({ client, canMutate, onRefresh, onToast }: Legio
     request: Extract<LegionActionRequest, { legion_id: string }>,
     success: string,
     isCurrent?: (overview: LegionOverview) => boolean,
+    onResult?: (result: Record<string, unknown>) => string | void,
   ) {
     if (!canMutate || busy) return false;
     setBusy(true);
@@ -30,8 +31,9 @@ export function useLegionAction({ client, canMutate, onRefresh, onToast }: Legio
         onToast(String(result.reason ?? "Action skipped"), "info");
         return false;
       }
+      const customToast = onResult?.(result);
       if (result.warning) onToast(String(result.warning), "info");
-      else onToast(success, "success");
+      else onToast(customToast ?? success, "success");
       return true;
     } catch (error) {
       onToast(error instanceof Error ? error.message : String(error), "error");

@@ -348,6 +348,24 @@ it("preserves direct jumps outside bounded lists and never guesses a local sessi
   expect(find(".commander-hero h2").textContent).toBe("Legacy / Unassigned");
 });
 
+it("skips listTasks polling in the Commanders lobby and fetches unfiltered tasks only in Commander detail", async () => {
+  const { client, service } = fixture();
+  client.listTasks.mockImplementation(async (params?: Parameters<typeof service.listTasks>[0]) =>
+    service.listTasks(params)
+  );
+  await mount(client);
+  client.listTasks.mockClear();
+  await tab();
+  expect(client.listTasks).not.toHaveBeenCalled();
+  await advance(4000);
+  expect(client.listTasks).not.toHaveBeenCalled();
+  const callsBeforeDetail = client.listCommanders.mock.calls.length;
+  await click(find(".commander-card.is-current"));
+  expect(client.listCommanders).toHaveBeenCalledTimes(callsBeforeDetail);
+  expect(client.listTasks).toHaveBeenCalledExactlyOnceWith({ status: "all", limit: 200 });
+  expect(find('[title="solo"] .commander-jump-title').textContent).toBe("Solo run");
+});
+
 it("keeps standalone task metadata intact in Commanders even when Tasks tab filters exclude it", async () => {
   const { client, service } = fixture();
   client.listTasks.mockImplementation(async (params?: Parameters<typeof service.listTasks>[0]) =>

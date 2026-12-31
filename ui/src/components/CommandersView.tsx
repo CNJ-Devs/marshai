@@ -20,20 +20,26 @@ function order(group: DashboardCommanderSummary) {
   return group.id === null ? 3 : group.is_current ? 0 : activeTotal(group) ? 1 : 2;
 }
 
-export function useCommanders(client: DashboardClient | null) {
+export function useCommanders(client: DashboardClient | null, includeDetails = false) {
   const [data, setData] = useState<CommanderData | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const pending = useRef<Promise<unknown> | null>(null);
+  const tasksPending = useRef<Promise<unknown> | null>(null);
+  const includeDetailsRef = useRef(includeDetails);
+  includeDetailsRef.current = includeDetails;
 
   const refresh = useCallback(async (options?: { silent: true }) => {
     if (!client || pending.current) return;
     if (!options?.silent) setRefreshing(true);
+    const loadTasks = includeDetailsRef.current;
     // Only the rollup covers the full history. Recent Legion and standalone task details are optional.
+    const tasksRequest = loadTasks ? client.listTasks({ status: "all", limit: 200 }).catch(() => null) : null;
+    if (tasksRequest) tasksPending.current = tasksRequest;
     const request = Promise.all([
       client.listCommanders(),
       client.listLegions(100).catch(() => null),
-      client.listTasks({ status: "all", limit: 200 }).catch(() => null),
+      tasksRequest ?? Promise.resolve(null),
     ]);
     pending.current = request;
     try {
@@ -50,6 +56,7 @@ export function useCommanders(client: DashboardClient | null) {
     } catch (err) {
       if (pending.current === request) setError(err instanceof Error ? err.message : String(err));
     } finally {
+      if (tasksRequest && tasksPending.current === tasksRequest) tasksPending.current = null;
       if (pending.current === request) {
         pending.current = null;
         setRefreshing(false);
@@ -61,8 +68,25 @@ export function useCommanders(client: DashboardClient | null) {
     setData(null);
     setError(null);
     void refresh();
-    return () => { pending.current = null; };
+    return () => {
+      pending.current = null;
+      tasksPending.current = null;
+    };
   }, [refresh]);
+
+  useEffect(() => {
+    if (!client || !includeDetails || tasksPending.current) return;
+    const request = client.listTasks({ status: "all", limit: 200 }).catch(() => null);
+    tasksPending.current = request;
+    void request.then((taskList) => {
+      if (tasksPending.current !== request) return;
+      tasksPending.current = null;
+      if (!taskList) return;
+      const tasks = new Map(taskList.tasks.filter(task => !task.legion_id).map(task => [task.task_id, task]));
+      setData(prev => (prev ? { ...prev, tasks } : prev));
+    });
+  }, [client, includeDetails]);
+
   useDashboardPolling(refresh, client ? 4000 : null);
   const active = data?.groups.reduce((sum, group) => sum + activeTotal(group), 0);
   return { data, error, active, refresh, refreshing };
