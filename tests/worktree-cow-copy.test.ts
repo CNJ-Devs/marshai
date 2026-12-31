@@ -1,3 +1,4 @@
+import type { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -108,6 +109,8 @@ describe("worktree warm-up copy-on-write cloning and fallback", () => {
     copyEntry(source, target, "wide.txt", state, { copyFileSync, platform: "linux" });
 
     expect(state.ficloneSupported).toBe(true);
+    expect(state.umask).toBe(typeof process.umask === "function" ? process.umask() : 0);
+    expect(state.copyBuffer).toBeUndefined();
     expect(calls).toHaveLength(3);
     expect(calls.every(c => c.flags === EXPECTED_FICLONE_FLAGS)).toBe(true);
     expect(chmodSpy).not.toHaveBeenCalled();
@@ -377,10 +380,15 @@ describe("worktree warm-up copy-on-write cloning and fallback", () => {
       fs.linkSync(sentinel, path.join(target, "cache/bundle.bin"));
 
       const state = createCopyEntryState();
-      copyEntry(source, target, "cache", state);
+      copyEntry(source, target, "cache/bundle.bin", state);
 
       expect(state.ficloneSupported).toBe(false);
       expect(state.darwinCloneSupported).toBe(true);
+      // Proves APFS /bin/cp -c -P -n succeeded and passed verification without falling back to copyFromFd.
+      expect(state.copyBuffer).toBeUndefined();
+
+      copyEntry(source, target, "cache/meta.json", state);
+      expect(state.copyBuffer).toBeDefined();
 
       const dstBig = path.join(target, "cache/bundle.bin");
       const srcStat = fs.lstatSync(srcBig);
@@ -527,6 +535,172 @@ describe("worktree warm-up copy-on-write cloning and fallback", () => {
       })
     ).toThrow(/symlink/i);
     expect(fs.existsSync(path.join(target, "temp-symlink.txt"))).toBe(false);
+    expect(listTempFiles(target)).toEqual([]);
+  });
+
+  it("preserves exact 64-bit BigInt inodes > Number.MAX_SAFE_INTEGER without precision loss", () => {
+    const bigIno = 1152921500312561454n;
+    expect(BigInt(Number(bigIno))).not.toBe(bigIno);
+
+    const srcFile = writeSource("big-ino.txt", "64bit-inode-content", 0o644);
+    const realLstat = fs.lstatSync;
+    const realFstat = fs.fstatSync;
+    const realSrcIno = realLstat(srcFile, { bigint: true }).ino;
+
+    const withBigIno = <T extends fs.Stats | fs.BigIntStats>(stat: T, bigint: boolean): T => {
+      const patched = Object.create(Object.getPrototypeOf(stat), Object.getOwnPropertyDescriptors(stat));
+      patched.ino = bigint ? bigIno : Number(bigIno);
+      return patched as T;
+    };
+
+    vi.spyOn(fs, "lstatSync").mockImplementation(((p: fs.PathLike, opts?: fs.StatSyncOptions) => {
+      const res = realLstat(p, opts as never);
+      if (res && String(p) === srcFile) return withBigIno(res, Boolean(opts?.bigint));
+      return res;
+    }) as typeof fs.lstatSync);
+
+    vi.spyOn(fs, "fstatSync").mockImplementation(((fd: number, opts?: { bigint?: boolean }) => {
+      const res = realFstat(fd, opts as never);
+      const actualBig = realFstat(fd, { bigint: true });
+      if (actualBig.ino === realSrcIno) return withBigIno(res, Boolean(opts?.bigint));
+      return res;
+    }) as typeof fs.fstatSync);
+
+    const copyFileSync = vi.fn((_src: string, dest: string) => {
+      fs.writeFileSync(dest, fs.readFileSync(srcFile), { flag: "wx", mode: 0o644 });
+    });
+
+    const state = createCopyEntryState();
+    copyEntry(source, target, "big-ino.txt", state, { platform: "linux", copyFileSync });
+
+    expect(copyFileSync).toHaveBeenCalledTimes(1);
+    expect(state.copyBuffer).toBeUndefined();
+    expect(fs.readFileSync(path.join(target, "big-ino.txt"), "utf8")).toBe("64bit-inode-content");
+    expect(listTempFiles(target)).toEqual([]);
+  });
+
+  it("defeats true ancestor directory swap-and-restore even when the leaf file itself is untouched", () => {
+    const original = Buffer.alloc(1024, 0x41);
+    const attacker = Buffer.alloc(1024, 0x5a);
+    const srcFile = writeSource("outer/inner/secret.bin", original, 0o640);
+    const outerDir = path.join(source, "outer");
+    const innerDir = path.join(outerDir, "inner");
+    const savedInner = path.join(root, "saved-inner");
+    const attackerInner = path.join(root, "attacker-inner");
+    fs.mkdirSync(attackerInner);
+    fs.writeFileSync(path.join(attackerInner, "secret.bin"), attacker);
+
+    const beforeOuterCtime = fs.lstatSync(outerDir, { bigint: true }).ctimeNs;
+    const beforeLeafCtime = fs.lstatSync(srcFile, { bigint: true }).ctimeNs;
+
+    const darwinCloneFile = vi.fn((_src: string, dest: string) => {
+      // Rename the ancestor directory away and back without touching the leaf file itself.
+      fs.renameSync(innerDir, savedInner);
+      fs.symlinkSync(attackerInner, innerDir);
+      fs.writeFileSync(dest, fs.readFileSync(path.join(innerDir, "secret.bin")), { flag: "wx" });
+      fs.unlinkSync(innerDir);
+      fs.renameSync(savedInner, innerDir);
+      return true;
+    });
+
+    const state = createCopyEntryState();
+    copyEntry(source, target, "outer/inner/secret.bin", state, {
+      platform: "darwin",
+      darwinCloneMinBytes: 512,
+      copyFileSync: () => {
+        throw errnoError("ENOSYS");
+      },
+      darwinCloneFile,
+    });
+
+    expect(darwinCloneFile).toHaveBeenCalledTimes(1);
+    expect(fs.lstatSync(srcFile, { bigint: true }).ctimeNs).toBe(beforeLeafCtime);
+    expect(fs.lstatSync(outerDir, { bigint: true }).ctimeNs).not.toBe(beforeOuterCtime);
+    expect(state.copyBuffer).toBeDefined();
+    expect(fs.readFileSync(path.join(target, "outer/inner/secret.bin")).equals(original)).toBe(true);
+    expect(listTempFiles(target)).toEqual([]);
+  });
+
+  it("handles /bin/cp ETIMEDOUT by tripping darwinCloneSupported and falling back to copyFromFd", () => {
+    const payloadA = Buffer.alloc(1024, 0x33);
+    const payloadB = Buffer.alloc(1024, 0x34);
+    writeSource("slow-a.bin", payloadA, 0o644);
+    writeSource("slow-b.bin", payloadB, 0o644);
+
+    const copyFileSync = vi.fn(() => {
+      throw errnoError("ENOSYS");
+    });
+    const fakeSpawnSync = vi.fn(((cmd: string, args: readonly string[], opts: { timeout?: number }) => {
+      expect(cmd).toBe("/bin/cp");
+      expect(args.slice(0, 4)).toEqual(["-c", "-P", "-n", "--"]);
+      expect(opts.timeout).toBe(10_000);
+      fs.writeFileSync(args[5]!, "partial");
+      return { error: errnoError("ETIMEDOUT"), status: null, signal: "SIGTERM", pid: 0, output: [], stdout: null, stderr: null };
+    }) as unknown as typeof spawnSync);
+
+    const state = createCopyEntryState();
+    const opts = { platform: "darwin" as const, darwinCloneMinBytes: 512, copyFileSync, spawnSync: fakeSpawnSync };
+    copyEntry(source, target, "slow-a.bin", state, opts);
+    copyEntry(source, target, "slow-b.bin", state, opts);
+
+    expect(fakeSpawnSync).toHaveBeenCalledTimes(1);
+    expect(state.darwinCloneSupported).toBe(false);
+    expect(fs.readFileSync(path.join(target, "slow-a.bin")).equals(payloadA)).toBe(true);
+    expect(fs.readFileSync(path.join(target, "slow-b.bin")).equals(payloadB)).toBe(true);
+    expect(listTempFiles(target)).toEqual([]);
+  });
+
+  it.each(["EPERM", "ENOTSUP"])(
+    "suppresses %s from fchmodSync on cloned temp without falling back to copyFromFd",
+    code => {
+      const srcFile = writeSource("cifs.sh", "#!/bin/sh\n", 0o755);
+      const copyFileSync = vi.fn((_src: string, dest: string) => {
+        // Write with a different mode so adjustClonedMode invokes fchmodSync.
+        fs.writeFileSync(dest, fs.readFileSync(srcFile), { flag: "wx", mode: 0o600 });
+      });
+      const fchmodSpy = vi.spyOn(fs, "fchmodSync").mockImplementation(() => {
+        throw errnoError(code);
+      });
+
+      const state = createCopyEntryState();
+      copyEntry(source, target, "cifs.sh", state, { platform: "linux", copyFileSync });
+
+      expect(fchmodSpy).toHaveBeenCalledTimes(1);
+      expect(state.copyBuffer).toBeUndefined();
+      expect(fs.readFileSync(path.join(target, "cifs.sh"), "utf8")).toBe("#!/bin/sh\n");
+      expect(listTempFiles(target)).toEqual([]);
+    }
+  );
+
+  it("falls back to copyFromFd when snapshotPathSegments encounters ENOENT during realpathSync.native", () => {
+    const srcFile = writeSource("vanish.bin", Buffer.alloc(1024, 0x22), 0o644);
+    const realRealpath = fs.realpathSync.native;
+    let seen = 0;
+    vi.spyOn(fs.realpathSync, "native").mockImplementation(((p: fs.PathLike) => {
+      if (String(p) === srcFile) {
+        seen += 1;
+        // Calls 1 & 2 are checkedPath in copyEntry and withFile; call 3 is snapshotPathSegments before clone.
+        if (seen === 3) throw errnoError("ENOENT");
+      }
+      return realRealpath(p);
+    }) as typeof fs.realpathSync.native);
+
+    const copyFileSync = vi.fn(() => {
+      throw errnoError("ENOSYS");
+    });
+    const darwinCloneFile = vi.fn(() => true);
+    const state = createCopyEntryState();
+    copyEntry(source, target, "vanish.bin", state, {
+      platform: "darwin",
+      darwinCloneMinBytes: 512,
+      copyFileSync,
+      darwinCloneFile,
+    });
+
+    expect(seen).toBeGreaterThanOrEqual(3);
+    expect(darwinCloneFile).not.toHaveBeenCalled();
+    expect(state.copyBuffer).toBeDefined();
+    expect(fs.readFileSync(path.join(target, "vanish.bin")).equals(Buffer.alloc(1024, 0x22))).toBe(true);
     expect(listTempFiles(target)).toEqual([]);
   });
 });

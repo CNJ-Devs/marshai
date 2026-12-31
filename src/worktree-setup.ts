@@ -40,12 +40,12 @@ function relativeName(name: string): string {
 // Checking only the final realpath would allow an intermediate symlink back into the tree.
 function checkedPath(root: string, name: string) {
   let file = root;
-  let stat = fs.lstatSync(root);
+  let stat = fs.lstatSync(root, { bigint: true });
   if (!stat.isDirectory() || fs.realpathSync.native(root) !== root) throw new Error("Unsafe root directory.");
   const rel = relativeName(name);
   for (const part of rel ? rel.split("/") : []) {
     file = path.join(file, part);
-    const entry = fs.lstatSync(file, { throwIfNoEntry: false });
+    const entry = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
     if (!entry) return undefined;
     if ((!entry.isFile() && !entry.isDirectory()) || fs.realpathSync.native(file) !== file) {
       throw new Error(`Refusing symlink or unsafe file: ${rel}`);
@@ -67,6 +67,7 @@ export interface CopyEntryState {
   darwinCloneEligible: boolean;
   darwinCloneSupported: boolean;
   exdevPairs: Set<string>;
+  umask?: number;
   copyBuffer?: Buffer;
 }
 
@@ -75,6 +76,7 @@ export interface CopyEntryOptions {
   darwinCloneMinBytes?: number;
   copyFileSync?: (src: string, dest: string, mode?: number) => void;
   darwinCloneFile?: (src: string, dest: string) => boolean;
+  spawnSync?: typeof spawnSync;
 }
 
 interface PathSegmentSnapshot {
@@ -100,8 +102,8 @@ function errorCode(err: unknown): string | undefined {
     : undefined;
 }
 
-function currentUmask(): number {
-  return typeof process.umask === "function" ? process.umask() : 0;
+function cachedUmask(state: CopyEntryState): number {
+  return (state.umask ??= typeof process.umask === "function" ? process.umask() : 0);
 }
 
 function cleanupTemp(target: string, temporaryName: string, temp: string): void {
@@ -111,8 +113,12 @@ function cleanupTemp(target: string, temporaryName: string, temp: string): void 
   if (stat && !stat.isDirectory()) fs.unlinkSync(temp);
 }
 
-function runDarwinCloneFile(src: string, dest: string): boolean {
-  const result = spawnSync("/bin/cp", ["-c", "-P", "-n", "--", src, dest], {
+function runDarwinCloneFile(
+  src: string,
+  dest: string,
+  spawnImpl: typeof spawnSync = spawnSync
+): boolean {
+  const result = spawnImpl("/bin/cp", ["-c", "-P", "-n", "--", src, dest], {
     stdio: "ignore",
     timeout: DARWIN_CLONEFILE_TIMEOUT_MS,
   });
@@ -138,7 +144,17 @@ function snapshotPathSegments(root: string, rel: string): PathSegmentSnapshot[] 
     file = path.join(file, part);
     const stat = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
     if (!stat) return undefined;
-    if ((!stat.isFile() && !stat.isDirectory()) || fs.realpathSync.native(file) !== file) {
+    if (!stat.isFile() && !stat.isDirectory()) {
+      throw new Error(`Refusing symlink or unsafe file: ${rel}`);
+    }
+    let real: string;
+    try {
+      real = fs.realpathSync.native(file);
+    } catch (err) {
+      if (errorCode(err) === "ENOENT") return undefined;
+      throw err;
+    }
+    if (real !== file) {
       throw new Error(`Refusing symlink or unsafe file: ${rel}`);
     }
     segments.push({
@@ -205,6 +221,7 @@ function verifyClonedFile(
   target: string,
   temporaryName: string,
   temp: string,
+  state: CopyEntryState,
   beforeSegments?: PathSegmentSnapshot[]
 ): boolean {
   const afterSegments = beforeSegments ? snapshotPathSegments(source, rel) : undefined;
@@ -221,13 +238,13 @@ function verifyClonedFile(
     return false;
   }
   if (!tempEntry) return false;
-  const tempBig = fs.lstatSync(temp, { bigint: true, throwIfNoEntry: false });
-  if (!tempBig || !tempBig.isFile() || tempBig.nlink !== 1n ||
+  const tempBig = tempEntry.stat;
+  if (!tempBig.isFile() || tempBig.nlink !== 1n ||
       tempBig.size !== sourceStatBig.size ||
       (tempBig.dev === sourceStatBig.dev && tempBig.ino === sourceStatBig.ino)) {
     return false;
   }
-  const expectedMode = (Number(sourceStatBig.mode) & 0o777) & ~currentUmask();
+  const expectedMode = (Number(sourceStatBig.mode) & 0o777) & ~cachedUmask(state);
   return adjustClonedMode(temp, rel, tempBig, expectedMode);
 }
 
@@ -255,7 +272,7 @@ function withFile<T>(
   const fd = fs.openSync(entry.file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
   try {
     const stat = fs.fstatSync(fd, { bigint: true });
-    if (!stat.isFile() || stat.dev !== BigInt(entry.stat.dev) || stat.ino !== BigInt(entry.stat.ino)) {
+    if (!stat.isFile() || stat.dev !== entry.stat.dev || stat.ino !== entry.stat.ino) {
       throw new Error(`File changed during read: ${name}`);
     }
     return read(fd, stat, entry.file);
@@ -293,14 +310,14 @@ export function copyEntry(
   checkedPath(target, rel);
   const destParent = checkedPath(target, path.posix.dirname(rel));
   if (!destParent?.stat.isDirectory()) throw new Error(`Invalid copy destination: ${rel}`);
-  const destParentBig = fs.lstatSync(destParent.file, { bigint: true });
+  const destParentBig = destParent.stat;
   // Replace the directory entry so a pre-existing hard link cannot redirect the write.
   const temporaryName = path.posix.join(path.posix.dirname(rel), `.${randomUUID()}.tmp`);
   const temp = path.join(target, temporaryName);
   const platform = options.platform ?? process.platform;
   const darwinCloneMinBytes = options.darwinCloneMinBytes ?? DARWIN_CLONEFILE_MIN_BYTES;
   const copyFile = options.copyFileSync ?? fs.copyFileSync;
-  const darwinClone = options.darwinCloneFile ?? runDarwinCloneFile;
+  const darwinClone = options.darwinCloneFile ?? ((src: string, dst: string) => runDarwinCloneFile(src, dst, options.spawnSync));
   try {
     const copied = withFile(source, rel, (fd, sourceStatBig, sourceFile) => {
       // Keep the O_NOFOLLOW fd open to pin the source inode and fall back cleanly to copyFromFd on any mismatch.
@@ -332,7 +349,7 @@ export function copyEntry(
             }
           }
           if (ficloneAttemptedAndSucceeded) {
-            if (verifyClonedFile(source, rel, sourceStatBig, fd, target, temporaryName, temp, beforeSegments)) {
+            if (verifyClonedFile(source, rel, sourceStatBig, fd, target, temporaryName, temp, state, beforeSegments)) {
               return true;
             }
             cleanupTemp(target, temporaryName, temp);
@@ -359,7 +376,7 @@ export function copyEntry(
             ok = false;
           }
           if (ok) {
-            if (verifyClonedFile(source, rel, sourceStatBig, fd, target, temporaryName, temp, beforeSegments)) {
+            if (verifyClonedFile(source, rel, sourceStatBig, fd, target, temporaryName, temp, state, beforeSegments)) {
               return true;
             }
             cleanupTemp(target, temporaryName, temp);
@@ -451,7 +468,7 @@ function readTrust(home: string): z.infer<typeof TrustStore> {
   if (!root) return {};
   const entry = checkedPath(root, TRUST_FILE);
   if (!entry) return {};
-  if (entry.stat.nlink !== 1) throw new Error("Unsafe setup trust store.");
+  if (entry.stat.nlink !== 1n) throw new Error("Unsafe setup trust store.");
   return TrustStore.parse(JSON.parse(readFile(root, TRUST_FILE)!.toString("utf8")));
 }
 
