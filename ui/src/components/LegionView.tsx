@@ -556,6 +556,13 @@ export const LegionView: React.FC<LegionViewProps> = ({
     const target = pendingFinishFocusRef.current;
     if (!target) return;
     pendingFinishFocusRef.current = null;
+    if (
+      document.activeElement &&
+      document.activeElement !== document.body &&
+      document.activeElement !== document.documentElement
+    ) {
+      return;
+    }
     if (target === "finish-btn" && finishBtnRef.current && !finishBtnRef.current.disabled) {
       finishBtnRef.current.focus();
     } else {

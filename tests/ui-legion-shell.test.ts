@@ -301,6 +301,36 @@ it("requires confirmation to finish, lets user pick outcome with roving tabIndex
   expect(document.activeElement?.getAttribute("aria-selected")).toBe("true");
 });
 
+it("does not steal focus if the user focuses sidebar search during a slow finish request", async () => {
+  const { client } = await mount({ narrow: false });
+  let resolveFinish!: (value: Record<string, unknown>) => void;
+  client.runLegionAction.mockImplementationOnce(
+    () => new Promise<Record<string, unknown>>((resolve) => { resolveFinish = resolve; })
+  );
+  client.getLegionOverview.mockResolvedValueOnce({
+    legion: { legionId: "alpha", title: "alpha", status: "finished", outcome: "completed", channels },
+    counts: { total: 1, working: 0, waiting: 1, stopped: 0, killed: 0, messages: 432, doneCount: 0 },
+    progressPct: 100,
+    members: [{ name: "worker", role: "worker", status: "waiting", taskIds: [] }],
+    recentScreenshots: [],
+    latestMessages: [],
+    stalls: [],
+  });
+
+  await click("Finish");
+  await click("Confirm Finish");
+  // While the slow finish request is still in flight, user opens sidebar search and focuses the input.
+  await act(async () => find<HTMLButtonElement>('button[aria-label="Search legions"]').click());
+  const searchInput = find<HTMLInputElement>('input[type="search"]');
+  expect(document.activeElement).toBe(searchInput);
+
+  await act(async () => {
+    resolveFinish({ ok: true });
+    await Promise.resolve();
+  });
+  expect(document.activeElement).toBe(searchInput);
+});
+
 it("displays terminal outcome badges and truthful progress in LegionView sidebar and header", async () => {
   const counts = { total: 2, working: 0, waiting: 2, stopped: 0, killed: 0, messages: 2, doneCount: 0 };
   const rows: DashboardLegionListItem[] = [

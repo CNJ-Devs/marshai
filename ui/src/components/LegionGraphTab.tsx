@@ -21,7 +21,12 @@ import type {
   LegionOverview,
   LegionViewGroup,
 } from "../types";
-import { legionOutcomeChipClass, legionOutcomeLabel } from "../utils";
+import {
+  canMarkWorkerWorkstreamDone,
+  legionOutcomeChipClass,
+  legionOutcomeLabel,
+  truthfulProgressPercent,
+} from "../utils";
 import { DropdownSelect } from "./DropdownSelect";
 import {
   ChevronLeftIcon,
@@ -59,6 +64,7 @@ interface WorkstreamCluster {
   members: LegionMember[];
   doneN: number;
   totalN: number;
+  canBeDone: boolean;
 }
 
 interface RenderedBeam {
@@ -493,6 +499,7 @@ export const LegionGraphTab: React.FC<LegionGraphTabProps> = ({
   }, [coordinator, isLive, memberByName, slicedMessages, visibleMembers]);
 
   const finished = overview.legion?.status === "finished";
+  const allowWorkerDone = canMarkWorkerWorkstreamDone(overview.legion, overview.plan);
 
   const clusters = useMemo<WorkstreamCluster[]>(() => {
     const workers = visibleMembers.filter((m) => m !== coordinator);
@@ -532,12 +539,13 @@ export const LegionGraphTab: React.FC<LegionGraphTabProps> = ({
         steps.length > 0
           ? steps.filter((s) => s.status === "done" || s.status === "skipped").length
           : ms.filter((m) => m.status === "waiting" && m.taskIds.length > 0).length;
+      const canBeDone = steps.length > 0 || allowWorkerDone;
       const status: LegionViewGroup["status"] = finished
-        ? totalN > 0 && doneN >= totalN
+        ? canBeDone && totalN > 0 && doneN >= totalN
           ? "done"
           : "pending"
         : g.status;
-      return { id: g.id, label: g.label, status, members: ms, doneN, totalN };
+      return { id: g.id, label: g.label, status, members: ms, doneN, totalN, canBeDone };
     });
 
     const rest = workers.filter((w) => !placed.has(w.name));
@@ -548,7 +556,7 @@ export const LegionGraphTab: React.FC<LegionGraphTabProps> = ({
         id: "_other",
         label: "Other",
         status: finished
-          ? doneN >= totalN
+          ? allowWorkerDone && doneN >= totalN
             ? "done"
             : "pending"
           : rest.some((w) => w.status === "working")
@@ -559,10 +567,11 @@ export const LegionGraphTab: React.FC<LegionGraphTabProps> = ({
         members: rest,
         doneN,
         totalN,
+        canBeDone: allowWorkerDone,
       });
     }
     return out;
-  }, [coordinator, finished, memberByName, overview.plan, overview.view, visibleMembers]);
+  }, [allowWorkerDone, coordinator, finished, memberByName, overview.plan, overview.view, visibleMembers]);
 
   const selectedCluster = useMemo(
     () => clusters.find((c) => c.id === selectedClusterId) ?? null,
@@ -1194,15 +1203,13 @@ export const LegionGraphTab: React.FC<LegionGraphTabProps> = ({
                   {clusters.map((cl) => {
                     const isSel = selectedClusterId === cl.id;
                     const pct =
-                      cl.totalN <= 0
+                      finished && !cl.canBeDone
                         ? 0
-                        : cl.doneN >= cl.totalN
-                          ? 100
-                          : Math.min(99, Math.round((cl.doneN / cl.totalN) * 100));
+                        : truthfulProgressPercent(cl.doneN, cl.totalN);
                     const hasActive = cl.members.some((m) => m.status === "working");
                     const hasStopped = cl.members.some((m) => m.status === "stopped" || m.status === "waiting_for_human");
                     const tone = finished
-                      ? cl.totalN > 0 && cl.doneN >= cl.totalN
+                      ? cl.canBeDone && cl.totalN > 0 && cl.doneN >= cl.totalN
                         ? "done"
                         : "pending"
                       : hasStopped

@@ -249,14 +249,38 @@ it.each(["cancelled" as const, "partial" as const])(
     expect(find(".deck-horizon-btn").textContent).toContain("0/6 done");
     expect(find(".deck-horizon-track .is-done")).toBeNull();
     expect(find(".ov-thread-state").textContent).toBe("Incomplete");
+    expect(find(".ov-thread .ov-mbar .is-done")).toBeNull();
 
-    // Clicking @dev (who owns 0 plan steps but ran task t1) must NOT fall back to 1/1 = 100%.
+    // Clicking @dev (who owns 0 plan steps but ran task t1) must NOT fall back to 1/1 = 100%,
+    // must keep .ov-mbar free of green .is-done, and must expand the 6 legion plan steps matching 0/6 done.
     act(() => find('[title^="Filter by @dev"]').click());
     expect(find(".deck-horizon-btn").textContent).toContain("0%");
     expect(find(".deck-horizon-btn").textContent).toContain("0/6 done");
     expect(find(".deck-horizon-btn").textContent).not.toContain("100%");
     expect(find(".deck-horizon-track .is-done")).toBeNull();
     expect(find(".ov-thread-state").textContent).toBe("Incomplete");
+    expect(find(".ov-thread .ov-mbar .is-done")).toBeNull();
+
+    act(() => find(".deck-horizon-btn").click());
+    const expandedSteps = [...container.querySelectorAll(".deck-checklist .ov-step-row")];
+    expect(expandedSteps).toHaveLength(6);
+    expect(container.querySelector(".deck-checklist")?.textContent).not.toContain("No recorded steps");
+
+    // Verify Flow tab (LegionGraphTab) maintains parity: pending cluster with 0% bar (never green status-done).
+    act(() => root.render(createElement(LegionGraphTab, {
+      overview,
+      members: overview.members,
+      messages: [],
+      liveByTaskId: {},
+      onJumpToMember: vi.fn(),
+      onJumpToTask: vi.fn(),
+      onToast: vi.fn(),
+    })));
+    const cluster = find(".ws-cluster");
+    expect(cluster.classList.contains("status-pending")).toBe(true);
+    expect(cluster.classList.contains("status-done")).toBe(false);
+    expect(find(".ws-cluster-bar i").classList.contains("status-done")).toBe(false);
+    expect(find(".ws-cluster-bar i").style.width).toBe("0%");
   }
 );
 
@@ -286,10 +310,26 @@ it.each(["cancelled" as const, "partial" as const])(
     })));
     expect(find(".deck-horizon-btn").textContent).toContain("99%");
     expect(find(".deck-horizon-btn").textContent).not.toContain("100%");
+    expect(find(".ov-thread-state").textContent).toBe("Incomplete");
+    expect(find(".ov-thread .ov-mbar .is-done")).toBeNull();
 
     act(() => find('[title^="Filter by @dev"]').click());
     expect(find(".deck-horizon-btn").textContent).toContain("99%");
     expect(find(".deck-horizon-btn").textContent).not.toContain("100%");
+    expect(find(".ov-thread .ov-mbar .is-done")).toBeNull();
+
+    // Flow cluster also stays status-pending with 0% bar (never green status-done).
+    act(() => root.render(createElement(LegionGraphTab, {
+      overview,
+      members: overview.members,
+      messages: [],
+      liveByTaskId: {},
+      onJumpToMember: vi.fn(),
+      onJumpToTask: vi.fn(),
+      onToast: vi.fn(),
+    })));
+    expect(find(".ws-cluster").classList.contains("status-pending")).toBe(true);
+    expect(find(".ws-cluster-bar i").style.width).toBe("0%");
   }
 );
 

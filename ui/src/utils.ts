@@ -132,6 +132,22 @@ export function legionOutcomeDotColor(outcome?: LegionOutcome): string {
   }
 }
 
+export function truthfulProgressPercent(done: number, total: number, allowFull = true): number {
+  if (total <= 0) return 0;
+  if (done >= total) return allowFull ? 100 : 99;
+  return Math.min(99, Math.round((done / total) * 100));
+}
+
+export function canMarkWorkerWorkstreamDone(
+  legion: { status: "active" | "finished"; outcome?: LegionOutcome } | undefined,
+  plan: { steps: ReadonlyArray<{ status: string }> } | null | undefined
+): boolean {
+  if (legion?.status !== "finished") return true;
+  if (legion.outcome === "cancelled" || legion.outcome === "partial") return false;
+  if (!plan || plan.steps.length === 0) return true;
+  return plan.steps.every((step) => step.status === "done" || step.status === "skipped");
+}
+
 export function statusLabel(status: TaskStatus | "all"): string {
   switch (status) {
     case "all":
