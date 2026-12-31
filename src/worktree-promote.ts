@@ -4,7 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { getMarshaiHome } from "./config.js";
 import type { HighRiskConfirmationRequest } from "./hosts/primitives.js";
-import { acquireWorktreeLease, type WorktreeLease } from "./worktree-lease.js";
+import { acquireTargetRepoLease, acquireWorktreeLease, type WorktreeLease } from "./worktree-lease.js";
 import {
   assertSafeBranchName, assertSafeWorktreeTaskId, cleanManagedWorktrees,
   computeCombinedWorktreeDiff, getWorktreesRoot, resolveRepoRoot, stripGitLocationEnv,
@@ -181,14 +181,16 @@ export function previewWorktreeMerge(options: MergePreviewOptions): MergePreview
   const preview_hash = createHash("sha256").update(JSON.stringify({
     worktreePath, repoRoot, targetBranch, targetHead, worktreeHead, mergeTreeOid, dirty_files, conflicts,
   })).digest("hex");
-  const can_pr = !dirty_files.worktree.length && targetHead !== worktreeHead;
+  const already_merged = diff.merge_base_commit === worktreeHead;
+  const can_pr = !already_merged && !dirty_files.worktree.length;
+  const can_merge = can_pr && !dirty_files.repo.length && !conflicts.length;
   return {
     kind: "merge_preview", worktree_path: worktreePath, repo_root: repoRoot,
     target_branch: targetBranch, target_head: targetHead, worktree_head: worktreeHead,
     merge_base_commit: diff.merge_base_commit, diff_stats: diff.diff_stats,
     merge_tree_oid: mergeTreeOid, dirty_files, conflicts, preview_hash,
-    already_merged: diff.merge_base_commit === worktreeHead,
-    can_merge: can_pr && !dirty_files.repo.length && !conflicts.length,
+    already_merged,
+    can_merge,
     can_pr,
   };
 }
@@ -227,22 +229,61 @@ export function materializeWorktreeBranch(options: WorktreeLocation & { branchNa
   }
 }
 
+const NON_MERGE_OPERATION_MARKERS = [
+  "CHERRY_PICK_HEAD",
+  "REVERT_HEAD",
+  "rebase-merge",
+  "rebase-apply",
+  "sequencer",
+] as const;
+
+const ALL_OPERATION_MARKERS = [
+  "MERGE_HEAD",
+  ...NON_MERGE_OPERATION_MARKERS,
+  "SQUASH_MSG",
+] as const;
+
+function hasAnyOperationMarker(gitDir: string, markers: readonly string[]): boolean {
+  return markers.some((marker) => Boolean(fs.lstatSync(path.join(gitDir, marker), { throwIfNoEntry: false })));
+}
+
+function readSingleGitHeadFile(gitDir: string, name: string): string | null {
+  const file = path.join(gitDir, name);
+  const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+  if (!stat || stat.isSymbolicLink() || !stat.isFile()) return null;
+  const lines = fs.readFileSync(file, "utf8").trim().split(/\r?\n/).filter(Boolean);
+  if (lines.length !== 1 || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(lines[0]!)) return null;
+  return lines[0]!.toLowerCase();
+}
+
+function squashMsgMatchesHead(gitDir: string, head: string): boolean {
+  const file = path.join(gitDir, "SQUASH_MSG");
+  const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+  if (!stat || stat.isSymbolicLink() || !stat.isFile() || stat.size > 1024 * 1024) return false;
+  for (const line of fs.readFileSync(file, "utf8").split(/\r?\n/)) {
+    const match = /^commit ([a-f0-9]{40}|[a-f0-9]{64})$/i.exec(line);
+    if (match) return match[1]!.toLowerCase() === head.toLowerCase();
+  }
+  return false;
+}
+
 function assertNoOperation(repoRoot: string): void {
   const gitDir = git(repoRoot, ["rev-parse", "--absolute-git-dir"]);
-  for (const marker of ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply", "sequencer"]) {
-    if (fs.existsSync(path.join(gitDir, marker))) {
+  for (const marker of ALL_OPERATION_MARKERS) {
+    if (fs.lstatSync(path.join(gitDir, marker), { throwIfNoEntry: false })) {
       throw new WorktreePromotionError("in_progress", `Git operation already in progress (${marker}).`);
     }
   }
 }
 
-function landMerge(preview: MergePreview, strategy: MergeStrategy): string {
+function landMerge(preview: MergePreview, strategy: MergeStrategy, repoLease?: WorktreeLease): string {
   const { repo_root: repo, target_branch: target, target_head: before, worktree_head: head } = preview;
   if (preview.dirty_files.repo.length) throw new WorktreePromotionError("dirty", "Target repository is dirty.");
   if (preview.conflicts.length) throw new WorktreePromotionError("conflict", "Merge conflicts require resolution.");
   if (currentBranch(repo) !== target || commit(repo) !== before) {
     throw new WorktreePromotionError("wrong_target", "Check out the previewed target branch before merging.");
   }
+  repoLease?.assertHeld();
   assertNoOperation(repo);
   const args = ["merge", "--no-autostash", "--no-overwrite-ignore", "--no-edit"];
   if (strategy === "squash") args.push("--squash");
@@ -251,14 +292,31 @@ function landMerge(preview: MergePreview, strategy: MergeStrategy): string {
     git(repo, [...args, head]);
     if (strategy === "squash") git(repo, ["commit", "-m", `Squash worktree ${head} into ${target}`]);
   } catch (err) {
-    // A failed commit hook can leave a merge in progress even after a clean merge-tree.
+    // A failed commit hook can leave a merge/squash in progress even after a clean merge-tree.
+    // Roll back only state strictly owned by this invoking promotion.
+    let rollbackHint: string | undefined;
     if (currentBranch(repo) === target && commit(repo) === before) {
       const gitDir = git(repo, ["rev-parse", "--absolute-git-dir"]);
-      if (fs.existsSync(path.join(gitDir, "MERGE_HEAD"))) git(repo, ["merge", "--abort"]);
-      else if (strategy === "squash" && (git(repo, ["ls-files", "-u"]) ||
-          git(repo, ["write-tree"]) === preview.merge_tree_oid)) {
-        git(repo, ["reset", "--merge", before]);
+      const hasMergeHead = Boolean(fs.lstatSync(path.join(gitDir, "MERGE_HEAD"), { throwIfNoEntry: false }));
+      if (hasMergeHead) {
+        if (strategy === "merge" && readSingleGitHeadFile(gitDir, "MERGE_HEAD") === head.toLowerCase()) {
+          git(repo, ["merge", "--abort"]);
+        }
+      } else if (strategy === "squash" && !hasAnyOperationMarker(gitDir, NON_MERGE_OPERATION_MARKERS)) {
+        const ownsSquashMsg = squashMsgMatchesHead(gitDir, head);
+        const hasUnmerged = Boolean(git(repo, ["ls-files", "-u"]));
+        const matchesPreviewTree = !hasUnmerged && git(repo, ["write-tree"]) === preview.merge_tree_oid;
+        if (ownsSquashMsg && (hasUnmerged || matchesPreviewTree)) {
+          git(repo, ["reset", "--merge", before]);
+        } else if (ownsSquashMsg) {
+          rollbackHint =
+            "Skipped automatic squash rollback to preserve foreign index changes; SQUASH_MSG and staged squash edits remain in the target repository for manual inspection.";
+        }
       }
+    }
+    if (rollbackHint) {
+      const baseMessage = err instanceof Error ? err.message : String(err);
+      throw new Error(`${baseMessage}\n${rollbackHint}`, { cause: err });
     }
     throw err;
   }
@@ -296,10 +354,12 @@ async function pushBranch(options: PromoteWorktreeOptions, preview: MergePreview
 }
 
 function cleanupMerged(
-  preview: MergePreview, marshaiHome: string, strategy: MergeStrategy, landed: string, lease: WorktreeLease
+  preview: MergePreview, marshaiHome: string, strategy: MergeStrategy, landed: string, lease: WorktreeLease,
+  repoLease: WorktreeLease
 ) {
   const { repo_root: repo, worktree_path: wt, worktree_head: head } = preview;
   lease.assertHeld();
+  repoLease.assertHeld();
   if (validateManagedWorktree(wt, repo, marshaiHome) !== wt ||
       commit(repo, `refs/heads/${preview.target_branch}`) !== landed) {
     throw new Error("Checkout or target changed after merge. Skipping cleanup.");
@@ -325,6 +385,9 @@ export async function promoteWorktree(input: PromoteWorktreeOptions): Promise<Pr
   const where = location(input);
   const options = { ...input, ...where };
   const lease = acquireWorktreeLease({ ...where, role: "promote" });
+  let repoLease: WorktreeLease | undefined;
+  let completed = false;
+  let primaryError = false;
   try {
     const { mode, expectedPreviewHash, strategy = "merge" } = options;
     if (mode !== "merge" && mode !== "pr") throw new Error("Expected mode merge or pr.");
@@ -345,7 +408,17 @@ export async function promoteWorktree(input: PromoteWorktreeOptions): Promise<Pr
       }
     }
     lease.assertHeld();
+    if (mode === "merge") {
+      const { repoRoot } = validatedLocation(options);
+      repoLease = acquireTargetRepoLease({ repoRoot, marshaiHome: where.marshaiHome });
+    }
     const preview = previewWorktreeMerge(options);
+    if (repoLease) {
+      repoLease.assertHeld();
+      if (preview.repo_root !== repoLease.worktreePath) {
+        throw new WorktreePromotionError("stale_preview", "Target repository changed during promotion.");
+      }
+    }
     if (expectedPreviewHash !== preview.preview_hash) {
       throw new WorktreePromotionError("stale_preview", "Stale preview_hash. Preview the worktree again.");
     }
@@ -353,9 +426,14 @@ export async function promoteWorktree(input: PromoteWorktreeOptions): Promise<Pr
       throw new WorktreePromotionError("dirty", "Worktree is dirty. Commit all edits before promotion.");
     }
     if (preview.already_merged) throw new WorktreePromotionError("already_merged", "Worktree is already merged.");
-    if (mode === "pr") return await pushBranch(options, preview);
+    if (mode === "pr") {
+      const prResult = await pushBranch(options, preview);
+      completed = true;
+      return prResult;
+    }
 
-    const head_commit = landMerge(preview, strategy);
+    const head_commit = landMerge(preview, strategy, repoLease);
+    completed = true;
     const result: PromoteWorktreeResult = {
       promoted: true, mode, head_commit, target_branch: preview.target_branch, strategy,
       semantic_verification_pending: true,
@@ -371,13 +449,32 @@ export async function promoteWorktree(input: PromoteWorktreeOptions): Promise<Pr
     }
     if (options.cleanup && result.post_verify_passed !== false) {
       try {
-        result.cleanup = cleanupMerged(preview, where.marshaiHome, strategy, head_commit, lease);
+        result.cleanup = cleanupMerged(preview, where.marshaiHome, strategy, head_commit, lease, repoLease!);
       } catch (err) {
         result.cleanup_error = err instanceof Error ? err.message : String(err);
       }
     }
     return result;
+  } catch (err) {
+    primaryError = true;
+    throw err;
   } finally {
-    lease.release();
+    const releaseBestEffort = (target: WorktreeLease | undefined, label: string) => {
+      if (!target) return;
+      try {
+        target.release();
+      } catch (releaseErr) {
+        const msg = releaseErr instanceof Error ? releaseErr.message : String(releaseErr);
+        console.error(`[marshai-promote] failed to release ${label} lease: ${msg}`);
+        if (!completed && !primaryError) {
+          throw releaseErr;
+        }
+      }
+    };
+    try {
+      releaseBestEffort(repoLease, "target repository");
+    } finally {
+      releaseBestEffort(lease, "worktree");
+    }
   }
 }

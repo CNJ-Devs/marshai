@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -248,21 +248,84 @@ function isQuotaErrorText(text: string | undefined): boolean {
   );
 }
 
-function hasDirtyWorktree(worktreePath: string | null | undefined): boolean {
-  if (!worktreePath) return false;
+type WorktreeDirtiness =
+  | { state: "missing" }
+  | { state: "clean" }
+  | { state: "dirty" }
+  | { state: "unknown"; reason: string };
+
+function formatGitSpawnFailure(
+  label: string,
+  res: { error?: Error; status: number | null; signal: NodeJS.Signals | null; stderr: string }
+): string {
+  const err = res.error as NodeJS.ErrnoException | undefined;
+  if (err?.code === "ETIMEDOUT") return `${label} timed out`;
+  if (err?.code === "ENOBUFS") return `${label} output exceeded buffer limit`;
+  const stderr = res.stderr.trim();
+  if (stderr) return stderr;
+  if (err?.message) return err.message;
+  if (res.signal) return `${label} terminated by signal ${res.signal}`;
+  return `${label} exited with status ${res.status ?? "unknown"}`;
+}
+
+function inspectWorktreeDirtiness(worktreePath: string | null | undefined): WorktreeDirtiness {
+  if (!worktreePath) return { state: "missing" };
   try {
     const stat = fs.lstatSync(worktreePath, { throwIfNoEntry: false });
-    if (!stat || stat.isSymbolicLink() || !stat.isDirectory()) return false;
-    const out = execFileSync("git", ["--no-optional-locks", "status", "--porcelain", "-uall"], {
-      cwd: worktreePath,
-      env: stripGitLocationEnv(process.env),
+    if (!stat) return { state: "missing" };
+    if (stat.isSymbolicLink() || !stat.isDirectory()) {
+      return { state: "unknown", reason: "managed worktree path is a symlink or non-directory" };
+    }
+    const dotGit = fs.lstatSync(path.join(worktreePath, ".git"), { throwIfNoEntry: false });
+    if (!dotGit || dotGit.isSymbolicLink() || (!dotGit.isFile() && !dotGit.isDirectory())) {
+      return { state: "unknown", reason: "managed worktree is missing valid .git metadata" };
+    }
+    const canonicalWorktree = fs.realpathSync.native(worktreePath);
+    const gitEnv: NodeJS.ProcessEnv = {
+      ...stripGitLocationEnv(process.env),
+      GIT_CEILING_DIRECTORIES: path.dirname(canonicalWorktree),
+    };
+    const topRes = spawnSync("git", ["--no-optional-locks", "rev-parse", "--show-toplevel"], {
+      cwd: canonicalWorktree,
+      env: gitEnv,
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
       timeout: 5000,
     });
-    return out.trim().length > 0;
-  } catch {
-    return false;
+    if (topRes.error || topRes.status !== 0 || topRes.signal) {
+      return { state: "unknown", reason: formatGitSpawnFailure("git rev-parse", topRes) };
+    }
+    const topLevel = topRes.stdout.replace(/\r?\n$/, "");
+    if (!topLevel || fs.realpathSync.native(topLevel) !== canonicalWorktree) {
+      return {
+        state: "unknown",
+        reason: "managed worktree does not resolve to its own Git top-level",
+      };
+    }
+    const statusRes = spawnSync(
+      "git",
+      ["--no-optional-locks", "status", "--porcelain=v1", "-uall", "--ignore-submodules=none"],
+      {
+        cwd: canonicalWorktree,
+        env: gitEnv,
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+        timeout: 5000,
+      }
+    );
+    if (statusRes.error || statusRes.status !== 0 || statusRes.signal) {
+      return { state: "unknown", reason: formatGitSpawnFailure("git status", statusRes) };
+    }
+    const stderr = statusRes.stderr.trim();
+    if (stderr.length > 0) {
+      return { state: "unknown", reason: `git status emitted warnings: ${stderr}` };
+    }
+    return statusRes.stdout.length > 0 ? { state: "dirty" } : { state: "clean" };
+  } catch (err) {
+    return {
+      state: "unknown",
+      reason: (err instanceof Error ? err.message : String(err)) || "git status failed",
+    };
   }
 }
 
@@ -2744,6 +2807,7 @@ export class LegionEngine {
     member: LegionMember;
     cancelled: boolean;
     worktreeCleaned: boolean;
+    worktreePreservedReason?: string;
     message: LegionBoardMessage;
   }> {
     const home = this.getHome();
@@ -2767,10 +2831,18 @@ export class LegionEngine {
         const role = activeWorktreeLease(current.worktreePath, home);
         if (role && role !== "agent") throw new WorktreeLeaseConflictError(role);
       }
-      if (current.worktreePath && !params.force && hasDirtyWorktree(current.worktreePath)) {
-        throw new Error(
-          `Refusing to kill "${params.name}": managed worktree "${current.worktreePath}" has uncommitted changes. Commit/stash them or pass force=true.`
-        );
+      if (current.worktreePath && !params.force) {
+        const dirtiness = inspectWorktreeDirtiness(current.worktreePath);
+        if (dirtiness.state === "dirty") {
+          throw new Error(
+            `Refusing to kill "${params.name}": managed worktree "${current.worktreePath}" has uncommitted changes. Commit/stash them or pass force=true.`
+          );
+        }
+        if (dirtiness.state === "unknown") {
+          throw new Error(
+            `Refusing to kill "${params.name}": unable to verify whether managed worktree "${current.worktreePath}" is clean (${dirtiness.reason}). Inspect it or pass force=true.`
+          );
+        }
       }
       activeTaskId = current.currentTaskId;
       worktreePath = current.worktreePath;
@@ -2804,19 +2876,43 @@ export class LegionEngine {
     }
 
     let worktreeCleaned = false;
+    let worktreePreservedReason: string | undefined;
     // Only remove the managed worktree once the active process has actually exited.
     if (
       worktreePath &&
       !taskStillRunning &&
       (!activeTaskId || !this.runner.isActive(activeTaskId))
     ) {
-      try {
-        worktreeCleaned = removeManagedWorktreeSafe(worktreePath, memberCwd, home);
-      } catch (err) {
+      const verifyCleanForRemoval = (targetPath: string): boolean => {
+        if (params.force) return true;
+        const dirtiness = inspectWorktreeDirtiness(targetPath);
+        if (dirtiness.state === "dirty") {
+          worktreePreservedReason = "managed worktree has uncommitted changes";
+          return false;
+        }
+        if (dirtiness.state === "unknown") {
+          worktreePreservedReason = `unable to verify worktree cleanliness (${dirtiness.reason})`;
+          return false;
+        }
+        return dirtiness.state === "clean";
+      };
+
+      if (verifyCleanForRemoval(worktreePath)) {
+        try {
+          worktreeCleaned = removeManagedWorktreeSafe(worktreePath, memberCwd, home, {
+            beforeRemove: params.force ? undefined : verifyCleanForRemoval,
+          });
+        } catch (err) {
+          console.error(
+            `[marshai-legion] failed to clean worktree for @${params.name}: ${
+              err instanceof Error ? err.message : String(err)
+            }`
+          );
+        }
+      }
+      if (worktreePreservedReason) {
         console.error(
-          `[marshai-legion] failed to clean worktree for @${params.name}: ${
-            err instanceof Error ? err.message : String(err)
-          }`
+          `[marshai-legion] preserving managed worktree "${worktreePath}" for @${params.name}: ${worktreePreservedReason}`
         );
       }
     }
@@ -2841,6 +2937,7 @@ export class LegionEngine {
       const details = [
         cancelled ? "active task cancelled" : null,
         worktreeCleaned ? "worktree removed" : null,
+        worktreePreservedReason ? `worktree preserved: ${worktreePreservedReason}` : null,
       ].filter(Boolean);
       message = appendBoardMessage(
         params.legionId,
@@ -2860,7 +2957,13 @@ export class LegionEngine {
       );
       this.touchLegion(freshLegion);
     });
-    return { member: updated, cancelled, worktreeCleaned, message };
+    return {
+      member: updated,
+      cancelled,
+      worktreeCleaned,
+      ...(worktreePreservedReason ? { worktreePreservedReason } : {}),
+      message,
+    };
   }
 
   manageChannel(params: ManageChannelParams): {

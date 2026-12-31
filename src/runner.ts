@@ -354,9 +354,9 @@ function allocateRunWorktree(params: RunTaskParams, cwd: string, taskId: string,
             worktreeGit(worktreePath, ["status", "--porcelain"])) {
           throw new Error(`Cannot verify reserved worktree for "${taskId}".`);
         }
-        // This attempt did not create the checkout. Never remove it on a startup error.
+        // This attempt did not create the checkout or branch. Never remove either on a startup error.
         return {
-          checkout: { worktreePath, headCommit }, lease, rollback: undefined,
+          checkout: { worktreePath, headCommit, createdBranch: undefined }, lease, rollback: undefined,
           warmUp: (env: NodeJS.ProcessEnv) => warmUpWorktree(repoRoot, lease, home, taskId, env),
         };
       } catch (err) {

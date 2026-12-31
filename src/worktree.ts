@@ -250,6 +250,44 @@ export function resolveRepoRoot(repoDir: string): string {
   }
 }
 
+export interface CreatedWorktreeBranch {
+  ref: string;
+  initialHead: string;
+}
+
+/** Deletes a newly created branch ref only when it is unchanged and unreferenced by any worktree. */
+export function removeCreatedWorktreeBranchIfUnchanged(
+  repoRoot: string,
+  createdBranch: CreatedWorktreeBranch
+): boolean {
+  const { ref, initialHead } = createdBranch;
+  if (!ref.startsWith("refs/heads/") || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(initialHead)) {
+    return false;
+  }
+  const records = tryGit(repoRoot, [
+    "for-each-ref",
+    "--format=%(refname)\t%(objectname)\t%(symref)\t%(worktreepath)",
+    ref,
+  ]);
+  if (!records) return false;
+  const match = records
+    .split(/\r?\n/)
+    .map((line) => line.split("\t"))
+    .find((parts) => parts[0] === ref);
+  if (!match) return false;
+  const [, objectName, symref, ...worktreeParts] = match;
+  const worktreePath = worktreeParts.join("\t");
+  if (
+    !objectName ||
+    symref ||
+    worktreePath ||
+    objectName.toLowerCase() !== initialHead.toLowerCase()
+  ) {
+    return false;
+  }
+  return tryGit(repoRoot, ["update-ref", "--no-deref", "-d", ref, initialHead]) !== null;
+}
+
 export function createManagedWorktree(...args: Parameters<typeof createLeasedWorktree>) {
   const { checkout, lease } = createLeasedWorktree(...args);
   lease.release();
@@ -283,15 +321,20 @@ export function createLeasedWorktree(
     worktreePath: path.resolve(root, taskId), role: "agent", marshaiHome, allocating: true,
   });
   const target = lease.worktreePath;
+  let createdBranch: CreatedWorktreeBranch | undefined;
   const rollback = () => {
     lease.assertHeld();
     if (fs.lstatSync(target, { throwIfNoEntry: false })) {
       removeCheckout(repoRoot, canonicalWorktreePath(target, marshaiHome));
     }
+    if (createdBranch) {
+      removeCreatedWorktreeBranchIfUnchanged(repoRoot, createdBranch);
+    }
   };
   try {
     if (branchName) {
       git(repoRoot, ["worktree", "add", "-b", branchName, target, headCommit]);
+      createdBranch = { ref: `refs/heads/${branchName}`, initialHead: headCommit };
     } else {
       git(repoRoot, ["worktree", "add", "--detach", target, headCommit]);
     }
@@ -300,6 +343,7 @@ export function createLeasedWorktree(
       worktreePath: canonicalWorktreePath(target, marshaiHome),
       headCommit,
       ...(branchName ? { branchName } : {}),
+      ...(createdBranch ? { createdBranch } : {}),
     };
     const warmUp = (env: NodeJS.ProcessEnv) => warmUpWorktree(repoRoot, lease, marshaiHome, taskId, env);
     return { checkout, lease, rollback, warmUp };
@@ -323,9 +367,13 @@ function assertIndexUnlocked(worktreePath: string): void {
   if (hasIndexLock(worktreePath)) throw new Error("Refusing to remove a worktree with a Git index.lock.");
 }
 
-function removeCheckout(repoRoot: string | null, worktreePath: string): void {
+function removeCheckout(repoRoot: string | null, worktreePath: string, force = true): void {
   assertIndexUnlocked(worktreePath);
   if (repoRoot) {
+    if (!force) {
+      git(repoRoot, ["worktree", "remove", worktreePath]);
+      return;
+    }
     try {
       git(repoRoot, ["worktree", "remove", "--force", worktreePath]);
       return;
@@ -333,6 +381,8 @@ function removeCheckout(repoRoot: string | null, worktreePath: string): void {
       if (!fs.existsSync(worktreePath)) return;
       assertIndexUnlocked(worktreePath);
     }
+  } else if (!force) {
+    throw new Error(`Refusing non-forced worktree removal without a verified Git repository root: ${worktreePath}`);
   }
   fs.rmSync(worktreePath, { recursive: true, force: true });
 }
@@ -344,14 +394,20 @@ export function removeManagedWorktree(repoRoot: string, worktreePath: string, ma
 export function removeManagedWorktreeSafe(
   worktreePath: string,
   callerCwd: string,
-  marshaiHome = getMarshaiHome()
+  marshaiHome = getMarshaiHome(),
+  options?: { beforeRemove?: (canonicalWorktreePath: string) => boolean }
 ): boolean {
   if (!assertSafeWorktreesRoot(marshaiHome).exists ||
       !fs.lstatSync(worktreePath, { throwIfNoEntry: false })) return false;
   const lease = acquireWorktreeLease({ worktreePath, role: "clean", marshaiHome });
   try {
+    const safeMode = Boolean(options?.beforeRemove);
+    if (options?.beforeRemove && !options.beforeRemove(lease.worktreePath)) {
+      return false;
+    }
+    lease.assertHeld();
     const repoRoot = tryGit(callerCwd, ["rev-parse", "--show-toplevel"]);
-    removeCheckout(repoRoot, lease.worktreePath);
+    removeCheckout(repoRoot, lease.worktreePath, !safeMode);
     return true;
   } finally {
     lease.release();

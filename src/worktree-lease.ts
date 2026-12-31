@@ -38,8 +38,8 @@ export interface WorktreeLease {
 }
 
 export class WorktreeLeaseConflictError extends Error {
-  constructor(readonly role: WorktreeLeaseRole) {
-    super(`Worktree lease already held by ${role}.`);
+  constructor(readonly role: WorktreeLeaseRole, message?: string) {
+    super(message ?? `Worktree lease already held by ${role}.`);
     this.name = "WorktreeLeaseConflictError";
   }
 }
@@ -50,6 +50,38 @@ function leasePaths(worktreePath: string) {
   return { root, dir: path.join(root, key), worktreePath };
 }
 type LeasePaths = ReturnType<typeof leasePaths>;
+
+function canonicalLeaseHome(marshaiHome = getMarshaiHome()): string {
+  const resolved = path.resolve(marshaiHome);
+  const stat = fs.lstatSync(resolved, { throwIfNoEntry: false });
+  if (!stat) {
+    throw new Error("Missing worktree lease home.");
+  }
+  if (stat.isSymbolicLink() || !stat.isDirectory()) {
+    throw new Error("Refusing symlink or non-directory MARSHAI_HOME.");
+  }
+  return fs.realpathSync.native(resolved);
+}
+
+function canonicalTargetRepoPath(repoRoot: string): string {
+  if (!repoRoot || repoRoot.includes("\0") || !path.isAbsolute(repoRoot) || repoRoot.split(/[\\/]/).includes("..")) {
+    throw new Error("Invalid target repository path.");
+  }
+  const resolved = path.resolve(repoRoot);
+  const stat = fs.lstatSync(resolved, { throwIfNoEntry: false });
+  if (!stat || stat.isSymbolicLink() || !stat.isDirectory()) {
+    throw new Error("Refusing missing, symlink, or non-directory target repository.");
+  }
+  return fs.realpathSync.native(resolved);
+}
+
+function targetRepoLeasePaths(repoRoot: string, marshaiHome = getMarshaiHome()): LeasePaths {
+  const home = canonicalLeaseHome(marshaiHome);
+  const canonicalRepo = canonicalTargetRepoPath(repoRoot);
+  const root = path.join(home, "repo-leases");
+  const key = createHash("sha256").update(canonicalRepo).digest("hex");
+  return { root, dir: path.join(root, key), worktreePath: canonicalRepo };
+}
 
 function safeDirectory(dir: string): boolean {
   const stat = fs.lstatSync(dir, { throwIfNoEntry: false });
@@ -241,6 +273,59 @@ export function acquireWorktreeLease(options: {
         if (!(err instanceof WorktreeLeaseConflictError)) throw err;
       }
     }
+  } catch (err) {
+    lease.release();
+    throw err;
+  }
+}
+
+export function activeTargetRepoLease(
+  repoRoot: string,
+  marshaiHome = getMarshaiHome()
+): WorktreeLeaseRole | undefined {
+  const lease = inspectTargetRepoLease(repoRoot, marshaiHome);
+  return lease.active ? lease.role : undefined;
+}
+
+export function inspectTargetRepoLease(repoRoot: string, marshaiHome = getMarshaiHome()): {
+  active: boolean;
+  role?: WorktreeLeaseRole;
+  token?: string;
+  acquiredAt?: string;
+} {
+  const entry = readHolder(targetRepoLeasePaths(repoRoot, marshaiHome));
+  if (!entry) return { active: false };
+  const { holder, file } = entry;
+  return {
+    active: isActive(holder),
+    role: holder.role,
+    token: path.basename(file, ".json"),
+    acquiredAt: holder.acquiredAt,
+  };
+}
+
+export function acquireTargetRepoLease(options: {
+  repoRoot: string;
+  marshaiHome?: string;
+  role?: WorktreeLeaseRole;
+}): WorktreeLease {
+  const home = options.marshaiHome ?? getMarshaiHome();
+  const role = options.role ?? "promote";
+  const paths = targetRepoLeasePaths(options.repoRoot, home);
+  let lease: WorktreeLease;
+  try {
+    lease = acquireClaim(paths, role);
+  } catch (err) {
+    if (err instanceof WorktreeLeaseConflictError) {
+      throw new WorktreeLeaseConflictError(err.role, `Target repository checkout lease already held by ${err.role}.`);
+    }
+    throw err;
+  }
+  try {
+    if (canonicalTargetRepoPath(options.repoRoot) !== paths.worktreePath) {
+      throw new Error("Target repository changed while acquiring its checkout lease.");
+    }
+    return lease;
   } catch (err) {
     lease.release();
     throw err;
