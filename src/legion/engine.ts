@@ -22,7 +22,9 @@ import {
   classifyHumanIntervention, getHumanTakeover, resumeHumanTakeover, startHumanTakeover,
   type HumanInterventionTier, type HumanTakeoverRecord,
 } from "../takeover.js";
+import { scheduleInterval } from "../timers.js";
 import type { AdapterHealth, EffortLevel, ExecutorProfileConfig, SandboxMode, TaskRecord } from "../types.js";
+import { assertSafeTaskId } from "../ui/safe-fs.js";
 import {
   assertSafeWorktreesRoot, cleanManagedWorktrees, removeManagedWorktreeSafe, resolveRepoRoot,
   stripGitLocationEnv, worktreeGit,
@@ -80,9 +82,11 @@ import {
   withLegionFileLock,
   withLegionFileLockSync,
 } from "./store.js";
+import { quotaHit } from "./quota.js";
 import {
   assertCandidateMentions, buildMatrix, candidateWorktree, isActiveCandidate, newCandidates,
-  quotaHit, readyCandidates, verdictSummary, visibleWargameMessages, WargameConfigSchema, WargameProfileSchema,
+  readyCandidates, reconcileVerdictStaleness, verdictSummary, visibleWargameMessages,
+  WargameConfigSchema, WargameProfileSchema,
 } from "./wargame.js";
 import type {
   LegionBoardMessage,
@@ -156,10 +160,22 @@ interface DagDispatch {
   node: LegionDagNode;
   taskId: string;
   claimId: string;
+  reservedInBatch: boolean;
+  previousMember?: LegionMember;
 }
 
 // The checkout became unavailable after reservation, before any executor started.
 class DeferredDagDispatch extends Error {}
+
+// The Mission finished after reservation, before any executor started.
+class FinishedDagDispatch extends Error {
+  constructor(
+    readonly reservedInBatch: boolean,
+    readonly previousMember?: LegionMember
+  ) {
+    super("Mission finished before DAG dispatch.");
+  }
+}
 
 type DispatchObservation =
   | { claimId: string; outcome: TaskRecord | Error }
@@ -180,13 +196,17 @@ function handoffInProgress(member: LegionMember | undefined): boolean {
   return !!member?.handoffOwner && hasLiveLauncher({ dispatchOwner: member.handoffOwner });
 }
 
+function promotionInProgress(item: WargameCandidateRecord | undefined): boolean {
+  return !!item?.promotionOwner && hasLiveLauncher({ dispatchOwner: item.promotionOwner });
+}
+
 function observeWorkerLaunch(members: LegionMember[], name: string, reservationId: string, taskId: string) {
   const index = members.findIndex(m => m.name === name);
   const member = members[index];
   if (!member || member.status === "killed") return;
   // A detached task can finish and be woken again before its launcher returns.
   // History confirms success, but only the current reservation can link a new task.
-  if (member.taskIds.includes(taskId)) return { member, linked: true as const };
+  if (member.taskIds.includes(taskId)) return { member, linked: true as const, index };
   if (member.reservationId === reservationId) return { member, linked: false as const, index };
 }
 
@@ -234,18 +254,6 @@ export interface ManageChannelParams {
   name?: string;
   description?: string;
   member?: string;
-}
-
-function isQuotaErrorText(text: string | undefined): boolean {
-  if (!text) return false;
-  const lower = text.toLowerCase();
-  return (
-    lower.includes("429") ||
-    lower.includes("quota") ||
-    lower.includes("rate limit") ||
-    lower.includes("resource exhausted") ||
-    lower.includes("too many requests")
-  );
 }
 
 type WorktreeDirtiness =
@@ -572,7 +580,7 @@ function taskOutcomeTag(task: TaskRecord): LegionTag {
   const status = taskOutcomeStatus(task);
   if (status === "completed") return "done";
   if (status === "timed_out") return "stall";
-  if (status === "failed" && isQuotaErrorText(task.error)) return "quota";
+  if (status === "failed" && quotaHit(task)) return "quota";
   return "checkpoint";
 }
 
@@ -589,7 +597,7 @@ export class LegionEngine {
   private readonly defaultMaxAutoWakeHops: number;
   private readonly watchers = new Set<Promise<void>>();
   private readonly legionLocks = new Map<string, Promise<void>>();
-  private readonly stallMonitors = new Map<string, NodeJS.Timeout>();
+  private readonly stallMonitors = new Map<string, () => void>();
   private readonly boardEventListeners = new Set<(event: LegionBoardEvent) => void>();
 
   constructor(options: LegionEngineOptions) {
@@ -666,8 +674,8 @@ export class LegionEngine {
 
   /** Stops all active background stall monitors (useful for clean shutdown/tests). */
   dispose(): void {
-    for (const timer of this.stallMonitors.values()) {
-      clearInterval(timer);
+    for (const stop of this.stallMonitors.values()) {
+      stop();
     }
     this.stallMonitors.clear();
   }
@@ -820,13 +828,22 @@ export class LegionEngine {
         if (legion.kind === "wargame" && goal !== undefined && goal.trim() !== legion.goal) {
           throw new Error("The shared Wargame goal is fixed at creation.");
         }
+        const now = new Date().toISOString();
+        const nextGoal = goal !== undefined ? goal.trim() || undefined : legion.goal;
         const next: LegionRecord = {
           ...legion,
           title: title.trim() || legion.title,
-          ...(goal !== undefined ? { goal: goal.trim() || undefined } : {}),
-          updatedAt: new Date().toISOString(),
+          ...(goal !== undefined ? { goal: nextGoal } : {}),
+          updatedAt: now,
         };
         saveLegion(next, home);
+        if (goal !== undefined) {
+          const existingPlan = loadPlan(legionId, home);
+          const syncedGoal = nextGoal ?? next.title;
+          if (existingPlan && existingPlan.goal !== syncedGoal) {
+            savePlan(legionId, { ...existingPlan, goal: syncedGoal, updatedAt: now }, home);
+          }
+        }
         return next;
       },
       home
@@ -1099,7 +1116,9 @@ export class LegionEngine {
     const home = this.getHome();
     const wargame = legion.kind === "wargame" && loadWargame(legionId, home);
     if (!wargame) throw new Error(`Wargame "${legionId}" not found.`);
-    const verdict = verdictSummary(loadWargameVerdict(legionId, home));
+    const verdict = verdictSummary(
+      reconcileVerdictStaleness(legion, wargame, loadWargameVerdict(legionId, home), home)
+    );
     return { legion, wargame, members: loadMembers(legionId, home), ...(verdict && { verdict }) };
   }
 
@@ -1300,7 +1319,7 @@ export class LegionEngine {
       if (readBoardMessages(legionId, { author: member.name }, home).some(m =>
         m.taskId === task.taskId && (m.kind === "completion" || m.kind === "stall")
       )) continue;
-      const tag = quotaHit(task) ? "quota" : taskOutcomeTag(task);
+      const tag = taskOutcomeTag(task);
       const summary = task.result?.summary?.trim().slice(0, MAX_INLINE_OUTCOME_CHARS);
       const message = appendBoardMessage(legionId, {
         author: member.name, channel: "main", kind: tag === "stall" ? "stall" : "completion",
@@ -1432,9 +1451,23 @@ export class LegionEngine {
     return { ...state, item, member, task };
   }
 
+  private markPublishedVerdictStale(legionId: string, candidate: string, home: string): void {
+    const verdict = loadWargameVerdict(legionId, home);
+    if (!verdict || verdict.stale_snapshot) return;
+    const referenced =
+      verdict.winner === candidate ||
+      verdict.judges.some(judge => judge.blind_order.some(entry => entry.candidate === candidate));
+    if (referenced) {
+      saveWargameVerdict(legionId, { ...verdict, stale_snapshot: true }, home);
+    }
+  }
+
   private settledCandidate(target: CandidateTarget) {
     const state = this.candidateTarget(target);
     const { item, task, legion } = state;
+    if (promotionInProgress(item)) {
+      throw new Error(`Promotion is already in progress for Wargame candidate "${item.name}".`);
+    }
     if (legion.status !== "active" || !["completed", "failed", "cancelled", "timed_out"].includes(item.status) ||
         !task || task.status === "running") {
       throw new Error("Select a finished, undismissed Wargame candidate.");
@@ -1474,21 +1507,26 @@ export class LegionEngine {
       item.revision = { parentTaskId: task.taskId, feedback, requestedAt: new Date().toISOString() };
       item.status = "queued";
       delete item.launchFailed;
+      delete item.promotionOwner;
       const home = this.getHome();
       const generations = loadJudgeGenerations(params.legionId, home);
       if (generations.closedThrough < generations.issued) {
         saveJudgeGenerations(params.legionId, { ...generations, closedThrough: generations.issued }, home);
       }
       this.saveWargameState(legion, wargame, members);
+      this.markPublishedVerdictStale(params.legionId, params.candidate, home);
     });
     return this.reconcileWargame(params.legionId);
   }
 
-  async dismissWargameCandidate(params: CandidateTarget & { force?: boolean }) {
+  async dismissWargameCandidate(params: CandidateTarget & { force?: boolean; afterPromoteCandidate?: string }) {
     this.assertCommanderAllowed();
-    const { legionId, candidate, force } = params;
+    const { legionId, candidate, force, afterPromoteCandidate } = params;
     const home = this.getHome();
     const before = this.candidateTarget(params);
+    if (promotionInProgress(before.item)) {
+      throw new Error(`Cannot dismiss Wargame candidate "${candidate}" while promotion is in progress.`);
+    }
     if (before.item.status === "dispatching") throw new Error("Wait for candidate startup before dismissal.");
     if (before.item.status === "running") {
       const dir = candidateWorktree(before.item, before.task, before.legion, home);
@@ -1503,6 +1541,9 @@ export class LegionEngine {
     }
     return this.withLegionLock(legionId, () => {
       const { legion, wargame, members, member, item, task } = this.candidateTarget(params);
+      if (promotionInProgress(item)) {
+        throw new Error(`Cannot dismiss Wargame candidate "${candidate}" while promotion is in progress.`);
+      }
       if (isActiveCandidate(item) || item.taskId !== before.item.taskId || item.status === "promoted" ||
           item.status === "dismissed" || item.revision?.requestedAt !== before.item.revision?.requestedAt) {
         throw new Error("Candidate changed or is no longer eligible for dismissal.");
@@ -1528,11 +1569,25 @@ export class LegionEngine {
       }
       item.status = "dismissed";
       delete item.revision;
+      delete item.promotionOwner;
       member.status = "killed";
       member.updatedAt = new Date().toISOString();
       member.worktreePath = null;
       delete member.currentTaskId;
+      const generations = loadJudgeGenerations(legionId, home);
+      if (generations.closedThrough < generations.issued) {
+        saveJudgeGenerations(legionId, { ...generations, closedThrough: generations.issued }, home);
+      }
       this.saveWargameState(legion, wargame, members);
+      const currentVerdict = loadWargameVerdict(legionId, home);
+      const cleaningLoserAfterWinnerPromote = Boolean(
+        afterPromoteCandidate &&
+        afterPromoteCandidate !== candidate &&
+        currentVerdict?.winner === afterPromoteCandidate
+      );
+      if (!cleaningLoserAfterWinnerPromote) {
+        this.markPublishedVerdictStale(legionId, candidate, home);
+      }
       return { candidate, status: item.status, worktreeCleaned };
     });
   }
@@ -1542,41 +1597,78 @@ export class LegionEngine {
   } & Pick<PromoteWorktreeOptions, "mode" | "strategy" | "targetBranch" | "remote" | "openPr" | "confirmFn">) {
     this.assertCommanderAllowed();
     const { legionId, candidate, mode, strategy, targetBranch, remote, openPr, dismissOthers } = params;
-    const { legion, item, worktreePath } = this.settledCandidate(params);
-    const location = { repoDir: legion.cwd, worktreePath, marshaiHome: this.getHome(), targetBranch };
-    const preview = previewWorktreeMerge(location);
-    const result = await promoteWorktree({
-      ...location, mode, strategy, remote, openPr, expectedPreviewHash: preview.preview_hash,
-      confirmFn: async request => {
-        const decision = await params.confirmFn?.({
-          ...request, action: `marshai_wargame(promote, mode=${mode})`,
-          message: `Promote ${candidate} (${preview.worktree_head}) via ${mode} to ${preview.target_branch}?`,
-          detail: `${request.detail}, branch ${item.worktreeBranch}, open PR ${!!openPr}, dismiss others ${!!dismissOthers}`,
-        });
-        if (!decision?.allowed || decision.source === "skipped") return { allowed: false };
-        // Bind approval to this attempt as well as the Git preview.
-        const current = this.candidateTarget({ ...params, expected: item });
-        if (current.item.status !== item.status ||
-            candidateWorktree(current.item, current.task, current.legion, this.getHome()) !== worktreePath) {
-          throw new Error("Candidate changed while awaiting approval.");
+    const home = this.getHome();
+    const claimId = crypto.randomUUID();
+    const { legion, item, worktreePath } = await this.withLegionLock(legionId, () => {
+      const state = this.settledCandidate(params);
+      const { pid, startedAt } = captureCurrentProcessIdentity();
+      state.item.promotionOwner = { claimId, pid, pidStartedAt: startedAt, threadId };
+      saveWargame(legionId, state.wargame, home);
+      activeLaunches.add(claimId);
+      return { legion: state.legion, item: { ...state.item }, worktreePath: state.worktreePath };
+    });
+
+    let published = false;
+    let preview!: ReturnType<typeof previewWorktreeMerge>;
+    let result!: Awaited<ReturnType<typeof promoteWorktree>>;
+    let others: WargameCandidateRecord[] = [];
+    try {
+      const location = { repoDir: legion.cwd, worktreePath, marshaiHome: home, targetBranch };
+      preview = previewWorktreeMerge(location);
+      result = await promoteWorktree({
+        ...location, mode, strategy, remote, openPr, expectedPreviewHash: preview.preview_hash,
+        confirmFn: async request => {
+          const decision = await params.confirmFn?.({
+            ...request, action: `marshai_wargame(promote, mode=${mode})`,
+            message: `Promote ${candidate} (${preview.worktree_head}) via ${mode} to ${preview.target_branch}?`,
+            detail: `${request.detail}, branch ${item.worktreeBranch}, open PR ${!!openPr}, dismiss others ${!!dismissOthers}`,
+          });
+          if (!decision?.allowed || decision.source === "skipped") return { allowed: false };
+          // Bind approval to this attempt as well as the Git preview.
+          const current = this.candidateTarget({ ...params, expected: item });
+          if (current.item.status !== item.status ||
+              current.item.promotionOwner?.claimId !== claimId ||
+              candidateWorktree(current.item, current.task, current.legion, home) !== worktreePath) {
+            throw new Error("Candidate changed while awaiting approval.");
+          }
+          return decision;
+        },
+      });
+      others = await this.withLegionLock(legionId, () => {
+        const state = this.candidateTarget(params);
+        if (state.item.promotionOwner?.claimId !== claimId) {
+          throw new Error(`Lost promotion reservation for Wargame candidate "${candidate}".`);
         }
-        return decision;
-      },
-    });
-    const others = await this.withLegionLock(legionId, () => {
-      const state = this.candidateTarget(params);
-      state.item.status = "promoted";
-      this.saveWargameState(state.legion, state.wargame, state.members);
-      return state.wargame.candidates.filter(entry => entry.name !== candidate && entry.status !== "dismissed")
-        .sort((a, b) => Number(isActiveCandidate(a)) - Number(isActiveCandidate(b)));
-    });
+        delete state.item.promotionOwner;
+        state.item.status = "promoted";
+        this.saveWargameState(state.legion, state.wargame, state.members);
+        published = true;
+        return state.wargame.candidates.filter(entry => entry.name !== candidate && entry.status !== "dismissed")
+          .sort((a, b) => Number(isActiveCandidate(a)) - Number(isActiveCandidate(b)));
+      });
+    } finally {
+      try {
+        if (!published) {
+          await this.withLegionLock(legionId, () => {
+            const state = this.getWargameStatus(legionId);
+            const current = state.wargame.candidates.find(entry => entry.name === candidate);
+            if (current?.promotionOwner?.claimId === claimId) {
+              delete current.promotionOwner;
+              saveWargame(legionId, state.wargame, home);
+            }
+          }).catch(() => undefined);
+        }
+      } finally {
+        activeLaunches.delete(claimId);
+      }
+    }
     const dismissed: string[] = [];
     const retained: { candidate: string; reason: string }[] = [];
     if (dismissOthers) {
       // A successful promotion must remain visible even if a dirty or leased checkout needs attention.
       for (const other of others) {
         try {
-          await this.dismissWargameCandidate({ legionId, candidate: other.name });
+          await this.dismissWargameCandidate({ legionId, candidate: other.name, afterPromoteCandidate: candidate });
           dismissed.push(other.name);
         } catch (error) {
           retained.push({ candidate: other.name, reason: error instanceof Error ? error.message : String(error) });
@@ -1699,7 +1791,9 @@ export class LegionEngine {
     // or an auth/trust intervention, even if it replaced the prompt during validation.
     if (prior?.status === "waiting_for_human") {
       if (prior.tier !== "inline_reply") throw refuse;
-      await resumeHumanTakeover({ taskId: prior.taskId, marshaiHome: home, expectedTier: "inline_reply" });
+      await resumeHumanTakeover({
+        taskId: prior.taskId, marshaiHome: home, expectedTier: "inline_reply", syncLegion: false,
+      });
     } else if (!prior && (member?.status === "waiting_for_human" || prompt?.waitingForHuman)) {
       if (!prompt?.waitingForHuman || prompt.tier !== "inline_reply") throw refuse;
     }
@@ -1707,7 +1801,7 @@ export class LegionEngine {
 
   private dagDispatchBlocked(node: LegionDagNode, member: LegionMember | undefined, legion: LegionRecord): boolean {
     const home = this.getHome();
-    if (member && (handoffInProgress(member) || blockedByHuman(member, home))) return true;
+    if (member && (handoffInProgress(member) || blockedByHuman(member, home, "dispatch", legion))) return true;
     if (node.taskId && getHumanTakeover(node.taskId, home)?.status === "waiting_for_human") return true;
     // Restart recovery may have a reserved checkout but no task or member metadata yet.
     if (node.taskId && node.workspace && node.workspace !== "inherit") {
@@ -1790,6 +1884,7 @@ export class LegionEngine {
     const byId = new Map(order.map(node => [node.id, node]));
     const members = new Map(loadMembers(legionId, home).map(member => [member.name, member]));
     const ready: LegionDagNode[] = [];
+    const freshNodes = new Set<string>();
     const launches: DagDispatch[] = [];
     const events: LegionBoardEvent[] = [];
     const prompts = new Map<string, HumanInterventionTier>();
@@ -1831,6 +1926,59 @@ export class LegionEngine {
             continue;
           }
           observed = new Error("Worker killed before dispatch.");
+        }
+        if (node.status === "dispatching" && observed instanceof FinishedDagDispatch) {
+          delete node.dispatchOwner;
+          changed = true;
+          if (!loadTask(taskId, home)) {
+            node.status = "pending";
+            delete node.taskId;
+            delete node.dispatchedAt;
+            delete node.worktreeBaseCommit;
+            delete node.upstreamContext;
+            if (observed.reservedInBatch) {
+              node.attempt = Math.max(0, node.attempt - 1);
+            }
+            if (member && member.status !== "killed") {
+              if (observed.previousMember) {
+                const restored = structuredClone(observed.previousMember);
+                restored.taskIds = restored.taskIds.filter(id => id !== taskId);
+                if (restored.currentTaskId === taskId) delete restored.currentTaskId;
+                if (restored.lastTaskId === taskId) restored.lastTaskId = restored.taskIds.at(-1);
+                const hasHeldTakeover = activeMemberTakeovers(restored, home, legion).length > 0;
+                if ((restored.status === "working" && !restored.currentTaskId) ||
+                    (restored.status === "waiting_for_human" && !hasHeldTakeover)) {
+                  restored.status = hasHeldTakeover
+                    ? "waiting_for_human"
+                    : restored.sessionId ? "waiting" : "stopped";
+                }
+                restored.updatedAt = now;
+                members.set(member.name, restored);
+              } else {
+                const remainingIds = member.taskIds.filter(id => id !== taskId);
+                if (!remainingIds.length) {
+                  members.delete(member.name);
+                  for (const ch of legion.channels) {
+                    ch.members = ch.members.filter(name => name !== member.name);
+                  }
+                } else if (member.currentTaskId === taskId) {
+                  const prevId = remainingIds.at(-1);
+                  const prevTask = prevId ? loadTask(prevId, home) : null;
+                  member.taskIds = remainingIds;
+                  delete member.currentTaskId;
+                  member.lastTaskId = prevId;
+                  member.sessionId = prevTask?.sessionId;
+                  member.worktreePath = prevTask?.worktreePath;
+                  member.status = activeMemberTakeovers(member, home, legion).length
+                    ? "waiting_for_human"
+                    : prevTask?.sessionId ? "waiting" : "stopped";
+                  member.updatedAt = now;
+                }
+              }
+              membersChanged = true;
+            }
+          }
+          continue;
         }
         if (node.status === "dispatching" && (observed instanceof DeferredDagDispatch ||
             (observed instanceof WorktreeLeaseConflictError && observed.role === "human"))) {
@@ -1912,6 +2060,7 @@ export class LegionEngine {
       node.attempt++;
       node.dispatchedAt = now;
       node.upstreamContext = dagUpstreamContext(node, upstream);
+      freshNodes.add(node.id);
       ready.push(node);
       changed = true;
     }
@@ -1926,10 +2075,16 @@ export class LegionEngine {
     if (ready.length) {
       const { pid, startedAt } = captureCurrentProcessIdentity();
       for (const node of ready) {
+        const previousMember = members.get(node.memberName);
+        const previousSnapshot = previousMember ? structuredClone(previousMember) : undefined;
         const member = link(node);
         const claimId = crypto.randomUUID();
         node.dispatchOwner = { claimId, pid, pidStartedAt: startedAt, threadId };
-        launches.push({ legion, member, node, taskId: node.taskId!, claimId });
+        launches.push({
+          legion, member, node, taskId: node.taskId!, claimId,
+          reservedInBatch: freshNodes.has(node.id),
+          previousMember: previousSnapshot,
+        });
       }
       saveMembers(legionId, [...members.values()], home);
       this.touchLegion(legion);
@@ -1941,23 +2096,30 @@ export class LegionEngine {
     return { dag, launches, events, prompts };
   }
 
-  private async dispatchDagNode({ legion, member, node, taskId, claimId }: DagDispatch): Promise<TaskRecord | Error> {
+  private async dispatchDagNode(
+    { legion, member, node, taskId, claimId, reservedInBatch, previousMember }: DagDispatch
+  ): Promise<TaskRecord | Error> {
     const { legionId } = legion;
     const home = this.getHome();
     const updateClaim = (update: (current: LegionDagNode) => void) => this.withLegionLock(legionId, () => {
+      if (this.requireLegion(legionId).status !== "active") {
+        throw new FinishedDagDispatch(reservedInBatch, previousMember);
+      }
       const dag = this.getDagStatus(legionId);
       const current = dag.nodes.find(entry => entry.taskId === taskId);
       const reserved = loadMembers(legionId, home).find(entry => entry.name === member.name);
       if (current?.status !== "dispatching" || current.dispatchOwner?.claimId !== claimId ||
           current.dispatchOwner.pid !== process.pid || current.dispatchOwner.threadId !== threadId ||
-          reserved?.currentTaskId !== taskId ||
-          this.requireLegion(legionId).status !== "active") {
+          reserved?.currentTaskId !== taskId) {
         throw new Error(`Lost DAG dispatch claim for "${taskId}".`);
       }
       update(current);
       saveDag(legionId, dag, home);
     });
     try {
+      if (this.requireLegion(legionId).status !== "active") {
+        return new FinishedDagDispatch(reservedInBatch, previousMember);
+      }
       const worktree = member.workspaceMode !== "inherit";
       let baseRef = node.worktreeBaseCommit;
       if (worktree && !baseRef) {
@@ -1965,18 +2127,39 @@ export class LegionEngine {
         const target = path.join(assertSafeWorktreesRoot(home).root, taskId);
         if (fs.lstatSync(target, { throwIfNoEntry: false })) throw new Error(`Worktree destination already exists: ${target}`);
         baseRef = worktreeGit(member.cwd, ["rev-parse", "--verify", "HEAD^{commit}"]);
-        await updateClaim(current => { current.worktreeBaseCommit = baseRef; });
       }
-      const reserved = loadMembers(legionId, home).find(entry => entry.name === member.name);
-      if (this.dagDispatchBlocked(node, reserved, legion)) return new DeferredDagDispatch();
+      // Re-verify active Mission status, claim ownership, and human holds under lock
+      // immediately before launching any DAG worker (including inherited workspaces).
+      const preflight = await this.withLegionLock(legionId, () => {
+        const freshLegion = this.requireMission(legionId);
+        if (freshLegion.status !== "active") return { state: "finished" as const };
+        const dag = this.getDagStatus(legionId);
+        const current = dag.nodes.find(entry => entry.taskId === taskId);
+        const reserved = loadMembers(legionId, home).find(entry => entry.name === member.name);
+        if (current?.status !== "dispatching" || current.dispatchOwner?.claimId !== claimId ||
+            current.dispatchOwner.pid !== process.pid || current.dispatchOwner.threadId !== threadId ||
+            reserved?.currentTaskId !== taskId) {
+          return { state: "lost" as const };
+        }
+        if (this.dagDispatchBlocked(current, reserved, freshLegion)) return { state: "deferred" as const };
+        if (baseRef && !current.worktreeBaseCommit) {
+          current.worktreeBaseCommit = baseRef;
+          saveDag(legionId, dag, home);
+        }
+        return { state: "ready" as const, legion: freshLegion };
+      });
+      if (preflight.state === "finished") return new FinishedDagDispatch(reservedInBatch, previousMember);
+      if (preflight.state === "deferred") return new DeferredDagDispatch();
+      if (preflight.state === "lost") throw new Error(`Lost DAG dispatch claim for "${taskId}".`);
+      const activeLegion = preflight.legion;
       const task = await this.runner.run({
         taskId, cwd: member.cwd, executor: member.executor,
         model: node.model, effort: node.effort, sandbox: node.sandbox ?? "workspace-write",
         worktree, worktreeBranch: member.worktreeBranch, baseRef,
-        prompt: this.buildWorkerPrompt({ legion, member, brief: member.brief! }),
+        prompt: this.buildWorkerPrompt({ legion: activeLegion, member, brief: member.brief! }),
         waitMs: 0, timeoutMs: node.timeoutMs,
         legionContext: {
-          commander: this.getCommander?.() ?? legion.commander,
+          commander: this.getCommander?.() ?? activeLegion.commander,
           legionId, memberName: member.name, primaryChannel: "main",
           recoverWorktree: !!node.worktreeBaseCommit,
           onSupervisorReady: pid => updateClaim(current => {
@@ -2079,6 +2262,10 @@ export class LegionEngine {
       }
       const nextStatus: LegionMember["status"] =
         promptNotice ? "waiting_for_human" : task.status === "completed" && task.sessionId ? "waiting" : "stopped";
+      const consumedPendingHandoff =
+        current.status === "working" &&
+        current.pendingHandoff !== undefined &&
+        (!current.executor || task.executor === current.executor);
       const updated: LegionMember = {
         ...current,
         status: nextStatus,
@@ -2087,6 +2274,7 @@ export class LegionEngine {
         taskIds: current.taskIds.includes(task.taskId) ? current.taskIds : [...current.taskIds, task.taskId],
         sessionId: task.sessionId ?? current.sessionId,
         worktreePath: task.worktreePath ?? current.worktreePath,
+        ...(consumedPendingHandoff ? { pendingHandoff: undefined } : {}),
         updatedAt: now,
         lastSeenAt: now,
       };
@@ -2479,7 +2667,7 @@ export class LegionEngine {
   private async controlMember<T extends {
     task?: TaskRecord; takeover?: HumanTakeoverRecord; warning?: string;
   }>(
-    params: { legionId: string; name: string; continueRun?: boolean },
+    params: { legionId: string; name: string; continueRun?: boolean; targetTaskId?: string },
     action: "take_over" | "resume_takeover" | "steer",
     execute: (taskId: string, context: LegionRunContext, status: LegionRecord["status"]) => Promise<T>
   ): Promise<T & { member: LegionMember; message: LegionBoardMessage }> {
@@ -2496,6 +2684,11 @@ export class LegionEngine {
     const { taskId, channel, commander, status } = await this.withLegionLock(legionId, () => {
       const legion = this.requireMission(legionId);
       if (legion.status !== "active" && !(action === "resume_takeover" && params.continueRun === false)) {
+        if (action === "resume_takeover") {
+          throw new Error(
+            "Cannot run workers in a finished mission. Pass --no-continue (or continue_run=false) to release the takeover."
+          );
+        }
         throw new Error("Cannot run workers in a finished mission.");
       }
       const members = loadMembers(legionId, home);
@@ -2508,15 +2701,26 @@ export class LegionEngine {
         throw new Error("Member launch or handoff in progress.");
       }
       let taskId = member.currentTaskId ?? member.lastTaskId;
-      if (action === "resume_takeover") {
-        const [active, other] = activeMemberTakeovers(member, home, legion);
+      if (action === "take_over" && params.targetTaskId) {
+        if (member.currentTaskId !== params.targetTaskId &&
+            member.lastTaskId !== params.targetTaskId &&
+            !member.taskIds.includes(params.targetTaskId)) {
+          throw new Error(`Task "${params.targetTaskId}" does not belong to member "${name}".`);
+        }
+        taskId = params.targetTaskId;
+      } else if (action === "resume_takeover") {
+        const activeList = activeMemberTakeovers(member, home, legion);
+        const active = params.targetTaskId
+          ? activeList.find(record => record.taskId === params.targetTaskId)
+          : activeList[0];
         if (!active) throw new Error(`No active takeover for "${name}".`);
+        const other = activeList.some(record => record.taskId !== active.taskId);
         if ((other || (member.currentTaskId && member.currentTaskId !== active.taskId)) && params.continueRun !== false) {
           throw new Error("Resolve outstanding takeovers without starting another run first.");
         }
         taskId = active.taskId;
       } else if (action === "steer") {
-        if (blockedByHuman(member, home)) throw new Error("Resume the human takeover before steering.");
+        if (blockedByHuman(member, home, "dispatch", legion)) throw new Error("Resume the human takeover before steering.");
         if (member.status !== "working" || !member.currentTaskId) {
           throw new Error("Steering requires a running member with a current task.");
         }
@@ -2627,13 +2831,85 @@ export class LegionEngine {
     }
   }
 
+  private findMissionMemberForTask(taskId: string): { legion: LegionRecord; member: LegionMember } | null {
+    const home = this.getHome();
+    const safeId = assertSafeTaskId(taskId);
+    const task = loadTask(safeId, home);
+    if (!task?.legionId) return null;
+    let legion: LegionRecord | null;
+    try {
+      legion = loadLegion(task.legionId, home);
+    } catch {
+      return null;
+    }
+    if (!legion || legion.kind === "wargame") return null;
+    const member = loadMembers(legion.legionId, home).find(
+      entry => entry.role !== "coordinator" && entry.status !== "killed" &&
+        (entry.currentTaskId === safeId || entry.lastTaskId === safeId || entry.taskIds.includes(safeId))
+    );
+    return member ? { legion, member } : null;
+  }
+
+  async takeOverTask(params: {
+    taskId: string; tier?: HumanInterventionTier; reason?: string; runner?: TaskRunner;
+  }): Promise<HumanTakeoverRecord | null> {
+    const found = this.findMissionMemberForTask(params.taskId);
+    if (!found || found.legion.status !== "active") return null;
+    const res = await this.controlMember(
+      { legionId: found.legion.legionId, name: found.member.name, targetTaskId: params.taskId },
+      "take_over",
+      async taskId => ({
+        takeover: await startHumanTakeover({
+          taskId, tier: params.tier ?? "deep_takeover", reason: params.reason,
+          marshaiHome: this.getHome(), runner: params.runner ?? this.runner, syncLegion: false,
+        }),
+      })
+    );
+    return res.takeover;
+  }
+
+  async resumeTaskTakeover(params: {
+    taskId: string; instruction?: string; runner?: TaskRunner; waitMs?: number; timeoutMs?: number;
+  }): Promise<Awaited<ReturnType<typeof resumeHumanTakeover>> | null> {
+    const found = this.findMissionMemberForTask(params.taskId);
+    if (!found) return null;
+    const home = this.getHome();
+    const continueRun = Boolean(params.runner);
+    if (found.legion.status === "finished" && !continueRun &&
+        !activeMemberTakeovers(found.member, home, found.legion).some(r => r.taskId === params.taskId)) {
+      return null;
+    }
+    const res = await this.controlMember(
+      { legionId: found.legion.legionId, name: found.member.name, continueRun, targetTaskId: params.taskId },
+      "resume_takeover",
+      (taskId, legionContext, status) => {
+        const task = loadTask(taskId, home);
+        if (!task || !ownsMemberTask(task, { legionId: found.legion.legionId, status })) {
+          throw new Error(`Task "${taskId}" does not belong to Legion "${found.legion.legionId}".`);
+        }
+        return resumeHumanTakeover({
+          expectedTier: status === "finished" ? "deep_takeover" : undefined,
+          taskId, instruction: params.instruction, waitMs: params.waitMs, timeoutMs: params.timeoutMs,
+          marshaiHome: home, runner: params.runner, legionContext, syncLegion: false,
+        });
+      }
+    );
+    return {
+      takeover: res.takeover,
+      gitStatus: res.gitStatus,
+      git_index_lock_detected: res.git_index_lock_detected,
+      ...(res.warning !== undefined ? { warning: res.warning } : {}),
+      ...(res.task ? { task: res.task } : {}),
+    };
+  }
+
   async takeOverMember(params: {
     legionId: string; name: string; tier?: HumanInterventionTier; reason?: string;
   }) {
     return this.controlMember(params, "take_over", async taskId => ({
       takeover: await startHumanTakeover({
         taskId, tier: params.tier ?? "deep_takeover", reason: params.reason,
-        marshaiHome: this.getHome(), runner: this.runner,
+        marshaiHome: this.getHome(), runner: this.runner, syncLegion: false,
       }),
     }));
   }
@@ -2651,6 +2927,7 @@ export class LegionEngine {
         expectedTier: status === "finished" ? "deep_takeover" : undefined,
         taskId, instruction: params.instruction, waitMs: params.waitMs ?? 0, timeoutMs: params.timeoutMs,
         marshaiHome: home, runner: params.continueRun === false ? undefined : this.runner, legionContext,
+        syncLegion: false,
       });
     });
   }
@@ -2700,7 +2977,7 @@ export class LegionEngine {
       if (current.status === "killed") {
         throw new Error(`Cannot switch model for killed member "${params.name}".`);
       }
-      if (blockedByHuman(current, home, "switch")) {
+      if (blockedByHuman(current, home, "switch", legion)) {
         throw new Error("Resume the human takeover before switching models.");
       }
       if (current.status === "working" || handoffInProgress(current)) {
@@ -3185,7 +3462,7 @@ export class LegionEngine {
           node => node.id === member.dagNodeId
         )?.status !== "completed") return;
         try {
-          if (handoffInProgress(member) || blockedByHuman(member, home, "wake")) return;
+          if (handoffInProgress(member) || blockedByHuman(member, home, "wake", freshLegion)) return;
         } catch (err) {
           console.error(`[marshai-legion] cannot verify worktree lease for @${targetName}: ${String(err)}`);
           return;
@@ -3301,7 +3578,23 @@ export class LegionEngine {
         const freshMembers = loadMembers(legion.legionId, home);
         const observed = observeWorkerLaunch(freshMembers, targetName, reservationId, task!.taskId);
         if (!observed) return false;
-        if (observed.linked) return true;
+        if (observed.linked) {
+          if (
+            consumedHandoff &&
+            observed.member.pendingHandoff !== undefined &&
+            observed.member.pendingHandoff === member.pendingHandoff &&
+            observed.member.reservationId === reservationId &&
+            (!observed.member.executor || task!.executor === observed.member.executor)
+          ) {
+            freshMembers[observed.index] = {
+              ...observed.member,
+              pendingHandoff: undefined,
+              updatedAt: now,
+            };
+            saveMembers(legion.legionId, freshMembers, home);
+          }
+          return true;
+        }
         const current = observed.member;
         freshMembers[observed.index] = {
           ...current,
@@ -3390,15 +3683,16 @@ export class LegionEngine {
     }
   ): void {
     this.stopStallMonitor(legionId);
-    const intervalMs = Math.max(50, options?.intervalMs ?? 60_000);
+    const rawInterval = options?.intervalMs ?? 60_000;
+    const intervalMs = Number.isFinite(rawInterval) ? Math.max(50, rawInterval) : 60_000;
     const seen = new Set<string>();
     const alertKey = (finding: LegionStallFinding) =>
       `${finding.kind}:${finding.member ?? ""}:${finding.seq ?? ""}`;
     let inFlight = false;
-    let timer!: NodeJS.Timeout;
+    let stop!: () => void;
 
     const tick = async () => {
-      if (inFlight || this.stallMonitors.get(legionId) !== timer) return;
+      if (inFlight || this.stallMonitors.get(legionId) !== stop) return;
       inFlight = true;
       try {
         const home = this.getHome();
@@ -3414,7 +3708,7 @@ export class LegionEngine {
           if (key.startsWith("silent_working:") && !active.has(key)) seen.delete(key);
         }
         for (const finding of stalls) {
-          if (this.stallMonitors.get(legionId) !== timer) return;
+          if (this.stallMonitors.get(legionId) !== stop) return;
           const key = alertKey(finding);
           if (seen.has(key)) continue;
           seen.add(key);
@@ -3444,17 +3738,16 @@ export class LegionEngine {
       }
     };
 
-    timer = setInterval(() => {
+    stop = scheduleInterval(() => {
       void tick();
-    }, intervalMs);
-    timer.unref();
-    this.stallMonitors.set(legionId, timer);
+    }, intervalMs, { ref: false });
+    this.stallMonitors.set(legionId, stop);
   }
 
   stopStallMonitor(legionId: string): void {
     const existing = this.stallMonitors.get(legionId);
     if (existing) {
-      clearInterval(existing);
+      existing();
       this.stallMonitors.delete(legionId);
     }
   }
@@ -3476,6 +3769,10 @@ export class LegionEngine {
       legionId,
       () => {
         const legion = this.requireMission(legionId);
+        if (legion.status === "finished") {
+          this.stopStallMonitor(legionId);
+          return legion;
+        }
         const now = new Date().toISOString();
         const members = loadMembers(legionId, home);
         const next: LegionRecord = {

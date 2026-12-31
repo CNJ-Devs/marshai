@@ -6,10 +6,13 @@ import { loadTask } from "../store.js";
 import type { TaskRecord } from "../types.js";
 import { assertSafeTaskId } from "../ui/safe-fs.js";
 import { computeCombinedWorktreeDiff, validateManagedWorktree, worktreeGit } from "../worktree.js";
+import { isQuotaErrorText, quotaHit } from "./quota.js";
 import type {
   LegionBoardMessage, LegionRecord, WargameCandidateRecord, WargameMatrix, WargameMatrixRow, WargameRecord,
   WargameVerdict, WargameVerdictSummary,
 } from "./types.js";
+
+export { isQuotaErrorText, quotaHit };
 
 const profile = z.object({
   executor: z.string().trim().min(1).optional(),
@@ -30,6 +33,10 @@ export const WargameConfigSchema = z.object({
 });
 
 const taskId = z.string().refine(value => assertSafeTaskId(value) === value);
+const owner = z.object({
+  claimId: z.string().min(1), pid: z.number().int().positive(),
+  pidStartedAt: z.string().optional(), threadId: z.number().int().optional(),
+});
 const candidate = profile.extend({
   expectedProfileScope: z.string().regex(/^[a-f0-9]{64}$/).optional(),
   executor: z.string().min(1),
@@ -39,10 +46,8 @@ const candidate = profile.extend({
   status: z.enum(["queued", "dispatching", "running", "completed", "failed", "cancelled", "timed_out", "promoted", "dismissed"]),
   worktreeTaskId: taskId.optional(),
   taskId: taskId.optional(),
-  dispatchOwner: z.object({
-    claimId: z.string().min(1), pid: z.number().int().positive(),
-    pidStartedAt: z.string().optional(), threadId: z.number().int().optional(),
-  }).optional(),
+  dispatchOwner: owner.optional(),
+  promotionOwner: owner.optional(),
   revision: z.object({ parentTaskId: taskId, feedback: z.string().min(1), requestedAt: z.string() }).optional(),
   launchFailed: z.boolean().optional(),
 });
@@ -120,18 +125,67 @@ export function candidateWorktree(
   return dir;
 }
 
-export function quotaHit(task: TaskRecord): boolean {
-  const messages = [task.error, ...(task.result?.blockers ?? [])];
-  if (task.status !== "completed" || (task.result && task.result.status !== "completed")) {
-    messages.push(task.result?.summary, task.rawLastMessage);
-  }
-  return messages.some(text => text && /\b429\b|quota|rate[ _-]?limit|resource[ _-]?exhausted|too many requests|usage limit/i.test(text));
-}
-
 export function verdictSummary(verdict: WargameVerdict | null): WargameVerdictSummary | undefined {
   if (!verdict) return undefined;
   const { judges, rankings, ...summary } = verdict;
   return summary;
+}
+
+export function reconcileVerdictStaleness(
+  legion: LegionRecord,
+  wargame: WargameRecord,
+  verdict: WargameVerdict | null,
+  home: string
+): WargameVerdict | null {
+  if (!verdict || verdict.stale_snapshot) return verdict;
+  const byName = new Map(wargame.candidates.map(item => [item.name, item]));
+  const winnerPromoted = Boolean(verdict.winner && byName.get(verdict.winner)?.status === "promoted");
+  if (verdict.winner) {
+    const winner = byName.get(verdict.winner);
+    if (!winner || winner.status === "dismissed") {
+      return { ...verdict, stale_snapshot: true };
+    }
+  }
+  const judged = new Map<string, { snapshotHead: string; snapshotTree: string }>();
+  for (const judge of verdict.judges) {
+    for (const entry of judge.blind_order) {
+      if (!judged.has(entry.candidate)) {
+        judged.set(entry.candidate, {
+          snapshotHead: entry.snapshotHead,
+          snapshotTree: entry.snapshotTree,
+        });
+      }
+    }
+  }
+  for (const [name, expected] of judged) {
+    const item = byName.get(name);
+    if (!item) return { ...verdict, stale_snapshot: true };
+    if (item.status === "dismissed") {
+      // Dismissing losing candidates after promoting the judged winner preserves the winning verdict.
+      if (winnerPromoted && name !== verdict.winner) continue;
+      return { ...verdict, stale_snapshot: true };
+    }
+    if (item.revision || item.status === "queued" || isActiveCandidate(item)) {
+      return { ...verdict, stale_snapshot: true };
+    }
+    const task = item.taskId ? loadTask(item.taskId, home) : null;
+    let dir: string;
+    try {
+      dir = candidateWorktree(item, task, legion, home);
+    } catch {
+      if (item.status === "promoted") continue;
+      return { ...verdict, stale_snapshot: true };
+    }
+    try {
+      const [head, tree] = worktreeGit(dir, ["rev-parse", "HEAD", "HEAD^{tree}"]).split("\n");
+      if (head !== expected.snapshotHead || tree !== expected.snapshotTree) {
+        return { ...verdict, stale_snapshot: true };
+      }
+    } catch {
+      return { ...verdict, stale_snapshot: true };
+    }
+  }
+  return verdict;
 }
 
 export function buildMatrix(

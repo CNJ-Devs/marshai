@@ -1304,15 +1304,17 @@ Use --no-continue to release the checkout without launching an executor.`;
       return;
     }
     const runner = new TaskRunner({ supervision: "dispatch" });
+    const engine = new LegionEngine({ runner });
     if (action === "resume") {
       if (!id || values.reason !== undefined) throw new Error(usage);
       const rawWait = values["wait-ms"];
       if (rawWait !== undefined && !/^\d+$/.test(rawWait)) throw new Error("Invalid --wait-ms.");
-      const result = await resumeHumanTakeover({
+      const resumeOptions = {
         taskId: id, runner: values["no-continue"] ? undefined : runner,
         instruction: instruction.length ? instruction.join(" ") : undefined,
         waitMs: rawWait === undefined ? undefined : Number(rawWait),
-      });
+      };
+      const result = await engine.resumeTaskTakeover(resumeOptions) ?? await resumeHumanTakeover(resumeOptions);
       if (values.json) json({ ...result, task: result.task && formatCompactTaskOutcome(result.task, 0, false) });
       else {
         process.stdout.write(`Resumed ${id}.\n${result.gitStatus || "Working tree clean."}\n`);
@@ -1324,7 +1326,8 @@ Use --no-continue to release the checkout without launching an executor.`;
       return;
     }
     if (positionals.length !== 1) throw new Error(usage);
-    const record = await startHumanTakeover({ taskId: action, reason: values.reason, runner });
+    const startOptions = { taskId: action, reason: values.reason, runner };
+    const record = await engine.takeOverTask(startOptions) ?? await startHumanTakeover(startOptions);
     if (values.json) json(record);
     else show(record);
   } catch (err) {

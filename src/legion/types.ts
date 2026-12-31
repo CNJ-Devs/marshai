@@ -93,6 +93,7 @@ export interface WargameCandidateRecord extends WargameProfile {
   worktreeTaskId?: string;
   taskId?: string;
   dispatchOwner?: LegionDispatchOwner;
+  promotionOwner?: LegionDispatchOwner;
   revision?: { parentTaskId: string; feedback: string; requestedAt: string };
   launchFailed?: boolean;
 }
