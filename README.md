@@ -90,7 +90,7 @@ node dist/index.js setup --dry-run
 node dist/index.js setup
 ```
 
-`marshai setup` initializes `~/.config/marshai/config.json` (defaulting `strategy` to `"edd"`), detects installed hosts (**Antigravity**, **Codex CLI**, **Claude Code**, **Cursor**) and registers the stdio MCP server using absolute Node/entrypoint paths, links `~/.agents/skills/marshai` (plus `~/.claude/skills/marshai` when Claude Code is detected or targeted), syncs static strategy files into `<MARSHAI_HOME>/strategies/<name>/` while ensuring an isolated `<MARSHAI_HOME>/workspaces/<name>/`, and runs `doctor`.
+`marshai setup` initializes `~/.config/marshai/config.json` (defaulting `strategy` to `"edd"`), detects installed hosts (**Antigravity**, **Codex CLI**, **Claude Code**, **Cursor**, **OpenCode**) and registers the stdio MCP server using absolute Node/entrypoint paths, links `~/.agents/skills/marshai` (plus `~/.claude/skills/marshai` when Claude Code is detected or targeted), syncs static strategy files into `<MARSHAI_HOME>/strategies/<name>/` while ensuring an isolated `<MARSHAI_HOME>/workspaces/<name>/`, and runs `doctor`.
 
 Useful flags: `--host <antigravity,codex,claude,cursor,opencode>`, `--executor <profile>`, `--strategy <edd|custom|none>`, `--force`, `--json`, `--skip-mcp`, `--skip-skill`, `--skip-strategy`, `--skip-doctor`.
 
@@ -110,6 +110,7 @@ MarshAI follows a **Universal MCP + Thin Platform Plugin Shell** family model (`
 | **Claude Code** | [`plugins/claude/`](./plugins/claude/) | `.claude-plugin/plugin.json`, `.mcp.json` | `claude` |
 | **OpenCode** | [`plugins/opencode/`](./plugins/opencode/) | `package.json`, `opencode.json`, `.opencode/skills/` | `opencode` |
 | **Cursor** | [`plugins/cursor/`](./plugins/cursor/) | `.cursor-plugin/plugin.json`, `mcp.json` | `cursor` |
+| **VS Code / Cursor / Windsurf** | [`plugins/vscode-extension/`](./plugins/vscode-extension/) | `package.json` (Activity Bar dashboard extension) | auto (`vscode`/`cursor`/`windsurf`) |
 
 All shells stay single-source-of-truth synced from `skills/marshai/`, `assets/icon-dark.svg`, and `package.json` via `pnpm sync:plugins`.
 
@@ -127,6 +128,7 @@ For the Codex Desktop sidebar, run `marshai setup --host codex --plugin` with a 
         MarshAI MCP Server (stdio)
         ├── marshai_list / marshai_run / marshai_status
         ├── marshai_resume / marshai_review / marshai_cancel
+        ├── marshai_dashboard / marshai_mission / marshai_wargame / marshai_board
         └── Swappable Adapter Layer (config.json)
               ├── codex        codex exec / exec resume / read-only exec
               ├── claude       claude -p / --resume / --json-schema
@@ -263,13 +265,14 @@ marshai [serve] [--dashboard-only]        # Start stdio MCP server (default)
 marshai ui [--port <n>] [--open] [--interactive]  # Loopback dashboard, read-only by default. --interactive enables Legion actions.
 marshai setup [options]                  # Init config, register host MCPs, link skill, and run doctor
 marshai init [--force] [--executor <p>]  # Create ~/.config/marshai/config.json
-marshai doctor                           # Check runtime, config, and executor CLI auth/install status (`ready` / `needs_auth` / `unavailable`)
+marshai doctor [--sign-in <profile>]     # Check runtime, config, and executor CLI auth/install status (`ready` / `needs_auth` / `unavailable`), or sign in to an isolated profile
 marshai wait <task_id...> [--any]        # Wait without polling via fs.watch and print compact JSON on completion (unlimited by default; pass --timeout-ms to cap)
 marshai steer <task_id> <instruction> [--wait-ms <ms>] [--timeout-ms <ms>]  # Redirect a running task in its checkout
 marshai takeover <task_id> [--reason <text>]  # Pause for human edits and reserve the managed checkout
 marshai takeover status [task_id]         # Inspect one takeover or list active holds
 marshai takeover resume <task_id> [instruction] [--no-continue]  # Use --no-continue to release without relaunching
 marshai legion wait <legion_id> [--since <seq>] [--channel <name>] [--mentions-only] [--mention <member>] [--timeout-ms <ms>]
+marshai hook <antigravity|codex|claude|cursor>  # Evaluate a host lifecycle hook payload from stdin
 marshai config show                      # Print active configuration
 marshai config set-default <profile>     # Switch defaultExecutor profile
 marshai config set-timeout <ms>          # Set defaultTimeoutMs (0 = unlimited, or >= 1000)

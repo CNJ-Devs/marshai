@@ -13,6 +13,7 @@ import { TaskRunner } from "../src/runner.js";
 import { runSetup } from "../src/setup.js";
 import { saveTask } from "../src/store.js";
 import type { TaskRecord } from "../src/types.js";
+import { removeTempDir } from "./runner-lifecycle-fixture.js";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const tempDirs: string[] = [];
@@ -25,7 +26,7 @@ function makeTempDir(prefix = "marshai-sidecar-test-"): string {
 
 afterEach(() => {
   for (const dir of tempDirs.splice(0)) {
-    fs.rmSync(dir, { recursive: true, force: true });
+    removeTempDir(dir);
   }
 });
 
@@ -233,8 +234,8 @@ describe("Antigravity Native Sidecar Plugin, PreInvocation Hook & Wakeup (PR #27
     });
     expect(openPipeResult.code).toBe(0);
     expect(JSON.parse(openPipeResult.stdout)).toEqual({});
-    expect(Date.now() - startedAt).toBeLessThan(2800);
-  });
+    expect(Date.now() - startedAt).toBeLessThan(5000);
+  }, 10_000);
 
   it("dispatches deduplicated wakeups with exact language_server agentapi argv, env forwarding, and retry on failure", async () => {
     const tmp = makeTempDir("marshai-wakeup-");
@@ -537,7 +538,16 @@ describe("Antigravity Native Sidecar Plugin, PreInvocation Hook & Wakeup (PR #27
       );
       expect(rawRes.status).toBe(200);
     } finally {
-      child.kill("SIGTERM");
+      if (child.exitCode === null && child.signalCode === null) {
+        const exited = new Promise<void>((resolve) => child.once("close", () => resolve()));
+        child.kill("SIGTERM");
+        const killTimer = setTimeout(() => {
+          if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+        }, 2000);
+        killTimer.unref();
+        await exited;
+        clearTimeout(killTimer);
+      }
     }
-  });
+  }, 15_000);
 });

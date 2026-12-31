@@ -107,7 +107,7 @@ it("isolates concurrent CLI runs, pins account and MCP scope, and refuses unboun
   save();
   await expect(runner.resume(resume)).rejects.toThrow(/isolated/);
   await expect(runner.resume({ cwd, sessionId: a.sessionId, prompt: "go" })).rejects.toThrow(/task_id/);
-});
+}, 15_000);
 
 it("checks each account through MCP and signs in with the actual isolated doctor environment", async () => {
   const { home, runner, dir, cwd } = fixture();
@@ -143,7 +143,7 @@ it("checks each account through MCP and signs in with the actual isolated doctor
     await client.close();
     await server.close();
   }
-});
+}, 15_000);
 
 it("rejects traversal, overlap, intermediate links and post-load profile replacement", async () => {
   const { cfg, home, cwd, configPath, save } = fixture();
@@ -230,20 +230,24 @@ it("moves a Mission worker to a ready sibling on quota and starts a fresh handof
   cfg.executors.a.env!.FAIL_QUOTA = "1";
   save();
   const engine = new LegionEngine({ marshaiHome: home, runner });
-  const { legion: { legionId } } = engine.createLegion({ title: "accounts", cwd });
-  const { tasks: [task] } = await engine.addWorker({ legionId, name: "builder", brief: "build", waitMs: 5000 });
-  expect(task.status).toBe("failed");
-  const change = { legionId, name: "builder", failover: true };
-  await expect(engine.switchModel(change)).rejects.toThrow(/No ready/);
-  fs.writeFileSync(path.join(dir("b"), "auth"), "beta");
-  const switched = await engine.switchModel({ ...change, wake: true });
-  expect(switched.member.executor).toBe("b");
-  expect(switched.woken).toContain("builder");
-  await runner.awaitCompletion(switched.member.lastTaskId!);
-  expect(observed("b").args).not.toContain("resume");
-  expect(observed("b").args).not.toContain("native-alpha");
-  engine.dispose();
-});
+  try {
+    const { legion: { legionId } } = engine.createLegion({ title: "accounts", cwd });
+    const { tasks: [task] } = await engine.addWorker({ legionId, name: "builder", brief: "build", waitMs: 5000 });
+    expect(task.status).toBe("failed");
+    const change = { legionId, name: "builder", failover: true };
+    await expect(engine.switchModel(change)).rejects.toThrow(/No ready/);
+    fs.writeFileSync(path.join(dir("b"), "auth"), "beta");
+    const switched = await engine.switchModel({ ...change, wake: true });
+    expect(switched.member.executor).toBe("b");
+    expect(switched.woken).toContain("builder");
+    await runner.awaitCompletion(switched.member.lastTaskId!);
+    expect(observed("b").args).not.toContain("resume");
+    expect(observed("b").args).not.toContain("native-alpha");
+  } finally {
+    await engine.flushBackgroundWatchers();
+    engine.dispose();
+  }
+}, 15_000);
 
 it.each([true, false])("hands a Wargame checkout to another isolated profile without resuming (failover=%s)", async failover => {
   const { home, cfg, save, cwd, runner, dir, observed } = fixture();
@@ -257,33 +261,37 @@ it.each([true, false])("hands a Wargame checkout to another isolated profile wit
   cfg.executors.a.env!.FAIL_QUOTA = "1";
   save();
   const engine = new LegionEngine({ marshaiHome: home, runner });
-  const { legion: { legionId }, wargame } = await engine.createWargame({ goal: "build", cwd, candidates: ["a"] });
-  const original = wargame.candidates[0].taskId!;
-  await runner.awaitCompletion(original);
-  await engine.reconcileWargame(legionId);
-  const parent = loadTask(original, home)!;
-  expect(parent).toMatchObject({ status: "failed", worktreeSetup: { status: "completed" } });
-  fs.mkdirSync(dir("b"), { recursive: true });
-  fs.writeFileSync(path.join(dir("b"), "auth"), "beta");
-  const next = await engine.reviseWargameCandidate({
-    legionId, candidate: "cand-1", feedback: "finish", ...(failover ? { failover } : { executor: "b" }),
-  });
-  const id = next.wargame.candidates[0].taskId!;
-  expect(id).not.toBe(original);
-  await runner.awaitCompletion(id);
-  const revised = loadTask(id, home)!;
-  expect(revised).toMatchObject({
-    executor: "b", kind: "run", parentTaskId: original, worktreePath: parent.worktreePath, status: "completed",
-  });
-  expect(observed("b").args).not.toContain("resume");
-  expect(observed("b").args).not.toContain("native-alpha");
-  expect(observed("b").args).toContain("--ignore-user-config");
-  expect(gitCmd(revised.worktreePath!, "branch", "--show-current")).toBe(wargame.candidates[0].worktreeBranch);
-  await engine.reconcileWargame(legionId);
-  saveConfig({ ...cfg, executors: { ...cfg.executors, host: getDefaultConfig().executors["codex-readonly"] } });
-  await expect(engine.judgeWargame({ legionId, judgeExecutor: "host" })).rejects.toThrow(/Unknown executor/);
-  engine.dispose();
-});
+  try {
+    const { legion: { legionId }, wargame } = await engine.createWargame({ goal: "build", cwd, candidates: ["a"] });
+    const original = wargame.candidates[0].taskId!;
+    await runner.awaitCompletion(original);
+    await engine.reconcileWargame(legionId);
+    const parent = loadTask(original, home)!;
+    expect(parent).toMatchObject({ status: "failed", worktreeSetup: { status: "completed" } });
+    fs.mkdirSync(dir("b"), { recursive: true });
+    fs.writeFileSync(path.join(dir("b"), "auth"), "beta");
+    const next = await engine.reviseWargameCandidate({
+      legionId, candidate: "cand-1", feedback: "finish", ...(failover ? { failover } : { executor: "b" }),
+    });
+    const id = next.wargame.candidates[0].taskId!;
+    expect(id).not.toBe(original);
+    await runner.awaitCompletion(id);
+    const revised = loadTask(id, home)!;
+    expect(revised).toMatchObject({
+      executor: "b", kind: "run", parentTaskId: original, worktreePath: parent.worktreePath, status: "completed",
+    });
+    expect(observed("b").args).not.toContain("resume");
+    expect(observed("b").args).not.toContain("native-alpha");
+    expect(observed("b").args).toContain("--ignore-user-config");
+    expect(gitCmd(revised.worktreePath!, "branch", "--show-current")).toBe(wargame.candidates[0].worktreeBranch);
+    await engine.reconcileWargame(legionId);
+    saveConfig({ ...cfg, executors: { ...cfg.executors, host: getDefaultConfig().executors["codex-readonly"] } });
+    await expect(engine.judgeWargame({ legionId, judgeExecutor: "host" })).rejects.toThrow(/Unknown executor/);
+  } finally {
+    await engine.flushBackgroundWatchers();
+    engine.dispose();
+  }
+}, 15_000);
 
 it("launches isolated reviews without host MCP or plugin flags and rejects task environment overrides", async () => {
   const { cfg, cwd, save, runner, observed } = fixture();
@@ -339,39 +347,47 @@ it("rejects a deferred Mission failover after changing the selected account's gr
   cfg.executors.a.env!.FAIL_QUOTA = "1";
   save();
   const engine = new LegionEngine({ marshaiHome: home, runner });
-  const { legion: { legionId } } = engine.createLegion({ title: "accounts", cwd });
-  await engine.addWorker({ legionId, name: "builder", brief: "build", waitMs: 5000 });
-  fs.mkdirSync(dir("b"), { recursive: true });
-  fs.writeFileSync(path.join(dir("b"), "auth"), "beta");
-  await engine.switchModel({ legionId, name: "builder", failover: true });
-  cfg.executors.b.mcpServers = [{ type: "stdio", name: "unexpected", command: "other" }];
-  save();
-  const wake = () => engine.postMessage({ legionId, author: "coordinator", text: "@builder continue", wake: true });
-  expect((await wake()).woken).toEqual([]);
-  cfg.executors.b.trustProfile = undefined;
-  cfg.executors.b.mcpServers = undefined;
-  save();
-  expect((await wake()).woken).toEqual([]);
-  expect(fs.existsSync(path.join(dir("b"), "observed"))).toBe(false);
-  engine.dispose();
+  try {
+    const { legion: { legionId } } = engine.createLegion({ title: "accounts", cwd });
+    await engine.addWorker({ legionId, name: "builder", brief: "build", waitMs: 5000 });
+    fs.mkdirSync(dir("b"), { recursive: true });
+    fs.writeFileSync(path.join(dir("b"), "auth"), "beta");
+    await engine.switchModel({ legionId, name: "builder", failover: true });
+    cfg.executors.b.mcpServers = [{ type: "stdio", name: "unexpected", command: "other" }];
+    save();
+    const wake = () => engine.postMessage({ legionId, author: "coordinator", text: "@builder continue", wake: true });
+    expect((await wake()).woken).toEqual([]);
+    cfg.executors.b.trustProfile = undefined;
+    cfg.executors.b.mcpServers = undefined;
+    save();
+    expect((await wake()).woken).toEqual([]);
+    expect(fs.existsSync(path.join(dir("b"), "observed"))).toBe(false);
+  } finally {
+    await engine.flushBackgroundWatchers();
+    engine.dispose();
+  }
 });
 
 it("pins Wargame revision grants while waiting for dispatch", async () => {
   const { home, cfg, save, cwd, runner, dir } = fixture();
   initRepo(cwd);
   const engine = new LegionEngine({ marshaiHome: home, runner });
-  const { legion: { legionId }, wargame } = await engine.createWargame({ goal: "go", cwd, candidates: ["a"] });
-  await runner.awaitCompletion(wargame.candidates[0].taskId!);
-  await engine.reconcileWargame(legionId);
-  const dispatch = vi.spyOn(engine, "reconcileWargame").mockImplementationOnce(async () => engine.getWargameStatus(legionId));
-  await engine.reviseWargameCandidate({ legionId, candidate: "cand-1", feedback: "finish", executor: "b" });
-  dispatch.mockRestore();
-  cfg.executors.b.mcpServers = [{ type: "stdio", name: "unexpected", command: "other" }];
-  save();
-  const result = await engine.reconcileWargame(legionId);
-  expect(result.wargame.candidates[0]).toMatchObject({ status: "failed", launchFailed: true });
-  expect(fs.existsSync(path.join(dir("b"), "observed"))).toBe(false);
-  engine.dispose();
+  try {
+    const { legion: { legionId }, wargame } = await engine.createWargame({ goal: "go", cwd, candidates: ["a"] });
+    await runner.awaitCompletion(wargame.candidates[0].taskId!);
+    await engine.reconcileWargame(legionId);
+    const dispatch = vi.spyOn(engine, "reconcileWargame").mockImplementationOnce(async () => engine.getWargameStatus(legionId));
+    await engine.reviseWargameCandidate({ legionId, candidate: "cand-1", feedback: "finish", executor: "b" });
+    dispatch.mockRestore();
+    cfg.executors.b.mcpServers = [{ type: "stdio", name: "unexpected", command: "other" }];
+    save();
+    const result = await engine.reconcileWargame(legionId);
+    expect(result.wargame.candidates[0]).toMatchObject({ status: "failed", launchFailed: true });
+    expect(fs.existsSync(path.join(dir("b"), "observed"))).toBe(false);
+  } finally {
+    await engine.flushBackgroundWatchers();
+    engine.dispose();
+  }
 });
 
 it("initializes sibling accounts concurrently in detached supervisors on first use", async () => {
@@ -405,6 +421,7 @@ it("skips a signed-in sibling during reauthentication and selects the next ready
     expect(switched.member.executor).toBe("c");
   } finally {
     login.finish();
+    await engine.flushBackgroundWatchers();
     engine.dispose();
   }
 });

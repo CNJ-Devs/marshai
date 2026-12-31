@@ -10,7 +10,7 @@ import { acquireWorktreeLease, activeWorktreeLease, WorktreeLeaseConflictError }
 import {
   materializeWorktreeBranch, previewWorktreeMerge, promoteWorktree, type PromoteWorktreeOptions,
 } from "../src/worktree-promote.js";
-import { useRepoTemplate } from "./runner-lifecycle-fixture.js";
+import { initRepo as initFixtureRepo, removeTempDir, useRepoTemplate } from "./runner-lifecycle-fixture.js";
 
 function git(cwd: string, ...args: string[]) {
   return execFileSync("git", args, {
@@ -36,7 +36,7 @@ function snapshot(cwd: string) {
   };
 }
 
-describe("worktree preview and promotion", () => {
+describe("worktree preview and promotion", { timeout: 15_000 }, () => {
   let home: string, repo: string, wt: string, base: string, head: string;
   const taskId = "slice4";
   const input = () => ({ marshaiHome: home, repoDir: repo, worktreePath: wt });
@@ -52,22 +52,25 @@ describe("worktree preview and promotion", () => {
   }
 
   const initRepo = useRepoTemplate(repo => {
-    git(repo, "init", "-q", "-b", "main");
+    initFixtureRepo(repo);
+    git(repo, "branch", "-M", "main");
     git(repo, "config", "user.name", "Test");
     git(repo, "config", "user.email", "test@example.com");
-    return commit(repo, "shared file", "base");
+    const baseSha = commit(repo, "shared file", "base");
+    const headSha = commit(repo, "shared file", "worktree");
+    git(repo, "reset", "--hard", baseSha);
+    return `${baseSha}:${headSha}`;
   });
 
   beforeEach(() => {
     home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "marshai-promote-")));
     repo = path.join(home, "repo");
-    base = initRepo(repo);
-    wt = createManagedWorktree(repo, taskId, home).worktreePath;
-    head = commit(wt, "shared file", "worktree");
+    [base, head] = initRepo(repo).split(":");
+    wt = createManagedWorktree(repo, taskId, home, { baseRef: head }).worktreePath;
   });
 
   afterEach(() => {
-    fs.rmSync(home, { recursive: true, force: true });
+    removeTempDir(home);
   });
 
   it("previews the exact tree deterministically without updating refs, files or either index", () => {

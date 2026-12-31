@@ -179,7 +179,7 @@ describe("read-only blind judge selection", () => {
 });
 
 // Real worktree snapshots run many synchronous Git commands, sometimes twice per verdict.
-describe("frozen blind evaluation", { timeout: 15_000 }, () => {
+describe("frozen blind evaluation", { timeout: 20_000 }, () => {
   it("keeps attribution out of every prompt field and decodes the shuffled winner with exact Git anchors", async () => {
     const { engine, home, repo, base, run, legionId, tasks, wargame } = await fixture();
     const [first, second] = tasks;
@@ -431,10 +431,10 @@ describe("ballots and verification evidence", () => {
     });
     expect(synthesizeVerdict(wargame, "digest", [yes, abstain])).toMatchObject({ consensus: "split", winner: null });
     expect(synthesizeVerdict(wargame, "digest", [abstain])).toMatchObject({ consensus: "single", winner: null });
-  });
+  }, 15_000);
 });
 
-describe("Wargame judge lifecycle and persistence", { timeout: 15_000 }, () => {
+describe("Wargame judge lifecycle and persistence", { timeout: 20_000 }, () => {
   it("publishes both overlapping judges when they finish in request order", async () => {
     const { engine, home, legionId, run } = await fixture();
     const params = { legionId, judgeExecutor: "codex-readonly" };

@@ -11,6 +11,7 @@ import { getDefaultConfig, loadConfig, saveConfig } from "../src/config.js";
 import { TaskRunner } from "../src/runner.js";
 import { createMarshaiServer } from "../src/server.js";
 import { loadTask } from "../src/store.js";
+import { removeTempDir } from "./runner-lifecycle-fixture.js";
 
 const result = {
   status: "completed", summary: "mock ACP result", changed_files: [], commands_run: [], blockers: [], next_steps: [],
@@ -125,7 +126,7 @@ function fixture(kind: "antigravity" | "custom", scenario: string, onPermissionR
   } });
   cleanups.push(async () => {
     await runner.shutdownAll();
-    fs.rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    removeTempDir(home);
   });
   return { home, cwd, runner, launches, extraArgs, configPath };
 }

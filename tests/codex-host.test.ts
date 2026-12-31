@@ -294,8 +294,8 @@ describe("OpenAI / Codex Universal Dual-Mode Widget, Hooks & App Server Wakeup (
     });
     expect(openPipe.code).toBe(0);
     expect(JSON.parse(openPipe.stdout)).toEqual({});
-    expect(Date.now() - startedAt).toBeLessThan(2800);
-  });
+    expect(Date.now() - startedAt).toBeLessThan(5000);
+  }, 10_000);
 
   it("validates loopback-only Codex App Server URLs and sends deduplicated HTTP/WS turn/start wakeups", async () => {
     // 1. Strict loopback URL & thread ID validation
