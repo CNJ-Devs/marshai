@@ -54,3 +54,11 @@ export {
   CursorAdapter,
   CustomAdapter,
 };
+export {
+  DEFAULT_DISCOVER_MODELS_TIMEOUT_MS,
+  discoverModelsForProfiles,
+  type DiscoveredModelsEntry,
+  type DiscoverModelsBatchResult,
+  type DiscoverModelsOptions,
+  type ListModelsFn,
+} from "./models.js";

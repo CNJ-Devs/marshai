@@ -1,4 +1,7 @@
 import { EventEmitter } from "node:events";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { PassThrough } from "node:stream";
 import type { ChildProcess } from "node:child_process";
 import { describe, expect, it } from "vitest";
@@ -69,16 +72,15 @@ describe("OpenCodeAdapter", () => {
     expect(rwSpec.command).toBe("opencode");
     expect(rwSpec.cwd).toBe("/repo");
     expect(rwSpec.stdin).toBeUndefined();
-    expect(rwSpec.args.slice(0, 10)).toEqual([
+    expect(rwSpec.args.slice(0, 9)).toEqual([
       "run",
       "--format",
       "json",
       "--agent",
       "build",
+      "--auto",
       "-m",
-      "openai/gpt-5",
-      "--variant",
-      "high",
+      "openai/gpt-5#high",
       "--",
     ]);
     expect(rwSpec.args.at(-1)).toContain("Implement feature X");
@@ -120,10 +122,9 @@ describe("OpenCodeAdapter", () => {
       "ses_opencode_123",
       "--agent",
       "build",
+      "--auto",
       "-m",
-      "openai/gpt-5",
-      "--variant",
-      "medium",
+      "openai/gpt-5#medium",
       "--",
       "Continue",
     ]);
@@ -269,5 +270,178 @@ describe("OpenCodeAdapter", () => {
     const unauthRes = await unauth.healthcheck({ ...profile, env: clearedEnv });
     expect(unauthRes.status).toBe("needs_auth");
     expect(unauthRes.available).toBe(false);
+
+    // OpenCode v2 negative/empty/header-only outputs must fall through to models/needs_auth (never falsely ready).
+    for (const negativeAuthStdout of [
+      "No authenticated integrations\n",
+      "No credentials found\n",
+      "No credentials configured\n",
+      "No integrations found\n",
+      "No integrations configured\n",
+      "0 integrations\n",
+      "Credentials ~/.local/share/opencode/auth.json\n──────────\n",
+      "Authenticated integrations:\nProvider   Method\n─────────  ──────\n",
+    ]) {
+      const negAdapter = new OpenCodeAdapter(
+        makeFakeSpawn([
+          { exitCode: 0, stdout: "opencode v2.7.0\n" },
+          { exitCode: 0, stdout: negativeAuthStdout },
+          { exitCode: 0, stdout: "opencode/big-pickle\n" },
+        ])
+      );
+      const negRes = await negAdapter.healthcheck({ ...profile, env: clearedEnv });
+      expect(negRes.status, `stdout=${JSON.stringify(negativeAuthStdout)}`).toBe("needs_auth");
+      expect(negRes.available, `stdout=${JSON.stringify(negativeAuthStdout)}`).toBe(false);
+    }
+
+    const v2Authed = new OpenCodeAdapter(
+      makeFakeSpawn([
+        { exitCode: 0, stdout: "opencode v2.7.0\n" },
+        { exitCode: 0, stdout: "Authenticated integrations:\n  anthropic  API key\n" },
+      ])
+    );
+    const v2AuthedRes = await v2Authed.healthcheck({ ...profile, env: clearedEnv });
+    expect(v2AuthedRes).toMatchObject({
+      status: "ready",
+      available: true,
+      version: "opencode v2.7.0",
+    });
+  });
+
+  it("supports OpenCode v1 (--variant) and v2 (--auto, --standalone, #variant, inheritSandbox) via probed CLI help", async () => {
+    const dir = fs.realpathSync.native(
+      fs.mkdtempSync(path.join(os.tmpdir(), "marshai-opencode-v1v2-"))
+    );
+    try {
+      const v1Bin = path.join(dir, "opencode-v1");
+      fs.writeFileSync(
+        v1Bin,
+        `#!${process.execPath}
+const args = process.argv.slice(2);
+if (args[0] === "run" && args.includes("--help")) {
+  console.log("opencode run --format json --agent build --model provider/model --variant high");
+}
+`,
+        { mode: 0o755 }
+      );
+      const v1Spec = adapter.buildRunSpec(
+        { cwd: dir, prompt: "Run v1", effort: "high", useOutputSchema: false },
+        {
+          adapter: "opencode",
+          enabled: true,
+          command: v1Bin,
+          model: "openai/gpt-5",
+          sandbox: "workspace-write",
+          extraArgs: ["--variant", "low", "--share"],
+        },
+        paths
+      );
+      expect(v1Spec.args).toEqual([
+        "run",
+        "--format",
+        "json",
+        "--agent",
+        "build",
+        "-m",
+        "openai/gpt-5",
+        "--share",
+        "--variant",
+        "high",
+        "--",
+        "Run v1",
+      ]);
+
+      const v2Bin = path.join(dir, "opencode-v2");
+      const probeLog = path.join(dir, "models-probe.log");
+      fs.writeFileSync(
+        v2Bin,
+        `#!${process.execPath}
+const fs = require("node:fs");
+const args = process.argv.slice(2);
+if (args[0] === "--version") console.log("opencode v2.7.0");
+else if (args[0] === "run" && args.includes("--help")) {
+  console.log("opencode run --format json --agent build --model provider/model#variant --auto --standalone");
+} else if (args[0] === "models" && args.includes("--help")) {
+  console.log("opencode models --standalone");
+} else if (args[0] === "auth" && args[1] === "list") {
+  console.log("No authenticated integrations");
+} else if (args[0] === "models") {
+  fs.writeFileSync(${JSON.stringify(probeLog)}, JSON.stringify(args));
+  console.log("ollama/qwen3-coder");
+}
+`,
+        { mode: 0o755 }
+      );
+
+      const v2InheritSpec = adapter.buildResumeSpec(
+        { cwd: dir, sessionId: "ses_2", prompt: "Resume v2", useOutputSchema: false },
+        { adapter: "opencode", enabled: true, command: v2Bin, model: "openai/gpt-5" },
+        paths
+      );
+      expect(v2InheritSpec.args).not.toContain("--agent");
+      expect(v2InheritSpec.args).not.toContain("--auto");
+      expect(v2InheritSpec.args).toEqual([
+        "run",
+        "--format",
+        "json",
+        "-s",
+        "ses_2",
+        "-m",
+        "openai/gpt-5",
+        "--",
+        "Resume v2",
+      ]);
+
+      const v2IsolatedProfile: ExecutorProfileConfig = {
+        adapter: "opencode",
+        enabled: true,
+        command: v2Bin,
+        model: "openai/gpt-5",
+        sandbox: "workspace-write",
+        trustProfile: "isolated-app",
+        profileDir: path.join(dir, "iso"),
+      };
+      const prevHome = process.env.MARSHAI_HOME;
+      process.env.MARSHAI_HOME = dir;
+      try {
+        const v2IsoSpec = adapter.buildRunSpec(
+          { cwd: dir, prompt: "Iso v2", effort: "high", useOutputSchema: false },
+          v2IsolatedProfile,
+          paths
+        );
+        expect(v2IsoSpec.args).toContain("--auto");
+        expect(v2IsoSpec.args).toContain("--standalone");
+        expect(v2IsoSpec.args).toContain("openai/gpt-5#high");
+      } finally {
+        if (prevHome === undefined) delete process.env.MARSHAI_HOME;
+        else process.env.MARSHAI_HOME = prevHome;
+      }
+
+      const clearedEnv: Record<string, string> = {
+        OPENAI_API_KEY: "",
+        ANTHROPIC_API_KEY: "",
+        GEMINI_API_KEY: "",
+        GOOGLE_GENERATIVE_AI_API_KEY: "",
+        OPENROUTER_API_KEY: "",
+        OPENCODE_API_KEY: "",
+        DEEPSEEK_API_KEY: "",
+        GROQ_API_KEY: "",
+        XAI_API_KEY: "",
+        MISTRAL_API_KEY: "",
+        AZURE_OPENAI_API_KEY: "",
+        AWS_BEARER_TOKEN_BEDROCK: "",
+      };
+      const v2Health = await adapter.healthcheck({
+        adapter: "opencode",
+        enabled: true,
+        command: v2Bin,
+        env: clearedEnv,
+      });
+      expect(v2Health.status).toBe("ready");
+      expect(v2Health.message).toContain("ollama");
+      expect(JSON.parse(fs.readFileSync(probeLog, "utf8"))).toEqual(["models", "--standalone"]);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

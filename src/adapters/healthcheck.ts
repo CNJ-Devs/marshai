@@ -278,8 +278,12 @@ export async function isolatedHealth(profile: ExecutorProfileConfig): Promise<Ad
     prepareAccount(profile);
     const scope = accountScope(profile);
     const adapter = getBuiltinAdapter(isolationKind(profile));
+    const command =
+      profile.command === adapter.command && adapter.resolveCommand
+        ? undefined
+        : profile.command;
     const health = await adapter.checkHealth({
-      command: profile.command, env: profile.env, healthcheckArgs: profile.healthcheckArgs,
+      command, env: profile.env, healthcheckArgs: profile.healthcheckArgs,
     }, { isolation: isolationConfig(profile) });
     if (scope !== accountScope(profile)) throw new Error("Account changed during health check.");
     return health;

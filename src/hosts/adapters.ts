@@ -235,7 +235,12 @@ export const cursorHostAdapter: HostAdapter = {
       return clientHost === "cursor" ? 100 : false;
     }
     const name = clientNameLower(signals);
-    if (name.includes("cursor")) {
+    if (
+      name.includes("cursor") ||
+      name.includes("grok build") ||
+      name.includes("grok-build") ||
+      name.includes("grokbuild")
+    ) {
       return 100;
     }
     return envHostOf(signals) === "cursor" ? 90 : false;

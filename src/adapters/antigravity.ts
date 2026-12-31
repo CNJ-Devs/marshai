@@ -1,5 +1,14 @@
 import { antigravityAdapter } from "exogent/adapters";
-import { buildEnv, CliAdapter, splitExtras, takeOption, withEffort, type CliContext } from "./cli.js";
+import {
+  buildEnv,
+  CliAdapter,
+  splitExtras,
+  stripOptionBeforeTail,
+  takeOption,
+  takeToggle,
+  withEffort,
+  type CliContext,
+} from "./cli.js";
 import type {
   AdapterHealth,
   ExecutorProfileConfig,
@@ -134,9 +143,21 @@ export class AntigravityAdapter extends CliAdapter {
     const model = takeOption(args, "--model");
     const effort = takeOption(args, "--effort");
     const schema = takeOption(args, "--json-schema");
-    if (ctx.inheritSandbox) takeOption(args, "--mode");
+    const sandbox = takeToggle(args, "--sandbox");
+    if (ctx.inheritSandbox) {
+      takeOption(args, "--mode");
+    } else if (sandbox.length) {
+      const modeIndex = args.indexOf("--mode");
+      args.splice(modeIndex >= 0 ? modeIndex + 2 : 0, 0, "--sandbox");
+    }
     args.splice(args.indexOf("--output-format"), 0, ...resume);
-    const [extra, tail] = splitExtras(withEffort(ctx.extraArgs, effort));
+    // When Exogent elided --effort because the model embeds a matching tier suffix,
+    // drop any conflicting --effort flag from profile extraArgs before the terminator.
+    const baseExtra =
+      ctx.effort && effort.length === 0
+        ? stripOptionBeforeTail(ctx.extraArgs, "--effort")
+        : ctx.extraArgs;
+    const [extra, tail] = splitExtras(withEffort(baseExtra, effort));
     args.push(...schema, ...model, ...extra, "-p", prompt, ...tail);
     return { args };
   }

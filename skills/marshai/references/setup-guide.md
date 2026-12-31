@@ -111,9 +111,9 @@ codex mcp add marshai -- "$(which node)" /ABS/PATH/TO/marshai/dist/index.js
 claude mcp add -s user marshai -- "$(which node)" /ABS/PATH/TO/marshai/dist/index.js
 ```
 
-### Cursor / Cursor Agent CLI (`.cursor/mcp.json` or `~/.cursor/mcp.json`)
+### Cursor / Grok Build Agent CLI (`.cursor/mcp.json` or `~/.cursor/mcp.json`)
 
-Both Cursor IDE and `cursor-agent` read `.cursor/mcp.json` or `~/.cursor/mcp.json`:
+Cursor IDE, `cursor-agent`, and the `agent` alias read `.cursor/mcp.json` or `~/.cursor/mcp.json`:
 
 ```json
 {
@@ -149,7 +149,7 @@ Both Cursor IDE and `cursor-agent` read `.cursor/mcp.json` or `~/.cursor/mcp.jso
 
 ### Verify registration
 
-In the host, call `marshai_list` with `check_health: true` to confirm the connection and check which executors are ready. The registered server also provides these task tools:
+In the host, call `marshai_list` with `check_health: true` (and optionally `include_models: true` to query live CLI model catalogs) to confirm the connection and check which executors are ready. The registered server also provides these task tools:
 
 - `marshai_run` takes a repository path (`cwd`) and a task specification (`prompt`). Use `executor`, `model`, or `effort` to override profile defaults, `worktree` for an isolated checkout, and `wait_ms` to set the wait time.
 - `marshai_status` reports progress for a `task_id`. Use `marshai_resume` with that ID and a follow-up `prompt` to continue the session, or `marshai_cancel` to stop a running task.
@@ -197,13 +197,13 @@ If `node dist/index.js doctor` shows that a desired executor CLI is missing or u
 - **Authenticate**: Run `opencode auth login` (or configure provider API keys such as `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, or `OPENROUTER_API_KEY`).
 - **Verify**: `opencode --version`, `opencode auth list`, and `opencode models`.
 
-### Cursor Agent CLI (`cursor-agent`)
+### Cursor / Grok Build Agent CLI (`cursor-agent` / `agent`)
 - **Install**:
   ```bash
   curl https://cursor.com/install -fsS | bash
   ```
-- **Authenticate**: Run `cursor-agent login` (or set `CURSOR_API_KEY`).
-- **Verify**: `cursor-agent --version` and `cursor-agent status`.
+- **Authenticate**: Run `cursor-agent login` (or `agent login`), or set `CURSOR_API_KEY` / `GROK_BUILD_API_KEY`.
+- **Verify**: `cursor-agent --version` and `cursor-agent status` (or `agent --version` and `agent status`; MarshAI automatically falls back from `cursor-agent` to `agent` when only `agent` is on `PATH`).
 
 ---
 

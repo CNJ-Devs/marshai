@@ -1,5 +1,12 @@
 import { cursorAdapter } from "exogent/adapters";
-import { buildEnv, CliAdapter, takeOption, type CliContext } from "./cli.js";
+import {
+  buildEnv,
+  CliAdapter,
+  resolveAdapterCommand,
+  takeOption,
+  takeToggle,
+  type CliContext,
+} from "./cli.js";
 import type {
   AdapterHealth,
   ExecutorProfileConfig,
@@ -45,6 +52,31 @@ function extractAssistantMessageText(obj: Record<string, unknown>): string | und
   })).filter(Boolean).join("\n") || undefined;
 }
 
+const CURSOR_API_KEY_ENV_VARS = ["CURSOR_API_KEY", "GROK_BUILD_API_KEY"] as const;
+const CURSOR_NO_LOGIN_PATTERN =
+  /\b(?:not (?:logged in|authenticated)|(?:log ?in|sign in) required|please (?:run \/?login|log ?in|sign in))\b/i;
+const CURSOR_REJECTED_AUTH_PATTERN =
+  /\b(?:http\s*40[13]|401|403|invalid (?:api )?(?:key|token|credentials?)|api key (?:is )?(?:invalid|expired|revoked|rejected)|bad (?:api )?key|authentication failed|auth(?:entication)? (?:error|rejected|denied)|failed to authenticate|unauthorized|unauthenticated|forbidden|access denied|permission denied|not authorized|revoked|expired)\b/i;
+const CURSOR_AUTH_HINT =
+  "Not logged in; run 'cursor-agent login' (or 'agent login') or set CURSOR_API_KEY / GROK_BUILD_API_KEY";
+
+function findCursorApiKeyVar(env: NodeJS.ProcessEnv): string | undefined {
+  return CURSOR_API_KEY_ENV_VARS.find(
+    (key) => typeof env[key] === "string" && env[key]!.trim().length > 0
+  );
+}
+
+function isUnauthenticatedSessionOnly(text: string, stdout: string): boolean {
+  if (CURSOR_REJECTED_AUTH_PATTERN.test(text)) {
+    return false;
+  }
+  const payload = parseJsonRecord(stdout.trim());
+  if (payload && (payload.loggedIn === false || payload.authenticated === false)) {
+    return typeof payload.error !== "string" && typeof payload.code !== "string";
+  }
+  return CURSOR_NO_LOGIN_PATTERN.test(text);
+}
+
 export class CursorAdapter extends CliAdapter {
   readonly kind = "cursor" as const;
   constructor(spawnFn?: SpawnFn) {
@@ -53,23 +85,24 @@ export class CursorAdapter extends CliAdapter {
 
   async healthcheck(profile: ExecutorProfileConfig): Promise<AdapterHealth> {
     if (profile.trustProfile === "isolated-app") return isolatedHealth(profile);
-    const ver = await checkCliVersion(profile, ["--version"], this.spawnFn);
+    const env = buildEnv(profile);
+    const command = resolveAdapterCommand(
+      this.kind,
+      profile,
+      env,
+      this.spawnFn !== undefined
+    );
+    const ver = await checkCliVersion(
+      { ...profile, command },
+      ["--version"],
+      this.spawnFn
+    );
     if (ver.status === "unavailable") {
       return ver;
     }
 
-    const env = buildEnv(profile);
-    if (typeof env.CURSOR_API_KEY === "string" && env.CURSOR_API_KEY.trim()) {
-      return {
-        status: "ready",
-        available: true,
-        version: ver.version,
-        message: "Authenticated (CURSOR_API_KEY)",
-      };
-    }
-
     const probe = await runCliProbe(
-      profile.command,
+      command,
       ["status"],
       env,
       5000,
@@ -81,12 +114,44 @@ export class CursorAdapter extends CliAdapter {
       .map((l) => l.trim())
       .find((l) => l.length > 0 && !l.toLowerCase().startsWith("starting login"));
     const line = meaningfulLine ?? firstNonEmptyLine(combined);
+    const apiKeyVar = findCursorApiKeyVar(env);
+
+    // Explicit credential/key rejections must remain needs_auth even when an API key env var is set.
+    if (CURSOR_REJECTED_AUTH_PATTERN.test(combined)) {
+      return {
+        status: "needs_auth",
+        available: false,
+        version: ver.version,
+        message: line || CURSOR_AUTH_HINT,
+      };
+    }
+
+    if (isUnauthenticatedSessionOnly(combined, probe.stdout)) {
+      if (apiKeyVar) {
+        return {
+          status: "ready",
+          available: true,
+          version: ver.version,
+          message: `Authenticated (${apiKeyVar})`,
+        };
+      }
+      const msg =
+        line && !/^not logged in$/i.test(line)
+          ? line
+          : CURSOR_AUTH_HINT;
+      return {
+        status: "needs_auth",
+        available: false,
+        version: ver.version,
+        message: msg,
+      };
+    }
 
     if (isAuthFailureText(combined)) {
       const msg =
         line && !/^not logged in$/i.test(line)
           ? line
-          : "Not logged in; run 'cursor-agent login' or set CURSOR_API_KEY";
+          : CURSOR_AUTH_HINT;
       return {
         status: "needs_auth",
         available: false,
@@ -118,19 +183,20 @@ export class CursorAdapter extends CliAdapter {
       status: "needs_auth",
       available: false,
       version: ver.version,
-      message:
-        line || "Not logged in; run 'cursor-agent login' or set CURSOR_API_KEY",
+      message: line || CURSOR_AUTH_HINT,
     };
   }
 
   protected invocation(ctx: CliContext) {
     const native = cursorAdapter.buildInvocation(ctx);
     const args = native.args.slice(0, -2);
+    const trust = takeToggle(args, "--trust");
+    const force = takeToggle(args, "--force", "-f");
     const workspace = takeOption(args, "--workspace");
     const resume = takeOption(args, "--resume");
     const model = takeOption(args, "--model");
-    args.splice(args.indexOf("--output-format") + 2, 0, "--trust", ...workspace, ...resume);
-    if (ctx.sandbox !== "read-only") args.push("-f");
+    args.splice(args.indexOf("--output-format") + 2, 0, ...trust, ...workspace, ...resume);
+    if (ctx.sandbox !== "read-only") args.push(...force);
     args.push(...model, ...ctx.extraArgs, ...native.args.slice(-2));
     return { args };
   }

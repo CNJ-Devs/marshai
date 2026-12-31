@@ -30,6 +30,49 @@ export function takeOption(args: string[], name: string): string[] {
   return bound < 0 ? [] : [name, args.splice(bound, 1)[0].slice(prefix.length)];
 }
 
+export function takeToggle(args: string[], ...names: string[]): string[] {
+  const taken: string[] = [];
+  for (let i = 0; i < args.length; ) {
+    if (names.includes(args[i]!)) {
+      taken.push(...args.splice(i, 1));
+    } else {
+      i += 1;
+    }
+  }
+  return taken;
+}
+
+export function stripOptionBeforeTail(extra: readonly string[], flag: string): string[] {
+  const [before, tail] = splitExtras(extra);
+  const cleaned: string[] = [];
+  for (let i = 0; i < before.length; i += 1) {
+    const token = before[i]!;
+    if (token === flag) {
+      i += 1;
+      continue;
+    }
+    if (token.startsWith(`${flag}=`)) continue;
+    cleaned.push(token);
+  }
+  return [...cleaned, ...tail];
+}
+
+export function resolveAdapterCommand(
+  kind: Exclude<AdapterKind, "custom" | "acp">,
+  profile: ExecutorProfileConfig,
+  env: NodeJS.ProcessEnv,
+  skipProbe = false
+): string {
+  if (skipProbe) return profile.command;
+  const builtin = getBuiltinAdapter(kind);
+  if (!builtin.resolveCommand || profile.command !== builtin.command) {
+    return profile.command;
+  }
+  // Omit command so Exogent resolves its default binary/alias chain (e.g. cursor-agent -> agent)
+  // without overriding an explicit custom wrapper command.
+  return builtin.resolveCommand({ env: profile.env }, env);
+}
+
 export function withEffort(
   extra: readonly string[],
   override: string[],
@@ -109,6 +152,9 @@ export abstract class CliAdapter<Run extends RunRequest = RunRequest> implements
       prompt: appendStructuredSuffix(req.prompt, useSchema && !capabilities.outputSchema),
     };
     if (useSchema && capabilities.outputSchema) turn.outputSchema = TASK_RESULT_SCHEMA;
+    const env = buildEnv(profile);
+    const skipCliProbe = this.spawnFn !== undefined;
+    const command = resolveAdapterCommand(this.kind, profile, env, skipCliProbe);
     const invocation = this.invocation({
       cwd: req.cwd, turn, sessionId, ephemeral, effort, review,
       model: req.model ?? profile.model,
@@ -116,14 +162,21 @@ export abstract class CliAdapter<Run extends RunRequest = RunRequest> implements
       inheritSandbox: sessionId !== undefined && !req.sandbox && !profile.sandbox,
       skipGitRepoCheck: resolveFlag(req.skipGitRepoCheck, profile.skipGitRepoCheck, false),
       executorProfile: profile, extraArgs: profile.extraArgs ?? [],
-      profile: { antigravityCommand: "print", outputFormat: this.kind === "cursor" ? "stream-json" : "json" },
+      profile: {
+        command,
+        env: profile.env,
+        antigravityCommand: "print",
+        outputFormat: this.kind === "cursor" ? "stream-json" : "json",
+      },
+      probeEnv: env,
+      skipCliProbe,
       paths, request: req, isolated: profile.trustProfile === "isolated-app", mcpServers: profile.mcpServers ?? [],
       // Claude accepts inline JSON for --mcp-config. Never persist a mount in the task directory.
       writeJson: (name, value) => name === "mcp" ? JSON.stringify(value)
         : this.customSchemaPath ?? paths.schemaPath ?? ensureRuntimeSchemaFile(),
     });
     return {
-      command: profile.command, cwd: req.cwd, env: buildEnv(profile),
+      command, cwd: req.cwd, env,
       args: [...invocation.args],
       ...(invocation.stdin !== undefined && { stdin: invocation.stdin }),
     };

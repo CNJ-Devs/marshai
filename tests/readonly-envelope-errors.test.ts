@@ -498,6 +498,7 @@ describe("Issue #32 and sibling adapter error / read-only plan-mode reliability"
       adapter: "opencode",
       enabled: true,
       command: "opencode",
+      model: "openai/gpt-5",
       sandbox: "workspace-write",
       extraArgs: ["--variant", "high", "--variant=max", "--share"],
     };
@@ -506,9 +507,16 @@ describe("Issue #32 and sibling adapter error / read-only plan-mode reliability"
       ocProfile,
       dummyPaths
     );
-    expect(ocRun.args.filter((a) => a === "--variant" || a.startsWith("--variant="))).toEqual(["--variant"]);
-    expect(ocRun.args[ocRun.args.indexOf("--variant") + 1]).toBe("low");
+    expect(ocRun.args[ocRun.args.indexOf("-m") + 1]).toBe("openai/gpt-5#low");
+    expect(ocRun.args.filter((a) => a === "--variant" || a.startsWith("--variant="))).toEqual([]);
     expect(ocRun.args).toContain("--share");
+    expect(() =>
+      opencodeAdapter.buildRunSpec(
+        { cwd: "/repo", prompt: "Fix", effort: "low", useOutputSchema: false },
+        { ...ocProfile, model: undefined },
+        dummyPaths
+      )
+    ).toThrow(/OpenCode v2 requires --model provider\/model#variant/i);
   });
 
   it("preserves sandbox mode on resume across Antigravity, Claude, OpenCode, and Cursor", async () => {
@@ -723,7 +731,7 @@ describe("Issue #32 and sibling adapter error / read-only plan-mode reliability"
 
     const ocAdapter = new OpenCodeAdapter();
     const ocDashSpec = ocAdapter.buildRunSpec(
-      { cwd: "/repo", prompt: "Prompt body", effort: "low", useOutputSchema: false },
+      { cwd: "/repo", prompt: "Prompt body", model: "openai/gpt-5", effort: "low", useOutputSchema: false },
       {
         adapter: "opencode",
         enabled: true,
@@ -733,6 +741,7 @@ describe("Issue #32 and sibling adapter error / read-only plan-mode reliability"
       },
       dummyPaths
     );
+    expect(ocDashSpec.args[ocDashSpec.args.indexOf("-m") + 1]).toBe("openai/gpt-5#low");
     expect(ocDashSpec.args.filter((a) => a === "--")).toEqual(["--"]);
     expect(ocDashSpec.args.slice(-3)).toEqual(["--", "extra-pos", "Prompt body"]);
 

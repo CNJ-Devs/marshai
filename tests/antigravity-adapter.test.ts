@@ -1,3 +1,6 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { AntigravityAdapter } from "../src/adapters/antigravity.js";
 import type { ExecutorProfileConfig, TaskPaths } from "../src/types.js";
@@ -61,7 +64,8 @@ describe("AntigravityAdapter", () => {
       profileWithEnv,
       paths
     );
-    expect(rwSpec.args.slice(0, 2)).toEqual(["--mode", "accept-edits"]);
+    expect(rwSpec.args.slice(0, 3)).toEqual(["--mode", "auto", "--sandbox"]);
+    expect(rwSpec.args.filter((a) => a === "--sandbox")).toHaveLength(1);
     expect(rwSpec.env.ANTIGRAVITY_HOME).toBe("/tmp/agy-alt");
 
     const autoSpec = adapter.buildRunSpec(
@@ -70,6 +74,7 @@ describe("AntigravityAdapter", () => {
       paths
     );
     expect(autoSpec.args.slice(0, 2)).toEqual(["--mode", "auto"]);
+    expect(autoSpec.args).not.toContain("--sandbox");
     expect(autoSpec.args[autoSpec.args.indexOf("--effort") + 1]).toBe("max");
 
     const resumeSpec = adapter.buildResumeSpec(
@@ -95,6 +100,7 @@ describe("AntigravityAdapter", () => {
       paths
     );
     expect(reviewSpec.args.slice(0, 2)).toEqual(["--mode", "plan"]);
+    expect(reviewSpec.args).not.toContain("--sandbox");
     expect(reviewSpec.args.at(-1)).toContain('commit "deadbeef"');
     expect(reviewSpec.args.at(-1)).toContain("Report blocking defects in blockers");
     expect(reviewSpec.args.at(-1)).not.toContain("Objective Blocking Gate:");
@@ -144,5 +150,67 @@ describe("AntigravityAdapter", () => {
     expect(parsed.tokensUsed).toBe(12342);
     expect(parsed.result?.summary).toBe("AGY_OK");
     expect(parsed.error).toBeUndefined();
+  });
+
+  it("strips both --mode and --sandbox when resume inherits sandbox, handles embedded model tier suffixes, and fails fast if CLI lacks --sandbox", () => {
+    const inheritProfile: ExecutorProfileConfig = {
+      adapter: "antigravity",
+      enabled: true,
+      command: "nonexistent-agy-test-bin",
+      useOutputSchema: false,
+    };
+    const inheritSpec = adapter.buildResumeSpec(
+      { cwd: "/repo", sessionId: "conv-1", prompt: "Follow up" },
+      inheritProfile,
+      paths
+    );
+    expect(inheritSpec.args).not.toContain("--mode");
+    expect(inheritSpec.args).not.toContain("--sandbox");
+
+    const matchingTierSpec = adapter.buildRunSpec(
+      { cwd: "/repo", prompt: "Work", model: "gemini-3-pro-high", effort: "high", useOutputSchema: false },
+      { ...inheritProfile, extraArgs: ["--effort", "low", "--disable-slash-commands"] },
+      paths
+    );
+    expect(matchingTierSpec.args).not.toContain("--effort");
+    expect(matchingTierSpec.args).toContain("--disable-slash-commands");
+    expect(matchingTierSpec.args[matchingTierSpec.args.indexOf("--model") + 1]).toBe("gemini-3-pro-high");
+
+    expect(() =>
+      adapter.buildRunSpec(
+        { cwd: "/repo", prompt: "Work", model: "gemini-3-pro-high", effort: "low", useOutputSchema: false },
+        inheritProfile,
+        paths
+      )
+    ).toThrow(/conflicts with Antigravity model gemini-3-pro-high/i);
+
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "marshai-agy-nosandbox-"));
+    try {
+      const legacyBin = path.join(dir, "agy-legacy");
+      fs.writeFileSync(
+        legacyBin,
+        "#!/bin/sh\necho 'Usage of agy:\n  --mode  Execution mode (accept-edits, auto, plan)\n  --output-format  json'\n",
+        { mode: 0o755 }
+      );
+      const legacyProfile: ExecutorProfileConfig = {
+        adapter: "antigravity",
+        enabled: true,
+        command: legacyBin,
+        sandbox: "workspace-write",
+        useOutputSchema: false,
+      };
+      expect(() =>
+        adapter.buildRunSpec({ cwd: dir, prompt: "Edit" }, legacyProfile, paths)
+      ).toThrow(/does not support --sandbox/i);
+
+      const roSpec = adapter.buildRunSpec(
+        { cwd: dir, prompt: "Inspect", sandbox: "read-only" },
+        legacyProfile,
+        paths
+      );
+      expect(roSpec.args.slice(0, 2)).toEqual(["--mode", "plan"]);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

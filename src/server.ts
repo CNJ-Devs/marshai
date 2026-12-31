@@ -10,7 +10,11 @@ import {
 } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import { createCommanderSession } from "./commanders.js";
-import { getAdapter } from "./adapters/index.js";
+import {
+  discoverModelsForProfiles,
+  getAdapter,
+  type ListModelsFn,
+} from "./adapters/index.js";
 import {
   EffortLevelSchema,
   getConfigPath,
@@ -66,6 +70,7 @@ export interface MarshaiServerOptions {
   configPath?: string;
   runner?: TaskRunner;
   runtimeInfoFn?: () => ServerRuntimeInfo;
+  listModelsFn?: ListModelsFn;
   dashboardOnly?: boolean;
   hostRegistry?: HostAdapterRegistry;
   env?: NodeJS.ProcessEnv;
@@ -309,6 +314,7 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
     marshaiHome,
     configPath: resolvedConfigPath,
     runner,
+    listModelsFn: options.listModelsFn,
   });
 
   const prevOnClose = server.server.onclose;
@@ -361,16 +367,22 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
     {
       title: "List Executors",
       description:
-        "List configured MarshAI execution profiles (with roles, tags, model, effort), current routing policy, active strategy & workspace paths, default executor, and optional auth-aware CLI health checks.",
+        "List configured MarshAI execution profiles (with roles, tags, model, effort), current routing policy, active strategy & workspace paths, default executor, optional auth-aware CLI health checks, and optional dynamic CLI model discovery.",
       inputSchema: {
         check_health: z
           .boolean()
           .optional()
           .describe("Run auth-aware CLI health checks (ready / needs_auth / unavailable) for configured profiles."),
+        include_models: z
+          .boolean()
+          .optional()
+          .describe(
+            "Query live CLI model catalogs via Exogent (deduplicated per adapter/profile into discovered_models; omitted by default to avoid subprocess latency)."
+          ),
       },
       annotations: READ_ONLY_ANNOTATIONS,
     },
-    async ({ check_health }) => {
+    async ({ check_health, include_models }) => {
       try {
         const configPath = resolvedConfigPath ?? getConfigPath();
         const cfg = loadConfig(configPath, marshaiHome);
@@ -378,30 +390,45 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
           resolveActiveStrategy(cfg),
           marshaiHome
         );
-        const entries = await Promise.all(
-          Object.entries(cfg.executors).map(async ([name, profile]) => {
-            const adapter = getAdapter(profile.adapter);
-            const health = check_health
-              ? await adapter.healthcheck(profile)
-              : undefined;
-            return {
-              name,
-              is_default: name === cfg.defaultExecutor,
-              adapter: profile.adapter,
-              adapter_supported: adapter.supported,
-              ...(profile.trustProfile && { trust_profile: profile.trustProfile }),
-              enabled: profile.enabled,
-              command: profile.command,
-              sandbox: profile.sandbox,
-              model: profile.model,
-              effort: profile.effort,
-              role: profile.role,
-              tags: profile.tags,
-              description: profile.description,
-              ...(health ? { health } : {}),
-            };
-          })
-        );
+        const [entries, modelDiscovery] = await Promise.all([
+          Promise.all(
+            Object.entries(cfg.executors).map(async ([name, profile]) => {
+              const adapter = getAdapter(profile.adapter);
+              const health = check_health
+                ? await adapter.healthcheck(profile)
+                : undefined;
+              return {
+                name,
+                is_default: name === cfg.defaultExecutor,
+                adapter: profile.adapter,
+                adapter_supported: adapter.supported,
+                ...(profile.trustProfile && { trust_profile: profile.trustProfile }),
+                enabled: profile.enabled,
+                command: profile.command,
+                sandbox: profile.sandbox,
+                model: profile.model,
+                effort: profile.effort,
+                role: profile.role,
+                tags: profile.tags,
+                description: profile.description,
+                ...(health ? { health } : {}),
+              };
+            })
+          ),
+          include_models
+            ? discoverModelsForProfiles(cfg.executors, {
+                listModelsFn: options.listModelsFn,
+              })
+            : Promise.resolve(undefined),
+        ]);
+        const executorsPayload = modelDiscovery
+          ? entries.map((entry) => ({
+              ...entry,
+              ...(modelDiscovery.byExecutor[entry.name]
+                ? { models_key: modelDiscovery.byExecutor[entry.name] }
+                : {}),
+            }))
+          : entries;
         const session = runner.getSessionContext();
         const serverRuntime = getRuntimeInfo();
         const hostDescriptor = hostRegistry.describe(getHostSignals());
@@ -422,7 +449,10 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
           },
           policy: cfg.policy ?? null,
           strategy,
-          executors: entries,
+          executors: executorsPayload,
+          ...(modelDiscovery
+            ? { discovered_models: modelDiscovery.discovered }
+            : {}),
         });
       } catch (err) {
         return jsonTextResult(
@@ -435,8 +465,8 @@ export function createMarshaiServer(options: MarshaiServerOptions = {}): McpServ
 
   const effortOverride = EffortLevelSchema.optional().describe(
     `Reasoning effort override (${EffortLevelSchema.options.join(", ")}). ` +
-    "Codex rejects max. Claude Code and Antigravity reject ultra and persistent. " +
-    "OpenCode forwards --variant, Cursor ignores effort, and custom templates can use {{effort}}."
+    "Codex rejects max. Claude Code and Antigravity reject ultra and persistent (Antigravity elides --effort when the model ID embeds a matching tier suffix and rejects mismatches). " +
+    "OpenCode v2 encodes effort into --model provider/model#variant (requiring a model) while v1 forwards --variant; Cursor ignores effort; custom templates can use {{effort}}."
   );
   const marshaiRunInputSchema = {
     cwd: z.string().min(1).describe("Absolute path to the target repository or directory."),

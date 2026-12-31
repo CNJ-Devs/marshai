@@ -1,17 +1,66 @@
 import fs from "node:fs";
 import { createHash } from "node:crypto";
 import path from "node:path";
-import { getBuiltinAdapter } from "exogent/adapters";
+import { getBuiltinAdapter, resolveExecutablePath } from "exogent/adapters";
 import { createIsolatedSignInSpec, prepareIsolatedProfile } from "exogent/isolation";
 import { createSession } from "exogent/session";
 import type { ExecutorProfileConfig } from "./types.js";
 import { isolationConfig } from "./config.js";
 
+function isCursorOrGrokBuildAgentCommand(
+  command: string,
+  env?: Record<string, string>
+): boolean {
+  const candidates: string[] = [];
+  if (command.includes("/") || command.includes("\\")) {
+    candidates.push(command);
+  } else {
+    const resolved = resolveExecutablePath(
+      command,
+      env ? { ...process.env, ...env } : process.env
+    );
+    if (resolved) candidates.push(resolved);
+  }
+  for (const candidate of candidates) {
+    const paths = [candidate];
+    try {
+      const real = fs.realpathSync.native(candidate);
+      if (real !== candidate) paths.push(real);
+    } catch {
+      // Keep original path when realpath cannot resolve.
+    }
+    for (const p of paths) {
+      const normalized = p.replaceAll("\\", "/").toLowerCase();
+      const base = path.posix.basename(normalized).replace(/\.exe$/, "");
+      if (
+        base === "cursor-agent" ||
+        base === "cursor" ||
+        base === "grok-build" ||
+        base === "grokbuild" ||
+        /(?:^|\/)(?:cursor-agent|grok[- ]?build|grokbuild|cursor)(?:\.app)?(?:\/|$)/.test(
+          normalized
+        )
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 export function isolationKind(profile: ExecutorProfileConfig) {
   if (profile.adapter !== "acp") return profile.adapter;
   const command = path.basename(profile.command).toLowerCase().replace(/\.exe$/, "");
   if (command === "agy") return "antigravity";
-  if (command === "cursor-agent" || command === "cursor") return "cursor";
+  if (
+    command === "cursor-agent" ||
+    command === "cursor" ||
+    command === "grok-build" ||
+    command === "grokbuild" ||
+    (command === "agent" && isCursorOrGrokBuildAgentCommand(profile.command, profile.env))
+  ) {
+    return "cursor";
+  }
   if (command === "opencode" || command === "claude" || command === "codex") return command;
   return "custom";
 }
@@ -35,7 +84,12 @@ export function prepareIsolatedSignIn(profile: ExecutorProfileConfig) {
   const kind = isolationKind(profile);
   const config = isolationConfig(profile);
   prepareAccount(profile);
-  const spec = createIsolatedSignInSpec(kind, config, { command: profile.command, env: profile.env });
+  const adapter = getBuiltinAdapter(kind);
+  const command =
+    profile.command === adapter.command && adapter.resolveCommand
+      ? undefined
+      : profile.command;
+  const spec = createIsolatedSignInSpec(kind, config, { command, env: profile.env });
   const pending = path.join(config.profileDir, loginPending);
   fs.writeFileSync(pending, "", { flag: "wx", mode: 0o600 });
   return {
@@ -72,8 +126,13 @@ export function accountScope(profile: ExecutorProfileConfig, purpose: "session" 
 // its workspace, unmanaged-flag and MCP checks without submitting a turn or launching a child.
 export function checkIsolatedLaunch(profile: ExecutorProfileConfig, cwd: string): void {
   if (profile.trustProfile !== "isolated-app" || profile.adapter === "acp" || profile.executionMode === "session") return;
-  const session = createSession(getBuiltinAdapter(profile.adapter), {
-    cwd, profile: { command: profile.command, env: profile.env, extraArgs: profile.extraArgs },
+  const adapter = getBuiltinAdapter(profile.adapter);
+  const command =
+    profile.command === adapter.command && adapter.resolveCommand
+      ? undefined
+      : profile.command;
+  const session = createSession(adapter, {
+    cwd, profile: { command, env: profile.env, extraArgs: profile.extraArgs },
     options: { executionMode: "oneshot", trustProfile: "isolated-app", attachMcpServers: profile.mcpServers },
     isolation: isolationConfig(profile),
   });

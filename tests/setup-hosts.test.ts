@@ -33,6 +33,73 @@ describe("setup host detection, upgrades, and rollbacks", () => {
     expect(emptyReport.skills).toHaveLength(1);
     expect(emptyReport.skills[0]?.target).toBe(path.join(homeDir, ".agents", "skills", "marshai"));
 
+    // Unrelated generic `agent` binary on PATH must NOT falsely trigger Cursor host detection.
+    const unrelatedAgentBin = path.join(base, "bin-unrelated-agent");
+    fs.mkdirSync(unrelatedAgentBin, { recursive: true });
+    makeExecutable(path.join(unrelatedAgentBin, "agent"), "#!/bin/sh\n");
+    const unrelatedAgentReport = await runSetup({
+      homeDir,
+      packageRoot,
+      entrypoint,
+      nodePath: "/node",
+      env: { PATH: unrelatedAgentBin },
+      dryRun: true,
+      skipDoctor: true,
+      skipSkill: true,
+    });
+    expect(unrelatedAgentReport.ok).toBe(true);
+    expect(unrelatedAgentReport.hosts.find((h) => h.host === "cursor")).toMatchObject({
+      host: "cursor",
+      detected: false,
+      status: "not_detected",
+    });
+
+    // Auto-detect recognizes Grok Build / Cursor `agent` symlink resolving into cursor-agent even when `cursor` / `cursor-agent` aren't directly on PATH.
+    const agentSymlinkBin = path.join(base, "bin-agent-symlink");
+    const cursorAgentStore = path.join(base, "share", "cursor-agent", "versions", "2026.12.29");
+    fs.mkdirSync(agentSymlinkBin, { recursive: true });
+    fs.mkdirSync(cursorAgentStore, { recursive: true });
+    const realCursorAgent = path.join(cursorAgentStore, "cursor-agent");
+    makeExecutable(realCursorAgent, "#!/bin/sh\n");
+    fs.symlinkSync(realCursorAgent, path.join(agentSymlinkBin, "agent"));
+    const agentOnlyReport = await runSetup({
+      homeDir,
+      packageRoot,
+      entrypoint,
+      nodePath: "/node",
+      env: { PATH: agentSymlinkBin },
+      dryRun: true,
+      skipDoctor: true,
+      skipSkill: true,
+    });
+    expect(agentOnlyReport.ok).toBe(true);
+    expect(agentOnlyReport.hosts.find((h) => h.host === "cursor")).toMatchObject({
+      host: "cursor",
+      detected: true,
+      status: "would_create",
+    });
+
+    // Direct `grok-build` binary on PATH also triggers Cursor host detection.
+    const grokBuildBin = path.join(base, "bin-grok-build");
+    fs.mkdirSync(grokBuildBin, { recursive: true });
+    makeExecutable(path.join(grokBuildBin, "grok-build"), "#!/bin/sh\n");
+    const grokBuildReport = await runSetup({
+      homeDir,
+      packageRoot,
+      entrypoint,
+      nodePath: "/node",
+      env: { PATH: grokBuildBin },
+      dryRun: true,
+      skipDoctor: true,
+      skipSkill: true,
+    });
+    expect(grokBuildReport.ok).toBe(true);
+    expect(grokBuildReport.hosts.find((h) => h.host === "cursor")).toMatchObject({
+      host: "cursor",
+      detected: true,
+      status: "would_create",
+    });
+
     // Explicit --host codex fails when codex is missing
     const explicitMissing = await runSetup({
       homeDir,

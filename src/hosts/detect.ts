@@ -60,8 +60,17 @@ export function detectEnvHost(env: NodeJS.ProcessEnv = process.env): HostId | un
   if (host === "codex" || env.CODEX_SANDBOX_NETWORK_DISABLED || env.CODEX_MANAGED_BY_NPM) {
     return "codex";
   }
-  // Keep Cursor ahead of inherited Claude signals and editor-specific terminals ahead of VS Code.
-  if (host === "claude" && (env.CURSOR_TRACE_ID || env.CURSOR_AGENT)) {
+  // Keep Cursor / Grok Build ahead of inherited Claude signals and editor-specific terminals ahead of VS Code.
+  if (
+    host === "claude" &&
+    (env.CURSOR_TRACE_ID ||
+      env.CURSOR_AGENT ||
+      env.CURSOR_CLI ||
+      env.GROK_BUILD_TRACE_ID ||
+      env.GROK_BUILD_AGENT ||
+      env.GROK_BUILD_CLI ||
+      env.GROK_BUILD_SESSION_ID)
+  ) {
     return "cursor";
   }
   if (host !== "universal" && host !== "vscode") return host;
