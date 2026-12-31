@@ -8,8 +8,15 @@ const ROLLBACK_SENSITIVE_RULES = [
     reason: "Persisted task store layout or record schema (~/.config/marshai/tasks/) changed; revert may break reading saved tasks.",
   },
   {
-    match: (f) => f === "src/swarm/store.ts",
-    reason: "Persisted swarm board/member/plan/view store layout changed; revert may break active or historical swarms.",
+    match: (f) => f === "src/legion/store.ts",
+    reason: "Persisted legion board/member/plan/wargame store layout changed; revert may break active or historical legions.",
+  },
+  {
+    match: (f) =>
+      f === "src/takeover-store.ts" ||
+      f === "src/commanders.ts" ||
+      f === "src/worktree-lease.ts",
+    reason: "Persisted MARSHAI_HOME state (takeovers, commander index, or worktree leases) changed; revert may break reading or coordinating runtime state.",
   },
   {
     match: (f) => f === "schemas/task-result.schema.json" || f === "src/schema.ts",
@@ -19,7 +26,7 @@ const ROLLBACK_SENSITIVE_RULES = [
     match: (f) =>
       f === "src/server.ts" ||
       f === "src/ui/mcp-app.ts" ||
-      f === "src/swarm/tools.ts",
+      f === "src/legion/tools.ts",
     reason: "Public MCP tool, resource, or app-only tool contract changed; verify host/client backward compatibility before reverting.",
   },
   {

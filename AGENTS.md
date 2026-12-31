@@ -1,6 +1,6 @@
 # MarshAI Agent Instructions
 
-Command swappable CLI coding agents (Codex, Claude Code, Antigravity) through one MCP server and companion Agent Skill.
+Command swappable CLI coding agents (Codex, Claude Code, Antigravity, OpenCode, Cursor) through one MCP server and companion Agent Skill.
 
 ## Documentation & Governance Rules (`ofidd`)
 

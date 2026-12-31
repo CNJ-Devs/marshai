@@ -90,8 +90,8 @@ function main(): void {
           .filter((name) => !name.startsWith("marshai_app_"));
 
         assert.ok(
-          modelVisibleTools.length >= 9,
-          `Expected at least 9 model-visible MCP tools, found ${modelVisibleTools.length}`
+          modelVisibleTools.length >= 10,
+          `Expected at least 10 model-visible MCP tools, found ${modelVisibleTools.length}`
         );
         assert.ok(
           modelVisibleTools.includes("marshai_dashboard"),
@@ -100,6 +100,10 @@ function main(): void {
         assert.ok(
           modelVisibleTools.includes("marshai_mission"),
           'Expected model-visible MCP tool "marshai_mission" to be registered in src/legion/tools.ts'
+        );
+        assert.ok(
+          modelVisibleTools.includes("marshai_wargame"),
+          'Expected model-visible MCP tool "marshai_wargame" to be registered in src/legion/tools.ts'
         );
         assert.ok(
           modelVisibleTools.includes("marshai_board"),
@@ -174,20 +178,17 @@ function main(): void {
     {
       name: "stdio-stdout-safety",
       fn: () => {
-        const guardedFiles = [
-          path.join(REPO_ROOT, "src", "server.ts"),
-          path.join(REPO_ROOT, "src", "runner.ts"),
-          path.join(REPO_ROOT, "src", "store.ts"),
-          path.join(REPO_ROOT, "src", "schema.ts"),
-          path.join(REPO_ROOT, "src", "runtime.ts"),
-          path.join(REPO_ROOT, "src", "strategy.ts"),
-          path.join(REPO_ROOT, "src", "worktree.ts"),
+        const cliOnlyFiles = new Set([
+          path.join(REPO_ROOT, "src", "index.ts"),
           path.join(REPO_ROOT, "src", "setup.ts"),
-          path.join(REPO_ROOT, "src", "stats.ts"),
-          ...listTsFiles(path.join(REPO_ROOT, "src", "ui")),
-          ...listTsFiles(path.join(REPO_ROOT, "src", "legion")),
-          ...listTsFiles(path.join(REPO_ROOT, "src", "adapters")),
-        ];
+        ]);
+        const guardedFiles = listTsFiles(path.join(REPO_ROOT, "src")).filter(
+          (absPath) => !cliOnlyFiles.has(absPath)
+        );
+        assert.ok(
+          guardedFiles.length >= 40,
+          `Expected stdio-stdout-safety to scan all stdio-critical src/**/*.ts modules, found ${guardedFiles.length}`
+        );
         for (const absPath of guardedFiles) {
           const content = fs.readFileSync(absPath, "utf8");
           assert.equal(

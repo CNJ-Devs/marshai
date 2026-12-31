@@ -1,13 +1,13 @@
 # MarshAI Setup & Host Registration Guide
 
-MarshAI is packaged as a standard **stdio MCP Server** plus a **portable Agent Skill** so **any** MCP-compatible agent can act as Commander and delegate to **any** supported CLI Executor (`codex`, `claude`, `antigravity`).
+MarshAI is packaged as a standard **stdio MCP Server** plus a **portable Agent Skill** so **any** MCP-compatible agent can act as Commander and delegate to **any** supported CLI Executor (`codex`, `claude`, `antigravity`, `opencode`, `cursor`, `custom`).
 
 ---
 
 ## 1. Install & Initialize MarshAI
 
 Prerequisites:
-- Node.js `>= 20`
+- Node.js `>= 20.19`
 - `pnpm` (or `npm`)
 - At least one executor CLI installed and authenticated (see Section 3 below)
 
@@ -37,7 +37,7 @@ node dist/index.js setup
 ```
 
 `marshai setup` options:
-- `--host <list>`: target specific host(s) (`antigravity`, `codex`, `claude`, `cursor`; comma-separated or repeatable). By default, setup auto-detects installed hosts.
+- `--host <list>`: target specific host(s) (`antigravity`, `codex`, `claude`, `cursor`, `opencode`; comma-separated or repeatable). By default, setup auto-detects installed hosts.
 - `--executor <profile>`: set `defaultExecutor` during setup.
 - `--strategy <name|none>`: set active strategy (default `"edd"`, custom slug, or `"none"`) and sync bundled static strategy files.
 - `--dry-run`: inspect planned changes (`would_create`, `would_update`, `unchanged`) without modifying files or invoking host write commands.
@@ -53,7 +53,7 @@ node dist/index.js strategy use edd
 node dist/index.js strategy use none
 ```
 
-By default, `setup` writes `~/.config/marshai/config.json` (override root via `MARSHAI_HOME`), merges `mcpServers.marshai` into `~/.gemini/config/mcp_config.json` and `~/.cursor/mcp.json`, runs `codex mcp add` / `claude mcp add -s user`, links `~/.agents/skills/marshai` (and `~/.claude/skills/marshai` when Claude Code is detected or targeted), syncs static strategy files to `<MARSHAI_HOME>/strategies/<name>/` and initializes `<MARSHAI_HOME>/workspaces/<name>/` (leaving workspace contents untouched), and runs `doctor`. Existing non-symlink skill directories trigger a `conflict` failure unless `--force` is passed.
+By default, `setup` writes `~/.config/marshai/config.json` (override root via `MARSHAI_HOME`), merges `mcpServers.marshai` into `~/.gemini/config/mcp_config.json` and `~/.cursor/mcp.json`, writes `mcp.marshai` into `~/.config/opencode/opencode.json`, runs `codex mcp add` / `claude mcp add -s user`, links `~/.agents/skills/marshai` (and `~/.claude/skills/marshai` when Claude Code is detected or targeted), syncs static strategy files to `<MARSHAI_HOME>/strategies/<name>/` and initializes `<MARSHAI_HOME>/workspaces/<name>/` (leaving workspace contents untouched), and runs `doctor`. Existing non-symlink skill directories trigger a `conflict` failure unless `--force` is passed.
 
 Or initialize and probe manually:
 
@@ -111,14 +111,37 @@ codex mcp add marshai -- "$(which node)" /ABS/PATH/TO/marshai/dist/index.js
 claude mcp add -s user marshai -- "$(which node)" /ABS/PATH/TO/marshai/dist/index.js
 ```
 
-### Cursor (`.cursor/mcp.json` or `~/.cursor/mcp.json`)
+### Cursor / Cursor Agent CLI (`.cursor/mcp.json` or `~/.cursor/mcp.json`)
+
+Both Cursor IDE and `cursor-agent` read `.cursor/mcp.json` or `~/.cursor/mcp.json`:
 
 ```json
 {
   "mcpServers": {
     "marshai": {
       "command": "node",
-      "args": ["/ABS/PATH/TO/marshai/dist/index.js"]
+      "args": ["/ABS/PATH/TO/marshai/dist/index.js"],
+      "env": {
+        "MARSHAI_HOST": "cursor"
+      }
+    }
+  }
+}
+```
+
+### OpenCode (`~/.config/opencode/opencode.json`)
+
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "marshai": {
+      "type": "local",
+      "command": ["node", "/ABS/PATH/TO/marshai/dist/index.js"],
+      "enabled": true,
+      "environment": {
+        "MARSHAI_HOST": "opencode"
+      }
     }
   }
 }
@@ -165,6 +188,23 @@ If `node dist/index.js doctor` shows that a desired executor CLI is missing or u
 - **Model selection is optional.** Both Antigravity profiles use the `agy` default. To choose a model, run `agy models` and set `model` on the profile in `~/.config/marshai/config.json`, or pass `model` for a single call.
 - **Verify**: `agy --version` and `agy models`.
 
+### OpenCode CLI (`opencode`)
+- **Install**:
+  ```bash
+  npm install -g opencode-ai
+  # or: curl -fsSL https://opencode.ai/install | bash
+  ```
+- **Authenticate**: Run `opencode auth login` (or configure provider API keys such as `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, or `OPENROUTER_API_KEY`).
+- **Verify**: `opencode --version`, `opencode auth list`, and `opencode models`.
+
+### Cursor Agent CLI (`cursor-agent`)
+- **Install**:
+  ```bash
+  curl https://cursor.com/install -fsS | bash
+  ```
+- **Authenticate**: Run `cursor-agent login` (or set `CURSOR_API_KEY`).
+- **Verify**: `cursor-agent --version` and `cursor-agent status`.
+
 ---
 
 ## 4. Install the Companion Skill
@@ -190,7 +230,7 @@ ln -s /ABS/PATH/TO/marshai/skills/marshai ~/.agents/skills/marshai
   "version": 1,
   "defaultExecutor": "codex",
   "defaultWaitMs": 30000,
-  "defaultTimeoutMs": 600000,
+  "defaultTimeoutMs": 0,
   "strategy": "edd",
   "executors": {
     "codex": {

@@ -270,6 +270,11 @@ describe("Unified editor_scheme File-Jump, Cursor/OpenCode/VS Code IDE Packs (PR
       { tool: "marshai_marshai_run" },
       { output: JSON.stringify({ status: "running", task_id: "tsk_oc_1" }) }
     );
+    // Wargame creation triggers structured Legion info log
+    await hooks["tool.execute.after"]!(
+      { tool: "marshai_marshai_wargame" },
+      { output: JSON.stringify({ legion: { legionId: "lgn_wg_1" } }) }
+    );
     // Unrelated tool is ignored
     await hooks["tool.execute.after"]!(
       { tool: "read_file" },
@@ -278,8 +283,9 @@ describe("Unified editor_scheme File-Jump, Cursor/OpenCode/VS Code IDE Packs (PR
     // Non-JSON output fails open cleanly
     await hooks["tool.execute.after"]!({ tool: "marshai_run" }, { output: "not-json" });
 
-    expect(logs).toHaveLength(1);
+    expect(logs).toHaveLength(2);
     expect((logs[0] as { body: { extra: { task_id: string } } }).body.extra.task_id).toBe("tsk_oc_1");
+    expect((logs[1] as { body: { extra: { legion_id: string } } }).body.extra.legion_id).toBe("lgn_wg_1");
     expect(
       fs.existsSync(
         path.join(REPO_ROOT, "plugins", "opencode", ".opencode", "commands", "legion.md")

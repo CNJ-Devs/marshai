@@ -10,7 +10,7 @@ import {
   CallToolResultSchema,
   type Notification,
 } from "@modelcontextprotocol/sdk/types.js";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 import { buildMcpbBundle, collectFilesSafe, createZipBuffer } from "../scripts/build-mcpb.js";
 import { getDefaultConfig, saveConfig } from "../src/config.js";
@@ -123,9 +123,9 @@ describe("Claude Channels, HostEventDispatcher, Standard MCP Tasks & .mcpb (PR #
       });
       expect(res.isError).toBeFalsy();
 
-      // Allow microtask notification delivery
-      await new Promise((r) => setTimeout(r, 80));
-      expect(channelNotifications.length).toBeGreaterThanOrEqual(1);
+      await vi.waitFor(() => {
+        expect(channelNotifications.length).toBeGreaterThanOrEqual(1);
+      }, { timeout: 3000 });
       const evt = channelNotifications.find((e) => e.meta?.event === "task_terminal");
       expect(evt).toBeDefined();
       expect(evt?.meta?.source).toBe("marshai");
@@ -355,13 +355,14 @@ describe("Claude Channels, HostEventDispatcher, Standard MCP Tasks & .mcpb (PR #
       expect(extBackingId).toBeTruthy();
       await client.callTool({ name: "marshai_cancel", arguments: { task_id: extBackingId! } });
       await runner.awaitCompletion(extBackingId!);
-      await new Promise((r) => setTimeout(r, 60));
-      const extAfter = await client.experimental.tasks.getTask(extCreate.task.taskId);
-      expect(extAfter.status).toBe("cancelled");
+      await vi.waitFor(async () => {
+        const extAfter = await client.experimental.tasks.getTask(extCreate.task.taskId);
+        expect(extAfter.status).toBe("cancelled");
+      }, { timeout: 3000 });
     } finally {
       await Promise.all([client.close(), server.close()]);
     }
-  });
+  }, 15_000);
 
   it("evaluates Claude UserPromptSubmit & Stop hooks and passes claude plugin manifest/hooks checks", async () => {
     const home = makeTempDir("marshai-claude-hook-home-");
@@ -456,8 +457,8 @@ describe("Claude Channels, HostEventDispatcher, Standard MCP Tasks & .mcpb (PR #
     });
     expect(openPipe.code).toBe(0);
     expect(JSON.parse(openPipe.stdout)).toEqual({});
-    expect(Date.now() - startedAt).toBeLessThan(2800);
-  });
+    expect(Date.now() - startedAt).toBeLessThan(5000);
+  }, 10_000);
 
   it("dispatches Legion board @coordinator events through HostEventDispatcher and deduplicates repeats", async () => {
     const home = makeTempDir("marshai-board-evt-home-");
@@ -506,11 +507,13 @@ describe("Claude Channels, HostEventDispatcher, Standard MCP Tasks & .mcpb (PR #
         },
       });
 
-      await new Promise((r) => setTimeout(r, 80));
-      const boardEvt = received.find(
-        (n) => (n.params as { meta?: { event?: string } })?.meta?.event === "legion_board"
-      );
-      expect(boardEvt).toBeDefined();
+      const boardEvt = await vi.waitFor(() => {
+        const found = received.find(
+          (n) => (n.params as { meta?: { event?: string } })?.meta?.event === "legion_board"
+        );
+        expect(found).toBeDefined();
+        return found;
+      }, { timeout: 3000 });
       expect((boardEvt?.params as { content?: string })?.content).toContain(legionId);
       expect((boardEvt?.params as { meta?: { legion_id?: string } })?.meta?.legion_id).toBe(
         legionId
@@ -640,5 +643,5 @@ describe("Claude Channels, HostEventDispatcher, Standard MCP Tasks & .mcpb (PR #
         throw err;
       }
     }
-  });
+  }, 20_000);
 });

@@ -20,6 +20,7 @@ import { TaskRunner } from "../src/runner.js";
 import { createMarshaiServer } from "../src/server.js";
 import type { ExecutorProfileConfig, SpawnFn, TaskPaths } from "../src/types.js";
 import { parseLogText } from "../src/ui/log-parser.js";
+import { initRepo, useRepoTemplate } from "./runner-lifecycle-fixture.js";
 
 const tempDirs: string[] = [];
 
@@ -50,9 +51,8 @@ function git(cwd: string, ...args: string[]): string {
   }).trim();
 }
 
-function createSampleGitRepo(): { repo: string; baseSha: string; headSha: string } {
-  const repo = makeTempDir("marshai-git-review-");
-  git(repo, "init");
+const seedSampleGitRepo = useRepoTemplate((repo) => {
+  initRepo(repo);
   fs.writeFileSync(path.join(repo, "base.ts"), "export const base = 1;\n", "utf8");
   git(repo, "add", ".");
   git(
@@ -81,6 +81,12 @@ function createSampleGitRepo(): { repo: string; baseSha: string; headSha: string
     "update base"
   );
   const headSha = git(repo, "rev-parse", "HEAD");
+  return `${baseSha}:${headSha}`;
+});
+
+function createSampleGitRepo(): { repo: string; baseSha: string; headSha: string } {
+  const repo = makeTempDir("marshai-git-review-");
+  const [baseSha, headSha] = seedSampleGitRepo(repo).split(":");
 
   // Add staged, unstaged, and untracked changes
   fs.writeFileSync(path.join(repo, "staged.ts"), "export const staged = true;\n", "utf8");
@@ -88,7 +94,7 @@ function createSampleGitRepo(): { repo: string; baseSha: string; headSha: string
   fs.writeFileSync(path.join(repo, "base.ts"), "export const base = 3;\n", "utf8");
   fs.writeFileSync(path.join(repo, "untracked.ts"), "export const u = 1;\n", "utf8");
 
-  return { repo, baseSha, headSha };
+  return { repo, baseSha: baseSha!, headSha: headSha! };
 }
 
 const dummyPaths: TaskPaths = {
@@ -777,7 +783,7 @@ describe("Issue #32 and sibling adapter error / read-only plan-mode reliability"
     const { repo } = createSampleGitRepo();
     // Make a repo with ONLY an unstaged edit on line 1 so leading space preservation is directly tested
     const unstagedOnlyRepo = makeTempDir("marshai-unstaged-status-");
-    git(unstagedOnlyRepo, "init");
+    initRepo(unstagedOnlyRepo);
     fs.writeFileSync(path.join(unstagedOnlyRepo, "only.ts"), "export const x = 1;\n", "utf8");
     git(unstagedOnlyRepo, "add", "only.ts");
     git(
