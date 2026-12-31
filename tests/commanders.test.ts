@@ -1,10 +1,11 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { updateCommanderIndex } from "../src/commanders.js";
 import { LegionEngine } from "../src/legion/engine.js";
 import { getLegionPaths, loadLegion, saveLegion, saveMembers } from "../src/legion/store.js";
 import type { LegionRecord } from "../src/legion/types.js";
@@ -14,7 +15,7 @@ import { discardUnstartedTask, getTaskPaths, listTasks, loadTask, saveTask } fro
 import type { TaskRecord } from "../src/types.js";
 import { startDashboardHttpServer } from "../src/ui/http-server.js";
 import { MarshaiDashboardService } from "../src/ui/service.js";
-import { createTempTracker, initRepo, setupWorktreeRunner } from "./runner-lifecycle-fixture.js";
+import { createTempTracker, initRepo, removeTempDir, setupWorktreeRunner } from "./runner-lifecycle-fixture.js";
 
 const { makeTempDir, cleanupTempDirs } = createTempTracker();
 const commander = { id: "session-a", host: "codex", label: "Desk", clientName: "client", pid: 123 };
@@ -197,6 +198,90 @@ describe("Commander index", () => {
       ["--import", "tsx", "--input-type=module", "-e", code, prefix, home])));
     expect(new Set(index().commanders[0].standaloneTaskIds).size).toBe(18);
     expect(fs.existsSync(lock)).toBe(false);
+  });
+
+  it("does not resurrect a deleted home directory during best-effort index updates", () => {
+    const { home } = fixture();
+    saveTask(task("doomed", { commander }), home);
+    fs.rmSync(home, { recursive: true, force: true });
+    expect(fs.existsSync(home)).toBe(false);
+    expect(() => updateCommanderIndex(home, "tasks", "doomed", loadTask)).not.toThrow();
+    expect(fs.existsSync(home)).toBe(false);
+  });
+
+  it("removes temp homes cleanly across concurrent commanders/ writes and exiting detached supervisors", () => {
+    const raceDir = makeTempDir("marshai-rm-race-");
+    const commandersDir = path.join(raceDir, "commanders");
+    fs.mkdirSync(commandersDir, { recursive: true });
+    const realRmSync = fs.rmSync;
+    let injected = 0;
+    const rmSpy = vi.spyOn(fs, "rmSync").mockImplementation((target, options) => {
+      if (target === raceDir && injected < 2) {
+        injected += 1;
+        const tmpLock = path.join(commandersDir, `.race-${injected}.tmp`);
+        fs.mkdirSync(tmpLock, { recursive: true });
+        fs.writeFileSync(path.join(tmpLock, "token"), "");
+        throw Object.assign(new Error(`ENOTEMPTY: directory not empty, rmdir '${commandersDir}'`), {
+          code: "ENOTEMPTY",
+        });
+      }
+      return realRmSync(target, options);
+    });
+    try {
+      expect(() => removeTempDir(raceDir)).not.toThrow();
+      expect(injected).toBe(2);
+      expect(fs.existsSync(raceDir)).toBe(false);
+    } finally {
+      rmSpy.mockRestore();
+    }
+
+    const supervisorHome = makeTempDir("marshai-supervisor-race-");
+    const sentinelDir = makeTempDir("marshai-supervisor-sentinel-");
+    const sentinelFile = path.join(sentinelDir, "exited");
+    const commanders = path.join(supervisorHome, "commanders");
+    fs.mkdirSync(commanders, { recursive: true });
+    const child = spawn(
+      process.execPath,
+      [
+        "-e",
+        `const fs = require("node:fs"), path = require("node:path");
+         const [dir, sentinel] = process.argv.slice(1);
+         setTimeout(() => {
+           try {
+             if (fs.existsSync(dir)) {
+               const sub = path.join(dir, ".late-" + process.pid + ".tmp");
+               fs.mkdirSync(sub, { recursive: true });
+               fs.writeFileSync(path.join(sub, "tok"), "x");
+             }
+             fs.writeFileSync(sentinel, "done");
+           } catch {}
+         }, 80);`,
+        commanders,
+        sentinelFile,
+      ],
+      { detached: true, stdio: "ignore" }
+    );
+    child.unref();
+    try {
+      const taskPaths = getTaskPaths("tsk_detached_done", supervisorHome);
+      fs.mkdirSync(taskPaths.taskDir, { recursive: true });
+      fs.writeFileSync(
+        taskPaths.metaPath,
+        JSON.stringify(task("tsk_detached_done", { detached: true, ownerPid: child.pid, status: "completed" })),
+        "utf8"
+      );
+      removeTempDir(supervisorHome);
+      expect(fs.existsSync(sentinelFile)).toBe(true);
+      expect(fs.existsSync(supervisorHome)).toBe(false);
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // Ignore already-exited child.
+        }
+      }
+    }
   });
 });
 

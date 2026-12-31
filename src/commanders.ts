@@ -97,12 +97,17 @@ function recoverClaim(lock: string) {
 }
 
 function withIndexLock<T>(home: string, fn: (file: string, publish: (index: Index) => void) => T): T {
-  directory(home);
+  const homeStat = directory(home);
+  if (!homeStat) throw new Error(`Commander home directory does not exist: ${home}`);
   const root = path.join(home, "commanders");
   directory(root);
-  fs.mkdirSync(root, { recursive: true, mode: 0o700 });
-  const homeStat = directory(home)!;
-  const dir = directory(root)!;
+  try {
+    fs.mkdirSync(root, { mode: 0o700 });
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+  }
+  const dir = directory(root);
+  if (!dir) throw new Error("Commander directory changed.");
   const unchanged = () => sameFile(directory(home), homeStat) && sameFile(directory(root), dir);
   const lock = path.join(root, ".lock");
   const file = path.join(root, "index.json");
@@ -255,6 +260,7 @@ export function updateCommanderIndex(home: string, source: Source, id: string, l
 
 export function loadCommanderIndex(home: string, loaders: Record<Source, RecordLoader>): Index {
   home = path.resolve(home);
+  if (!directory(home)) return { version: 1, commanders: [], stamps: {} };
   return withIndexLock(home, (file, publish) => {
     const cached = readIndex(file);
     const stamps: Record<string, string> = {};
