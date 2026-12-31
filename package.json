@@ -59,8 +59,8 @@
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.12.0",
-    "endogent": "github:CNJ-Devs/endogent#d1a3fc14b64c114a7afe9287b92f4d09d8ab7903",
-    "exogent": "github:CNJ-Devs/exogent#d4ba19fa408eb4b93323287809bd36b03ab3199a",
+    "endogent": "^0.1.0",
+    "exogent": "^0.1.0",
     "zod": "^3.24.0"
   },
   "devDependencies": {

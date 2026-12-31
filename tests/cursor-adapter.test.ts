@@ -15,6 +15,8 @@ const profile: ExecutorProfileConfig = {
   model: "gpt-5",
   sandbox: "workspace-write",
   useOutputSchema: true,
+  // Keep unit spec assertions deterministic regardless of host-installed cursor-agent/grok CLI versions.
+  env: { PATH: "" },
 };
 
 const paths: TaskPaths = {
