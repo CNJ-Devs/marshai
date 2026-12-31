@@ -259,6 +259,44 @@ describe("Human decisions", () => {
     expect(modal.contains(document.activeElement)).toBe(true);
   });
 
+  it("recovers focus when a poll finishes the mission and removes the handoff input", async () => {
+    const overview = mission([deep]);
+    const { render } = harness(overview);
+    await render();
+    await click(trigger("Edit the settings"));
+    const modal = find("dialog[open]");
+    const field = find('input[placeholder="Handoff note (optional)"]');
+    field.focus();
+    expect(document.activeElement).toBe(field);
+    overview.legion.status = "finished";
+    await poll();
+    expect(find("dialog[open]")).toBe(modal);
+    expect(field.isConnected).toBe(false);
+    expect(find(".decision-modal-dock").textContent).toBe("Release lease");
+    expect(modal.contains(document.activeElement)).toBe(true);
+  });
+
+  it("recovers focus without resetting scroll when a second hold removes the reply input", async () => {
+    const overview = mission([reply]);
+    const { render } = harness(overview);
+    await render();
+    await click(trigger("Which branch?"));
+    const modal = find("dialog[open]");
+    const field = find('input[placeholder="Your reply"]');
+    const body = find(".decision-modal-body");
+    field.focus();
+    body.scrollTop = 42;
+    await poll();
+    expect(document.activeElement).toBe(field);
+    overview.humanInterventions = [reply, { ...deep, member: reply.member }];
+    await poll();
+    expect(find("dialog[open]")).toBe(modal);
+    expect(field.isConnected).toBe(false);
+    expect(body.textContent).toContain("Release the first outstanding takeover");
+    expect(body.scrollTop).toBe(42);
+    expect(modal.contains(document.activeElement)).toBe(true);
+  });
+
   it.each(["mission", "task"])("rejects a %s continuation when the mission finishes during preflight", async (screen) => {
     const overview = mission([reply]);
     const { render, client, onToast } = screen === "task" ? taskHarness(overview) : harness(overview);

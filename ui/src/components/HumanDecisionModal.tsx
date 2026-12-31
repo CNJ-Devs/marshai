@@ -159,10 +159,13 @@ export function HumanDecisionModal(props: DecisionProps) {
   }, [items, owner, props.task, open, checking]);
   useLayoutEffect(() => {
     if (body.current) body.current.scrollTop = 0;
-    if (dialog.current && !dialog.current.contains(document.activeElement)) {
+  }, [key]);
+  useLayoutEffect(() => {
+    // A poll can remove the focused action without replacing the hold.
+    if (open && dialog.current && !dialog.current.contains(document.activeElement)) {
       close.current?.focus({ preventScroll: true });
     }
-  }, [key]);
+  });
 
   // Keep drafts and the in-flight action guard alive across dismissals.
   if (!open) return null;
