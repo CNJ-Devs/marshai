@@ -2,6 +2,7 @@ import type { ResourceUri } from "endogent/contracts";
 import { defineAntigravitySurfaceMeta, defineCodexSurfaceMeta, isClaudeDesktopAgent } from "endogent/hosts";
 import { resolveRoute } from "endogent/server";
 import {
+  detectClientHost,
   detectEnvHost,
   isClaudeChannelSupported,
   isElicitationSupported,
@@ -88,6 +89,10 @@ export const antigravityHostAdapter: HostAdapter = {
   tier: "host",
   displayName: "Antigravity",
   match(signals) {
+    const clientHost = detectClientHost(signals);
+    if (clientHost) {
+      return clientHost === "antigravity" ? 100 : false;
+    }
     const name = clientNameLower(signals);
     if (
       name.includes("antigravity") ||
@@ -133,6 +138,10 @@ export const codexHostAdapter: HostAdapter = {
   tier: "host",
   displayName: "OpenAI Codex",
   match(signals) {
+    const clientHost = detectClientHost(signals);
+    if (clientHost) {
+      return clientHost === "codex" ? 100 : false;
+    }
     const name = clientNameLower(signals);
     if (name.includes("codex") || name.includes("openai") || name.includes("chatgpt")) {
       return 100;
@@ -177,6 +186,10 @@ export const claudeHostAdapter: HostAdapter = {
   tier: "host",
   displayName: "Claude",
   match(signals) {
+    const clientHost = detectClientHost(signals);
+    if (clientHost) {
+      return clientHost === "claude" ? 100 : false;
+    }
     const name = clientNameLower(signals);
     if (name.includes("claude") || isClaudeDesktopAgent(name)) {
       return 100;
@@ -217,6 +230,10 @@ export const cursorHostAdapter: HostAdapter = {
   tier: "host",
   displayName: "Cursor",
   match(signals) {
+    const clientHost = detectClientHost(signals);
+    if (clientHost) {
+      return clientHost === "cursor" ? 100 : false;
+    }
     const name = clientNameLower(signals);
     if (name.includes("cursor")) {
       return 100;
@@ -248,8 +265,12 @@ export const opencodeHostAdapter: HostAdapter = {
   tier: "host",
   displayName: "OpenCode",
   match(signals) {
+    const clientHost = detectClientHost(signals);
+    if (clientHost) {
+      return clientHost === "opencode" ? 100 : false;
+    }
     const name = clientNameLower(signals);
-    if (name.includes("opencode")) {
+    if (name.includes("opencode") || /(?<![a-z0-9])open[\s._-]+code(?![a-z0-9])/.test(name)) {
       return 100;
     }
     return envHostOf(signals) === "opencode" ? 90 : false;
@@ -279,8 +300,17 @@ export const vscodeHostAdapter: HostAdapter = {
   tier: "host",
   displayName: "VS Code",
   match(signals) {
+    const clientHost = detectClientHost(signals);
+    if (clientHost) {
+      return clientHost === "vscode" ? 100 : false;
+    }
     const name = clientNameLower(signals);
-    if (name.includes("visual studio code") || name.includes("vscode") || name.includes("copilot")) {
+    if (
+      name.includes("visual studio code") ||
+      name.includes("vscode") ||
+      /(?<![a-z0-9])vs[\s._-]+code(?![a-z0-9])/.test(name) ||
+      name.includes("copilot")
+    ) {
       return 100;
     }
     return envHostOf(signals) === "vscode" ? 80 : false;
@@ -295,10 +325,16 @@ export const vscodeHostAdapter: HostAdapter = {
   },
   getEditorScheme(signals) {
     const name = clientNameLower(signals);
-    const explicitRaw = (signals.explicitHost ?? signals.env?.MARSHAI_HOST ?? "")
-      .trim()
-      .toLowerCase();
-    if (name.includes("insiders") || explicitRaw === "vscode-insiders") {
+    const explicitRaw = (
+      signals.explicitHost?.trim() ||
+      signals.env?.MARSHAI_HOST?.trim() ||
+      ""
+    ).toLowerCase();
+    const termProgram = (signals.env?.TERM_PROGRAM ?? "").trim().toLowerCase();
+    if (name.includes("insiders") || explicitRaw.includes("insiders")) {
+      return "vscode-insiders";
+    }
+    if (!explicitRaw && !name && termProgram.includes("insiders")) {
       return "vscode-insiders";
     }
     return "vscode";

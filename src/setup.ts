@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { compilePluginBundle } from "endogent/plugins";
+import { compilePluginBundle, formatStandaloneMcpConfig } from "endogent/plugins";
 import { getAdapter } from "./adapters/index.js";
 import { runCliProbe } from "./adapters/healthcheck.js";
 import {
@@ -885,23 +885,44 @@ function configureOpenCodeHost(params: {
     };
   }
 
+  const mergedEnv = mergeLaunchEnv(
+    isPlainObject(existingMarshai) ? existingMarshai.environment : undefined,
+    explicitMarshaiHome,
+    "opencode"
+  );
+  let freshMarshai: Record<string, unknown>;
+  try {
+    const standalone = formatStandaloneMcpConfig(
+      "marshai",
+      {
+        command: nodePath,
+        args: [entrypoint],
+        ...(mergedEnv ? { env: mergedEnv } : {}),
+      },
+      "opencode"
+    );
+    const compiled = JSON.parse(standalone.content) as { mcp?: Record<string, unknown> };
+    if (!isPlainObject(compiled.mcp?.marshai)) {
+      throw new Error("Endogent OpenCode config compiler returned an unexpected server entry.");
+    }
+    freshMarshai = compiled.mcp.marshai;
+  } catch (err) {
+    return {
+      host: "opencode",
+      detected,
+      status: "error",
+      target: configFilePath,
+      message: err instanceof Error ? err.message : String(err),
+    };
+  }
+
   const nextMarshai: Record<string, unknown> = isPlainObject(existingMarshai)
     ? { ...existingMarshai }
     : {};
   delete nextMarshai.url;
   delete nextMarshai.headers;
   delete nextMarshai.oauth;
-  nextMarshai.type = "local";
-  nextMarshai.command = [nodePath, entrypoint];
-  nextMarshai.enabled = true;
-  const mergedEnv = mergeLaunchEnv(
-    isPlainObject(existingMarshai) ? existingMarshai.environment : undefined,
-    explicitMarshaiHome,
-    "opencode"
-  );
-  if (mergedEnv) {
-    nextMarshai.environment = mergedEnv;
-  }
+  Object.assign(nextMarshai, freshMarshai);
 
   if (!root.$schema) {
     root.$schema = "https://opencode.ai/config.json";

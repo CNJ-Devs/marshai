@@ -8,10 +8,7 @@ import {
   stripGitLocationEnv,
   truncateUtf8Bytes,
 } from "../worktree.js";
-import {
-  ensureRuntimeSchemaFile,
-  TASK_RESULT_SCHEMA_MINIFIED,
-} from "../schema.js";
+import { TASK_RESULT_SCHEMA_MINIFIED } from "../schema.js";
 import type {
   ParsedFinalOutput,
   ParsedStdoutEvent,
@@ -36,11 +33,6 @@ const GIT_MAX_BUFFER_BYTES = 8 * 1024 * 1024;
 const ERROR_STATUS_RE = /^(?:error|failed|failure|cancelled|canceled|timed_out|timeout)$/i;
 const ERROR_SUBTYPE_RE = /^error(?:$|[_-])/i;
 const SHELL_ACTION_RE = /\b(?:bash|command|shell|terminal|exec)\b/i;
-
-/** Returns the runtime materialized path to MarshAI's structured task result JSON schema. */
-export function getTaskResultSchemaPath(): string {
-  return ensureRuntimeSchemaFile();
-}
 
 /** Loads and minifies the task-result JSON schema (returns embedded schema when no custom path is given). */
 export function loadTaskResultSchemaText(schemaPath?: string): string {

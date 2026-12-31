@@ -14,7 +14,7 @@ import type { TaskRunner } from "../runner.js";
 import type { EditorScheme } from "../hosts/types.js";
 import type { ServerRuntimeInfo } from "../runtime.js";
 import { computeTaskStats, type TaskStatsReport } from "../stats.js";
-import { listTasksDetailed, loadTask } from "../store.js";
+import { listTaskInventory, loadTask } from "../store.js";
 import { resolveStrategyInfo } from "../strategy.js";
 import type { LegionEngine } from "../legion/engine.js";
 import { describeTaskIntervention, formatMemberAction } from "../legion/intervention.js";
@@ -69,6 +69,24 @@ import {
 } from "./safe-fs.js";
 
 export type LivenessState = "active" | "working" | "quiet" | "orphaned" | "terminal";
+
+/** Raised when `cancelTask` receives an `expectedStatus` precondition that disagrees with the task's current status. */
+export class TaskStatusMismatchError extends Error {
+  readonly code = "status_mismatch";
+  readonly taskId: string;
+  readonly expectedStatus: TaskStatus;
+  readonly actualStatus: TaskStatus;
+
+  constructor(taskId: string, expectedStatus: TaskStatus, actualStatus: TaskStatus) {
+    super(
+      `Refused to cancel task "${taskId}": current status is "${actualStatus}", expected "${expectedStatus}".`
+    );
+    this.name = "TaskStatusMismatchError";
+    this.taskId = taskId;
+    this.expectedStatus = expectedStatus;
+    this.actualStatus = actualStatus;
+  }
+}
 
 export interface DashboardCommander {
   id: string;
@@ -629,18 +647,19 @@ export class MarshaiDashboardService {
     };
   }
 
-  private loadAllTasks(home: string): { tasks: TaskRecord[]; corruptCount: number } {
-    const { tasks, corrupt } = listTasksDetailed(500, home);
-    return {
-      tasks: tasks.map((t) => this.maybeReconcileTask(t)),
-      corruptCount: corrupt.length,
-    };
+  private loadTaskInventory(home: string) {
+    return listTaskInventory(home, {
+      reconcileRunning: (record) => this.maybeReconcileTask(record),
+    });
   }
 
-  private buildChildrenCounts(tasks: TaskRecord[]): Map<string, number> {
+  private buildChildrenCounts(
+    tasks: TaskRecord[],
+    targetIds?: ReadonlySet<string>
+  ): Map<string, number> {
     const counts = new Map<string, number>();
     for (const t of tasks) {
-      if (t.parentTaskId) {
+      if (t.parentTaskId && (!targetIds || targetIds.has(t.parentTaskId))) {
         counts.set(t.parentTaskId, (counts.get(t.parentTaskId) ?? 0) + 1);
       }
     }
@@ -656,22 +675,17 @@ export class MarshaiDashboardService {
   }): DashboardTasksResponse {
     const home = this.resolveHome();
     const nowMs = Date.now();
-    const { tasks: allTasks, corruptCount } = this.loadAllTasks(home);
-    const childrenCounts = this.buildChildrenCounts(allTasks);
+    const {
+      tasks: allTasks,
+      runningTasks,
+      statusCounts,
+      corrupt,
+    } = this.loadTaskInventory(home);
 
-    const statusCounts: Record<"all" | TaskStatus, number> = {
-      all: allTasks.length,
-      running: 0,
-      completed: 0,
-      failed: 0,
-      cancelled: 0,
-      timed_out: 0,
-    };
     const executorSet = new Set<string>();
     const cwdCounts = new Map<string, number>();
 
     for (const t of allTasks) {
-      statusCounts[t.status] += 1;
       executorSet.add(t.executor);
       cwdCounts.set(t.cwd, (cwdCounts.get(t.cwd) ?? 0) + 1);
     }
@@ -682,10 +696,14 @@ export class MarshaiDashboardService {
     const q = filters?.query?.trim().toLowerCase() || undefined;
     const limit = Math.max(1, Math.min(filters?.limit ?? 60, 200));
 
-    const filtered = allTasks.filter((t) => {
-      if (statusFilter && t.status !== statusFilter) return false;
-      if (execFilter && t.executor !== execFilter) return false;
-      if (cwdFilter && t.cwd !== cwdFilter) return false;
+    const candidates = statusFilter === "running" ? runningTasks : allTasks;
+    const matchedRunning: TaskRecord[] = [];
+    const matchedHistorical: TaskRecord[] = [];
+
+    for (const t of candidates) {
+      if (statusFilter && t.status !== statusFilter) continue;
+      if (execFilter && t.executor !== execFilter) continue;
+      if (cwdFilter && t.cwd !== cwdFilter) continue;
       if (q) {
         const hay = [
           t.taskId,
@@ -699,19 +717,24 @@ export class MarshaiDashboardService {
         ]
           .join(" ")
           .toLowerCase();
-        if (!hay.includes(q)) return false;
+        if (!hay.includes(q)) continue;
       }
-      return true;
-    });
+      if (t.status === "running") {
+        matchedRunning.push(t);
+      } else {
+        matchedHistorical.push(t);
+      }
+    }
 
-    // Always surface running tasks before historical ones so active batches stay pinned on top.
-    filtered.sort((a, b) => {
-      if (a.status === "running" && b.status !== "running") return -1;
-      if (a.status !== "running" && b.status === "running") return 1;
-      return b.createdAt.localeCompare(a.createdAt);
-    });
+    // Both partitions preserve newest-first order from listTaskInventory; pin running tasks on top.
+    const totalMatching = matchedRunning.length + matchedHistorical.length;
+    const visible =
+      matchedRunning.length >= limit
+        ? matchedRunning.slice(0, limit)
+        : matchedRunning.concat(matchedHistorical.slice(0, limit - matchedRunning.length));
 
-    const visible = filtered.slice(0, limit);
+    const visibleIds = new Set(visible.map((t) => t.taskId));
+    const childrenCounts = this.buildChildrenCounts(allTasks, visibleIds);
     const items = visible.map((record) =>
       this.toTaskItem(record, home, childrenCounts, nowMs, {
         probeLiveTail: record.status === "running",
@@ -730,13 +753,13 @@ export class MarshaiDashboardService {
       generated_at: new Date(nowMs).toISOString(),
       server_mode: this.mode,
       current_commander_id: this.getCommander?.().id,
-      total_matching: filtered.length,
+      total_matching: totalMatching,
       status_counts: statusCounts,
       facets: {
         executors: [...executorSet].sort((a, b) => a.localeCompare(b)),
         cwds,
       },
-      corrupt_count: corruptCount,
+      corrupt_count: corrupt.length,
       tasks: items,
     };
   }
@@ -750,8 +773,8 @@ export class MarshaiDashboardService {
     }
     const record = this.maybeReconcileTask(rawRecord);
 
-    const { tasks: allTasks } = this.loadAllTasks(home);
-    const childrenCounts = this.buildChildrenCounts(allTasks);
+    const { tasks: allTasks } = listTaskInventory(home);
+    const childrenCounts = this.buildChildrenCounts(allTasks, new Set([safeId]));
     const nowMs = Date.now();
     const item = this.toTaskItem(record, home, childrenCounts, nowMs, {
       probeLiveTail: record.status === "running",
@@ -795,11 +818,13 @@ export class MarshaiDashboardService {
       }
     }
 
-    const parentRecord = record.parentTaskId
+    const rawParent = record.parentTaskId
       ? allTasks.find((t) => t.taskId === record.parentTaskId) ?? null
       : null;
+    const parentRecord = rawParent ? this.maybeReconcileTask(rawParent) : null;
     const childrenRecords = allTasks
       .filter((t) => t.parentTaskId === safeId)
+      .map((t) => this.maybeReconcileTask(t))
       .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
 
     const toLineage = (t: TaskRecord): DashboardLineageNode => ({
@@ -893,7 +918,7 @@ export class MarshaiDashboardService {
   async getExecutors(options?: { checkHealth?: boolean; force?: boolean }): Promise<DashboardExecutorsResponse> {
     const home = this.resolveHome();
     const configPath = this.resolveConfigPath();
-    const cfg = loadConfig(configPath);
+    const cfg = loadConfig(configPath, home);
     const strategy = resolveStrategyInfo(resolveActiveStrategy(cfg), home);
     const server = this.runtimeInfoFn();
 
@@ -966,7 +991,8 @@ export class MarshaiDashboardService {
 
   async cancelTask(
     taskId: string,
-    confirm: boolean
+    confirm: boolean,
+    expectedStatus?: TaskStatus
   ): Promise<{ ok: boolean; signal_sent: boolean; message: string; task: DashboardTaskItem }> {
     const safeId = assertSafeTaskId(taskId);
     if (!confirm) {
@@ -978,9 +1004,18 @@ export class MarshaiDashboardService {
         "Cancel is only supported from the owning MarshAI MCP Server process. In standalone `marshai ui` mode, use your Commander host's marshai_cancel tool."
       );
     }
+    if (expectedStatus !== undefined) {
+      const current = loadTask(safeId, home);
+      if (!current) {
+        throw new Error(`Task not found: ${safeId}`);
+      }
+      if (current.status !== expectedStatus) {
+        throw new TaskStatusMismatchError(safeId, expectedStatus, current.status);
+      }
+    }
     const outcome = await this.runner.cancel(safeId);
-    const { tasks: allTasks } = this.loadAllTasks(home);
-    const childrenCounts = this.buildChildrenCounts(allTasks);
+    const { tasks: allTasks } = listTaskInventory(home);
+    const childrenCounts = this.buildChildrenCounts(allTasks, new Set([outcome.task.taskId]));
     return {
       ok: true,
       signal_sent: outcome.signalSent,
