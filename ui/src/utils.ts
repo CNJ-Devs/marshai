@@ -123,7 +123,9 @@ export async function copyText(text: string): Promise<boolean> {
     textarea.style.position = "fixed";
     textarea.style.opacity = "0";
     textarea.style.left = "-9999px";
-    document.body.appendChild(textarea);
+    // Native modal dialogs make the rest of the document inert.
+    const host = focused?.closest("dialog[open]") ?? document.querySelector("dialog[open]") ?? document.body;
+    host.appendChild(textarea);
     textarea.focus();
     textarea.select();
     return document.execCommand("copy");
