@@ -367,9 +367,13 @@ function assertIndexUnlocked(worktreePath: string): void {
   if (hasIndexLock(worktreePath)) throw new Error("Refusing to remove a worktree with a Git index.lock.");
 }
 
-function removeCheckout(repoRoot: string | null, worktreePath: string): void {
+function removeCheckout(repoRoot: string | null, worktreePath: string, force = true): void {
   assertIndexUnlocked(worktreePath);
   if (repoRoot) {
+    if (!force) {
+      git(repoRoot, ["worktree", "remove", worktreePath]);
+      return;
+    }
     try {
       git(repoRoot, ["worktree", "remove", "--force", worktreePath]);
       return;
@@ -377,6 +381,8 @@ function removeCheckout(repoRoot: string | null, worktreePath: string): void {
       if (!fs.existsSync(worktreePath)) return;
       assertIndexUnlocked(worktreePath);
     }
+  } else if (!force) {
+    throw new Error(`Refusing non-forced worktree removal without a verified Git repository root: ${worktreePath}`);
   }
   fs.rmSync(worktreePath, { recursive: true, force: true });
 }
@@ -395,12 +401,13 @@ export function removeManagedWorktreeSafe(
       !fs.lstatSync(worktreePath, { throwIfNoEntry: false })) return false;
   const lease = acquireWorktreeLease({ worktreePath, role: "clean", marshaiHome });
   try {
+    const safeMode = Boolean(options?.beforeRemove);
     if (options?.beforeRemove && !options.beforeRemove(lease.worktreePath)) {
       return false;
     }
     lease.assertHeld();
     const repoRoot = tryGit(callerCwd, ["rev-parse", "--show-toplevel"]);
-    removeCheckout(repoRoot, lease.worktreePath);
+    removeCheckout(repoRoot, lease.worktreePath, !safeMode);
     return true;
   } finally {
     lease.release();

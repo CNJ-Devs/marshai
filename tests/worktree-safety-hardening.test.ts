@@ -137,6 +137,70 @@ describe("CNJ-Devs/marshai#111 worktree safety hardening", () => {
       engine.dispose();
     });
 
+    it("refuses non-forced killMember when .git is empty/corrupt inside an enclosing repo or git status emits stderr", async () => {
+      // Nest MARSHAI_HOME directly inside an enclosing Git repository (e.g. dotfiles repo).
+      const enclosingRepo = fs.realpathSync.native(makeTempDir("marshai-enclosing-repo-"));
+      initRepo(enclosingRepo);
+      const home = path.join(enclosingRepo, ".marshai");
+      fs.mkdirSync(home, { recursive: true });
+      const repo = fs.realpathSync.native(makeTempDir("marshai-repo-p0-enclosed-"));
+      initRepo(repo);
+      const configPath = path.join(home, "config.json");
+      saveConfig(getDefaultConfig(), configPath);
+
+      const runner = new TaskRunner({
+        marshaiHome: home,
+        configPath,
+        spawnFn: createImmediateSuccessSpawn(),
+        env: isolatedRunnerEnv(home),
+      });
+      const engine = new LegionEngine({ marshaiHome: home, configPath, runner });
+      const { legion } = engine.createLegion({ title: "P0 Enclosed & Stderr", cwd: repo });
+
+      const added = await engine.addWorker({
+        legionId: legion.legionId,
+        name: "worker-enclosed",
+        brief: "Work in isolated worktree",
+        workspace: "share",
+        waitMs: 5000,
+      });
+      await engine.flushBackgroundWatchers();
+      const wtPath = added.tasks[0]?.worktreePath!;
+      const originalDotGit = fs.readFileSync(path.join(wtPath, ".git"), "utf8");
+
+      // Case A: Non-empty stderr from git status on exit 0 (e.g., unreadable subdir warning) must fail closed.
+      await withFakeGitOnPath(
+        `case " $* " in *" status "*) echo "warning: could not open directory 'secret/': Permission denied" >&2; exit 0 ;; esac`,
+        async () => {
+          await expect(
+            engine.killMember({ legionId: legion.legionId, name: "worker-enclosed" })
+          ).rejects.toThrow(/unable to verify|warnings|Permission denied/i);
+        }
+      );
+      expect(fs.existsSync(wtPath)).toBe(true);
+      expect(engine.getStatus(legion.legionId).members.find((m) => m.name === "worker-enclosed")?.status).not.toBe("killed");
+
+      // Case B: Empty .git file inside an enclosing repo must NOT climb up to the enclosing repo.
+      fs.writeFileSync(path.join(wtPath, ".git"), "", "utf8");
+      await expect(
+        engine.killMember({ legionId: legion.legionId, name: "worker-enclosed" })
+      ).rejects.toThrow(/unable to verify|force=true/i);
+      expect(fs.existsSync(wtPath)).toBe(true);
+
+      // Case C: Empty .git directory inside an enclosing repo also must NOT climb up to the enclosing repo.
+      fs.unlinkSync(path.join(wtPath, ".git"));
+      fs.mkdirSync(path.join(wtPath, ".git"));
+      await expect(
+        engine.killMember({ legionId: legion.legionId, name: "worker-enclosed" })
+      ).rejects.toThrow(/unable to verify|force=true/i);
+      expect(fs.existsSync(wtPath)).toBe(true);
+
+      // Restore original .git so cleanup / inspection leaves no broken state.
+      fs.rmdirSync(path.join(wtPath, ".git"));
+      fs.writeFileSync(path.join(wtPath, ".git"), originalDotGit, "utf8");
+      engine.dispose();
+    });
+
     it("refuses non-forced killMember when git status overflows buffer (ENOBUFS) or times out (ETIMEDOUT)", async () => {
       const home = fs.realpathSync.native(makeTempDir("marshai-home-p0-buf-"));
       const repo = fs.realpathSync.native(makeTempDir("marshai-repo-p0-buf-"));
@@ -263,7 +327,7 @@ describe("CNJ-Devs/marshai#111 worktree safety hardening", () => {
       engine.dispose();
     });
 
-    it("re-verifies dirtiness inside the clean lease right before removeCheckout", () => {
+    it("re-verifies dirtiness inside the clean lease and avoids --force / rmSync fallback on safe removal", () => {
       const home = fs.realpathSync.native(makeTempDir("marshai-home-p0-lease-"));
       const repo = fs.realpathSync.native(makeTempDir("marshai-repo-p0-lease-"));
       initRepo(repo);
@@ -280,6 +344,14 @@ describe("CNJ-Devs/marshai#111 worktree safety hardening", () => {
       });
       expect(checkedUnderLease).toBe(true);
       expect(removed).toBe(false);
+      expect(fs.readFileSync(path.join(worktreePath, "raced.txt"), "utf8")).toBe("precious\n");
+
+      // Even if a dirty file appears right AFTER beforeRemove returns true, safe removal omits --force and never falls back to rmSync.
+      expect(() =>
+        removeManagedWorktreeSafe(worktreePath, repo, home, {
+          beforeRemove: () => true,
+        })
+      ).toThrow();
       expect(fs.readFileSync(path.join(worktreePath, "raced.txt"), "utf8")).toBe("precious\n");
     });
   });
@@ -431,9 +503,11 @@ describe("CNJ-Devs/marshai#111 worktree safety hardening", () => {
         return out;
       };
 
-      const outcomes = (await Promise.all([readOut(p1), readOut(p2)])).sort();
-      expect(outcomes[1]).toBe("promoted");
-      expect(["conflict", "stale"]).toContain(outcomes[0]);
+      const outcomes = await Promise.all([readOut(p1), readOut(p2)]);
+      expect(outcomes.filter((o) => o === "promoted")).toHaveLength(1);
+      const nonPromoted = outcomes.filter((o) => o !== "promoted");
+      expect(nonPromoted).toHaveLength(1);
+      expect(["conflict", "stale"]).toContain(nonPromoted[0]);
       expect(git(repo, "status", "--porcelain")).toBe("");
       expect(activeTargetRepoLease(repo, home)).toBeUndefined();
     }, 15_000);
@@ -516,7 +590,7 @@ describe("CNJ-Devs/marshai#111 worktree safety hardening", () => {
           expectedPreviewHash: previewSquash2.preview_hash,
           confirm: true,
         })
-      ).rejects.toThrow();
+      ).rejects.toThrow(/Skipped automatic squash rollback to preserve foreign index changes.*SQUASH_MSG/i);
 
       expect(fs.existsSync(foreignFile)).toBe(true);
       expect(git(repo, "diff", "--cached", "--name-only")).toContain("foreign-staged.txt");
@@ -544,6 +618,33 @@ describe("CNJ-Devs/marshai#111 worktree safety hardening", () => {
         expect(fs.existsSync(mergeHeadFile)).toBe(false);
         expect(fs.existsSync(path.join(gitDir, "SQUASH_MSG"))).toBe(false);
       }
+    }, 15_000);
+
+    it("does not mask an already-landed merge promotion if target-repo lease release throws", async () => {
+      const { home, repo, wtA, headA } = setupPromoteEnv();
+      const preview = previewWorktreeMerge({ marshaiHome: home, repoDir: repo, worktreePath: wtA });
+      const errSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
+
+      const result = await promoteWorktree({
+        marshaiHome: home,
+        repoDir: repo,
+        worktreePath: wtA,
+        mode: "merge",
+        expectedPreviewHash: preview.preview_hash,
+        confirm: true,
+        postVerify: () => {
+          // Tamper with repo-leases after the merge already landed so repoLease.release() throws.
+          const repoLeases = path.join(home, "repo-leases");
+          const relocated = path.join(home, "repo-leases-relocated");
+          fs.renameSync(repoLeases, relocated);
+          fs.symlinkSync(relocated, repoLeases, "dir");
+          return true;
+        },
+      });
+
+      expect(result).toMatchObject({ promoted: true, mode: "merge", post_verify_passed: true });
+      expect(git(repo, "rev-parse", "HEAD^2")).toBe(headA);
+      expect(errSpy).toHaveBeenCalledWith(expect.stringMatching(/failed to release target repository lease/i));
     }, 15_000);
   });
 

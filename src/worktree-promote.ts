@@ -294,6 +294,7 @@ function landMerge(preview: MergePreview, strategy: MergeStrategy, repoLease?: W
   } catch (err) {
     // A failed commit hook can leave a merge/squash in progress even after a clean merge-tree.
     // Roll back only state strictly owned by this invoking promotion.
+    let rollbackHint: string | undefined;
     if (currentBranch(repo) === target && commit(repo) === before) {
       const gitDir = git(repo, ["rev-parse", "--absolute-git-dir"]);
       const hasMergeHead = Boolean(fs.lstatSync(path.join(gitDir, "MERGE_HEAD"), { throwIfNoEntry: false }));
@@ -307,8 +308,15 @@ function landMerge(preview: MergePreview, strategy: MergeStrategy, repoLease?: W
         const matchesPreviewTree = !hasUnmerged && git(repo, ["write-tree"]) === preview.merge_tree_oid;
         if (ownsSquashMsg && (hasUnmerged || matchesPreviewTree)) {
           git(repo, ["reset", "--merge", before]);
+        } else if (ownsSquashMsg) {
+          rollbackHint =
+            "Skipped automatic squash rollback to preserve foreign index changes; SQUASH_MSG and staged squash edits remain in the target repository for manual inspection.";
         }
       }
+    }
+    if (rollbackHint) {
+      const baseMessage = err instanceof Error ? err.message : String(err);
+      throw new Error(`${baseMessage}\n${rollbackHint}`, { cause: err });
     }
     throw err;
   }
@@ -378,6 +386,8 @@ export async function promoteWorktree(input: PromoteWorktreeOptions): Promise<Pr
   const options = { ...input, ...where };
   const lease = acquireWorktreeLease({ ...where, role: "promote" });
   let repoLease: WorktreeLease | undefined;
+  let completed = false;
+  let primaryError = false;
   try {
     const { mode, expectedPreviewHash, strategy = "merge" } = options;
     if (mode !== "merge" && mode !== "pr") throw new Error("Expected mode merge or pr.");
@@ -416,9 +426,14 @@ export async function promoteWorktree(input: PromoteWorktreeOptions): Promise<Pr
       throw new WorktreePromotionError("dirty", "Worktree is dirty. Commit all edits before promotion.");
     }
     if (preview.already_merged) throw new WorktreePromotionError("already_merged", "Worktree is already merged.");
-    if (mode === "pr") return await pushBranch(options, preview);
+    if (mode === "pr") {
+      const prResult = await pushBranch(options, preview);
+      completed = true;
+      return prResult;
+    }
 
     const head_commit = landMerge(preview, strategy, repoLease);
+    completed = true;
     const result: PromoteWorktreeResult = {
       promoted: true, mode, head_commit, target_branch: preview.target_branch, strategy,
       semantic_verification_pending: true,
@@ -440,11 +455,26 @@ export async function promoteWorktree(input: PromoteWorktreeOptions): Promise<Pr
       }
     }
     return result;
+  } catch (err) {
+    primaryError = true;
+    throw err;
   } finally {
+    const releaseBestEffort = (target: WorktreeLease | undefined, label: string) => {
+      if (!target) return;
+      try {
+        target.release();
+      } catch (releaseErr) {
+        const msg = releaseErr instanceof Error ? releaseErr.message : String(releaseErr);
+        console.error(`[marshai-promote] failed to release ${label} lease: ${msg}`);
+        if (!completed && !primaryError) {
+          throw releaseErr;
+        }
+      }
+    };
     try {
-      repoLease?.release();
+      releaseBestEffort(repoLease, "target repository");
     } finally {
-      lease.release();
+      releaseBestEffort(lease, "worktree");
     }
   }
 }

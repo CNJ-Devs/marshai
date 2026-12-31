@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -254,6 +254,20 @@ type WorktreeDirtiness =
   | { state: "dirty" }
   | { state: "unknown"; reason: string };
 
+function formatGitSpawnFailure(
+  label: string,
+  res: { error?: Error; status: number | null; signal: NodeJS.Signals | null; stderr: string }
+): string {
+  const err = res.error as NodeJS.ErrnoException | undefined;
+  if (err?.code === "ETIMEDOUT") return `${label} timed out`;
+  if (err?.code === "ENOBUFS") return `${label} output exceeded buffer limit`;
+  const stderr = res.stderr.trim();
+  if (stderr) return stderr;
+  if (err?.message) return err.message;
+  if (res.signal) return `${label} terminated by signal ${res.signal}`;
+  return `${label} exited with status ${res.status ?? "unknown"}`;
+}
+
 function inspectWorktreeDirtiness(worktreePath: string | null | undefined): WorktreeDirtiness {
   if (!worktreePath) return { state: "missing" };
   try {
@@ -266,33 +280,52 @@ function inspectWorktreeDirtiness(worktreePath: string | null | undefined): Work
     if (!dotGit || dotGit.isSymbolicLink() || (!dotGit.isFile() && !dotGit.isDirectory())) {
       return { state: "unknown", reason: "managed worktree is missing valid .git metadata" };
     }
-    const out = execFileSync(
+    const canonicalWorktree = fs.realpathSync.native(worktreePath);
+    const gitEnv: NodeJS.ProcessEnv = {
+      ...stripGitLocationEnv(process.env),
+      GIT_CEILING_DIRECTORIES: path.dirname(canonicalWorktree),
+    };
+    const topRes = spawnSync("git", ["--no-optional-locks", "rev-parse", "--show-toplevel"], {
+      cwd: canonicalWorktree,
+      env: gitEnv,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+      timeout: 5000,
+    });
+    if (topRes.error || topRes.status !== 0 || topRes.signal) {
+      return { state: "unknown", reason: formatGitSpawnFailure("git rev-parse", topRes) };
+    }
+    const topLevel = topRes.stdout.replace(/\r?\n$/, "");
+    if (!topLevel || fs.realpathSync.native(topLevel) !== canonicalWorktree) {
+      return {
+        state: "unknown",
+        reason: "managed worktree does not resolve to its own Git top-level",
+      };
+    }
+    const statusRes = spawnSync(
       "git",
       ["--no-optional-locks", "status", "--porcelain=v1", "-uall", "--ignore-submodules=none"],
       {
-        cwd: worktreePath,
-        env: stripGitLocationEnv(process.env),
+        cwd: canonicalWorktree,
+        env: gitEnv,
         encoding: "utf8",
         stdio: ["ignore", "pipe", "pipe"],
         timeout: 5000,
       }
     );
-    return out.length > 0 ? { state: "dirty" } : { state: "clean" };
-  } catch (err) {
-    const failure = err as NodeJS.ErrnoException & { stderr?: Buffer | string };
-    let reason: string;
-    if (failure.code === "ETIMEDOUT") {
-      reason = "git status timed out";
-    } else if (failure.code === "ENOBUFS") {
-      reason = "git status output exceeded buffer limit";
-    } else {
-      const stderr =
-        typeof failure.stderr === "string"
-          ? failure.stderr.trim()
-          : failure.stderr?.toString("utf8").trim();
-      reason = stderr || (err instanceof Error ? err.message : String(err)) || "git status failed";
+    if (statusRes.error || statusRes.status !== 0 || statusRes.signal) {
+      return { state: "unknown", reason: formatGitSpawnFailure("git status", statusRes) };
     }
-    return { state: "unknown", reason };
+    const stderr = statusRes.stderr.trim();
+    if (stderr.length > 0) {
+      return { state: "unknown", reason: `git status emitted warnings: ${stderr}` };
+    }
+    return statusRes.stdout.length > 0 ? { state: "dirty" } : { state: "clean" };
+  } catch (err) {
+    return {
+      state: "unknown",
+      reason: (err instanceof Error ? err.message : String(err)) || "git status failed",
+    };
   }
 }
 
