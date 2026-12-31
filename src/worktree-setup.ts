@@ -57,21 +57,16 @@ function checkedPath(root: string, name: string) {
 
 const COPY_BUFFER_BYTES = 256 * 1024;
 const DARWIN_CLONEFILE_MIN_BYTES = 512 * 1024;
+const DARWIN_CLONEFILE_TIMEOUT_MS = 10_000;
 const FICLONE_FLAGS = fs.constants.COPYFILE_FICLONE_FORCE | fs.constants.COPYFILE_EXCL;
-const FICLONE_CIRCUIT_BREAK_ERRORS = new Set(["ENOSYS", "ENOTSUP", "EOPNOTSUPP", "EXDEV", "EINVAL"]);
+const FICLONE_GLOBAL_BREAK_ERRORS = new Set(["ENOSYS", "ENOTSUP", "EOPNOTSUPP"]);
 const DARWIN_CLONE_TRIGGERS = new Set(["ENOSYS", "ENOTSUP", "EOPNOTSUPP"]);
-const FICLONE_FALLBACK_ERRORS = new Set([
-  ...FICLONE_CIRCUIT_BREAK_ERRORS,
-  "EPERM",
-  "EACCES",
-  "EROFS",
-  "ETXTBSY",
-]);
 
 export interface CopyEntryState {
   ficloneSupported: boolean;
   darwinCloneEligible: boolean;
   darwinCloneSupported: boolean;
+  exdevPairs: Set<string>;
   copyBuffer?: Buffer;
 }
 
@@ -82,11 +77,20 @@ export interface CopyEntryOptions {
   darwinCloneFile?: (src: string, dest: string) => boolean;
 }
 
+interface PathSegmentSnapshot {
+  file: string;
+  dev: bigint;
+  ino: bigint;
+  ctimeNs: bigint;
+  isDir: boolean;
+}
+
 export function createCopyEntryState(): CopyEntryState {
   return {
     ficloneSupported: true,
     darwinCloneEligible: false,
     darwinCloneSupported: true,
+    exdevPairs: new Set<string>(),
   };
 }
 
@@ -94,6 +98,10 @@ function errorCode(err: unknown): string | undefined {
   return typeof err === "object" && err !== null && "code" in err && typeof err.code === "string"
     ? err.code
     : undefined;
+}
+
+function currentUmask(): number {
+  return typeof process.umask === "function" ? process.umask() : 0;
 }
 
 function cleanupTemp(target: string, temporaryName: string, temp: string): void {
@@ -104,39 +112,123 @@ function cleanupTemp(target: string, temporaryName: string, temp: string): void 
 }
 
 function runDarwinCloneFile(src: string, dest: string): boolean {
-  const result = spawnSync("/bin/cp", ["-c", "-P", "-n", "--", src, dest], { stdio: "ignore" });
+  const result = spawnSync("/bin/cp", ["-c", "-P", "-n", "--", src, dest], {
+    stdio: "ignore",
+    timeout: DARWIN_CLONEFILE_TIMEOUT_MS,
+  });
   return !result.error && result.status === 0;
+}
+
+// Kernel ctimeNs on ancestor directories and the leaf cannot be backdated by unprivileged callers,
+// so snapshotting every path segment defeats swap-and-restore races around pathname-based clones.
+function snapshotPathSegments(root: string, rel: string): PathSegmentSnapshot[] | undefined {
+  let file = root;
+  const rootStat = fs.lstatSync(root, { bigint: true });
+  if (!rootStat.isDirectory() || fs.realpathSync.native(root) !== root) {
+    throw new Error("Unsafe root directory.");
+  }
+  const segments: PathSegmentSnapshot[] = [{
+    file,
+    dev: rootStat.dev,
+    ino: rootStat.ino,
+    ctimeNs: rootStat.ctimeNs,
+    isDir: true,
+  }];
+  for (const part of rel ? rel.split("/") : []) {
+    file = path.join(file, part);
+    const stat = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
+    if (!stat) return undefined;
+    if ((!stat.isFile() && !stat.isDirectory()) || fs.realpathSync.native(file) !== file) {
+      throw new Error(`Refusing symlink or unsafe file: ${rel}`);
+    }
+    segments.push({
+      file,
+      dev: stat.dev,
+      ino: stat.ino,
+      ctimeNs: stat.ctimeNs,
+      isDir: stat.isDirectory(),
+    });
+  }
+  return segments;
+}
+
+function snapshotsMatch(before: PathSegmentSnapshot[], after: PathSegmentSnapshot[]): boolean {
+  if (before.length !== after.length) return false;
+  for (let i = 0; i < before.length; i += 1) {
+    const a = before[i]!;
+    const b = after[i]!;
+    if (a.file !== b.file || a.dev !== b.dev || a.ino !== b.ino ||
+        a.ctimeNs !== b.ctimeNs || a.isDir !== b.isDir) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function adjustClonedMode(
+  temp: string,
+  rel: string,
+  tempBig: fs.BigIntStats,
+  expectedMode: number
+): boolean {
+  if ((Number(tempBig.mode) & 0o7777) === expectedMode) return true;
+  // Use O_NOFOLLOW + fchmodSync instead of pathname chmodSync to avoid symlink races.
+  let fd: number;
+  try {
+    fd = fs.openSync(temp, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+  } catch (err) {
+    const code = errorCode(err);
+    if (code === "ELOOP") throw new Error(`Refusing symlink or unsafe file: ${rel}`);
+    if (code === "EACCES" || code === "EPERM" || code === "ENOTSUP" || code === "EOPNOTSUPP") return true;
+    return false;
+  }
+  try {
+    const st = fs.fstatSync(fd, { bigint: true });
+    if (!st.isFile() || st.dev !== tempBig.dev || st.ino !== tempBig.ino) return false;
+    try {
+      fs.fchmodSync(fd, expectedMode);
+    } catch (err) {
+      const code = errorCode(err);
+      if (code !== "EPERM" && code !== "ENOTSUP" && code !== "EOPNOTSUPP") return false;
+    }
+    return true;
+  } finally {
+    fs.closeSync(fd);
+  }
 }
 
 function verifyClonedFile(
   source: string,
   rel: string,
-  sourceStat: fs.Stats,
+  sourceStatBig: fs.BigIntStats,
   fd: number,
   target: string,
   temporaryName: string,
-  temp: string
-): void {
-  const afterSource = checkedPath(source, rel);
-  if (!afterSource || !afterSource.stat.isFile() ||
-      afterSource.stat.dev !== sourceStat.dev || afterSource.stat.ino !== sourceStat.ino) {
-    throw new Error(`File changed during read: ${rel}`);
-  }
-  const afterFd = fs.fstatSync(fd);
-  if (!afterFd.isFile() || afterFd.dev !== sourceStat.dev ||
-      afterFd.ino !== sourceStat.ino || afterFd.size !== sourceStat.size) {
-    throw new Error(`File changed during read: ${rel}`);
-  }
+  temp: string,
+  beforeSegments?: PathSegmentSnapshot[]
+): boolean {
+  const afterSegments = beforeSegments ? snapshotPathSegments(source, rel) : undefined;
+  if (!beforeSegments) checkedPath(source, rel);
   const tempEntry = checkedPath(target, temporaryName);
-  if (!tempEntry || !tempEntry.stat.isFile() || tempEntry.stat.nlink !== 1 ||
-      tempEntry.stat.size !== sourceStat.size ||
-      (tempEntry.stat.dev === sourceStat.dev && tempEntry.stat.ino === sourceStat.ino)) {
-    throw new Error(`Unsafe copy output: ${rel}`);
+
+  if (beforeSegments && (!afterSegments || !snapshotsMatch(beforeSegments, afterSegments))) {
+    return false;
   }
-  const mode = sourceStat.mode & 0o777;
-  if ((tempEntry.stat.mode & 0o7777) !== mode) {
-    fs.chmodSync(temp, mode);
+  const afterFd = fs.fstatSync(fd, { bigint: true });
+  if (!afterFd.isFile() || afterFd.dev !== sourceStatBig.dev ||
+      afterFd.ino !== sourceStatBig.ino || afterFd.size !== sourceStatBig.size ||
+      afterFd.ctimeNs !== sourceStatBig.ctimeNs) {
+    return false;
   }
+  if (!tempEntry) return false;
+  const tempBig = fs.lstatSync(temp, { bigint: true, throwIfNoEntry: false });
+  if (!tempBig || !tempBig.isFile() || tempBig.nlink !== 1n ||
+      tempBig.size !== sourceStatBig.size ||
+      (tempBig.dev === sourceStatBig.dev && tempBig.ino === sourceStatBig.ino)) {
+    return false;
+  }
+  const expectedMode = (Number(sourceStatBig.mode) & 0o777) & ~currentUmask();
+  return adjustClonedMode(temp, rel, tempBig, expectedMode);
 }
 
 function copyFromFd(fd: number, temp: string, mode: number, state: CopyEntryState): void {
@@ -147,22 +239,23 @@ function copyFromFd(fd: number, temp: string, mode: number, state: CopyEntryStat
     while ((count = fs.readSync(fd, buffer)) > 0) {
       fs.writeFileSync(output, buffer.subarray(0, count));
     }
-    if ((fs.fstatSync(output).mode & 0o7777) !== mode) {
-      fs.fchmodSync(output, mode);
-    }
   } finally {
     fs.closeSync(output);
   }
 }
 
-function withFile<T>(root: string, name: string, read: (fd: number, stat: fs.Stats, file: string) => T): T | undefined {
+function withFile<T>(
+  root: string,
+  name: string,
+  read: (fd: number, stat: fs.BigIntStats, file: string) => T
+): T | undefined {
   const entry = checkedPath(root, name);
   if (!entry) return undefined;
   if (!entry.stat.isFile()) throw new Error(`Expected regular file: ${name}`);
   const fd = fs.openSync(entry.file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
   try {
-    const stat = fs.fstatSync(fd);
-    if (!stat.isFile() || stat.dev !== entry.stat.dev || stat.ino !== entry.stat.ino) {
+    const stat = fs.fstatSync(fd, { bigint: true });
+    if (!stat.isFile() || stat.dev !== BigInt(entry.stat.dev) || stat.ino !== BigInt(entry.stat.ino)) {
       throw new Error(`File changed during read: ${name}`);
     }
     return read(fd, stat, entry.file);
@@ -200,6 +293,7 @@ export function copyEntry(
   checkedPath(target, rel);
   const destParent = checkedPath(target, path.posix.dirname(rel));
   if (!destParent?.stat.isDirectory()) throw new Error(`Invalid copy destination: ${rel}`);
+  const destParentBig = fs.lstatSync(destParent.file, { bigint: true });
   // Replace the directory entry so a pre-existing hard link cannot redirect the write.
   const temporaryName = path.posix.join(path.posix.dirname(rel), `.${randomUUID()}.tmp`);
   const temp = path.join(target, temporaryName);
@@ -208,52 +302,75 @@ export function copyEntry(
   const copyFile = options.copyFileSync ?? fs.copyFileSync;
   const darwinClone = options.darwinCloneFile ?? runDarwinCloneFile;
   try {
-    const copied = withFile(source, rel, (fd, sourceStat, sourceFile) => {
-      // Keep the O_NOFOLLOW fd open to pin the source inode and reject any TOCTOU swap or hard link before renaming.
-      let cloned = false;
-      if (state.ficloneSupported) {
-        try {
-          // Force CoW-only so libuv never silently falls back to a path-based copy that could follow a swapped symlink.
-          copyFile(sourceFile, temp, FICLONE_FLAGS);
-          cloned = true;
-        } catch (err) {
-          cleanupTemp(target, temporaryName, temp);
-          const code = errorCode(err);
-          if (!code || !FICLONE_FALLBACK_ERRORS.has(code)) throw err;
-          if (FICLONE_CIRCUIT_BREAK_ERRORS.has(code)) {
-            state.ficloneSupported = false;
-            if (DARWIN_CLONE_TRIGGERS.has(code)) state.darwinCloneEligible = true;
+    const copied = withFile(source, rel, (fd, sourceStatBig, sourceFile) => {
+      // Keep the O_NOFOLLOW fd open to pin the source inode and fall back cleanly to copyFromFd on any mismatch.
+      const devicePairKey = `${sourceStatBig.dev}:${destParentBig.dev}`;
+      let ficloneAttemptedAndSucceeded = false;
+      if (state.ficloneSupported && !state.exdevPairs.has(devicePairKey)) {
+        const cloneViaFd = platform === "linux";
+        const beforeSegments = cloneViaFd ? undefined : snapshotPathSegments(source, rel);
+        const leaf = beforeSegments?.at(-1);
+        const canClone = cloneViaFd || (
+          leaf !== undefined && !leaf.isDir &&
+          leaf.dev === sourceStatBig.dev && leaf.ino === sourceStatBig.ino &&
+          leaf.ctimeNs === sourceStatBig.ctimeNs
+        );
+        if (canClone) {
+          try {
+            // On Linux, /proc/self/fd/<fd> clones directly from the pinned fd without re-opening a pathname.
+            // Force CoW-only so libuv never silently falls back to a path-based copy that could follow a symlink.
+            copyFile(cloneViaFd ? `/proc/self/fd/${fd}` : sourceFile, temp, FICLONE_FLAGS);
+            ficloneAttemptedAndSucceeded = true;
+          } catch (err) {
+            cleanupTemp(target, temporaryName, temp);
+            const code = errorCode(err);
+            if (code && FICLONE_GLOBAL_BREAK_ERRORS.has(code)) {
+              state.ficloneSupported = false;
+              if (DARWIN_CLONE_TRIGGERS.has(code)) state.darwinCloneEligible = true;
+            } else if (code === "EXDEV") {
+              state.exdevPairs.add(devicePairKey);
+            }
+          }
+          if (ficloneAttemptedAndSucceeded) {
+            if (verifyClonedFile(source, rel, sourceStatBig, fd, target, temporaryName, temp, beforeSegments)) {
+              return true;
+            }
+            cleanupTemp(target, temporaryName, temp);
           }
         }
       }
 
-      if (!cloned && platform === "darwin" && !state.ficloneSupported &&
+      if (!ficloneAttemptedAndSucceeded && platform === "darwin" && !state.ficloneSupported &&
           state.darwinCloneEligible && state.darwinCloneSupported &&
-          sourceStat.dev === destParent.stat.dev && sourceStat.size >= darwinCloneMinBytes) {
+          !state.exdevPairs.has(devicePairKey) &&
+          sourceStatBig.dev === destParentBig.dev &&
+          sourceStatBig.size >= BigInt(darwinCloneMinBytes)) {
         // libuv omits macOS clonefile(2) (returning ENOSYS for FICLONE_FORCE); use /bin/cp -c -P -n for large same-device files.
-        if (fs.lstatSync(temp, { throwIfNoEntry: false })) {
-          throw new Error(`Unsafe copy output: ${rel}`);
-        }
-        let ok = false;
-        try {
-          ok = darwinClone(sourceFile, temp);
-        } catch {
-          ok = false;
-        }
-        if (ok) {
-          cloned = true;
-        } else {
-          cleanupTemp(target, temporaryName, temp);
-          state.darwinCloneSupported = false;
+        const beforeSegments = snapshotPathSegments(source, rel);
+        const leaf = beforeSegments?.at(-1);
+        if (beforeSegments && leaf && !leaf.isDir &&
+            leaf.dev === sourceStatBig.dev && leaf.ino === sourceStatBig.ino &&
+            leaf.ctimeNs === sourceStatBig.ctimeNs &&
+            !fs.lstatSync(temp, { throwIfNoEntry: false })) {
+          let ok = false;
+          try {
+            ok = darwinClone(sourceFile, temp);
+          } catch {
+            ok = false;
+          }
+          if (ok) {
+            if (verifyClonedFile(source, rel, sourceStatBig, fd, target, temporaryName, temp, beforeSegments)) {
+              return true;
+            }
+            cleanupTemp(target, temporaryName, temp);
+          } else {
+            cleanupTemp(target, temporaryName, temp);
+            state.darwinCloneSupported = false;
+          }
         }
       }
 
-      if (cloned) {
-        verifyClonedFile(source, rel, sourceStat, fd, target, temporaryName, temp);
-        return true;
-      }
-
-      copyFromFd(fd, temp, sourceStat.mode & 0o777, state);
+      copyFromFd(fd, temp, Number(sourceStatBig.mode) & 0o777, state);
       return true;
     });
     if (!copied) throw new Error(`Missing copy source: ${rel}`);

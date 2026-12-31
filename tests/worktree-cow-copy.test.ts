@@ -1,8 +1,15 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { copyEntry, createCopyEntryState } from "../src/worktree-setup.js";
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createLeasedWorktree } from "../src/worktree.js";
+import {
+  copyEntry,
+  createCopyEntryState,
+  inspectSetup,
+  updateSetupTrust,
+} from "../src/worktree-setup.js";
+import { cleanupRepoTemplate, createTempTracker, gitCmd, initRepo } from "./runner-lifecycle-fixture.js";
 
 const EXPECTED_FICLONE_FLAGS =
   fs.constants.COPYFILE_FICLONE_FORCE | fs.constants.COPYFILE_EXCL;
@@ -13,7 +20,13 @@ function errnoError(code: string): NodeJS.ErrnoException {
   return err;
 }
 
+function expectedMode(mode: number): number {
+  const mask = typeof process.umask === "function" ? process.umask() : 0;
+  return (mode & 0o777) & ~mask;
+}
+
 describe("worktree warm-up copy-on-write cloning and fallback", () => {
+  const { makeTempDir, cleanupTempDirs } = createTempTracker();
   let root: string;
   let source: string;
   let target: string;
@@ -27,8 +40,12 @@ describe("worktree warm-up copy-on-write cloning and fallback", () => {
   });
 
   afterEach(() => {
+    vi.restoreAllMocks();
+    cleanupTempDirs();
     fs.rmSync(root, { recursive: true, force: true });
   });
+
+  afterAll(cleanupRepoTemplate);
 
   function writeSource(rel: string, content: string | Buffer, mode?: number): string {
     const file = path.join(source, rel);
@@ -48,51 +65,89 @@ describe("worktree warm-up copy-on-write cloning and fallback", () => {
     return found;
   }
 
-  it("uses COPYFILE_FICLONE_FORCE | COPYFILE_EXCL fast path, preserves modes, and atomically replaces hard links", () => {
-    writeSource("bin/tool.sh", "#!/bin/sh\necho ok\n", 0o755);
-    writeSource("readonly.txt", "locked", 0o444);
+  it("uses /proc/self/fd/<fd> with COPYFILE_FICLONE_FORCE | COPYFILE_EXCL on Linux, respects umask via fchmodSync, and atomically replaces hard links", () => {
+    const srcTool = writeSource("bin/tool.sh", "#!/bin/sh\necho ok\n", 0o755);
+    const srcReadonly = writeSource("readonly.txt", "locked", 0o444);
+    const srcWide = writeSource("wide.txt", "umask-check", 0o666);
     const sentinel = path.join(root, "sentinel");
     fs.writeFileSync(sentinel, "original-sentinel");
     fs.mkdirSync(path.join(target, "bin"), { recursive: true });
     fs.linkSync(sentinel, path.join(target, "bin/tool.sh"));
 
+    const expectedInos = new Set([
+      fs.lstatSync(srcTool).ino,
+      fs.lstatSync(srcReadonly).ino,
+      fs.lstatSync(srcWide).ino,
+    ]);
+
     const calls: Array<{ src: string; dest: string; flags: number | undefined }> = [];
+    const chmodSpy = vi.spyOn(fs, "chmodSync");
     const copyFileSync = vi.fn((src: string, dest: string, flags?: number) => {
       calls.push({ src, dest, flags });
-      // Intentionally write with a different mode to verify post-clone chmod restores exact source mode.
-      fs.writeFileSync(dest, fs.readFileSync(src), { flag: "wx", mode: 0o600 });
+      const match = /^\/proc\/self\/fd\/(\d+)$/.exec(src);
+      expect(match).not.toBeNull();
+      const fd = Number(match![1]);
+      const st = fs.fstatSync(fd);
+      expect(expectedInos.has(st.ino)).toBe(true);
+      const buf = Buffer.alloc(st.size);
+      // Read with explicit offset 0 so the pinned fd position stays untouched.
+      if (st.size > 0) fs.readSync(fd, buf, 0, st.size, 0);
+      // Write with wide mode 0o666 to verify adjustClonedMode restores umask-adjusted mode via fchmodSync.
+      fs.writeFileSync(dest, buf, { flag: "wx", mode: 0o666 });
+      const tmpFd = fs.openSync(dest, "r");
+      try {
+        fs.fchmodSync(tmpFd, 0o666);
+      } finally {
+        fs.closeSync(tmpFd);
+      }
     });
 
     const state = createCopyEntryState();
     copyEntry(source, target, "bin/tool.sh", state, { copyFileSync, platform: "linux" });
     copyEntry(source, target, "readonly.txt", state, { copyFileSync, platform: "linux" });
+    copyEntry(source, target, "wide.txt", state, { copyFileSync, platform: "linux" });
 
     expect(state.ficloneSupported).toBe(true);
-    expect(calls).toHaveLength(2);
+    expect(calls).toHaveLength(3);
     expect(calls.every(c => c.flags === EXPECTED_FICLONE_FLAGS)).toBe(true);
+    expect(chmodSpy).not.toHaveBeenCalled();
 
     const copiedTool = path.join(target, "bin/tool.sh");
     expect(fs.readFileSync(copiedTool, "utf8")).toBe("#!/bin/sh\necho ok\n");
-    expect(fs.lstatSync(copiedTool).mode & 0o777).toBe(0o755);
+    expect(fs.lstatSync(copiedTool).mode & 0o777).toBe(expectedMode(0o755));
     expect(fs.lstatSync(copiedTool).nlink).toBe(1);
     expect(fs.readFileSync(sentinel, "utf8")).toBe("original-sentinel");
     expect(fs.lstatSync(sentinel).nlink).toBe(1);
 
-    const copiedReadonly = path.join(target, "readonly.txt");
-    expect(fs.readFileSync(copiedReadonly, "utf8")).toBe("locked");
-    expect(fs.lstatSync(copiedReadonly).mode & 0o777).toBe(0o444);
+    expect(fs.lstatSync(path.join(target, "readonly.txt")).mode & 0o777).toBe(expectedMode(0o444));
+    expect(fs.lstatSync(path.join(target, "wide.txt")).mode & 0o777).toBe(expectedMode(0o666));
     expect(listTempFiles(target)).toEqual([]);
   });
 
-  it.each(["ENOSYS", "ENOTSUP", "EOPNOTSUPP", "EXDEV", "EINVAL"])(
-    "circuit-breaks ficlone after first %s and falls back cleanly to O_NOFOLLOW fd copy",
+  it("falls back cleanly when /proc/self/fd/<fd> is unavailable (ENOENT) on Linux", () => {
+    writeSource("no-proc.txt", "container-fallback", 0o644);
+    const copyFileSync = vi.fn((src: string) => {
+      expect(src).toMatch(/^\/proc\/self\/fd\/\d+$/);
+      throw errnoError("ENOENT");
+    });
+
+    const state = createCopyEntryState();
+    copyEntry(source, target, "no-proc.txt", state, { copyFileSync, platform: "linux" });
+
+    expect(copyFileSync).toHaveBeenCalledTimes(1);
+    expect(state.ficloneSupported).toBe(true);
+    expect(fs.readFileSync(path.join(target, "no-proc.txt"), "utf8")).toBe("container-fallback");
+    expect(listTempFiles(target)).toEqual([]);
+  });
+
+  it.each(["ENOSYS", "ENOTSUP", "EOPNOTSUPP"])(
+    "globally circuit-breaks ficlone after first %s and falls back cleanly to O_NOFOLLOW fd copy",
     code => {
       writeSource("dir/a.sh", "alpha", 0o755);
       writeSource("dir/b.txt", "beta", 0o640);
       writeSource("dir/c.ro", "gamma", 0o444);
 
       const copyFileSync = vi.fn((_src: string, dest: string) => {
-        // Leave a partial temp file behind to verify cleanup before fd fallback opens with "wx".
         fs.writeFileSync(dest, "partial");
         throw errnoError(code);
       });
@@ -103,35 +158,79 @@ describe("worktree warm-up copy-on-write cloning and fallback", () => {
       expect(copyFileSync).toHaveBeenCalledTimes(1);
       expect(state.ficloneSupported).toBe(false);
       expect(fs.readFileSync(path.join(target, "dir/a.sh"), "utf8")).toBe("alpha");
-      expect(fs.lstatSync(path.join(target, "dir/a.sh")).mode & 0o777).toBe(0o755);
+      expect(fs.lstatSync(path.join(target, "dir/a.sh")).mode & 0o777).toBe(expectedMode(0o755));
       expect(fs.readFileSync(path.join(target, "dir/b.txt"), "utf8")).toBe("beta");
-      expect(fs.lstatSync(path.join(target, "dir/b.txt")).mode & 0o777).toBe(0o640);
+      expect(fs.lstatSync(path.join(target, "dir/b.txt")).mode & 0o777).toBe(expectedMode(0o640));
       expect(fs.readFileSync(path.join(target, "dir/c.ro"), "utf8")).toBe("gamma");
-      expect(fs.lstatSync(path.join(target, "dir/c.ro")).mode & 0o777).toBe(0o444);
+      expect(fs.lstatSync(path.join(target, "dir/c.ro")).mode & 0o777).toBe(expectedMode(0o444));
       expect(listTempFiles(target)).toEqual([]);
     }
   );
 
-  it("falls back on per-file EPERM without circuit-breaking and rethrows fatal copy errors", () => {
-    writeSource("first.txt", "one");
-    writeSource("second.txt", "two");
+  it("keys EXDEV breaker per (srcDev, dstDev) device pair without globally disabling ficlone", () => {
+    const srcA = writeSource("a.txt", "one");
+    writeSource("b.txt", "two");
     const copyFileSync = vi.fn((_src: string, dest: string) => {
       fs.writeFileSync(dest, "partial");
-      throw errnoError("EPERM");
+      throw errnoError("EXDEV");
     });
-    const state = createCopyEntryState();
-    copyEntry(source, target, "first.txt", state, { copyFileSync, platform: "linux" });
-    expect(state.ficloneSupported).toBe(true);
-    expect(fs.readFileSync(path.join(target, "first.txt"), "utf8")).toBe("one");
+    const darwinCloneFile = vi.fn(() => true);
 
-    const fatalCopy = vi.fn((_src: string, dest: string) => {
+    const state = createCopyEntryState();
+    const opts = { platform: "darwin" as const, darwinCloneMinBytes: 1, copyFileSync, darwinCloneFile };
+    copyEntry(source, target, "a.txt", state, opts);
+    copyEntry(source, target, "b.txt", state, opts);
+
+    const pairKey = `${fs.lstatSync(srcA, { bigint: true }).dev}:${fs.lstatSync(target, { bigint: true }).dev}`;
+    expect(copyFileSync).toHaveBeenCalledTimes(1);
+    expect(darwinCloneFile).not.toHaveBeenCalled();
+    expect(state.ficloneSupported).toBe(true);
+    expect(state.exdevPairs.has(pairKey)).toBe(true);
+    expect(fs.readFileSync(path.join(target, "a.txt"), "utf8")).toBe("one");
+    expect(fs.readFileSync(path.join(target, "b.txt"), "utf8")).toBe("two");
+    expect(listTempFiles(target)).toEqual([]);
+  });
+
+  it.each(["EAGAIN", "EBADF", "EINVAL", "EPERM"])(
+    "falls back transparently to copyFromFd on per-file %s without tripping global breaker",
+    code => {
+      writeSource("transient.txt", `payload-${code}`, 0o755);
+      const copyFileSync = vi.fn((_src: string, dest: string) => {
+        fs.writeFileSync(dest, "partial");
+        throw errnoError(code);
+      });
+
+      const state = createCopyEntryState();
+      copyEntry(source, target, "transient.txt", state, { copyFileSync, platform: "linux" });
+
+      expect(copyFileSync).toHaveBeenCalledTimes(1);
+      expect(state.ficloneSupported).toBe(true);
+      expect(fs.readFileSync(path.join(target, "transient.txt"), "utf8")).toBe(`payload-${code}`);
+      expect(fs.lstatSync(path.join(target, "transient.txt")).mode & 0o777).toBe(expectedMode(0o755));
+      expect(listTempFiles(target)).toEqual([]);
+    }
+  );
+
+  it("falls back to copyFromFd on clone ENOSPC and surfaces fatal ENOSPC from copyFromFd with temp cleanup", () => {
+    writeSource("diskfull.txt", "needs-space");
+    const copyFileSync = vi.fn((_src: string, dest: string) => {
       fs.writeFileSync(dest, "partial");
       throw errnoError("ENOSPC");
     });
+    const realWrite = fs.writeFileSync;
+    const writeSpy = vi.spyOn(fs, "writeFileSync").mockImplementation((file, data, options) => {
+      if (typeof file === "number") throw errnoError("ENOSPC");
+      return realWrite(file, data, options);
+    });
+
+    const state = createCopyEntryState();
     expect(() =>
-      copyEntry(source, target, "second.txt", state, { copyFileSync: fatalCopy, platform: "linux" })
+      copyEntry(source, target, "diskfull.txt", state, { copyFileSync, platform: "linux" })
     ).toThrow(/ENOSPC/);
-    expect(fs.existsSync(path.join(target, "second.txt"))).toBe(false);
+
+    expect(copyFileSync).toHaveBeenCalledTimes(1);
+    expect(writeSpy).toHaveBeenCalled();
+    expect(fs.existsSync(path.join(target, "diskfull.txt"))).toBe(false);
     expect(listTempFiles(target)).toEqual([]);
   });
 
@@ -165,10 +264,10 @@ describe("worktree warm-up copy-on-write cloning and fallback", () => {
     expect(state.darwinCloneSupported).toBe(true);
 
     expect(fs.readFileSync(path.join(target, "big-1.bin")).equals(bigPayload)).toBe(true);
-    expect(fs.lstatSync(path.join(target, "big-1.bin")).mode & 0o777).toBe(0o751);
+    expect(fs.lstatSync(path.join(target, "big-1.bin")).mode & 0o777).toBe(expectedMode(0o751));
     expect(fs.readFileSync(sentinel, "utf8")).toBe("untouched");
     expect(fs.readFileSync(path.join(target, "small.txt"), "utf8")).toBe("tiny");
-    expect(fs.lstatSync(path.join(target, "small.txt")).mode & 0o777).toBe(0o640);
+    expect(fs.lstatSync(path.join(target, "small.txt")).mode & 0o777).toBe(expectedMode(0o640));
     expect(fs.readFileSync(path.join(target, "big-2.bin")).equals(Buffer.alloc(1024, 0x44))).toBe(true);
     expect(listTempFiles(target)).toEqual([]);
   });
@@ -196,30 +295,50 @@ describe("worktree warm-up copy-on-write cloning and fallback", () => {
     expect(darwinCloneFile).toHaveBeenCalledTimes(1);
     expect(state.darwinCloneSupported).toBe(false);
     expect(fs.readFileSync(path.join(target, "a.bin")).equals(payloadA)).toBe(true);
-    expect(fs.lstatSync(path.join(target, "a.bin")).mode & 0o777).toBe(0o755);
+    expect(fs.lstatSync(path.join(target, "a.bin")).mode & 0o777).toBe(expectedMode(0o755));
     expect(fs.readFileSync(path.join(target, "b.bin")).equals(payloadB)).toBe(true);
-    expect(fs.lstatSync(path.join(target, "b.bin")).mode & 0o777).toBe(0o640);
+    expect(fs.lstatSync(path.join(target, "b.bin")).mode & 0o777).toBe(expectedMode(0o640));
     expect(listTempFiles(target)).toEqual([]);
   });
 
-  it("does not invoke macOS clonefile fast path after cross-device EXDEV", () => {
-    writeSource("cross.bin", Buffer.alloc(1024, 0x61));
-    const copyFileSync = vi.fn(() => {
-      throw errnoError("EXDEV");
-    });
-    const darwinCloneFile = vi.fn(() => true);
+  it("shares the ficlone circuit-breaker across .worktreeinclude and .marshai/setup.json copy entries", async () => {
+    const home = fs.realpathSync.native(makeTempDir());
+    const repo = fs.realpathSync.native(makeTempDir());
+    initRepo(repo);
 
-    const state = createCopyEntryState();
-    copyEntry(source, target, "cross.bin", state, {
-      platform: "darwin",
-      darwinCloneMinBytes: 512,
-      copyFileSync,
-      darwinCloneFile,
+    const writeRepo = (rel: string, text: string) => {
+      const file = path.join(repo, rel);
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, text);
+    };
+    writeRepo(".marshai/setup.json", JSON.stringify({ copy: ["cfg-a.txt", "cfg-b.txt"], setup: [] }));
+    gitCmd(repo, "add", ".");
+    gitCmd(repo, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "setup");
+    updateSetupTrust(home, repo, inspectSetup(repo)!);
+
+    writeRepo(".worktreeinclude", "inc-a.txt\ninc-b.txt\n");
+    writeRepo("inc-a.txt", "from-include-a");
+    writeRepo("inc-b.txt", "from-include-b");
+    writeRepo("cfg-a.txt", "from-config-a");
+    writeRepo("cfg-b.txt", "from-config-b");
+
+    const copySpy = vi.spyOn(fs, "copyFileSync").mockImplementation(() => {
+      throw errnoError("ENOTSUP");
     });
 
-    expect(copyFileSync).toHaveBeenCalledTimes(1);
-    expect(darwinCloneFile).not.toHaveBeenCalled();
-    expect(fs.readFileSync(path.join(target, "cross.bin")).equals(Buffer.alloc(1024, 0x61))).toBe(true);
+    const wt = createLeasedWorktree(repo, "shared-breaker", home);
+    try {
+      const result = await wt.warmUp({});
+      expect(result.setup?.status).toBe("completed");
+      expect(copySpy).toHaveBeenCalledTimes(1);
+      const wtPath = wt.lease.worktreePath;
+      expect(fs.readFileSync(path.join(wtPath, "inc-a.txt"), "utf8")).toBe("from-include-a");
+      expect(fs.readFileSync(path.join(wtPath, "inc-b.txt"), "utf8")).toBe("from-include-b");
+      expect(fs.readFileSync(path.join(wtPath, "cfg-a.txt"), "utf8")).toBe("from-config-a");
+      expect(fs.readFileSync(path.join(wtPath, "cfg-b.txt"), "utf8")).toBe("from-config-b");
+    } finally {
+      wt.lease.release();
+    }
   });
 
   it("copies multi-chunk files above 256 KiB via reused fd buffer", () => {
@@ -240,7 +359,7 @@ describe("worktree warm-up copy-on-write cloning and fallback", () => {
     expect(state.copyBuffer).toBe(firstBuf);
     expect(fs.readFileSync(path.join(target, "multi-1.bin")).equals(large)).toBe(true);
     expect(fs.readFileSync(path.join(target, "multi-2.bin")).equals(large)).toBe(true);
-    expect(fs.lstatSync(path.join(target, "multi-2.bin")).mode & 0o777).toBe(0o755);
+    expect(fs.lstatSync(path.join(target, "multi-2.bin")).mode & 0o777).toBe(expectedMode(0o755));
   });
 
   it.runIf(process.platform === "darwin")(
@@ -269,11 +388,11 @@ describe("worktree warm-up copy-on-write cloning and fallback", () => {
       expect(dstStat.isFile()).toBe(true);
       expect(dstStat.nlink).toBe(1);
       expect(dstStat.ino).not.toBe(srcStat.ino);
-      expect(dstStat.mode & 0o777).toBe(0o755);
+      expect(dstStat.mode & 0o777).toBe(expectedMode(0o755));
       expect(fs.readFileSync(dstBig).equals(payload)).toBe(true);
       expect(fs.readFileSync(sentinel, "utf8")).toBe("keep-me");
       expect(fs.readFileSync(path.join(target, "cache/meta.json"), "utf8")).toBe('{"ok":true}');
-      expect(fs.lstatSync(path.join(target, "cache/meta.json")).mode & 0o777).toBe(0o640);
+      expect(fs.lstatSync(path.join(target, "cache/meta.json")).mode & 0o777).toBe(expectedMode(0o640));
 
       // Mutating the CoW clone must leave the original source bytes intact.
       const fd = fs.openSync(dstBig, "r+");
@@ -287,11 +406,97 @@ describe("worktree warm-up copy-on-write cloning and fallback", () => {
     }
   );
 
-  it("refuses TOCTOU source swap, source symlink swap, symlink temp output, hardlink temp output, and size mismatch", () => {
+  it("defeats same-inode swap-and-restore via ancestor ctimeNs check and falls back to pinned fd bytes", () => {
+    const original = Buffer.alloc(1024, 0x4f);
+    const attacker = Buffer.alloc(1024, 0x58);
+    const srcFile = writeSource("sub/secret.bin", original, 0o640);
+    const parentDir = path.dirname(srcFile);
+    const backup = path.join(root, "backup-same-inode.bin");
+    const attackerFile = path.join(root, "attacker.bin");
+    fs.linkSync(srcFile, backup);
+    fs.writeFileSync(attackerFile, attacker);
+
+    const beforeParentCtime = fs.lstatSync(parentDir, { bigint: true }).ctimeNs;
+    const beforeIno = fs.lstatSync(srcFile, { bigint: true }).ino;
+
+    const darwinCloneFile = vi.fn((_src: string, dest: string) => {
+      // Simulate swap-and-restore: swap out to attacker symlink, write attacker bytes, then restore exact same inode.
+      fs.unlinkSync(srcFile);
+      fs.symlinkSync(attackerFile, srcFile);
+      fs.writeFileSync(dest, attacker, { flag: "wx" });
+      fs.unlinkSync(srcFile);
+      fs.linkSync(backup, srcFile);
+      return true;
+    });
+
+    const state = createCopyEntryState();
+    copyEntry(source, target, "sub/secret.bin", state, {
+      platform: "darwin",
+      darwinCloneMinBytes: 512,
+      copyFileSync: () => {
+        throw errnoError("ENOSYS");
+      },
+      darwinCloneFile,
+    });
+
+    expect(darwinCloneFile).toHaveBeenCalledTimes(1);
+    expect(fs.lstatSync(srcFile, { bigint: true }).ino).toBe(beforeIno);
+    expect(fs.lstatSync(parentDir, { bigint: true }).ctimeNs).not.toBe(beforeParentCtime);
+    // Tainted clone was discarded; destination holds only the pinned fd's original bytes.
+    expect(fs.readFileSync(path.join(target, "sub/secret.bin")).equals(original)).toBe(true);
+    expect(listTempFiles(target)).toEqual([]);
+  });
+
+  it("discards mismatched clones (inode swap, hardlink temp, truncated temp) and falls back to pinned fd copy", () => {
+    // 1. Source replaced with a different regular file mid-clone -> falls back to pinned original fd bytes.
+    const src1 = writeSource("swap-inode.txt", "ORIGINAL-BYTES");
+    copyEntry(source, target, "swap-inode.txt", createCopyEntryState(), {
+      platform: "darwin",
+      darwinCloneMinBytes: 1,
+      copyFileSync: () => {
+        throw errnoError("ENOSYS");
+      },
+      darwinCloneFile: (_src, dest) => {
+        fs.unlinkSync(src1);
+        fs.writeFileSync(src1, "REPLACED-BYTES");
+        fs.writeFileSync(dest, "REPLACED-BYTES", { flag: "wx" });
+        return true;
+      },
+    });
+    expect(fs.readFileSync(path.join(target, "swap-inode.txt"), "utf8")).toBe("ORIGINAL-BYTES");
+    expect(listTempFiles(target)).toEqual([]);
+
+    // 2. Clone creates a hard link to source -> rejected and replaced by independent fd copy.
+    const src2 = writeSource("temp-hardlink.txt", "same-inode");
+    copyEntry(source, target, "temp-hardlink.txt", createCopyEntryState(), {
+      platform: "linux",
+      copyFileSync: (_src, dest) => {
+        fs.linkSync(src2, dest);
+      },
+    });
+    const dst2 = path.join(target, "temp-hardlink.txt");
+    expect(fs.readFileSync(dst2, "utf8")).toBe("same-inode");
+    expect(fs.lstatSync(dst2).nlink).toBe(1);
+    expect(fs.lstatSync(dst2).ino).not.toBe(fs.lstatSync(src2).ino);
+    expect(listTempFiles(target)).toEqual([]);
+
+    // 3. Clone writes truncated temp -> discarded and replaced by full pinned fd copy.
+    writeSource("temp-size.txt", "full-payload");
+    copyEntry(source, target, "temp-size.txt", createCopyEntryState(), {
+      platform: "linux",
+      copyFileSync: (_src, dest) => {
+        fs.writeFileSync(dest, "short", { flag: "wx" });
+      },
+    });
+    expect(fs.readFileSync(path.join(target, "temp-size.txt"), "utf8")).toBe("full-payload");
+    expect(listTempFiles(target)).toEqual([]);
+  });
+
+  it("refuses live symlink swaps on source or temp fail-closed and cleans up stray temp symlinks", () => {
     const outside = path.join(root, "outside");
     fs.writeFileSync(outside, "SECRET");
 
-    // 1. Source replaced with a symlink mid-clone
+    // 1. Live symlink left at source mid-clone
     const src1 = writeSource("swap-symlink.txt", "123456");
     expect(() =>
       copyEntry(source, target, "swap-symlink.txt", createCopyEntryState(), {
@@ -306,22 +511,7 @@ describe("worktree warm-up copy-on-write cloning and fallback", () => {
     expect(fs.existsSync(path.join(target, "swap-symlink.txt"))).toBe(false);
     expect(listTempFiles(target)).toEqual([]);
 
-    // 2. Source replaced with a different regular file (new inode, same size) mid-clone
-    const src2 = writeSource("swap-inode.txt", "123456");
-    expect(() =>
-      copyEntry(source, target, "swap-inode.txt", createCopyEntryState(), {
-        platform: "linux",
-        copyFileSync: (_src, dest) => {
-          fs.unlinkSync(src2);
-          fs.writeFileSync(src2, "abcdef");
-          fs.writeFileSync(dest, "abcdef", { flag: "wx" });
-        },
-      })
-    ).toThrow(/File changed during read/);
-    expect(fs.existsSync(path.join(target, "swap-inode.txt"))).toBe(false);
-    expect(listTempFiles(target)).toEqual([]);
-
-    // 3. Clone helper creates a symlink at temp (e.g. /bin/cp -c -P on a swapped leaf symlink)
+    // 2. Live symlink created at temp (e.g. /bin/cp -c -P on a swapped leaf symlink)
     writeSource("temp-symlink.txt", Buffer.alloc(1024, 0x71));
     expect(() =>
       copyEntry(source, target, "temp-symlink.txt", createCopyEntryState(), {
@@ -337,32 +527,6 @@ describe("worktree warm-up copy-on-write cloning and fallback", () => {
       })
     ).toThrow(/symlink/i);
     expect(fs.existsSync(path.join(target, "temp-symlink.txt"))).toBe(false);
-    expect(listTempFiles(target)).toEqual([]);
-
-    // 4. Clone helper creates a hard link to source instead of an independent CoW inode
-    writeSource("temp-hardlink.txt", "same-inode");
-    expect(() =>
-      copyEntry(source, target, "temp-hardlink.txt", createCopyEntryState(), {
-        platform: "linux",
-        copyFileSync: (src, dest) => {
-          fs.linkSync(src, dest);
-        },
-      })
-    ).toThrow(/Unsafe copy output/);
-    expect(fs.existsSync(path.join(target, "temp-hardlink.txt"))).toBe(false);
-    expect(listTempFiles(target)).toEqual([]);
-
-    // 5. Clone helper writes a truncated temp file
-    writeSource("temp-size.txt", "full-payload");
-    expect(() =>
-      copyEntry(source, target, "temp-size.txt", createCopyEntryState(), {
-        platform: "linux",
-        copyFileSync: (_src, dest) => {
-          fs.writeFileSync(dest, "short", { flag: "wx" });
-        },
-      })
-    ).toThrow(/Unsafe copy output/);
-    expect(fs.existsSync(path.join(target, "temp-size.txt"))).toBe(false);
     expect(listTempFiles(target)).toEqual([]);
   });
 });
