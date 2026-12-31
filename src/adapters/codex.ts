@@ -21,6 +21,7 @@ import {
   extractThreadFields,
   parseOutputFile,
   readErrorString,
+  readLogTailText,
 } from "./parse.js";
 
 type CodexRunRequest = RunRequest & {
@@ -159,34 +160,6 @@ function readReviewModel(env: NodeJS.ProcessEnv): string | undefined {
   return undefined;
 }
 
-const CODEX_LOG_TAIL_BYTES = 512 * 1024;
-
-function readLogTailText(logPath: string, maxBytes = CODEX_LOG_TAIL_BYTES): string | null {
-  if (!logPath) return null;
-  try {
-    const stat = fs.statSync(logPath);
-    if (stat.size <= 0) return "";
-    const start = Math.max(0, stat.size - maxBytes);
-    const len = stat.size - start;
-    const buf = Buffer.allocUnsafe(len);
-    const fd = fs.openSync(logPath, "r");
-    let bytesRead = 0;
-    try {
-      bytesRead = fs.readSync(fd, buf, 0, len, start);
-    } finally {
-      fs.closeSync(fd);
-    }
-    let text = buf.subarray(0, bytesRead).toString("utf8");
-    if (start > 0) {
-      const nl = text.indexOf("\n");
-      text = nl >= 0 ? text.slice(nl + 1) : "";
-    }
-    return text;
-  } catch {
-    return null;
-  }
-}
-
 export class CodexAdapter extends CliAdapter<CodexRunRequest> {
   readonly kind = "codex" as const;
 
@@ -232,6 +205,7 @@ export class CodexAdapter extends CliAdapter<CodexRunRequest> {
     outputPath: string;
     logPath?: string;
     stdoutTruncated?: boolean;
+    stdoutTail?: string;
   }): ParsedFinalOutput {
     const fileParsed = parseOutputFile(input.outputPath);
     let sessionId: string | undefined;
@@ -241,10 +215,9 @@ export class CodexAdapter extends CliAdapter<CodexRunRequest> {
     let streamError: string | undefined;
     let sawTurnCompleted = false;
 
-    const tailText =
-      input.stdoutTruncated && input.logPath
-        ? readLogTailText(input.logPath)
-        : null;
+    const tailText = input.stdoutTruncated
+      ? (input.stdoutTail ?? (input.logPath ? readLogTailText(input.logPath) : null))
+      : null;
     const scanText = tailText ?? input.stdout;
     const scanningTruncatedHeadOnly = Boolean(input.stdoutTruncated && tailText === null);
 

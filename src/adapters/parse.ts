@@ -1,5 +1,5 @@
 import { extractUsage, type OneshotCliAdapter } from "exogent/adapters";
-import { parseCliEnvelope } from "exogent/core";
+import { parseCliEnvelope, parseCliEnvelopes } from "exogent/core";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import {
@@ -254,18 +254,73 @@ export function parseJsonRecord(text: string): Record<string, unknown> | undefin
   return parseCliEnvelope(text.trim());
 }
 
+/**
+ * Extracts all JSON envelope/event objects in wire order using Exogent's `parseCliEnvelopes`,
+ * normalizing outer Unicode whitespace (BOM/NBSP) per line so warning banners followed by
+ * single-line or pretty-printed multi-line JSON objects are recovered consistently.
+ */
+export function parseJsonEnvelopes(text: string): Record<string, unknown>[] {
+  const normalized = text
+    .split(/\r\n?|\n/)
+    .map((line) => line.trim())
+    .join("\n");
+  return parseCliEnvelopes(normalized);
+}
+
 export function* jsonRecords(lines: readonly string[]) {
-  for (const line of lines) {
-    const record = parseJsonRecord(line);
-    if (record) yield record;
-  }
+  yield* parseCliEnvelopes(lines.map((line) => line.trim()).join("\n"));
 }
 
 export function tryParseJsonObject(text: string): Record<string, unknown> | undefined {
-  // Some releases write a warning banner before the final JSON envelope.
+  // Some releases write a warning banner before a single-line or pretty-printed JSON envelope.
   const whole = parseJsonRecord(text);
   if (whole) return whole;
-  for (const record of jsonRecords(text.split(/\r?\n/).reverse())) return record;
+  return parseJsonEnvelopes(text).at(-1);
+}
+
+const DEFAULT_LOG_TAIL_BYTES = 512 * 1024;
+
+/** Reads up to `maxBytes` from the end of a regular non-symlink log file, trimming any partial leading line. */
+export function readLogTailText(logPath: string, maxBytes = DEFAULT_LOG_TAIL_BYTES): string | null {
+  if (!logPath) return null;
+  let fd: number | undefined;
+  try {
+    const pre = fs.lstatSync(logPath, { throwIfNoEntry: false });
+    if (!pre || pre.isSymbolicLink() || !pre.isFile()) return null;
+    if (pre.size <= 0) return "";
+    fd = fs.openSync(
+      logPath,
+      fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0)
+    );
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile() || stat.dev !== pre.dev || stat.ino !== pre.ino) return null;
+    if (stat.size <= 0) return "";
+    const start = Math.max(0, stat.size - maxBytes);
+    const len = stat.size - start;
+    const buf = Buffer.allocUnsafe(len);
+    let offset = 0;
+    while (offset < len) {
+      const n = fs.readSync(fd, buf, offset, len - offset, start + offset);
+      if (n <= 0) break;
+      offset += n;
+    }
+    let text = buf.subarray(0, offset).toString("utf8");
+    if (start > 0) {
+      const nl = text.indexOf("\n");
+      text = nl >= 0 ? text.slice(nl + 1) : "";
+    }
+    return text;
+  } catch {
+    return null;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // Ignore close errors.
+      }
+    }
+  }
 }
 
 export function extractThreadFields(obj: Record<string, unknown>, dialect: "codex" | "custom"): ParsedStdoutEvent {

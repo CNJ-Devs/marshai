@@ -7,7 +7,7 @@ import { CursorAdapter } from "./cursor.js";
 import { CustomAdapter } from "./custom.js";
 import { OpenCodeAdapter } from "./opencode.js";
 
-const adapters = new Map<AdapterKind, ExecutorAdapter>([
+const defaultAdapters = new Map<AdapterKind, ExecutorAdapter>([
   ["codex", new CodexAdapter()],
   ["claude", new ClaudeAdapter()],
   ["antigravity", new AntigravityAdapter()],
@@ -17,6 +17,8 @@ const adapters = new Map<AdapterKind, ExecutorAdapter>([
   ["acp", new AcpAdapter()],
 ]);
 
+const adapters = new Map<AdapterKind, ExecutorAdapter>(defaultAdapters);
+
 export function getAdapter(kind: AdapterKind, mode?: "oneshot" | "session"): ExecutorAdapter {
   if (mode === "session" && (kind === "codex" || kind === "claude")) return new SessionAdapter(kind);
   const adapter = adapters.get(kind);
@@ -24,6 +26,11 @@ export function getAdapter(kind: AdapterKind, mode?: "oneshot" | "session"): Exe
     throw new Error(`Unsupported adapter kind: ${String(kind)}`);
   }
   return adapter;
+}
+
+/** Returns true when `kind` has been replaced or registered at runtime via `registerAdapter()`. */
+export function isAdapterOverridden(kind: AdapterKind): boolean {
+  return adapters.get(kind) !== defaultAdapters.get(kind);
 }
 
 /** Registers or overrides a worker adapter implementation at runtime. */

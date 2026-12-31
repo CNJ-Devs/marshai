@@ -4,7 +4,10 @@ import { customAdapter, getBuiltinAdapter } from "exogent/adapters";
 import { parseCliEnvelope } from "exogent/core";
 import { spawnProcessGroup, stopProcessGroup } from "exogent/process";
 import { spawn, type ChildProcess, type SpawnOptions } from "node:child_process";
+import { StringDecoder } from "node:string_decoder";
 import type { AdapterHealth, ExecutorProfileConfig, SpawnFn } from "../types.js";
+
+export const MAX_PROBE_OUTPUT_BYTES = 512 * 1024;
 
 export interface CliProbeResult {
   exitCode: number | null;
@@ -16,11 +19,55 @@ export interface CliProbeResult {
 
 // onProbe retains only the tail, but the version banner and provider list
 // may begin before that boundary. Setup also consumes whole JSON documents.
-function captureProbeOutput(child: ChildProcess) {
-  const output = { stdout: "", stderr: "" };
-  child.stdout?.on("data", chunk => { output.stdout += chunk.toString(); });
-  child.stderr?.on("data", chunk => { output.stderr += chunk.toString(); });
-  return output;
+function captureProbeOutput(child: ChildProcess, maxBytes = MAX_PROBE_OUTPUT_BYTES) {
+  const makeState = () => ({
+    decoder: new StringDecoder("utf8"),
+    text: "",
+    bytes: 0,
+    truncated: false,
+    flushed: false,
+  });
+  const stdoutState = makeState();
+  const stderrState = makeState();
+
+  const append = (state: ReturnType<typeof makeState>, chunk: Buffer | string) => {
+    if (state.truncated) return;
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, "utf8");
+    const remaining = maxBytes - state.bytes;
+    if (remaining <= 0) {
+      state.truncated = true;
+      return;
+    }
+    if (buf.length <= remaining) {
+      state.bytes += buf.length;
+      state.text += state.decoder.write(buf);
+    } else {
+      state.bytes = maxBytes;
+      state.truncated = true;
+      state.text += state.decoder.write(buf.subarray(0, remaining));
+    }
+  };
+
+  const flush = (state: ReturnType<typeof makeState>) => {
+    if (state.flushed) return;
+    state.flushed = true;
+    if (!state.truncated) {
+      state.text += state.decoder.end();
+    }
+  };
+
+  child.stdout?.on("data", (chunk: Buffer | string) => append(stdoutState, chunk));
+  child.stderr?.on("data", (chunk: Buffer | string) => append(stderrState, chunk));
+  child.stdout?.once("end", () => flush(stdoutState));
+  child.stderr?.once("end", () => flush(stderrState));
+
+  return {
+    finish(): { stdout: string; stderr: string } {
+      flush(stdoutState);
+      flush(stderrState);
+      return { stdout: stdoutState.text, stderr: stderrState.text };
+    },
+  };
 }
 
 // Use a single probe so MarshAI controls auth fallbacks and environment shortcuts.
@@ -41,7 +88,7 @@ async function probeWithExogent(
       result = {
         exitCode: stopped ? null : exitCode,
         timedOut: stopped,
-        ...(output ?? { stdout, stderr }),
+        ...(output ? output.finish() : { stdout, stderr }),
         ...(spawnError && { spawnError }),
       };
     },
@@ -77,15 +124,15 @@ export function runCliProbe(
     const timer = setTimeout(() => {
       if (group) void stopProcessGroup(group).catch(() => group.kill("SIGKILL"));
       else child.kill("SIGTERM");
-      resolve({ ...output, exitCode: null, timedOut: true });
+      resolve({ ...output.finish(), exitCode: null, timedOut: true });
     }, timeoutMs);
     child.on("error", err => {
       clearTimeout(timer);
-      resolve({ ...output, exitCode: null, timedOut: false, spawnError: err.message });
+      resolve({ ...output.finish(), exitCode: null, timedOut: false, spawnError: err.message });
     });
     child.on("close", exitCode => {
       clearTimeout(timer);
-      resolve({ ...output, exitCode, timedOut: false });
+      resolve({ ...output.finish(), exitCode, timedOut: false });
     });
   });
 }

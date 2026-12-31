@@ -6,10 +6,16 @@ import { ChildProcess, spawn } from "node:child_process";
 import { once } from "node:events";
 import fs from "node:fs";
 import path from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import { readSessionTurn, SessionAdapter, type SessionHooks } from "./adapters/acp.js";
 import { accountScope, checkIsolatedLaunch } from "./isolation.js";
-import { getAdapter } from "./adapters/index.js";
-import { parseOutputFile } from "./adapters/parse.js";
+import { getAdapter, isAdapterOverridden } from "./adapters/index.js";
+import {
+  extractExplicitEnvelopeError,
+  parseJsonRecord,
+  parseOutputFile,
+  readErrorString,
+} from "./adapters/parse.js";
 import { getMarshaiHome, loadConfig, resolveExecutorProfile } from "./config.js";
 import { requestCancellation, startSupervisor, type WorkerRequest } from "./detached.js";
 import {
@@ -336,6 +342,272 @@ interface ActiveExecution {
   completion: Promise<TaskRecord>;
   completedRecord?: TaskRecord;
   waiters: Set<(record: TaskRecord) => void>;
+}
+
+const HEAD_CAPTURE_CHARS = 1024 * 1024;
+const TAIL_CAPTURE_CHARS = 1024 * 1024;
+const MAX_LINE_BUFFER_CHARS = 256 * 1024;
+const MAX_LAST_STDERR_CHARS = 4096;
+
+/** Captures a bounded prefix + bounded rolling tail in O(1) memory and amortized O(1) time. */
+class BoundedStreamCapture {
+  private readonly headParts: string[] = [];
+  private headLen = 0;
+  private tailParts: string[] = [];
+  private tailHeadIdx = 0;
+  private tailLen = 0;
+  truncated = false;
+
+  constructor(
+    private readonly headMax = HEAD_CAPTURE_CHARS,
+    private readonly tailMax = TAIL_CAPTURE_CHARS
+  ) {}
+
+  append(text: string): void {
+    if (!text) return;
+    let rest = text;
+    if (this.headLen < this.headMax) {
+      const headRoom = this.headMax - this.headLen;
+      if (rest.length <= headRoom) {
+        this.headParts.push(rest);
+        this.headLen += rest.length;
+        return;
+      }
+      this.headParts.push(rest.slice(0, headRoom));
+      this.headLen = this.headMax;
+      rest = rest.slice(headRoom);
+    }
+
+    if (rest.length >= this.tailMax) {
+      if (this.tailLen > 0 || rest.length > this.tailMax) {
+        this.truncated = true;
+      }
+      this.tailParts = [rest.slice(rest.length - this.tailMax)];
+      this.tailHeadIdx = 0;
+      this.tailLen = this.tailMax;
+      return;
+    }
+
+    this.tailParts.push(rest);
+    this.tailLen += rest.length;
+
+    if (this.tailLen > this.tailMax) {
+      this.truncated = true;
+      let overflow = this.tailLen - this.tailMax;
+      while (overflow > 0 && this.tailHeadIdx < this.tailParts.length) {
+        const front = this.tailParts[this.tailHeadIdx]!;
+        if (front.length <= overflow) {
+          overflow -= front.length;
+          this.tailLen -= front.length;
+          this.tailParts[this.tailHeadIdx] = "";
+          this.tailHeadIdx += 1;
+        } else {
+          this.tailParts[this.tailHeadIdx] = front.slice(overflow);
+          this.tailLen -= overflow;
+          overflow = 0;
+        }
+      }
+      if (this.tailHeadIdx >= 64 && this.tailHeadIdx * 2 >= this.tailParts.length) {
+        this.tailParts = this.tailParts.slice(this.tailHeadIdx);
+        this.tailHeadIdx = 0;
+      }
+    }
+  }
+
+  toOutput(): { text: string; tail?: string; truncated: boolean } {
+    const head = this.headParts.join("");
+    const tail = this.tailParts.slice(this.tailHeadIdx).join("");
+    if (!this.truncated) {
+      return { text: head + tail, truncated: false };
+    }
+    const lastHeadNl = head.lastIndexOf("\n");
+    const cleanHead = lastHeadNl >= 0 ? head.slice(0, lastHeadNl) : head;
+    const firstTailNl = tail.indexOf("\n");
+    const cleanTail =
+      firstTailNl >= 0 && firstTailNl < tail.length - 1
+        ? tail.slice(firstTailNl + 1)
+        : tail;
+    return {
+      text: cleanHead ? `${cleanHead}\n${cleanTail}` : cleanTail,
+      tail: cleanTail,
+      truncated: true,
+    };
+  }
+}
+
+/** Splits streaming text into lines in O(n) time while strictly bounding unfinished newline-free lines. */
+class BoundedLineSplitter {
+  private parts: string[] = [];
+  private bufferedLen = 0;
+  private discardingOversized = false;
+
+  constructor(private readonly maxLineChars = MAX_LINE_BUFFER_CHARS) {}
+
+  push(text: string, onLine: (line: string) => void, shouldStop?: () => boolean): void {
+    let pos = 0;
+    while (pos < text.length) {
+      const nl = text.indexOf("\n", pos);
+      if (nl === -1) {
+        if (!this.discardingOversized) {
+          const segment = text.slice(pos);
+          if (this.bufferedLen + segment.length <= this.maxLineChars) {
+            this.parts.push(segment);
+            this.bufferedLen += segment.length;
+          } else {
+            this.parts = [];
+            this.bufferedLen = 0;
+            this.discardingOversized = true;
+          }
+        }
+        return;
+      }
+
+      if (this.discardingOversized) {
+        this.discardingOversized = false;
+        this.parts = [];
+        this.bufferedLen = 0;
+        pos = nl + 1;
+        continue;
+      }
+
+      const segment = text.slice(pos, nl);
+      if (this.bufferedLen + segment.length <= this.maxLineChars) {
+        const rawLine = this.parts.length === 0 ? segment : this.parts.join("") + segment;
+        this.parts = [];
+        this.bufferedLen = 0;
+        const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+        onLine(line);
+        if (shouldStop?.()) return;
+      } else {
+        this.parts = [];
+        this.bufferedLen = 0;
+      }
+      pos = nl + 1;
+    }
+  }
+
+  flush(onLine: (line: string) => void): void {
+    if (!this.discardingOversized && this.bufferedLen > 0) {
+      const rawLine = this.parts.join("");
+      const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+      this.parts = [];
+      this.bufferedLen = 0;
+      if (line.trim()) onLine(line);
+      return;
+    }
+    this.parts = [];
+    this.bufferedLen = 0;
+    this.discardingOversized = false;
+  }
+}
+
+function extractLastNonEmptyLine(text: string): string | undefined {
+  let end = text.length;
+  while (end > 0) {
+    const ch = text.charCodeAt(end - 1);
+    if (ch === 0x0a || ch === 0x0d || ch === 0x20 || ch === 0x09) {
+      end -= 1;
+    } else {
+      break;
+    }
+  }
+  if (end === 0) return undefined;
+  const prevNl = text.lastIndexOf("\n", end - 1);
+  const start = Math.max(prevNl + 1, end - MAX_LAST_STDERR_CHARS);
+  const line = text.slice(start, end).trim();
+  return line || undefined;
+}
+
+interface StreamErrorState {
+  fatalError?: string;
+  softError?: string;
+  sawTurnCompleted: boolean;
+}
+
+const STREAM_ERROR_HINT_RE =
+  /"(?:error|turn\.failed|turn\.completed|turn\.started|is_error|subtype|result|denied_actions|permission_denials|status)"/;
+
+function updateStreamErrorState(
+  state: StreamErrorState,
+  line: string,
+  adapterKind: TaskRecord["adapter"]
+): void {
+  if (
+    adapterKind !== "codex" &&
+    adapterKind !== "cursor" &&
+    adapterKind !== "opencode" &&
+    adapterKind !== "custom"
+  ) {
+    return;
+  }
+  const trimmed = line.trim();
+  if (!trimmed.startsWith("{") || !STREAM_ERROR_HINT_RE.test(trimmed)) {
+    return;
+  }
+  const obj = parseJsonRecord(trimmed);
+  if (!obj) return;
+  const type = typeof obj.type === "string" ? obj.type : undefined;
+
+  if (adapterKind === "codex") {
+    if (type === "turn.started") {
+      state.sawTurnCompleted = false;
+      state.fatalError = undefined;
+      state.softError = undefined;
+    } else if (type === "turn.completed") {
+      state.sawTurnCompleted = true;
+      state.fatalError = undefined;
+      state.softError = undefined;
+    } else if (type === "turn.failed") {
+      state.fatalError =
+        readErrorString(obj.error) ?? readErrorString(obj.message) ?? "Codex turn failed.";
+    } else if (type === "error") {
+      state.softError =
+        readErrorString(obj.error) ?? readErrorString(obj.message) ?? "Codex stream error.";
+    }
+    return;
+  }
+
+  if (adapterKind === "opencode") {
+    if (type === "error") {
+      state.fatalError =
+        readErrorString(obj.error) ?? readErrorString(obj.message) ?? "OpenCode execution error";
+    }
+    return;
+  }
+
+  if (type === "turn.started") {
+    state.sawTurnCompleted = false;
+  } else if (adapterKind === "custom" && type === "turn.completed") {
+    state.sawTurnCompleted = true;
+    state.fatalError = undefined;
+  } else if (type === "result") {
+    const fallbackText =
+      typeof obj.result === "string" && obj.result.trim() ? obj.result.trim() : undefined;
+    const envErr = extractExplicitEnvelopeError(obj, fallbackText);
+    if (envErr) {
+      state.fatalError = envErr;
+      state.sawTurnCompleted = false;
+    } else {
+      state.fatalError = undefined;
+      state.sawTurnCompleted = true;
+    }
+  } else if (
+    type === "tool_call" ||
+    type === "tool_result" ||
+    type === "tool_use" ||
+    type === "item.started" ||
+    type === "item.updated" ||
+    type === "item.completed" ||
+    type === "user" ||
+    type === "system"
+  ) {
+    return;
+  } else if (type === "error" || type === "turn.failed") {
+    const fallbackText =
+      typeof obj.result === "string" && obj.result.trim() ? obj.result.trim() : undefined;
+    state.fatalError = extractExplicitEnvelopeError(obj, fallbackText);
+    state.sawTurnCompleted = false;
+  }
 }
 
 const SESSION_ISOLATION_ENV_KEYS = [
@@ -768,9 +1040,19 @@ export class TaskRunner {
   }
 
   private shouldDispatch(profile: ExecutorProfileConfig): boolean {
-    // Callbacks and external sandboxes cannot be serialized over supervisor IPC.
-    return this.supervision === "dispatch" &&
-      !((this.sessionHooks || this.spawnFn !== spawn) && (profile.adapter === "acp" || profile.executionMode === "session"));
+    if (this.supervision !== "dispatch") return false;
+    // Runtime-injected callbacks, spawn hooks, and process-local adapter overrides
+    // cannot be serialized over detached supervisor IPC.
+    if (this.getAdapterFn !== getAdapter) return false;
+    if (this.spawnFn !== spawn) return false;
+    if (this.sessionHooks && (profile.adapter === "acp" || profile.executionMode === "session")) {
+      return false;
+    }
+    const usesBuiltinSession =
+      profile.executionMode === "session" &&
+      (profile.adapter === "codex" || profile.adapter === "claude");
+    if (!usesBuiltinSession && isAdapterOverridden(profile.adapter)) return false;
+    return true;
   }
 
   private async dispatch(request: WorkerRequest): Promise<TaskRecord | undefined> {
@@ -1773,24 +2055,47 @@ export class TaskRunner {
       }
     }
     let logStream!: fs.WriteStream;
+    let pipeChild: ChildProcess | undefined;
+    let pausedForDrain = false;
+    let drainHandler: (() => void) | undefined;
     let ioError: Error | undefined;
     let ioKilled = false;
-    const MAX_CAPTURE_BYTES = 2 * 1024 * 1024;
-    let stdoutBuffer = "", stderrBuffer = "";
-    let fullStdout = "", fullStderr = "";
-    let stdoutTruncated = false;
+    const stdoutCapture = new BoundedStreamCapture();
+    const stderrCapture = new BoundedStreamCapture();
+    const stdoutLines = new BoundedLineSplitter();
+    const stderrLines = new BoundedLineSplitter();
+    const stdoutDecoder = new StringDecoder("utf8");
+    const stderrDecoder = new StringDecoder("utf8");
+    let stdoutDecoderFlushed = false;
+    let stderrDecoderFlushed = false;
+    const streamErrorState: StreamErrorState = { sawTurnCompleted: false };
+    const skipCustomTextLineParsing =
+      input.profile.adapter === "custom" && input.profile.outputFormat === "text";
     let lastStderrLine = "";
 
-    const appendCaptured = (current: string, chunkText: string, onTruncate?: () => void): string => {
-      if (current.length >= MAX_CAPTURE_BYTES) {
-        if (chunkText.length > 0) onTruncate?.();
-        return current;
+    const resumePipeSources = () => {
+      if (!pausedForDrain) return;
+      pausedForDrain = false;
+      if (drainHandler && logStream) {
+        logStream.off("drain", drainHandler);
       }
-      const remaining = MAX_CAPTURE_BYTES - current.length;
-      if (chunkText.length > remaining) {
-        onTruncate?.();
+      drainHandler = undefined;
+      pipeChild?.stdout?.resume();
+      pipeChild?.stderr?.resume();
+    };
+
+    const writeToLogStream = (chunk: Buffer | string) => {
+      if (logStream.destroyed || logStream.writableEnded || ioError) return;
+      const ok = logStream.write(chunk);
+      if (!ok && !pausedForDrain && !logStream.destroyed && !logStream.writableEnded && !ioError) {
+        pausedForDrain = true;
+        pipeChild?.stdout?.pause();
+        pipeChild?.stderr?.pause();
+        drainHandler = () => {
+          resumePipeSources();
+        };
+        logStream.once("drain", drainHandler);
       }
-      return current + chunkText.slice(0, remaining);
     };
 
     const applyParsedEvent = (parsed: { sessionId?: string; tokensUsed?: number }) => {
@@ -1812,48 +2117,60 @@ export class TaskRunner {
     };
 
     const handleStdoutLine = (line: string) => {
+      if (skipCustomTextLineParsing) return;
+      updateStreamErrorState(streamErrorState, line, input.adapter.kind);
       if (!input.adapter.parseStdoutLine) return;
       applyParsedEvent(input.adapter.parseStdoutLine(line));
     };
 
     const handleStderrLine = (line: string) => {
+      const trimmed = line.trim();
+      if (trimmed) {
+        lastStderrLine =
+          trimmed.length > MAX_LAST_STDERR_CHARS
+            ? trimmed.slice(trimmed.length - MAX_LAST_STDERR_CHARS)
+            : trimmed;
+      }
       if (!input.adapter.parseStderrLine) return;
       applyParsedEvent(input.adapter.parseStderrLine(line));
     };
 
+    const processStdoutText = (text: string) => {
+      if (!text) return;
+      stdoutCapture.append(text);
+      stdoutLines.push(text, handleStdoutLine, () => Boolean(ioError));
+    };
+
+    const processStderrText = (text: string) => {
+      if (!text) return;
+      stderrCapture.append(text);
+      stderrLines.push(text, handleStderrLine, () => Boolean(ioError));
+    };
+
+    const flushStdoutDecoder = () => {
+      if (stdoutDecoderFlushed) return;
+      stdoutDecoderFlushed = true;
+      processStdoutText(stdoutDecoder.end());
+    };
+
+    const flushStderrDecoder = () => {
+      if (stderrDecoderFlushed) return;
+      stderrDecoderFlushed = true;
+      processStderrText(stderrDecoder.end());
+    };
+
     const onStdout = (chunk: Buffer | string) => {
-      if (logStream.destroyed || ioError) return;
-      const text = chunk.toString();
-      logStream.write(text);
-      fullStdout = appendCaptured(fullStdout, text, () => {
-        stdoutTruncated = true;
-      });
-      stdoutBuffer += text;
-      const lines = stdoutBuffer.split(/\r?\n/);
-      stdoutBuffer = lines.pop() ?? "";
-      for (const line of lines) {
-        handleStdoutLine(line);
-        if (ioError) break;
-      }
+      if (logStream.destroyed || logStream.writableEnded || ioError) return;
+      writeToLogStream(chunk);
+      const text = typeof chunk === "string" ? chunk : stdoutDecoder.write(chunk);
+      processStdoutText(text);
     };
 
     const onStderr = (chunk: Buffer | string) => {
-      if (logStream.destroyed || ioError) return;
-      const text = chunk.toString();
-      logStream.write(text);
-      fullStderr = appendCaptured(fullStderr, text);
-      stderrBuffer += text;
-      const errLines = stderrBuffer.split(/\r?\n/);
-      stderrBuffer = errLines.pop() ?? "";
-      for (const line of errLines) {
-        handleStderrLine(line);
-        if (ioError) break;
-      }
-      const trimmed = text.trim();
-      if (trimmed) {
-        const lines = trimmed.split(/\r?\n/);
-        lastStderrLine = lines.at(-1) ?? lastStderrLine;
-      }
+      if (logStream.destroyed || logStream.writableEnded || ioError) return;
+      writeToLogStream(chunk);
+      const text = typeof chunk === "string" ? chunk : stderrDecoder.write(chunk);
+      processStderrText(text);
     };
 
     let resolveCompletion!: (record: TaskRecord) => void;
@@ -1862,14 +2179,17 @@ export class TaskRunner {
     const finishRecord = (exitCode: number | null, spawnError?: Error) => {
       this.active.delete(input.taskId);
       ioError ??= logStream.errored ?? undefined;
-      if (stdoutBuffer.trim()) {
-        handleStdoutLine(stdoutBuffer);
-        stdoutBuffer = "";
+      flushStdoutDecoder();
+      flushStderrDecoder();
+      stdoutLines.flush(handleStdoutLine);
+      stderrLines.flush(handleStderrLine);
+
+      const stdoutOutput = stdoutCapture.toOutput();
+      const stderrOutput = stderrCapture.toOutput();
+      if (!lastStderrLine && stderrOutput.text) {
+        lastStderrLine = extractLastNonEmptyLine(stderrOutput.text) ?? "";
       }
-      if (stderrBuffer.trim()) {
-        handleStderrLine(stderrBuffer);
-        stderrBuffer = "";
-      }
+      const stdoutTruncated = stdoutOutput.truncated;
 
       const completedAtMs = Date.now();
       const completedIso = new Date(completedAtMs).toISOString();
@@ -1878,15 +2198,30 @@ export class TaskRunner {
         const outputPath = resolveSafeTaskFile(input.taskId, "last-message.txt", home) ?? "";
         parsedFinal = sessionResult ?? (input.adapter.parseFinalOutput
           ? input.adapter.parseFinalOutput({
-              stdout: fullStdout,
-              stderr: fullStderr,
+              stdout: stdoutOutput.text,
+              stderr: stderrOutput.text,
               outputPath,
               logPath: resolveSafeTaskFile(input.taskId, "output.log", home) ?? undefined,
               stdoutTruncated,
+              stdoutTail: stdoutOutput.tail,
+              outputFormat: input.profile.outputFormat,
+              profile: input.profile,
             })
           : parseOutputFile(outputPath));
       } catch (err) {
         parsedFinal = { error: err instanceof Error ? err.message : String(err) };
+      }
+
+      if (!sessionResult && !parsedFinal.error && stdoutTruncated) {
+        const hasOutputContent = Boolean(parsedFinal.result || parsedFinal.rawLastMessage);
+        const recoveredError =
+          streamErrorState.fatalError ??
+          (input.adapter.kind === "codex" && !streamErrorState.sawTurnCompleted && !hasOutputContent
+            ? streamErrorState.softError
+            : undefined);
+        if (recoveredError) {
+          parsedFinal = { ...parsedFinal, error: recoveredError };
+        }
       }
 
       if (parsedFinal.sessionId && !record.sessionId) {
@@ -2007,12 +2342,46 @@ export class TaskRunner {
         }
         resolveCompletion(record);
       };
-      // A surviving descendant may outlive both the group leader and the final pipe.
-      const drained = () => execution.stopping ? void execution.stopping.then(done) : done();
-      if (logStream.destroyed || logStream.writableFinished) drained();
-      else {
-        logStream.once("close", drained);
-        logStream.end();
+      const finishClose = () => {
+        resumePipeSources();
+        // A surviving descendant may outlive both the group leader and the final pipe.
+        const drained = () => execution.stopping ? void execution.stopping.then(done) : done();
+        if (logStream.destroyed || logStream.writableFinished) drained();
+        else {
+          logStream.once("close", drained);
+          logStream.end();
+        }
+      };
+      const hasBufferedPipeData = () =>
+        !ioError &&
+        !logStream.destroyed &&
+        !logStream.writableEnded &&
+        !execution.cancelled &&
+        !execution.timedOut &&
+        ((pipeChild?.stdout?.readableLength ?? 0) > 0 || (pipeChild?.stderr?.readableLength ?? 0) > 0);
+      if (hasBufferedPipeData()) {
+        const drainBuffered = () => {
+          if (!hasBufferedPipeData()) {
+            finishClose();
+            return;
+          }
+          if (pausedForDrain) {
+            const onWake = () => {
+              logStream.off("drain", onWake);
+              logStream.off("error", onWake);
+              logStream.off("close", onWake);
+              drainBuffered();
+            };
+            logStream.once("drain", onWake);
+            logStream.once("error", onWake);
+            logStream.once("close", onWake);
+            return;
+          }
+          setImmediate(drainBuffered);
+        };
+        drainBuffered();
+      } else {
+        finishClose();
       }
     };
 
@@ -2054,6 +2423,7 @@ export class TaskRunner {
       stdio: ["pipe", "pipe", "pipe"],
       ...(this.processGroup ? { detached: true } : {}),
     });
+    pipeChild = child;
     const execution: ActiveExecution = {
       child,
       group,
@@ -2067,6 +2437,7 @@ export class TaskRunner {
     const failRuntimeIo = (err: Error) => {
       ioError ??= err;
       if (logStream && !logStream.destroyed) logStream.destroy();
+      resumePipeSources();
       if (execution.finalizing || !this.active.has(input.taskId)) return;
       if (native) void native.session.close().catch(() => {});
       else if (child.exitCode !== null || child.signalCode !== null) finalize(child.exitCode, err);
@@ -2127,6 +2498,7 @@ export class TaskRunner {
         fs.constants.O_APPEND | (fs.constants.O_NOFOLLOW ?? 0), 0o600);
       logStream = fs.createWriteStream(input.logPath, { flags: "a", fd: logFd });
       logStream.on("error", failRuntimeIo);
+      logStream.once("close", resumePipeSources);
       logFd = undefined; // The stream owns the descriptor now.
       if (native) {
         void readSessionTurn(native, binding => {
@@ -2147,7 +2519,12 @@ export class TaskRunner {
         });
       } else {
         child.stdout?.on("data", onStdout);
+        child.stdout?.once("end", flushStdoutDecoder);
         child.stderr?.on("data", onStderr);
+        child.stderr?.once("end", flushStderrDecoder);
+        child.once("exit", () => {
+          if (execution.cancelled || execution.timedOut) resumePipeSources();
+        });
         child.on("error", (err) => {
           if (!logStream.destroyed) logStream.write(`\n[marshai] spawn error: ${err.message}\n`);
           // A failed signal can emit error while the executor is still writing.
@@ -2175,6 +2552,7 @@ export class TaskRunner {
       else if (ioError) failRuntimeIo(ioError);
     } catch (err) {
       execution.cancelTimeout?.();
+      resumePipeSources();
       logStream?.destroy();
       if (logFd !== undefined) fs.closeSync(logFd);
       if (native) await native.session.close().catch(() => {});
