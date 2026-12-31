@@ -82,7 +82,7 @@ function printHelp(): void {
 
 Usage:
   marshai [serve] [--dashboard-only]        Start stdio MCP server (default)
-  marshai ui [--port <n>] [--open]          Start local read-only web dashboard (127.0.0.1)
+  marshai ui [--port <n>] [--open] [--interactive]  Start local web dashboard (127.0.0.1; read-only by default)
   marshai setup [options]                   Init config, register host MCPs, and link skill
   marshai init [--force] [--executor <p>]   Create ~/.config/marshai/config.json
   marshai doctor [--sign-in <profile>]      Check runtime and executors or sign in to an isolated profile
