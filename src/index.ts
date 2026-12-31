@@ -1169,8 +1169,12 @@ async function cmdServe(args: string[]): Promise<void> {
   const shutdown = () => {
     if (closing) return;
     closing = true;
-    // Only in-process fallback executions belong to this server.
-    void runner.shutdownAll().then(() => server.close()).finally(() => process.exit(0));
+    // Only in-process fallback executions and pending startups belong to this server.
+    void runner
+      .shutdownAll()
+      .catch(() => undefined)
+      .then(() => server.close())
+      .finally(() => process.exit(0));
   };
 
   process.on("SIGINT", shutdown);
@@ -1244,8 +1248,14 @@ Options:
   }
 
   await new Promise<void>((resolve) => {
+    let stopping = false;
     const stop = () => {
-      void running.close().finally(resolve);
+      if (stopping) return;
+      stopping = true;
+      void Promise.resolve(runner?.shutdownAll())
+        .catch(() => undefined)
+        .then(() => running.close())
+        .finally(resolve);
     };
     process.once("SIGINT", stop);
     process.once("SIGTERM", stop);

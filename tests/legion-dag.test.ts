@@ -694,7 +694,9 @@ describe("DAG storage and runner integration", () => {
     expect(node()).toMatchObject({ status: "dispatching", attempt: 1, worktreeBaseCommit: gitCmd(repo, "rev-parse", "HEAD") });
     expect(loadTask(taskId, home)).toBeNull();
     if (workspace === "branch") {
-      expect(fs.readdirSync(getTaskPaths(taskId, home).taskDir)).toEqual([expect.stringMatching(/^meta\.json\.\d+\.tmp$/)]);
+      expect(fs.readdirSync(getTaskPaths(taskId, home).taskDir)).toEqual([
+        expect.stringMatching(/^meta\.json\.\d+(?:\.[0-9a-f-]+)?\.tmp$/),
+      ]);
     }
     return { home, repo, engine, legionId, node, target, taskId, spawns };
   }

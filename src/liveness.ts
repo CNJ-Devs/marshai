@@ -17,8 +17,10 @@ import {
 
 export const DEFAULT_DEAD_TASK_GRACE_MS = 15_000;
 const LOCK_STALE_MS = 10_000;
-const LOCK_RETRY_COUNT = 8;
-const LOCK_RETRY_DELAY_MS = 25;
+const TASK_LOCK_WAIT_MS = 2_000;
+const RECONCILE_LOCK_WAIT_MS = 250;
+const LOCK_RETRY_INITIAL_MS = 10;
+const LOCK_RETRY_MAX_MS = 50;
 const LEGACY_START_BEFORE_MS = 5_000;
 const LEGACY_START_AFTER_MS = 120_000;
 const MAX_PARTIAL_RAW_BYTES = 256 * 1024;
@@ -327,77 +329,258 @@ function resolveContainedTaskDir(taskId: string, marshaiHome: string): string | 
   }
 }
 
-function acquireTaskStateLock(taskDir: string, nowMs: number): (() => void) | null {
+export type TaskStateLockResult =
+  | { status: "acquired"; release: () => void }
+  | { status: "contended"; lockPath: string }
+  | { status: "unavailable"; code?: string; error?: Error };
+
+/** Raised when a per-task state lock remains contended by another live holder across the retry window. */
+export class TaskStateLockContentionError extends Error {
+  readonly taskId: string;
+  readonly lockPath: string;
+
+  constructor(taskId: string, lockPath: string) {
+    super(`Task state lock for "${taskId}" remained contended (${lockPath}).`);
+    this.name = "TaskStateLockContentionError";
+    this.taskId = taskId;
+    this.lockPath = lockPath;
+  }
+}
+
+function isPositivePid(pid: unknown): pid is number {
+  return typeof pid === "number" && Number.isInteger(pid) && pid > 0 && pid <= 0x7fffffff;
+}
+
+function tryRecoverStaleTaskLock(
+  lockPath: string,
+  existing: fs.Stats,
+  lastProbe: Map<string, number>
+): boolean {
+  if (existing.isSymbolicLink() || !existing.isFile() || existing.nlink !== 1) {
+    return false;
+  }
+  const ageMs = Math.max(0, Date.now() - existing.mtimeMs);
+  let parsedPid: number | undefined;
+  let parsedStartedAt: string | undefined;
+  let fd: number | undefined;
+  try {
+    fd = fs.openSync(
+      lockPath,
+      fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0)
+    );
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile() || stat.dev !== existing.dev || stat.ino !== existing.ino) return false;
+    const raw = fs.readFileSync(fd, "utf8").trim();
+    if (raw) {
+      const parsed = JSON.parse(raw) as { pid?: unknown; startedAt?: unknown };
+      if (isPositivePid(parsed.pid)) parsedPid = parsed.pid;
+      if (typeof parsed.startedAt === "string" && parsed.startedAt.trim()) {
+        parsedStartedAt = parsed.startedAt.trim();
+      }
+    }
+  } catch {
+    // Unparseable or vanished; fall back to age check below.
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // Ignore close errors.
+      }
+    }
+  }
+
+  let canUnlink = false;
+  if (parsedPid !== undefined) {
+    if (parsedPid === process.pid) {
+      if (parsedStartedAt) {
+        const self = captureCurrentProcessIdentity();
+        if (self.startedAt && self.startedAt !== parsedStartedAt) {
+          canUnlink = true;
+        }
+      }
+    } else {
+      const probeKey = `${existing.dev}:${existing.ino}:${parsedPid}:${parsedStartedAt ?? ""}`;
+      let pidExists = true;
+      let permissionDenied = false;
+      try {
+        process.kill(parsedPid, 0);
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (code === "ESRCH") {
+          pidExists = false;
+          canUnlink = true;
+        } else if (code === "EPERM") {
+          permissionDenied = true;
+        } else {
+          pidExists = false;
+        }
+      }
+      if (pidExists && (!permissionDenied || parsedStartedAt !== undefined)) {
+        const now = Date.now();
+        const prev = lastProbe.get(probeKey);
+        const shouldProbe =
+          parsedStartedAt !== undefined
+            ? prev === undefined || now - prev >= 500
+            : ageMs > LOCK_STALE_MS && (prev === undefined || now - prev >= 500);
+        if (shouldProbe) {
+          lastProbe.set(probeKey, now);
+          const probed = probeLocalProcess(parsedPid, parsedStartedAt);
+          if (
+            !probed.alive ||
+            (parsedStartedAt && probed.startedAt && probed.startedAt !== parsedStartedAt)
+          ) {
+            canUnlink = true;
+          }
+        }
+      }
+    }
+  } else if (ageMs > LOCK_STALE_MS) {
+    canUnlink = true;
+  }
+
+  if (!canUnlink) return false;
+  try {
+    const cur = fs.lstatSync(lockPath, { throwIfNoEntry: false });
+    if (cur && !cur.isSymbolicLink() && cur.isFile() && cur.dev === existing.dev && cur.ino === existing.ino) {
+      fs.unlinkSync(lockPath);
+      return true;
+    }
+  } catch {
+    // Another process may have already recovered or replaced the lock.
+  }
+  return false;
+}
+
+export function acquireTaskStateLock(
+  taskDir: string,
+  nowMs: number,
+  options?: { waitMs?: number }
+): TaskStateLockResult {
   const lockPath = path.join(taskDir, RECONCILE_LOCK_FILENAME);
-  for (let attempt = 0; attempt < LOCK_RETRY_COUNT; attempt += 1) {
+  const waitMs = Math.max(0, options?.waitMs ?? TASK_LOCK_WAIT_MS);
+  const deadline = Date.now() + waitMs;
+  const lastProbe = new Map<string, number>();
+  let backoff = LOCK_RETRY_INITIAL_MS;
+
+  for (;;) {
     let fd: number | undefined;
+    let createdLock = false;
     try {
       fd = fs.openSync(
         lockPath,
         fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY,
         0o600
       );
-      fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, at: nowMs }), "utf8");
+      createdLock = true;
       const stat = fs.fstatSync(fd);
+      const self = captureCurrentProcessIdentity();
+      fs.writeFileSync(
+        fd,
+        JSON.stringify({
+          pid: self.pid,
+          ...(self.startedAt ? { startedAt: self.startedAt } : {}),
+          at: nowMs,
+        }),
+        "utf8"
+      );
       fs.closeSync(fd);
       fd = undefined;
-      return () => {
-        try {
-          const cur = fs.lstatSync(lockPath, { throwIfNoEntry: false });
-          if (cur && !cur.isSymbolicLink() && cur.dev === stat.dev && cur.ino === stat.ino) {
-            fs.unlinkSync(lockPath);
+      return {
+        status: "acquired",
+        release: () => {
+          try {
+            const cur = fs.lstatSync(lockPath, { throwIfNoEntry: false });
+            if (cur && !cur.isSymbolicLink() && cur.dev === stat.dev && cur.ino === stat.ino) {
+              fs.unlinkSync(lockPath);
+            }
+          } catch {
+            // Best-effort lock cleanup.
           }
-        } catch {
-          // Best-effort lock cleanup.
-        }
+        },
       };
     } catch (err) {
+      let createdStat: fs.Stats | undefined;
       if (fd !== undefined) {
+        try {
+          createdStat = fs.fstatSync(fd);
+        } catch {
+          // Ignore fstat failure.
+        }
         try {
           fs.closeSync(fd);
         } catch {
           // Ignore close errors.
         }
       }
-      const code = (err as NodeJS.ErrnoException).code;
-      if (code !== "EEXIST") {
-        return null;
-      }
-      const existing = fs.lstatSync(lockPath, { throwIfNoEntry: false });
-      if (
-        existing &&
-        !existing.isSymbolicLink() &&
-        existing.isFile() &&
-        Date.now() - existing.mtimeMs > LOCK_STALE_MS
-      ) {
+      if (createdLock) {
         try {
-          fs.unlinkSync(lockPath);
-          continue;
+          const cur = fs.lstatSync(lockPath, { throwIfNoEntry: false });
+          if (
+            cur &&
+            !cur.isSymbolicLink() &&
+            (!createdStat || (cur.dev === createdStat.dev && cur.ino === createdStat.ino))
+          ) {
+            fs.unlinkSync(lockPath);
+          }
         } catch {
-          // Fall through to brief retry.
+          // Best-effort cleanup of partially created lockfile.
         }
       }
-      if (attempt + 1 < LOCK_RETRY_COUNT) {
-        sleepSync(LOCK_RETRY_DELAY_MS);
+      const errno = err as NodeJS.ErrnoException;
+      const code = errno.code;
+      if (code !== "EEXIST") {
+        return {
+          status: "unavailable",
+          code,
+          error: err instanceof Error ? err : new Error(String(err)),
+        };
       }
+      const existing = fs.lstatSync(lockPath, { throwIfNoEntry: false });
+      if (existing && tryRecoverStaleTaskLock(lockPath, existing, lastProbe)) {
+        continue;
+      }
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        return { status: "contended", lockPath };
+      }
+      sleepSync(Math.min(backoff, remaining));
+      backoff = Math.min(LOCK_RETRY_MAX_MS, Math.round(backoff * 1.5));
     }
   }
-  return null;
 }
 
 /**
  * Runs `fn` while holding the per-task state lock (shared between `TaskRunner.finishRecord()`
  * and `reconcileStaleRunningTask()` so a clean completion is never clobbered by reconciliation).
- * If lock creation fails (e.g. ENOSPC or read-only directory), still executes `fn()` so
- * caller-side failure handling runs identically.
+ *
+ * - On `acquired`: executes `fn()` exclusively and releases the lock in `finally`.
+ * - On `unavailable` (e.g. ENOSPC, EROFS, EACCES, missing taskDir): falls back to running `fn()`
+ *   so storage failure handling runs identically.
+ * - On `contended` (`EEXIST` held across the retry budget): fails closed by throwing
+ *   `TaskStateLockContentionError` instead of executing `fn()` unlocked.
  */
-export function withTaskStateLock<T>(taskId: string, marshaiHome: string, fn: () => T): T {
+export function withTaskStateLock<T>(
+  taskId: string,
+  marshaiHome: string,
+  fn: () => T,
+  options?: { waitMs?: number }
+): T {
   const taskDir = resolveContainedTaskDir(taskId, marshaiHome);
-  const release = taskDir ? acquireTaskStateLock(taskDir, Date.now()) : null;
+  if (!taskDir) {
+    return fn();
+  }
+  const lock = acquireTaskStateLock(taskDir, Date.now(), options);
+  if (lock.status === "contended") {
+    throw new TaskStateLockContentionError(taskId, lock.lockPath);
+  }
+  if (lock.status === "unavailable") {
+    return fn();
+  }
   try {
     return fn();
   } finally {
-    release?.();
+    lock.release();
   }
 }
 
@@ -613,8 +796,8 @@ export function reconcileStaleRunningTask(
   }
 
   const targetStatus = options.targetStatus ?? "failed";
-  const releaseLock = acquireTaskStateLock(taskDir, nowMs);
-  if (!releaseLock) {
+  const lock = acquireTaskStateLock(taskDir, nowMs, { waitMs: RECONCILE_LOCK_WAIT_MS });
+  if (lock.status !== "acquired") {
     try {
       const latest = loadTask(record.taskId, options.marshaiHome);
       if (latest && latest.status !== "running") {
@@ -675,6 +858,6 @@ export function reconcileStaleRunningTask(
 
     return { record: updated, reconciled: true, liveness: recheck };
   } finally {
-    releaseLock();
+    lock.release();
   }
 }
