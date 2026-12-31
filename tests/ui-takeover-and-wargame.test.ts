@@ -134,9 +134,9 @@ function harness(overview: LegionOverview, mutable = true) {
   };
   const onToast = vi.fn();
   const onJumpToTask = vi.fn();
-  const render = async (refreshTick = 0) => {
+  const render = async (refreshTick = 0, isNarrow = true) => {
     await act(async () => root.render(createElement(LegionView, {
-      client: client as unknown as DashboardClient, isNarrow: true, nowMs: Date.parse(now),
+      client: client as unknown as DashboardClient, isNarrow, nowMs: Date.parse(now),
       liveByTaskId: {}, onJumpToTask, onToast, refreshTick,
     })));
   };
@@ -170,7 +170,248 @@ function trigger(label: string) {
   return el!;
 }
 
-describe("Inline human intervention", () => {
+const previous = () => find<HTMLButtonElement>('[aria-label="Previous decision"]');
+const next = () => find<HTMLButtonElement>('[aria-label="Next decision"]');
+const close = () => find<HTMLButtonElement>('[aria-label="Close decisions"]');
+
+describe("Human decisions", () => {
+  it("shows a wide decision rail above the plan with measured overflow and worker filtering", async () => {
+    const overview = mission();
+    overview.plan = { goal: "Ship", updatedAt: now, steps: [{ title: "Build", status: "pending", owner: "qa" }] };
+    const { render } = harness(overview);
+    await render(0, false);
+    expect(find(".decision-rail")).toBeNull();
+    await click(find(".deck-horizon-btn"));
+    const rail = find(".decision-rail");
+    expect(find(".deck-checklist").firstElementChild).toBe(rail);
+    expect(find(".deck-checklist .ov-step-title").textContent).toBe("Build");
+    expect(find(".decision-rail-head").textContent).toContain("Needs decision3");
+    const cards = rail.querySelectorAll<HTMLElement>(".decision-rail-card");
+    expect([...cards].map((card) => card.textContent?.trim())).toEqual([
+      "Reply needed@devWhich branch?Review", "Auth or trust@qaSign in firstReview", "Human takeover@opsEdit the settingsReview",
+    ]);
+    const track = find(".decision-rail-track");
+    const back = find<HTMLButtonElement>('[aria-label="Previous decision card"]');
+    const forward = find<HTMLButtonElement>('[aria-label="Next decision card"]');
+    expect(back.disabled && forward.disabled).toBe(true);
+    expect(track.className).not.toContain("fade-");
+    Object.defineProperties(track, { scrollWidth: { value: 900 }, clientWidth: { value: 500 } });
+    const scroll = async (left: number) => {
+      track.scrollLeft = left;
+      await act(async () => { track.dispatchEvent(new Event("scroll")); });
+    };
+    await scroll(0);
+    expect(back.disabled).toBe(true);
+    expect(forward.disabled).toBe(false);
+    expect(track.className).toContain("fade-right");
+    expect(track.className).not.toContain("fade-left");
+    vi.spyOn(cards[1], "getBoundingClientRect").mockReturnValue(new DOMRect(292, 0, 284, 106));
+    const scrollBy = vi.spyOn(track, "scrollBy");
+    await click(forward);
+    expect(scrollBy).toHaveBeenCalledWith({ left: 292 });
+    await scroll(292);
+    expect(track.className).toContain("fade-left");
+    expect(track.className).toContain("fade-right");
+    await click(back);
+    expect(scrollBy).toHaveBeenCalledWith({ left: -292 });
+    await scroll(400);
+    expect(back.disabled).toBe(false);
+    expect(forward.disabled).toBe(true);
+    expect(track.className).not.toContain("fade-right");
+    await click(find('[title^="Filter by @qa"]'));
+    expect(container.querySelectorAll(".decision-rail-card")).toHaveLength(1);
+    await click(find(".decision-rail-card"));
+    expect(find(".decision-modal-head").textContent).toContain("@qa");
+    expect(find(".decision-page").textContent).toBe("2 / 3");
+    expect(find(".decision-modal-body").textContent).toContain(auth.taskId);
+    await click(close());
+    await click(find(".deck-horizon-btn"));
+    expect(find(".decision-rail")).toBeNull();
+  });
+
+  it("paginates one full-width Horizon card on narrow screens and clamps after resolution", async () => {
+    const overview = mission();
+    const { render } = harness(overview);
+    await render();
+    await click(find(".deck-horizon-btn"));
+    const back = find<HTMLButtonElement>('[aria-label="Previous decision card"]');
+    const forward = find<HTMLButtonElement>('[aria-label="Next decision card"]');
+    expect(back.disabled).toBe(true);
+    expect(find(".decision-page").textContent).toBe("1 / 3");
+    await click(forward);
+    await click(forward);
+    expect(forward.disabled).toBe(true);
+    expect(find(".decision-page").textContent).toBe("3 / 3");
+    expect(container.querySelectorAll(".decision-rail-card")).toHaveLength(1);
+    await click(find(".decision-rail-single .decision-rail-card"));
+    expect(find(".decision-modal-head").textContent).toContain("@ops");
+    await click(close());
+    overview.humanInterventions = [reply, auth];
+    await poll();
+    expect(find(".decision-page").textContent).toBe("2 / 2");
+    expect(find(".decision-rail-card").textContent).toContain("@qa");
+    await click(back);
+    expect(find(".decision-rail-card").textContent).toContain("@dev");
+    overview.humanInterventions = [];
+    await poll();
+    expect(find(".decision-rail")).toBeNull();
+  });
+
+  it("locks the pager and action dock while paging between short and long decisions", async () => {
+    const style = document.head.appendChild(document.createElement("style"));
+    style.textContent = readFileSync("ui/src/styles.css", "utf8");
+    try {
+      const { render } = harness(mission([reply, { ...auth, reason: "Long reason ".repeat(500) }, deep]));
+      await render();
+      await click(trigger("Which branch?"));
+      const modal = find(".decision-modal");
+      const head = find(".decision-modal-head");
+      const dock = find(".decision-modal-dock");
+      const body = find(".decision-modal-body");
+      const pager = next();
+      expect(previous().disabled).toBe(true);
+      expect(getComputedStyle(body).overflowY).toBe("auto");
+      expect(parseFloat(getComputedStyle(body).minHeight)).toBe(0);
+      for (const page of [1, 2, 3]) {
+        if (page > 1) await click(pager);
+        expect(find(".decision-page").textContent).toBe(`${page} / 3`);
+        expect(find(".decision-modal")).toBe(modal);
+        expect(next()).toBe(pager);
+        expect(find(".decision-modal-dock")).toBe(dock);
+        expect(getComputedStyle(modal).height).toBe("440px");
+        expect(getComputedStyle(modal).maxWidth).toBe("520px");
+        expect(parseFloat(getComputedStyle(modal).maxHeight)).toBeCloseTo(window.innerHeight * 0.85);
+        expect(getComputedStyle(modal).overflow).toBe("hidden");
+        expect(getComputedStyle(head).flexShrink).toBe("0");
+        expect(getComputedStyle(pager).width).toBe("26px");
+        expect(getComputedStyle(pager).flexShrink).toBe("0");
+        expect(getComputedStyle(dock).flexShrink).toBe("0");
+        expect(getComputedStyle(head).height).toBe("50px");
+        expect(getComputedStyle(dock).height).toBe("82px");
+        expect(body.scrollTop).toBe(0);
+        if (page === 2) {
+          expect(body.textContent).toContain("Long reason ".repeat(500));
+          body.scrollTop = 210;
+        }
+      }
+      expect(next().disabled).toBe(true);
+    } finally {
+      style.remove();
+    }
+  });
+
+  it("keeps drafts with their own holds across paging, reorder and replacement", async () => {
+    const overview = mission([reply, deep]);
+    const { render } = harness(overview);
+    await render();
+    await click(trigger("Which branch?"));
+    const field = () => find<HTMLInputElement>(".decision-modal input");
+    await type(field(), "main");
+    await click(next());
+    expect(field().value).toBe("");
+    await type(field(), "review my edits");
+    overview.humanInterventions = [deep, reply];
+    await poll();
+    expect(find(".decision-page").textContent).toBe("1 / 2");
+    expect(field().value).toBe("review my edits");
+    await click(next());
+    expect(field().value).toBe("main");
+    overview.humanInterventions = [{ ...deep, updatedAt: "2026-12-29T11:02:00Z" }, reply];
+    await poll();
+    await click(previous());
+    expect(field().value).toBe("");
+  });
+
+  it("advances after refresh, clamps on the last page and closes when the final hold clears", async () => {
+    const overview = mission();
+    const { render, client } = harness(overview);
+    await render();
+    await click(trigger("Which branch?"));
+    const modal = find(".decision-modal");
+    await click(next());
+    await click("Retry after sign-in/trust");
+    expect(find(".decision-modal-head").textContent).toContain("@qa");
+    overview.humanInterventions = [reply, deep];
+    await poll();
+    expect(find(".decision-modal")).toBe(modal);
+    expect(find(".decision-page").textContent).toBe("2 / 2");
+    expect(find(".decision-modal-head").textContent).toContain("@ops");
+    client.runLegionAction.mockImplementationOnce(async () => {
+      overview.humanInterventions = [reply];
+      return { ok: true };
+    });
+    await type(find(".decision-modal input"), "discard on release");
+    await click("Release lease");
+    expect(find(".decision-modal")).toBe(modal);
+    expect(find(".decision-page").textContent).toBe("1 / 1");
+    expect(find<HTMLInputElement>(".decision-modal input").value).toBe("");
+    expect(next().disabled && previous().disabled).toBe(true);
+    client.runLegionAction.mockImplementationOnce(async () => {
+      overview.humanInterventions = [];
+      return { ok: true };
+    });
+    await type(find(".decision-modal input"), "main");
+    await click("Reply & Resume");
+    expect(find(".decision-modal")).toBeNull();
+    expect(find(".intervention-banner")).toBeNull();
+    overview.humanInterventions = [deep];
+    await poll();
+    expect(find(".decision-modal")).toBeNull();
+  });
+
+  it("focuses the dialog and restores focus after Escape, backdrop and close button", async () => {
+    const { render } = harness(mission());
+    await render();
+    const strip = trigger("Which branch?");
+    strip.focus();
+    await click(strip);
+    expect(document.activeElement).toBe(close());
+    await act(async () => {
+      close().dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    });
+    expect(find(".decision-modal")).toBeNull();
+    expect(document.activeElement).toBe(strip);
+    await click(strip);
+    await click(find(".decision-modal-body"));
+    expect(find(".decision-modal")).toBeTruthy();
+    // Native dialog backdrop clicks target the dialog itself.
+    await click(find(".decision-modal"));
+    expect(find(".decision-modal")).toBeNull();
+    expect(document.activeElement).toBe(strip);
+    await click(strip);
+    await click(close());
+    expect(document.activeElement).toBe(strip);
+  });
+
+  it.each(["mission", "task"])("limits finished %s takeovers to releasing the lease", async (screen) => {
+    const overview = mission([{ ...deep, taskId: reply.taskId }]);
+    overview.legion.status = "finished";
+    const { render, client } = screen === "task" ? taskHarness(overview) : harness(overview);
+    await render();
+    await click(find(".intervention-trigger"));
+    expect(find(".decision-modal input")).toBeNull();
+    expect(find(".decision-modal-dock").textContent).toBe("Release lease");
+    await click("Release lease");
+    expect(client.runLegionAction).toHaveBeenCalledExactlyOnceWith({
+      action: "resume_takeover", legion_id: "team", name: "ops", continue_run: false,
+    });
+  });
+
+  it("never opens an unverified task checkout even when its mission supplies a matching editor URL", async () => {
+    const copy = vi.spyOn(utils, "copyText").mockResolvedValue(true);
+    const { render, task, client } = taskHarness(mission([{ ...deep, taskId: reply.taskId }]));
+    task.worktree_path = deep.worktreePath!;
+    task.worktree_path_verified = false;
+    task.human_intervention!.editor_url = deep.editorUrl;
+    await render();
+    await click(trigger("Which branch?"));
+    expect(find(".intervention-code").textContent).toBe(task.cwd);
+    await click("Open checkout");
+    expect(client.openFileInPane).toHaveBeenCalledExactlyOnceWith(task.cwd);
+    expect(client.openExternalLink).not.toHaveBeenCalled();
+    expect(copy).toHaveBeenCalledWith(task.cwd);
+  });
+
   it("keeps the Board, scroll, focused composer and reply draft intact across polling", async () => {
     const overview = mission([]);
     const { client, render } = harness(overview);
@@ -189,20 +430,21 @@ describe("Inline human intervention", () => {
     expect(composer.value).toBe("Board draft");
     expect(find(".board-feed")).toBe(feed);
     expect(feed.scrollTop).toBe(57);
-    expect(container.querySelectorAll(".intervention-trigger")).toHaveLength(3);
+    expect(container.querySelectorAll(".intervention-trigger")).toHaveLength(1);
+    expect(trigger("3 waiting for human").textContent).toContain("@dev: Which branch?");
     expect(find(".intervention-banner").textContent).toContain("Which branch?");
-    expect(find(".intervention-drawer")).toBeNull();
-    await click(trigger("Reply needed"));
-    expect(button("Send & Resume").disabled).toBe(true);
-    const input = find<HTMLInputElement>(".intervention-drawer input");
+    expect(find(".decision-modal")).toBeNull();
+    await click(trigger("Which branch?"));
+    expect(button("Reply & Resume").disabled).toBe(true);
+    const input = find<HTMLInputElement>(".decision-modal input");
     input.focus();
     await type(input, "  use main  ");
     await poll();
     expect(document.activeElement).toBe(input);
     expect(input.value).toBe("  use main  ");
     expect(focus).not.toHaveBeenCalled();
-    expect(find('[role="dialog"], .modal-backdrop')).toBeNull();
-    await click("Send & Resume");
+    expect(container.querySelectorAll('[role="dialog"][aria-modal="true"]')).toHaveLength(1);
+    await click("Reply & Resume");
     expect(client.runLegionAction).toHaveBeenCalledExactlyOnceWith({
       action: "resume_takeover", legion_id: "team", name: "dev", instruction: "use main",
     });
@@ -218,11 +460,12 @@ describe("Inline human intervention", () => {
     const copy = vi.spyOn(utils, "copyText").mockResolvedValue(true);
     const { client, render } = harness(mission());
     await render();
-    await click(trigger("Auth or trust"));
+    await click(trigger("Which branch?"));
+    await click(next());
     expect(find(".intervention-code").textContent).toBe("codex login");
     await click("Copy command");
     expect(copy).toHaveBeenCalledExactlyOnceWith("codex login");
-    await click("Done — Resume");
+    await click("Retry after sign-in/trust");
     expect(client.runLegionAction).toHaveBeenCalledExactlyOnceWith({
       action: "resume_takeover", legion_id: "team", name: "qa",
     });
@@ -232,7 +475,9 @@ describe("Inline human intervention", () => {
     const copy = vi.spyOn(utils, "copyText").mockResolvedValue(true);
     const { client, render, onToast } = harness(mission());
     await render();
-    await click(trigger("Human takeover"));
+    await click(trigger("Which branch?"));
+    await click(next());
+    await click(next());
     expect(find(".intervention-code").textContent).toBe(deep.worktreePath);
     client.openFileInPane.mockResolvedValueOnce(true);
     await click("Open checkout");
@@ -244,23 +489,25 @@ describe("Inline human intervention", () => {
     expect(copy).not.toHaveBeenCalled();
     await click("Open checkout");
     expect(copy).toHaveBeenCalledWith(deep.worktreePath);
-    const note = find<HTMLInputElement>(".intervention-drawer input");
+    const note = find<HTMLInputElement>(".decision-modal input");
     await type(note, "Inspect my edits");
     client.runLegionAction.mockRejectedValueOnce(new Error("Handoff failed"));
-    await click("Resume & Continue");
+    await click("Resume");
     expect(onToast).toHaveBeenCalledWith("Handoff failed", "error");
     expect(note.value).toBe("Inspect my edits");
-    await click("Resume & Continue");
+    await click("Resume");
     expect(client.runLegionAction).toHaveBeenLastCalledWith({
       action: "resume_takeover", legion_id: "team", name: "ops", instruction: "Inspect my edits",
     });
   });
 
-  it("copies the displayed checkout instead of opening an unrelated editor target", async () => {
+  it.each([
+    "vscode://file/other/project", "https://file/repo/checkout", "vscode://file/repo/checkout?unsafe",
+  ])("copies the checkout instead of opening an unrelated or unsafe editor target %s", async (editorUrl) => {
     const copy = vi.spyOn(utils, "copyText").mockResolvedValue(true);
-    const { client, render } = harness(mission([{ ...deep, editorUrl: "vscode://file/other/project" }]));
+    const { client, render } = harness(mission([{ ...deep, editorUrl }]));
     await render();
-    await click(trigger("Human takeover"));
+    await click(trigger("Edit the settings"));
     await click("Open checkout");
     expect(client.openExternalLink).not.toHaveBeenCalled();
     expect(copy).toHaveBeenCalledWith(deep.worktreePath);
@@ -270,30 +517,35 @@ describe("Inline human intervention", () => {
     const { client, render } = harness(mission([item]));
     await render();
     await click(trigger(`@${item.member}`));
-    const input = find<HTMLInputElement>(".intervention-drawer input");
+    const input = find<HTMLInputElement>(".decision-modal input");
     if (input) await type(input, "unsent draft");
-    await click(item === deep ? "Release Lease" : "Release");
+    await click(item === deep ? "Release lease" : "Release");
     expect(client.runLegionAction).toHaveBeenCalledExactlyOnceWith({
       action: "resume_takeover", legion_id: "team", name: item.member, continue_run: false,
     });
   });
 
-  it("limits read-only drawers to command and checkout helpers", async () => {
+  it("limits read-only decisions to command and checkout helpers", async () => {
     const copy = vi.spyOn(utils, "copyText").mockResolvedValue(true);
     const { client, render } = harness(mission([reply, auth, { ...deep, worktreePath: undefined, editorUrl: "javascript:bad" }]), false);
     await render();
-    await click(trigger("Reply needed"));
-    await type(find(".intervention-drawer input"), "use trunk");
+    await click(trigger("Which branch?"));
+    await type(find(".decision-modal input"), "use trunk");
+    expect(find(".decision-modal-dock").textContent?.trim()).toBe("Copy reply command");
     await click("Copy reply command");
     expect(copy).toHaveBeenCalledWith(expect.stringMatching(/resume_takeover.*team.*dev.*use trunk/));
-    await click(trigger("Auth or trust"));
+    await click(next());
+    expect(find(".decision-modal-dock").textContent).toBe("");
     await click("Copy command");
     expect(copy).toHaveBeenCalledWith("codex login");
-    await click(trigger("Human takeover"));
+    await click(next());
     await click("Open checkout");
     expect(client.openExternalLink).not.toHaveBeenCalled();
     expect(copy).toHaveBeenCalledWith("/repo");
-    expect(find(".intervention-banner").textContent).not.toMatch(/Release|Resume & Continue|Send & Resume|Done — Resume/);
+    expect(find(".decision-modal").textContent).not.toMatch(/Release|Resume|Reply & Resume|Retry after sign-in\/trust/);
+    await click("Copy resume command");
+    expect(copy).toHaveBeenCalledWith(deep.remediation.command);
+    await click(close());
     await click("Members");
     expect(find(".legion-members-pane").textContent).not.toMatch(/Take Over|Steer|Resume/);
     expect(client.runLegionAction).not.toHaveBeenCalled();
@@ -304,28 +556,33 @@ describe("Inline human intervention", () => {
     overview.humanInterventions!.push({ ...deep, member: "dev" });
     const { client, render } = harness(overview);
     await render();
-    await click(trigger("Human takeover"));
-    expect(find(".intervention-drawer").textContent).not.toContain("Release Lease");
-    expect(find(".intervention-drawer").textContent).not.toContain("Resume & Continue");
-    await click(trigger("Reply needed"));
-    expect(find(".intervention-drawer input")).toBeNull();
+    await click(trigger("Which branch?"));
+    await click(next());
+    expect(find(".decision-modal").textContent).toContain("Release the first outstanding takeover");
+    expect(find(".decision-modal").textContent).not.toContain("Release lease");
+    expect(find(".decision-modal").textContent).not.toContain("Resume");
+    await click(previous());
+    expect(find(".decision-modal input")).toBeNull();
     await click("Release");
     expect(client.runLegionAction).toHaveBeenCalledExactlyOnceWith({
       action: "resume_takeover", legion_id: "team", name: "dev", continue_run: false,
     });
   });
 
-  it.each(["Send & Resume", "Release"])("does not %s a replacement takeover between polls", async (action) => {
+  it.each(["Reply & Resume", "Release"])("does not %s a replacement takeover between polls", async (action) => {
     const overview = mission([reply]);
     const { client, render, onToast } = harness(overview);
     await render();
-    await click(trigger("Reply needed"));
-    await type(find(".intervention-drawer input"), "only for this task");
+    await click(trigger("Which branch?"));
+    await type(find(".decision-modal input"), "only for this task");
     overview.humanInterventions = [{ ...reply, taskId: "another-task", reason: "New question" }];
     await click(action);
     expect(client.runLegionAction).not.toHaveBeenCalled();
     expect(onToast).toHaveBeenCalledWith(expect.stringContaining("task changed"), "info");
-    expect(trigger("New question").getAttribute("aria-expanded")).toBe("false");
+    expect(trigger("New question")).toBeTruthy();
+    expect(find(".decision-modal").textContent).toContain("New question");
+    expect(find<HTMLInputElement>(".decision-modal input").value).toBe("");
+    expect(button("Reply & Resume").disabled).toBe(true);
   });
 
   it("matches a task-only intervention to its active mission and preserves the selected task tab", async () => {
@@ -333,13 +590,13 @@ describe("Inline human intervention", () => {
     await render();
     await click("Git Diff");
     expect(client.listLegions).not.toHaveBeenCalled();
-    await click(trigger("Reply needed"));
-    await type(find(".intervention-drawer input"), "Use main");
+    await click(trigger("Which branch?"));
+    await type(find(".decision-modal input"), "Use main");
     client.runLegionAction.mockImplementationOnce(async () => {
       delete task.human_intervention;
       return { ok: true };
     });
-    await click("Send & Resume");
+    await click("Reply & Resume");
     expect(client.runLegionAction).toHaveBeenCalledExactlyOnceWith({
       action: "resume_takeover", legion_id: "team", name: reply.member, instruction: "Use main",
     });
@@ -353,14 +610,14 @@ describe("Inline human intervention", () => {
     task.human_intervention!.active_takeover = active;
     const copy = vi.spyOn(utils, "copyText").mockResolvedValue(true);
     await render();
-    await click(trigger("Reply needed"));
+    await click(trigger("Which branch?"));
     expect(client.listLegions).toHaveBeenCalledTimes(active ? 1 : 0);
-    await type(find(".intervention-drawer input"), "It's ready");
+    await type(find(".decision-modal input"), "It's ready");
     await click("Copy reply command");
     expect(copy).toHaveBeenCalledWith(active
       ? "marshai takeover resume reply-task -- 'It'\\''s ready'"
       : `marshai_resume({"task_id":"reply-task","prompt":"It's ready"})`);
-    expect(find(".intervention-drawer").textContent).not.toMatch(/Release|Send & Resume/);
+    expect(find(".decision-modal").textContent).not.toMatch(/Release|Reply & Resume/);
     expect(client.runLegionAction).not.toHaveBeenCalled();
   });
 
@@ -370,7 +627,7 @@ describe("Inline human intervention", () => {
     overview.members[0]!.status = "waiting";
     const { render, client } = taskHarness(overview);
     await render();
-    await click(trigger("Reply needed"));
+    await click(trigger("Which branch?"));
     await click("Release");
     expect(client.runLegionAction).toHaveBeenCalledExactlyOnceWith({
       action: "resume_takeover", legion_id: "team", name: reply.member, continue_run: false,
@@ -387,18 +644,18 @@ describe("Inline human intervention", () => {
       remediation: { message: "Reply with a package name." },
     }];
     await click(cached);
-    const panel = find(".intervention-banner");
+    const panel = find(".decision-modal");
     expect(panel.textContent).toContain("Which package?");
     expect(panel.textContent).toContain("Reply with a package name.");
     expect(panel.textContent).not.toMatch(/Which branch|Reply with a branch/);
-    const field = find<HTMLInputElement>(".intervention-drawer input");
+    const field = find<HTMLInputElement>(".decision-modal input");
     await type(field, "app-core");
     field.focus();
     task.human_intervention!.reason = "Which package?";
     await render();
     expect(document.activeElement).toBe(field);
     expect(field.value).toBe("app-core");
-    await click("Send & Resume");
+    await click("Reply & Resume");
     expect(client.runLegionAction).toHaveBeenCalledExactlyOnceWith({
       action: "resume_takeover", legion_id: "team", name: "dev", instruction: "app-core",
     });
@@ -408,14 +665,14 @@ describe("Inline human intervention", () => {
     const overview = mission([reply]);
     const { render, task } = taskHarness(overview);
     await render();
-    await click(trigger("Reply needed"));
-    await type(find(".intervention-drawer input"), "Answer for the first hold");
+    await click(trigger("Which branch?"));
+    await type(find(".decision-modal input"), "Answer for the first hold");
     task.human_intervention!.reason = "Which package?";
     overview.humanInterventions = [{ ...reply, updatedAt: "2026-12-29T11:15:00Z", reason: "Which package?" }];
     await render();
-    expect(find(".intervention-drawer").textContent).toContain("Which package?");
-    expect(find<HTMLInputElement>(".intervention-drawer input").value).toBe("");
-    expect(button("Send & Resume").disabled).toBe(true);
+    expect(find(".decision-modal").textContent).toContain("Which package?");
+    expect(find<HTMLInputElement>(".decision-modal input").value).toBe("");
+    expect(button("Reply & Resume").disabled).toBe(true);
   });
 
   it("uses the resolved tier, checkout and handoff controls together after a takeover escalates", async () => {
@@ -425,9 +682,9 @@ describe("Inline human intervention", () => {
     overview.humanInterventions = [{
       ...deep, taskId: reply.taskId, member: reply.member, updatedAt: "2026-12-29T11:15:00Z",
     }];
-    await click(trigger("Reply needed"));
-    expect(find(".intervention-banner").textContent).toMatch(/Human takeover.*Edit the settings.*Resume & Continue/);
-    expect(find(".intervention-banner").textContent).not.toMatch(/Reply needed|Which branch|Send & Resume/);
+    await click(trigger("Which branch?"));
+    expect(find(".decision-modal").textContent).toMatch(/Human takeover.*Edit the settings.*Resume/);
+    expect(find(".decision-modal").textContent).not.toMatch(/Reply needed|Which branch|Reply & Resume/);
     expect(find(".intervention-code").textContent).toBe(deep.worktreePath);
     client.openFileInPane.mockResolvedValueOnce(true);
     await click("Open checkout");
@@ -439,9 +696,9 @@ describe("Inline human intervention", () => {
     const { render, client } = taskHarness(mission([reply]));
     client[call].mockRejectedValueOnce(new Error("Disconnected"));
     await render();
-    await click(trigger("Reply needed"));
-    expect(find(".intervention-drawer").textContent).toContain("Could not check mission membership");
-    expect(find(".intervention-drawer").textContent).not.toMatch(/Copy reply command|Release/);
+    await click(trigger("Which branch?"));
+    expect(find(".decision-modal").textContent).toContain("Could not check mission membership");
+    expect(find(".decision-modal").textContent).not.toMatch(/Copy reply command|Release/);
     await click("Retry");
     expect(button("Release").disabled).toBe(false);
     expect(client.runLegionAction).not.toHaveBeenCalled();
@@ -451,13 +708,13 @@ describe("Inline human intervention", () => {
     const overview = mission([{ ...reply, updatedAt: "2026-12-29T10:01:00Z" }]);
     const { client, render, onToast } = screen === "task" ? taskHarness(overview) : harness(overview);
     await render();
-    await click(trigger("Reply needed"));
-    await type(find(".intervention-drawer input"), "Earlier answer");
+    await click(trigger("Which branch?"));
+    await type(find(".decision-modal input"), "Earlier answer");
     overview.humanInterventions![0]!.updatedAt = "2026-12-29T10:02:00Z";
-    await click("Send & Resume");
+    await click("Reply & Resume");
     expect(onToast).toHaveBeenCalledWith(expect.stringContaining("task changed"), "info");
     expect(client.runLegionAction).not.toHaveBeenCalled();
-    expect(find<HTMLInputElement>(".intervention-drawer input").value).toBe("");
+    expect(find<HTMLInputElement>(".decision-modal input").value).toBe("");
     await click("Release");
     expect(client.runLegionAction).toHaveBeenCalledExactlyOnceWith({
       action: "resume_takeover", legion_id: "team", name: reply.member, continue_run: false,
@@ -468,12 +725,12 @@ describe("Inline human intervention", () => {
     const overview = mission([reply]);
     const { render } = harness(overview);
     await render();
-    await click(trigger("Reply needed"));
-    await type(find(".intervention-drawer input"), "Earlier answer");
+    await click(trigger("Which branch?"));
+    await type(find(".decision-modal input"), "Earlier answer");
     overview.humanInterventions = [{ ...reply, updatedAt: "2026-12-29T11:02:00Z" }];
     await poll();
-    expect(find<HTMLInputElement>(".intervention-drawer input").value).toBe("");
-    expect(button("Send & Resume").disabled).toBe(true);
+    expect(find<HTMLInputElement>(".decision-modal input").value).toBe("");
+    expect(button("Reply & Resume").disabled).toBe(true);
   });
 
   it("only checks for new takeovers on an off-list terminal task while visible", async () => {
@@ -488,7 +745,8 @@ describe("Inline human intervention", () => {
     visible.mockReturnValue("visible");
     await act(async () => { vi.advanceTimersByTime(15000); });
     expect(getTaskDetail).toHaveBeenCalledTimes(2);
-    expect(trigger("Reply needed").getAttribute("aria-expanded")).toBe("false");
+    expect(trigger("Which branch?").getAttribute("aria-haspopup")).toBe("dialog");
+    expect(find(".decision-modal")).toBeNull();
     expect(find(".detail-tabs .active").textContent).toContain("Git Diff");
   });
 
@@ -499,7 +757,8 @@ describe("Inline human intervention", () => {
     getTaskDetail.mockRejectedValueOnce(new Error("Disconnected"));
     task.human_intervention = replyTask().human_intervention;
     await render();
-    expect(trigger("Reply needed").getAttribute("aria-expanded")).toBe("false");
+    expect(trigger("Which branch?").getAttribute("aria-haspopup")).toBe("dialog");
+    expect(find(".decision-modal")).toBeNull();
     expect(find(".detail-body").textContent).toContain("Disconnected");
     await act(async () => { vi.advanceTimersByTime(5000); });
     expect(getTaskDetail).toHaveBeenCalledTimes(3);
@@ -664,23 +923,24 @@ describe("Wargame matrix and verdict", () => {
 });
 
 describe("Mission roster and raw inspection", () => {
-  it("scrolls only the intervention strip to reveal a selected member’s drawer", async () => {
+  it("opens Resume on the selected member without scrolling the strip or roster", async () => {
     const { render } = harness(mission());
     await render();
     await click("Members");
     const roster = find(".legion-members-pane");
     const banner = find(".intervention-banner");
-    const row = trigger("Human takeover").parentElement!;
     roster.scrollTop = 81;
-    vi.spyOn(banner, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 30, 320, 90));
-    vi.spyOn(row, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 165, 320, 85));
     const ops = [...container.querySelectorAll<HTMLElement>(".mrow")].find((r) => r.textContent?.includes("@ops"))!;
     await click([...ops.querySelectorAll("button")].find((b) => b.textContent === "Resume")!);
-    expect(banner.scrollTop).toBe(135);
+    expect(banner.scrollTop).toBe(0);
+    expect(find(".decision-modal-head").textContent).toContain("@ops");
+    expect(find(".decision-page").textContent).toBe("3 / 3");
     expect(roster.scrollTop).toBe(81);
     expect(find(".sw-utab.active").textContent).toContain("Members");
     await poll();
-    expect(banner.scrollTop).toBe(135);
+    expect(banner.scrollTop).toBe(0);
+    expect(find(".decision-modal-head").textContent).toContain("@ops");
+    expect(find(".decision-page").textContent).toBe("3 / 3");
   });
 
   it("does not take over a new hold that arrived before the member status changed", async () => {
@@ -693,7 +953,7 @@ describe("Mission roster and raw inspection", () => {
     await click("Take Over");
     expect(client.runLegionAction).not.toHaveBeenCalled();
     await click("Resume");
-    expect(trigger("Reply needed").getAttribute("aria-expanded")).toBe("true");
+    expect(find(".decision-modal").textContent).toContain("Which branch?");
   });
 
   it("does not resume an unseen hold from the member status alone", async () => {
@@ -706,7 +966,7 @@ describe("Mission roster and raw inspection", () => {
     overview.humanInterventions = [reply];
     await poll();
     await click("Resume");
-    expect(trigger("Reply needed").getAttribute("aria-expanded")).toBe("true");
+    expect(find(".decision-modal").textContent).toContain("Which branch?");
     expect(client.runLegionAction).not.toHaveBeenCalled();
   });
 
@@ -727,7 +987,7 @@ describe("Mission roster and raw inspection", () => {
     expect(find(".steer-drawer")).toBeNull();
   });
 
-  it("shows human waits, opens their inline drawer, and steers or takes over a running worker", async () => {
+  it("shows human waits, opens their decision dialog, and steers or takes over a running worker", async () => {
     const overview = mission([reply]);
     overview.members.push(worker("build", "working", "running-job"));
     const { client, render } = harness(overview);
@@ -737,8 +997,9 @@ describe("Mission roster and raw inspection", () => {
     await click("Members");
     expect(find(".mrow.status-waiting_for_human").textContent).toContain("waiting for human");
     await click("Resume");
-    expect(trigger("Reply needed").getAttribute("aria-expanded")).toBe("true");
+    expect(find(".decision-modal").textContent).toContain("Which branch?");
     expect(client.runLegionAction).not.toHaveBeenCalled();
+    await click(close());
     await click("Steer");
     expect(button("Send instruction").disabled).toBe(true);
     await type(find(".steer-drawer input"), "  Run the tests  ");
@@ -778,10 +1039,11 @@ describe("Mission roster and raw inspection", () => {
       await render();
       await click("Members");
       await click("Resume");
-      expect(getComputedStyle(trigger("Reply needed")).height).toBe("30px");
-      for (const control of [button("Resume"), button("Send & Resume"), find(".intervention-drawer input")]) {
+      expect(getComputedStyle(trigger("Which branch?")).height).toBe("30px");
+      for (const control of [button("Resume"), button("Reply & Resume"), find(".decision-modal input")]) {
         expect(getComputedStyle(control).height).toBe("26px");
       }
+      await click(close());
       await click("Overview");
       await harness(game()).render();
       await click("Revise");

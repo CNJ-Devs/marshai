@@ -19,6 +19,7 @@ import {
 } from "./Icons";
 import { CommanderReturnCapsule, type CommanderReturnProps } from "./CommanderReturnCapsule";
 import { DropdownSelect } from "./DropdownSelect";
+import { HumanDecisionModal } from "./HumanDecisionModal";
 import { HumanInterventionBanner } from "./HumanInterventionBanner";
 import { LegionBoardTab } from "./LegionBoardTab";
 import { LegionGraphTab } from "./LegionGraphTab";
@@ -251,7 +252,7 @@ export const LegionView: React.FC<LegionViewProps> = ({
   const [boardChannel, setBoardChannel] = useState<string | undefined>(undefined);
   const [composerPrefill, setComposerPrefill] = useState<string | undefined>(undefined);
   const [highlightedMember, setHighlightedMember] = useState<string | null>(null);
-  const [expandedTaskId, setExpandedTaskId] = useState<string | null>(null);
+  const [decisionModalTaskId, setDecisionModalTaskId] = useState<string | null>(null);
   const [confirmFinish, setConfirmFinish] = useState(false);
   const [finishingId, setFinishingId] = useState<string | null>(null);
   const finishing = finishingId !== null && finishingId === selectedId;
@@ -337,7 +338,7 @@ export const LegionView: React.FC<LegionViewProps> = ({
     setBoardChannel(undefined);
     setComposerPrefill(undefined);
     setHighlightedMember(null);
-    setExpandedTaskId(null);
+    setDecisionModalTaskId(null);
     setConfirmFinish(false);
     setError(null);
     setLoading(true);
@@ -384,7 +385,7 @@ export const LegionView: React.FC<LegionViewProps> = ({
           ]);
           if (!mountedRef.current || selectedIdRef.current !== targetId) return;
           setOverview(ovRes);
-          setExpandedTaskId((id) => ovRes.humanInterventions?.some((item) => item.taskId === id) ? id : null);
+          if (!ovRes.humanInterventions?.length) setDecisionModalTaskId(null);
           setBoard(bdRes);
         }
         setError(null);
@@ -943,15 +944,29 @@ export const LegionView: React.FC<LegionViewProps> = ({
               legionId={overview.legion.kind === "wargame" ? undefined : overview.legion.legionId}
               finished={overview.legion.status === "finished"}
               interventions={overview.humanInterventions}
-              expandedTaskId={expandedTaskId}
-              onExpand={setExpandedTaskId}
+              onOpenModal={setDecisionModalTaskId}
               canMutate={canManageMission}
               onRefresh={() => refreshAll()}
               onToast={onToast}
             />
+            {decisionModalTaskId && !!overview.humanInterventions?.length && (
+              <HumanDecisionModal
+                client={client}
+                legionId={overview.legion.kind === "wargame" ? undefined : overview.legion.legionId}
+                finished={overview.legion.status === "finished"}
+                items={overview.humanInterventions}
+                taskId={decisionModalTaskId}
+                onSelect={setDecisionModalTaskId}
+                canMutate={canManageMission}
+                onRefresh={() => refreshAll()}
+                onToast={onToast}
+              />
+            )}
             <div key={`${selectedId ?? "none"}-${tab}`} className="legion-tab-content tab-transition-panel">
               {tab === "overview" && (
                 <LegionOverviewTab
+                  isNarrow={isNarrow}
+                  onOpenDecision={setDecisionModalTaskId}
                   client={client}
                   canMutate={canMutate}
                   onRefresh={() => refreshAll()}
@@ -994,7 +1009,7 @@ export const LegionView: React.FC<LegionViewProps> = ({
                   highlightedMember={highlightedMember}
                   canMutate={canManageMission && overview.legion.status === "active"}
                   interventions={overview.humanInterventions}
-                  onShowIntervention={setExpandedTaskId}
+                  onShowIntervention={setDecisionModalTaskId}
                   nowMs={nowMs}
                   onRefresh={() => refreshAll()}
                   onPingMember={(name) => {

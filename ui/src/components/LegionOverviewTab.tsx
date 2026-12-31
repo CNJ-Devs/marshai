@@ -1,17 +1,19 @@
-import React, { useMemo, useState } from "react";
+import React, { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ChessPieceIcon, ChessPieceTile } from "../chess-pieces";
 import { RefTile, useRefControls } from "../context-refs";
-import type { LegionMember, LegionOverview, LegionPlanStep, LegionStallFinding, LegionViewGroup } from "../types";
+import type { LegionHumanIntervention, LegionMember, LegionOverview, LegionPlanStep, LegionStallFinding, LegionViewGroup } from "../types";
 import type { LegionActionProps } from "../useLegionAction";
 import { copyText, formatRelativeAge } from "../utils";
 import {
   AlertIcon,
   CheckIcon,
+  ChevronLeftIcon,
   ChevronRightIcon,
   ImageIcon,
   MessageIcon,
   TerminalIcon,
 } from "./Icons";
+import { TIER_LABELS } from "./HumanDecisionModal";
 import type { LiveTaskSummaryMap } from "./LegionView";
 import { WargameMatrixSection } from "./WargameMatrixSection";
 
@@ -33,11 +35,95 @@ function isPromptNotice(message: LegionOverview["latestMessages"][number]) {
 
 interface LegionOverviewTabProps extends LegionActionProps {
   overview: LegionOverview;
+  isNarrow: boolean;
+  onOpenDecision?: (taskId: string) => void;
   nowMs: number;
   liveByTaskId: LiveTaskSummaryMap;
   onJumpToBoard: (channel?: string) => void;
   onJumpToMember: (name: string) => void;
   onJumpToTask: (taskId: string) => void;
+}
+
+function DecisionRail({ items, isNarrow, onOpenDecision }: {
+  items: LegionHumanIntervention[];
+  isNarrow: boolean;
+  onOpenDecision?: (taskId: string) => void;
+}) {
+  const track = useRef<HTMLDivElement>(null);
+  const [page, setPage] = useState(0);
+  const index = Math.min(page, items.length - 1);
+  const [edges, setEdges] = useState({ left: false, right: false });
+
+  useLayoutEffect(() => {
+    if (page !== index) setPage(index);
+    const node = track.current;
+    if (isNarrow || !node) return;
+    function measure() {
+      const { scrollLeft, scrollWidth, clientWidth } = node!;
+      setEdges({ left: scrollLeft > 1, right: scrollWidth - clientWidth - scrollLeft > 1 });
+    }
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(node);
+    node.addEventListener("scroll", measure);
+    return () => {
+      observer.disconnect();
+      node.removeEventListener("scroll", measure);
+    };
+  }, [index, isNarrow, items.length, page]);
+
+  function move(direction: number) {
+    if (isNarrow) {
+      setPage(index + direction);
+      return;
+    }
+    const node = track.current!;
+    const stride = node.children.length > 1
+      ? node.children[1].getBoundingClientRect().left - node.children[0].getBoundingClientRect().left
+      : node.clientWidth;
+    node.scrollBy({ left: stride * direction });
+  }
+
+  const left = isNarrow ? index > 0 : edges.left;
+  const right = isNarrow ? index < items.length - 1 : edges.right;
+  return (
+    <section className="decision-rail" aria-label="Needs decision">
+      <div className="decision-rail-head xs">
+        <AlertIcon size={13} />
+        <strong>Needs decision</strong>
+        {!isNarrow && <span className="chip warn">{items.length}</span>}
+        <span className="meta-spacer" />
+        {isNarrow && <span className="decision-page" aria-live="polite">{index + 1} / {items.length}</span>}
+        <button type="button" className="icon-btn xs ghost" disabled={!left}
+          aria-label="Previous decision card" onClick={() => move(-1)}>
+          <ChevronLeftIcon size={12} />
+        </button>
+        <button type="button" className="icon-btn xs ghost" disabled={!right}
+          aria-label="Next decision card" onClick={() => move(1)}>
+          <ChevronRightIcon size={12} />
+        </button>
+      </div>
+      <div
+        ref={track}
+        className={isNarrow ? "decision-rail-single" :
+          `decision-rail-track${left ? " fade-left" : ""}${right ? " fade-right" : ""}`}
+      >
+        {(isNarrow ? [items[index]] : items).map((item) => (
+          <button
+            key={item.taskId} type="button" className="decision-rail-card" aria-haspopup="dialog"
+            onClick={() => onOpenDecision?.(item.taskId)}
+          >
+            <span className="decision-rail-title">
+              <span className="chip warn">{TIER_LABELS[item.tier]}</span>
+              <strong className="mono truncate">@{item.member}</strong>
+            </span>
+            <span className="decision-rail-summary">{item.reason || item.remediation.message}</span>
+            <span className="decision-cue">Review <ChevronRightIcon size={12} /></span>
+          </button>
+        ))}
+      </div>
+    </section>
+  );
 }
 
 function stepIndicator(status: LegionPlanStep["status"] | "running"): React.ReactNode {
@@ -86,6 +172,8 @@ export const LegionOverviewTab: React.FC<LegionOverviewTabProps> = ({
   canMutate,
   onRefresh,
   overview,
+  isNarrow,
+  onOpenDecision,
   nowMs,
   liveByTaskId,
   onJumpToBoard,
@@ -135,6 +223,7 @@ export const LegionOverviewTab: React.FC<LegionOverviewTabProps> = ({
 
   const selectedMember = crew.find((m) => m.name === filterWho);
   const activeFilter = selectedMember?.name;
+  const decisions = overview.humanInterventions?.filter((item) => !activeFilter || item.member === activeFilter);
   const progress = memberProgress(selectedMember ? [selectedMember] : crew);
   const activeCount = members.length ? progress.active : counts.working;
   const stoppedCount = members.length ? progress.stopped : counts.stopped;
@@ -387,6 +476,9 @@ export const LegionOverviewTab: React.FC<LegionOverviewTabProps> = ({
           <div className={`collapse-wrap ${doneOpen ? "open" : ""}`}>
             <div className="collapse-inner">
               <div className="deck-checklist">
+                {doneOpen && !!decisions?.length && (
+                  <DecisionRail key={activeFilter} items={decisions} isNarrow={isNarrow} onOpenDecision={onOpenDecision} />
+                )}
                 {checklist.length === 0 ? (
                   <div className="muted xs">{finished ? "No recorded steps." : "No completed milestones yet."}</div>
                 ) : (
