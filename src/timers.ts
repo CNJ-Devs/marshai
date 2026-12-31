@@ -16,3 +16,33 @@ export function scheduleTimeout(
   arm(delayMs);
   return () => clearTimeout(timer);
 }
+
+// Preserve native setInterval for <= 32-bit delays (keeping fake-timer tests
+// that only fake setInterval/clearInterval working) while chaining safe
+// scheduleTimeout chunks for longer intervals so Node never clamps to 1 ms.
+export function scheduleInterval(
+  callback: () => void,
+  intervalMs: number,
+  { ref = true } = {}
+): () => void {
+  if (intervalMs <= MAX_TIMER_MS) {
+    const timer = setInterval(callback, intervalMs);
+    if (!ref) timer.unref();
+    return () => clearInterval(timer);
+  }
+  let cancelled = false;
+  let cancelCurrent: () => void = () => undefined;
+  const arm = () => {
+    if (cancelled) return;
+    cancelCurrent = scheduleTimeout(() => {
+      if (cancelled) return;
+      arm();
+      callback();
+    }, intervalMs, { ref });
+  };
+  arm();
+  return () => {
+    cancelled = true;
+    cancelCurrent();
+  };
+}

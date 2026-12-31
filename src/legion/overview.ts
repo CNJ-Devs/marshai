@@ -1,4 +1,4 @@
-import { activeMemberTakeovers, memberInterventions } from "./intervention.js";
+import { memberInterventions, reconcileMemberHumanStatus } from "./intervention.js";
 import { BoardActivity, detectLegionStall, type LegionStallThresholds } from "./monitor.js";
 import {
   createBoardIndex, loadMembers, loadPlan, loadView, loadWargame, loadWargameVerdict,
@@ -6,7 +6,7 @@ import {
 import type {
   LegionBoardMessage, LegionMember, LegionOverview, LegionRecord, LegionScreenshotRef,
 } from "./types.js";
-import { buildMatrix, verdictSummary } from "./wargame.js";
+import { buildMatrix, reconcileVerdictStaleness, verdictSummary } from "./wargame.js";
 
 const readIndex = createBoardIndex(() => ({
   messages: 0,
@@ -20,12 +20,7 @@ export function readBoardStats(
   legion: LegionRecord, home: string, roster: readonly LegionMember[], thresholds?: LegionStallThresholds
 ) {
   const finished = legion.status === "finished";
-  const members = roster.map((member): LegionMember => {
-    if (!finished || member.role === "coordinator" || member.status === "killed") return member;
-    const held = activeMemberTakeovers(member, home, legion).length;
-    if (held) return { ...member, status: "waiting_for_human" };
-    return member.status === "waiting_for_human" ? { ...member, status: "waiting" } : member;
-  });
+  const members = roster.map(member => reconcileMemberHumanStatus(member, home, legion));
   // Past @all, shard and channel mentions are resolved against the current roster.
   const context = JSON.stringify([members.map(m => [m.name, m.status === "killed"]), legion.channels]);
   const board = readIndex(legion.legionId, home, context, (state, message) => {
@@ -82,7 +77,12 @@ export function readLegionOverview(legion: LegionRecord, home: string, editorSch
   if (legion.kind === "wargame") {
     const game = loadWargame(legion.legionId, home);
     if (game) {
-      const verdict = loadWargameVerdict(legion.legionId, home);
+      const verdict = reconcileVerdictStaleness(
+        legion,
+        game,
+        loadWargameVerdict(legion.legionId, home),
+        home
+      );
       overview.wargame = {
         base_commit: game.baseCommit, max_concurrency: game.config.maxConcurrency, judge: game.config.judge,
         matrix: buildMatrix(legion, game, home, verdictSummary(verdict)), verdict,

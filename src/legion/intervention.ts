@@ -121,10 +121,63 @@ export function checkoutLease(cwd: string, home: string, worktreePath?: string |
   return lease.active ? lease : undefined;
 }
 
+export function reconcileMemberHumanStatus(
+  member: LegionMember,
+  home: string,
+  legion: TakeoverScope
+): LegionMember {
+  if (member.role === "coordinator" || member.status === "killed") return member;
+  const active = activeMemberTakeovers(member, home, legion);
+  if (legion.status === "finished") {
+    if (active.length) {
+      return member.status === "waiting_for_human" ? member : { ...member, status: "waiting_for_human" };
+    }
+    return member.status === "waiting_for_human" ? { ...member, status: "waiting" } : member;
+  }
+  if (active.length) {
+    const clearsCurrent = Boolean(
+      member.currentTaskId && active.some(record => record.taskId === member.currentTaskId)
+    );
+    if (member.status === "waiting_for_human" && !clearsCurrent) return member;
+    return {
+      ...member,
+      status: "waiting_for_human",
+      ...(clearsCurrent ? { currentTaskId: undefined } : {}),
+    };
+  }
+  if (member.status === "waiting_for_human") {
+    const latestId = member.currentTaskId ?? member.lastTaskId ?? member.taskIds.at(-1);
+    if (latestId) {
+      const record = getHumanTakeover(latestId, home);
+      const task = loadTask(latestId, home);
+      if (record?.status === "resumed" && task && ownsMemberTask(task, legion)) {
+        try {
+          if (checkoutLease(member.cwd, home, member.worktreePath ?? task.worktreePath)?.role === "human") {
+            return member;
+          }
+        } catch {
+          return member;
+        }
+        const nextStatus: LegionMember["status"] =
+          (task.sessionId ?? member.sessionId) ? "waiting" : "stopped";
+        const clearsCurrent = member.currentTaskId === latestId && task.status !== "running";
+        return {
+          ...member,
+          status: nextStatus,
+          ...(clearsCurrent ? { currentTaskId: undefined } : {}),
+        };
+      }
+    }
+  }
+  return member;
+}
+
 export function blockedByHuman(
-  member: LegionMember, home: string, action: "dispatch" | "wake" | "switch" = "dispatch"
+  member: LegionMember, home: string, action: "dispatch" | "wake" | "switch" = "dispatch",
+  legion?: TakeoverScope
 ): boolean {
-  if (member.status === "waiting_for_human" || activeMemberTakeovers(member, home).length) return true;
+  const effective = legion ? reconcileMemberHumanStatus(member, home, legion) : member;
+  if (effective.status === "waiting_for_human" || activeMemberTakeovers(member, home, legion).length) return true;
   const taskId = member.currentTaskId ?? member.lastTaskId;
   const task = !member.worktreePath && taskId ? loadTask(taskId, home) : undefined;
   const lease = checkoutLease(member.cwd, home, member.worktreePath ?? task?.worktreePath);
@@ -141,7 +194,7 @@ export async function persistPromptTakeover(taskId: string, tier: HumanIntervent
   const stored = loadTask(taskId, home);
   if (!stored || stored.status === "running") return;
   try {
-    await startHumanTakeover({ taskId, tier, marshaiHome: home, automatic: true });
+    await startHumanTakeover({ taskId, tier, marshaiHome: home, automatic: true, syncLegion: false });
   } catch (err) {
     if (!getHumanTakeover(taskId, home)) throw err;
   }
