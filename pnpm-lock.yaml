@@ -12,11 +12,11 @@ importers:
         specifier: ^1.12.0
         version: 1.32.2(zod@3.25.76)
       endogent:
-        specifier: github:CNJ-Devs/endogent#d1a3fc14b64c114a7afe9287b92f4d09d8ab7903
-        version: https://codeload.github.com/CNJ-Devs/endogent/tar.gz/d1a3fc14b64c114a7afe9287b92f4d09d8ab7903
+        specifier: ^0.1.0
+        version: 0.1.0
       exogent:
-        specifier: github:CNJ-Devs/exogent#d4ba19fa408eb4b93323287809bd36b03ab3199a
-        version: https://codeload.github.com/CNJ-Devs/exogent/tar.gz/d4ba19fa408eb4b93323287809bd36b03ab3199a(zod@3.25.76)
+        specifier: ^0.1.0
+        version: 0.1.0(zod@3.25.76)
       zod:
         specifier: ^3.24.0
         version: 3.25.76
@@ -660,9 +660,8 @@ packages:
     resolution: {integrity: sha512-mIteYONiEfc4xWf2F1WXovh1c8npzS00vNeiUPdwFF+QlVJni+gNvpQltLMQhob8rew/bWWc/bGTuUr0EUGt0w==}
     engines: {node: '>= 0.8'}
 
-  endogent@https://codeload.github.com/CNJ-Devs/endogent/tar.gz/d1a3fc14b64c114a7afe9287b92f4d09d8ab7903:
-    resolution: {tarball: https://codeload.github.com/CNJ-Devs/endogent/tar.gz/d1a3fc14b64c114a7afe9287b92f4d09d8ab7903}
-    version: 0.1.0
+  endogent@0.1.0:
+    resolution: {integrity: sha512-XLLwdY4nN5EPSdWbKCSLCdQATSPkMORZ/PR/RbE3UXanVBgdHlMldzuTkGczRS2xrte3ZN09ZMzIgr9zOwfT8A==}
     engines: {node: '>=20.19'}
 
   entities@7.0.1:
@@ -707,9 +706,8 @@ packages:
     resolution: {integrity: sha512-CRT1WTyuQoD771GW56XEZFQ/ZoSfWid1alKGDYMmkt2yl8UXrVR4pspqWNEcqKvVIzg6PAltWjxcSSPrboA4iA==}
     engines: {node: '>=18.0.0'}
 
-  exogent@https://codeload.github.com/CNJ-Devs/exogent/tar.gz/d4ba19fa408eb4b93323287809bd36b03ab3199a:
-    resolution: {tarball: https://codeload.github.com/CNJ-Devs/exogent/tar.gz/d4ba19fa408eb4b93323287809bd36b03ab3199a}
-    version: 0.1.0
+  exogent@0.1.0:
+    resolution: {integrity: sha512-chIBO1e7yZnuIBuxcrImMR+sDaxCLQ8yjfSDcIoR1nb8UT8J/3CGHshXk/MKAhHmIZ7NAWKmTo0XqZQVEJKejg==}
     engines: {node: '>=20.19'}
 
   expect-type@1.4.0:
@@ -1731,7 +1729,7 @@ snapshots:
 
   encodeurl@2.0.3: {}
 
-  endogent@https://codeload.github.com/CNJ-Devs/endogent/tar.gz/d1a3fc14b64c114a7afe9287b92f4d09d8ab7903: {}
+  endogent@0.1.0: {}
 
   entities@7.0.1: {}
 
@@ -1788,7 +1786,7 @@ snapshots:
     dependencies:
       eventsource-parser: 3.1.1
 
-  exogent@https://codeload.github.com/CNJ-Devs/exogent/tar.gz/d4ba19fa408eb4b93323287809bd36b03ab3199a(zod@3.25.76):
+  exogent@0.1.0(zod@3.25.76):
     dependencies:
       '@agentclientprotocol/sdk': 2.16.1(zod@3.25.76)
     transitivePeerDependencies:
