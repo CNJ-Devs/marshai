@@ -1,7 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { initialDashboardView } from "../../src/ui/initial-view";
 import { createDashboardClient, type DashboardClient } from "./client";
-import { CommandersView, useCommanders } from "./components/CommandersView";
+import type { CommanderOrigin } from "./components/CommanderReturnCapsule";
+import { commanderIdentity, commanderKey, CommandersView, useCommanders } from "./components/CommandersView";
 import { DropdownSelect } from "./components/DropdownSelect";
 import {
   AlertIcon,
@@ -64,6 +65,9 @@ const NARROW_BREAKPOINT = 780;
 export const App: React.FC<{ client?: DashboardClient }> = ({ client: injectedClient }) => {
   const [client, setClient] = useState<DashboardClient | null>(null);
   const [selectedView, setView] = useState<MainView | null>(null);
+  const [selectedCommanderKey, setSelectedCommanderKey] = useState<string | null>(null);
+  const commanderLobbyScrollTop = useRef(0);
+  const [fromCommander, setFromCommander] = useState<CommanderOrigin | null>(null);
   const view = selectedView ?? "legions";
   const [focusLegionRequest, setFocusLegionRequest] = useState<{
     legionId: string;
@@ -170,6 +174,8 @@ export const App: React.FC<{ client?: DashboardClient }> = ({ client: injectedCl
       });
       c.onBootstrap((payload) => {
         if (!active) return;
+        setFromCommander(null);
+        setSelectedCommanderKey(null);
         setView(payload.initial_view);
         if (payload.initial_legion_id) {
           focusNonceRef.current += 1;
@@ -263,7 +269,8 @@ export const App: React.FC<{ client?: DashboardClient }> = ({ client: injectedCl
 
   const hasRunning = (snapshot?.status_counts.running ?? 0) > 0;
   const taskPollMs = hasRunning ? 2500 : 15000;
-  useDashboardPolling(fetchTasks, client && view === "tasks" ? taskPollMs : null);
+  const inCommanderDetail = view === "commanders" && selectedCommanderKey !== null;
+  useDashboardPolling(fetchTasks, !client ? null : view === "tasks" ? taskPollMs : inCommanderDetail ? 4000 : null);
 
   const watchWorkers = view === "legions" && legionWorkingCount > 0;
   const [workerTasks, setWorkerTasks] = useState<DashboardTaskItem[] | null>(null);
@@ -316,6 +323,7 @@ export const App: React.FC<{ client?: DashboardClient }> = ({ client: injectedCl
   }, []);
 
   const releaseTaskJump = () => {
+    setFromCommander(null);
     if (selection && selection.source !== "list") setSelection(null);
   };
 
@@ -325,7 +333,13 @@ export const App: React.FC<{ client?: DashboardClient }> = ({ client: injectedCl
     setSelection(null);
   }, []);
 
-  const selectTask = useCallback((taskId: string, source: TaskSource = "list") => {
+  const returnToTaskList = useCallback(() => {
+    setFromCommander(null);
+    setMobileShowDetail(false);
+  }, []);
+
+  const selectTask = useCallback((taskId: string, source: TaskSource = "list", origin: CommanderOrigin | null = null) => {
+    setFromCommander(origin);
     setSelection({ id: taskId, source });
     setMobileShowDetail(true);
   }, []);
@@ -337,26 +351,60 @@ export const App: React.FC<{ client?: DashboardClient }> = ({ client: injectedCl
 
   const commanders = useCommanders(view === "commanders" ? client : null);
 
-  const handleJumpToLegion = useCallback((legionId: string) => {
+  const originFor = useCallback((key?: string) => {
+    const group = commanders.data?.groups.find(group => commanderKey(group) === key);
+    return group ? commanderIdentity(group) : null;
+  }, [commanders.data]);
+
+  const clearCommanderJump = useCallback(() => {
+    setFromCommander(null);
+    setFocusLegionRequest(null);
+  }, []);
+
+  const openTab = (next: MainView) => {
+    if (fromCommander) clearCommanderJump();
+    setSelectedCommanderKey(null);
+    if (fromLegion && next === "legions") return returnToLegion();
+    if (fromLegion && next === "commanders") {
+      setSelection(null);
+      setMobileShowDetail(false);
+    }
+    setView(next);
+  };
+
+  const returnToCommander = fromCommander ? {
+    commander: fromCommander,
+    onReturn: () => {
+      clearCommanderJump();
+      setSelection(null);
+      setMobileShowDetail(false);
+      setSelectedCommanderKey(fromCommander.key);
+      setView("commanders");
+    },
+  } : undefined;
+
+  const handleJumpToLegion = useCallback((legionId: string, key: string) => {
+    setFromCommander(originFor(key));
     setFocusLegionRequest({ legionId, nonce: ++focusNonceRef.current });
     returnToLegion();
-  }, [returnToLegion]);
+  }, [originFor, returnToLegion]);
 
-  const handleJumpToTask = useCallback((taskId: string) => {
+  const handleJumpToTask = useCallback((taskId: string, key?: string) => {
     setFocusLegionRequest(null);
     setView("tasks");
-    selectTask(taskId, view === "commanders" ? "direct" : "legion");
+    selectTask(taskId, key ? "direct" : "legion", originFor(key));
     const knownMatch = appliedFiltersRef.current === filters && tasks.some((task) => task.task_id === taskId);
     if (hasActiveFilters && !knownMatch) {
       resetTaskFilters();
     } else {
       void fetchTasks({ silent: true });
     }
-  }, [fetchTasks, filters, hasActiveFilters, resetTaskFilters, selectTask, tasks, view]);
+  }, [fetchTasks, filters, hasActiveFilters, originFor, resetTaskFilters, selectTask, tasks]);
 
   const handleRefresh = useCallback(() => {
     if (view === "commanders") {
       void commanders.refresh();
+      if (inCommanderDetail) void fetchTasks({ silent: true });
     } else if (view === "legions") {
       setLegionRefreshTick((n) => n + 1);
       if (watchWorkers) void refreshWorkers();
@@ -367,7 +415,7 @@ export const App: React.FC<{ client?: DashboardClient }> = ({ client: injectedCl
     } else {
       void fetchTasks();
     }
-  }, [commanders.refresh, fetchTasks, refreshWorkers, view, watchWorkers]);
+  }, [commanders.refresh, fetchTasks, inCommanderDetail, refreshWorkers, view, watchWorkers]);
 
   const handleToggleFullscreen = useCallback(async () => {
     if (!client || !canToggleFullscreen) return;
@@ -400,7 +448,7 @@ export const App: React.FC<{ client?: DashboardClient }> = ({ client: injectedCl
         handleRefresh();
       } else if (e.key === "Escape" && isNarrow && mobileShowDetail) {
         e.preventDefault();
-        setMobileShowDetail(false);
+        returnToTaskList();
       } else if (e.key === "j" && tasks.length > 0 && view === "tasks") {
         e.preventDefault();
         const nextIdx = selectedIndex < tasks.length - 1 ? selectedIndex + 1 : 0;
@@ -413,7 +461,7 @@ export const App: React.FC<{ client?: DashboardClient }> = ({ client: injectedCl
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [handleRefresh, isNarrow, mobileShowDetail, selectedIndex, selectTask, tasks, view]);
+  }, [handleRefresh, isNarrow, mobileShowDetail, returnToTaskList, selectedIndex, selectTask, tasks, view]);
 
   const groupedTasks = useMemo(() => {
     if (groupMode !== "cwd") return null;
@@ -548,7 +596,7 @@ export const App: React.FC<{ client?: DashboardClient }> = ({ client: injectedCl
                 role="tab"
                 aria-selected={view === "legions"}
                 className={view === "legions" ? "active" : ""}
-                onClick={() => fromLegion ? returnToLegion() : setView("legions")}
+                onClick={() => openTab("legions")}
               >
                 <CrownIcon size={11} />
                 <span>Legions</span>
@@ -559,7 +607,7 @@ export const App: React.FC<{ client?: DashboardClient }> = ({ client: injectedCl
                 role="tab"
                 aria-selected={view === "tasks"}
                 className={view === "tasks" ? "active" : ""}
-                onClick={() => setView("tasks")}
+                onClick={() => openTab("tasks")}
               >
                 <LayersIcon size={11} />
                 <span>Tasks</span>
@@ -569,7 +617,7 @@ export const App: React.FC<{ client?: DashboardClient }> = ({ client: injectedCl
                 role="tab"
                 aria-selected={view === "stats"}
                 className={view === "stats" ? "active" : ""}
-                onClick={() => setView("stats")}
+                onClick={() => openTab("stats")}
               >
                 <BarChartIcon size={11} />
                 <span>Stats</span>
@@ -579,13 +627,7 @@ export const App: React.FC<{ client?: DashboardClient }> = ({ client: injectedCl
                 role="tab"
                 aria-selected={view === "commanders"}
                 className={view === "commanders" ? "active" : ""}
-                onClick={() => {
-                  if (fromLegion) {
-                    setSelection(null);
-                    setMobileShowDetail(false);
-                  }
-                  setView("commanders");
-                }}
+                onClick={() => openTab("commanders")}
               >
                 <UsersIcon size={11} />
                 <span>Commanders</span>
@@ -691,6 +733,8 @@ export const App: React.FC<{ client?: DashboardClient }> = ({ client: injectedCl
             <LegionView
               client={client}
               focusRequest={focusLegionRequest}
+              returnToCommander={returnToCommander}
+              onLeaveCommander={clearCommanderJump}
               isNarrow={isNarrow}
               nowMs={nowMs}
               liveByTaskId={liveByTaskId}
@@ -708,6 +752,10 @@ export const App: React.FC<{ client?: DashboardClient }> = ({ client: injectedCl
         <div key="view-commanders" className="view-stage">
           <CommandersView
             data={commanders.data}
+            selectedKey={selectedCommanderKey}
+            lobbyScrollTop={commanderLobbyScrollTop}
+            onSelect={setSelectedCommanderKey}
+            nowMs={inCommanderDetail ? nowMs : 0}
             error={commanders.error}
             tasks={tasks}
             onLegion={handleJumpToLegion}
@@ -902,8 +950,9 @@ export const App: React.FC<{ client?: DashboardClient }> = ({ client: injectedCl
                 taskSummary={selectedTask}
                 nowMs={nowMs}
                 isNarrow={isNarrow}
-                onBack={() => setMobileShowDetail(false)}
+                onBack={returnToTaskList}
                 onBackToLegion={fromLegion ? returnToLegion : undefined}
+                returnToCommander={returnToCommander}
                 onPrev={
                   selectedIndex > 0
                     ? () => selectTask(tasks[selectedIndex - 1]!.task_id)

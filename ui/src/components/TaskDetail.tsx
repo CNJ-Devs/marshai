@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { DashboardClient } from "../client";
+import { CommanderReturnCapsule, type CommanderReturnProps } from "./CommanderReturnCapsule";
 import { MarkdownView } from "../markdown";
 import type {
   DashboardTaskDetail,
@@ -55,6 +56,7 @@ interface TaskDetailProps {
   isNarrow: boolean;
   onBack: () => void;
   onBackToLegion?: () => void;
+  returnToCommander?: CommanderReturnProps;
   onPrev?: () => void;
   onNext?: () => void;
   onSelectTask: (taskId: string) => void;
@@ -196,6 +198,7 @@ const TaskPane: React.FC<TaskDetailProps & { taskId: string }> = ({
   isNarrow,
   onBack,
   onBackToLegion,
+  returnToCommander,
   onPrev,
   onNext,
   onSelectTask,
@@ -436,6 +439,7 @@ const TaskPane: React.FC<TaskDetailProps & { taskId: string }> = ({
     return (
       <section className="detail-empty">
         {backToLegion}
+        {returnToCommander && <CommanderReturnCapsule {...returnToCommander} />}
         {isNarrow && <button type="button" className="btn xs ghost" onClick={onBack}>← Tasks</button>}
         {detailError ? <div className="callout err">{detailError}</div> : "Loading task details…"}
       </section>
@@ -582,26 +586,28 @@ const TaskPane: React.FC<TaskDetailProps & { taskId: string }> = ({
               <CopyIcon size={11} />
             </button>
           </div>
-          <div className="detail-nav-right">
-            <button
-              type="button"
-              className="icon-btn ghost sm"
-              onClick={onPrev}
-              disabled={!onPrev}
-              title="Previous task (k)"
-            >
-              <ChevronLeftIcon size={14} />
-            </button>
-            <button
-              type="button"
-              className="icon-btn ghost sm"
-              onClick={onNext}
-              disabled={!onNext}
-              title="Next task (j)"
-            >
-              <ChevronRightIcon size={14} />
-            </button>
-          </div>
+          {returnToCommander ? <CommanderReturnCapsule {...returnToCommander} /> : (
+            <div className="detail-nav-right">
+              <button
+                type="button"
+                className="icon-btn ghost sm"
+                onClick={onPrev}
+                disabled={!onPrev}
+                title="Previous task (k)"
+              >
+                <ChevronLeftIcon size={14} />
+              </button>
+              <button
+                type="button"
+                className="icon-btn ghost sm"
+                onClick={onNext}
+                disabled={!onNext}
+                title="Next task (j)"
+              >
+                <ChevronRightIcon size={14} />
+              </button>
+            </div>
+          )}
         </div>
 
         <h2 className="detail-title">{currentTask.title}</h2>
