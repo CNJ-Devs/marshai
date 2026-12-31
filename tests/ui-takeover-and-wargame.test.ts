@@ -432,6 +432,18 @@ describe("Human decisions", () => {
     expect(document.activeElement).toBe(surviving[3]);
     expect(document.activeElement?.textContent).toContain("@qa4");
     expect(scrollIntoView).not.toHaveBeenCalled();
+
+    // Surviving opener shifted outside the scrolled viewport must be revealed on close.
+    surviving[3]!.focus();
+    await click(surviving[3]!);
+    overview.humanInterventions = [fourth];
+    await poll();
+    const opener = find(".decision-rail-card");
+    vi.spyOn(opener, "getBoundingClientRect").mockReturnValue(new DOMRect(-275, 0, 284, 106));
+    const revealOpener = vi.spyOn(opener, "scrollIntoView");
+    await click(close());
+    expect(document.activeElement).toBe(opener);
+    expect(revealOpener).toHaveBeenCalledWith({ block: "nearest", inline: "nearest" });
   });
 
   it("announces copy, stale-hold and failed-action feedback inside the modal live regions", async () => {

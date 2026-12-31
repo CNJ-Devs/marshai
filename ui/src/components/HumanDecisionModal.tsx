@@ -85,26 +85,37 @@ const RETURN_FOCUS_SELECTORS = [
   ".detail-tabs button",
 ];
 
-function pickRailCard(cards: NodeListOf<HTMLElement>): { card?: HTMLElement; fullyVisible: boolean } {
-  const track = cards[0]?.closest<HTMLElement>(".decision-rail-track");
-  if (!track) return { fullyVisible: false };
+function isFullyVisibleInRail(card: HTMLElement, track: HTMLElement): boolean {
   const trackRect = track.getBoundingClientRect();
-  if (trackRect.width <= 0) return { fullyVisible: false };
+  if (trackRect.width <= 0) return true;
+  const rect = card.getBoundingClientRect();
+  return rect.left >= trackRect.left && rect.right <= trackRect.right;
+}
+
+function revealRailCardIfClipped(card: HTMLElement): void {
+  const track = card.closest<HTMLElement>(".decision-rail-track");
+  if (!track || isFullyVisibleInRail(card, track)) return;
+  card.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+}
+
+function pickRailCard(cards: NodeListOf<HTMLElement>): HTMLElement | undefined {
+  const track = cards[0]?.closest<HTMLElement>(".decision-rail-track");
+  if (!track) return undefined;
+  const trackRect = track.getBoundingClientRect();
+  if (trackRect.width <= 0) return undefined;
   let best: HTMLElement | undefined;
   let bestOverlap = 0;
   for (const card of cards) {
     if (card.hasAttribute("disabled")) continue;
     const rect = card.getBoundingClientRect();
-    if (rect.left >= trackRect.left && rect.right <= trackRect.right) {
-      return { card, fullyVisible: true };
-    }
+    if (rect.left >= trackRect.left && rect.right <= trackRect.right) return card;
     const overlap = Math.min(rect.right, trackRect.right) - Math.max(rect.left, trackRect.left);
     if (overlap > bestOverlap) {
       bestOverlap = overlap;
       best = card;
     }
   }
-  return { card: best, fullyVisible: false };
+  return best;
 }
 
 function focusFirstAvailable(scope: HTMLElement | null): void {
@@ -112,15 +123,13 @@ function focusFirstAvailable(scope: HTMLElement | null): void {
   const root: ParentNode = scope ?? document;
   for (const selector of RETURN_FOCUS_SELECTORS) {
     const matches = root.querySelectorAll<HTMLElement>(selector);
-    const pick = selector === ".decision-rail-card" ? pickRailCard(matches) : { fullyVisible: false };
-    const ordered = pick.card ? [pick.card, ...[...matches].filter((el) => el !== pick.card)] : [...matches];
+    const preferred = selector === ".decision-rail-card" ? pickRailCard(matches) : undefined;
+    const ordered = preferred ? [preferred, ...[...matches].filter((el) => el !== preferred)] : [...matches];
     for (const match of ordered) {
       if (match.hasAttribute("disabled")) continue;
       match.focus({ preventScroll: true });
       if (document.activeElement === match) {
-        if (selector === ".decision-rail-card" && !(pick.fullyVisible && match === pick.card)) {
-          match.scrollIntoView?.({ block: "nearest", inline: "nearest" });
-        }
+        if (selector === ".decision-rail-card") revealRailCardIfClipped(match);
         return;
       }
     }
@@ -171,7 +180,10 @@ export function HumanDecisionModal(props: DecisionProps) {
         !trigger.hasAttribute("disabled");
       if (validTrigger) {
         trigger.focus({ preventScroll: true });
-        if (document.activeElement === trigger) return;
+        if (document.activeElement === trigger) {
+          revealRailCardIfClipped(trigger);
+          return;
+        }
       }
       focusFirstAvailable(scope);
     };
