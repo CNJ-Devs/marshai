@@ -17,6 +17,7 @@ import {
   PlusIcon,
   SearchIcon,
 } from "./Icons";
+import { CommanderReturnCapsule, type CommanderReturnProps } from "./CommanderReturnCapsule";
 import { DropdownSelect } from "./DropdownSelect";
 import { HumanInterventionBanner } from "./HumanInterventionBanner";
 import { LegionBoardTab } from "./LegionBoardTab";
@@ -197,6 +198,8 @@ export interface FocusLegionRequest {
 interface LegionViewProps {
   client: DashboardClient;
   focusRequest?: FocusLegionRequest | null;
+  returnToCommander?: CommanderReturnProps;
+  onLeaveCommander?: () => void;
   isNarrow: boolean;
   nowMs: number;
   liveByTaskId: LiveTaskSummaryMap;
@@ -211,6 +214,8 @@ interface LegionViewProps {
 export const LegionView: React.FC<LegionViewProps> = ({
   client,
   focusRequest,
+  returnToCommander,
+  onLeaveCommander,
   isNarrow,
   nowMs,
   liveByTaskId,
@@ -232,6 +237,10 @@ export const LegionView: React.FC<LegionViewProps> = ({
   const filterRef = useRef<HTMLButtonElement>(null);
   const [canMutate, setCanMutate] = useState(client.capabilities.canMutateLegions);
   const [selectedId, setSelectedId] = useState<string | null>(focusRequest?.legionId ?? null);
+  const showCommanderReturn = returnToCommander && selectedId === focusRequest?.legionId;
+  useEffect(() => {
+    if (returnToCommander && !showCommanderReturn) onLeaveCommander?.();
+  }, [returnToCommander, showCommanderReturn, onLeaveCommander]);
   const [tab, setTab] = useState<LegionTab>("overview");
   const [overview, setOverview] = useState<LegionOverview | null>(null);
   const [board, setBoard] = useState<DashboardLegionBoardResponse | null>(null);
@@ -802,7 +811,7 @@ export const LegionView: React.FC<LegionViewProps> = ({
       </aside>
 
       <section className="detail-pane legion-detail-pane" inert={isNarrow && drawerOpen}>
-        {(overview || isNarrow) && (
+        {(overview || isNarrow || showCommanderReturn) && (
           <header className="legion-compact-header">
             <div className="legion-compact-row">
               <span className="legion-menu-slot" inert={!isNarrow}>
@@ -836,6 +845,7 @@ export const LegionView: React.FC<LegionViewProps> = ({
                   </button>
                 )}
               </div>
+              {showCommanderReturn && <CommanderReturnCapsule {...returnToCommander} />}
             </div>
 
             {canManageMission && overview?.legion.status === "active" && confirmFinish && (

@@ -1,16 +1,22 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { DashboardClient } from "../client";
 import type { DashboardCommanderSummary, DashboardLegionListItem, DashboardTaskItem } from "../types";
 import { useDashboardPolling } from "../useDashboardPolling";
-import { ChevronRightIcon, UsersIcon } from "./Icons";
+import { formatDurationMs, getTaskElapsedMs, statusLabel } from "../utils";
+import type { CommanderOrigin } from "./CommanderReturnCapsule";
+import { ChevronLeftIcon, ChevronRightIcon, CrownIcon, ShieldIcon, TerminalIcon } from "./Icons";
 
 interface CommanderData {
   groups: DashboardCommanderSummary[];
   legions: Map<string, DashboardLegionListItem>;
 }
 
+function activeTotal(group: DashboardCommanderSummary) {
+  return group.active_missions + group.active_wargames + group.active_standalone_tasks;
+}
+
 function order(group: DashboardCommanderSummary) {
-  return group.id === null ? 2 : group.is_current ? 0 : 1;
+  return group.id === null ? 3 : group.is_current ? 0 : activeTotal(group) ? 1 : 2;
 }
 
 export function useCommanders(client: DashboardClient | null) {
@@ -50,43 +56,177 @@ export function useCommanders(client: DashboardClient | null) {
     return () => { pending.current = null; };
   }, [refresh]);
   useDashboardPolling(refresh, client ? 4000 : null);
-  const active = data?.groups.reduce((sum, group) =>
-    sum + group.active_missions + group.active_wargames + group.active_standalone_tasks, 0);
+  const active = data?.groups.reduce((sum, group) => sum + activeTotal(group), 0);
   return { data, error, active, refresh, refreshing };
 }
 
-interface WorkListProps {
-  title: string;
+export function commanderKey(group: DashboardCommanderSummary) {
+  return group.id === null ? "legacy" : `session:${group.id}`;
+}
+
+export function commanderIdentity(group: DashboardCommanderSummary): CommanderOrigin {
+  const key = commanderKey(group);
+  if (group.id === null) return { key, label: "Legacy / Unassigned", host: "Legacy", isCurrent: false };
+  const host = group.host?.trim() || group.client_name?.trim();
+  const shortId = group.id.slice(0, 8);
+  let label = group.label?.trim() || shortId;
+  if (!group.is_current && host) {
+    const normalize = (value: string) => value.trim().toLowerCase().replace(/[- ](client|desktop)$/, "");
+    const names = [normalize(host), normalize(group.client_name || host)];
+    const parts = label.split(/\s*·\s*/);
+    while (parts.length && names.includes(normalize(parts[0]))) parts.shift();
+    label = parts.join(" · ") || shortId;
+  }
+  return { key, label, host, isCurrent: group.is_current };
+}
+
+function Identity({ group, lobby }: { group: DashboardCommanderSummary; lobby?: boolean }) {
+  const { label, host, isCurrent } = commanderIdentity(group);
+  const metadata = [group.id && group.id.slice(0, 12), lobby && group.pid && `PID ${group.pid}`].filter(Boolean);
+  return (
+    <div className="commander-identity">
+      <span className="commander-emblem" aria-hidden="true">
+        <span className="commander-piece">♞</span>
+        {activeTotal(group) > 0 && <span className="ind-dot pulse" />}
+      </span>
+      <div className="commander-name">
+        <div className="commander-name-row">
+          <h2 title={label}>{lobby ? <button type="button">{label}</button> : label}</h2>
+          {isCurrent ? <span className="chip accent-soft">Current session</span>
+            : host && <span className="chip truncate" title={host}>{host}</span>}
+        </div>
+        {metadata.length > 0 && <span className="mono muted xs" title={group.id ?? undefined}>{metadata.join(" · ")}</span>}
+      </div>
+      {lobby && <ChevronRightIcon size={16} className="muted" />}
+    </div>
+  );
+}
+
+function LiveStatus({ group }: { group: DashboardCommanderSummary }) {
+  const active = activeTotal(group);
+  return (
+    <div className="commander-status">
+      {active ? <span className="chip ok"><span className="ind-dot pulse" />{active} active</span>
+        : <span className="chip subtle">Idle</span>}
+      {group.waiting_for_human_count > 0 && <span className="chip warn">{group.waiting_for_human_count} waiting for human</span>}
+      {group.stalls_count > 0 && <span className="chip err">{group.stalls_count} {group.stalls_count === 1 ? "stall" : "stalls"}</span>}
+    </div>
+  );
+}
+
+function useScrollEdges(contentKey: string | number) {
+  const ref = useRef<HTMLDivElement>(null);
+  const [edges, setEdges] = useState({ left: false, right: false });
+  const measure = useCallback(() => {
+    const track = ref.current;
+    if (!track) return;
+    const left = track.scrollLeft > 1;
+    const right = track.scrollWidth - track.clientWidth - track.scrollLeft > 1;
+    setEdges(prev => prev.left === left && prev.right === right ? prev : { left, right });
+  }, []);
+  useLayoutEffect(() => {
+    const track = ref.current;
+    if (!track) return;
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(track);
+    return () => observer.disconnect();
+  }, [measure, contentKey]);
+  const scroll = (direction: number) => (event: React.MouseEvent) => {
+    event.stopPropagation();
+    const track = ref.current;
+    if (track) track.scrollBy({ left: direction * Math.max(60, track.clientWidth - 28) });
+  };
+  return {
+    ...edges, scroll, trackProps: { ref, onScroll: measure },
+    className: `commander-rail${edges.left ? " has-left" : ""}${edges.right ? " has-right" : ""}`,
+  };
+}
+
+const lanes = [
+  { title: "Missions", icon: CrownIcon, ids: "mission_ids", count: "missions" },
+  { title: "Wargames", icon: ShieldIcon, ids: "wargame_ids", count: "wargames" },
+  { title: "Standalone Tasks", icon: TerminalIcon, ids: "standalone_task_ids", count: "standalone_tasks" },
+] as const;
+
+function Metrics({ group }: { group: DashboardCommanderSummary }) {
+  const rail = useScrollEdges(lanes.map(lane => group[lane.count]).join("/"));
+  return (
+    <div className={`${rail.className} commander-metrics`}>
+      <div className="commander-track" {...rail.trackProps}>
+        {lanes.map(({ icon: Icon, count, title }) => {
+          const name = count === "standalone_tasks" ? "Tasks" : title;
+          return (
+            <span className="chip" key={count} title={`${name}: ${group[count]}`} aria-label={`${name}: ${group[count]}`}>
+              <Icon size={12} /><span className="commander-metric-name">{name}</span>{group[count]}
+            </span>
+          );
+        })}
+      </div>
+      {rail.left && <button type="button" className="scroll-left" aria-label="Previous counts" onClick={rail.scroll(-1)}><ChevronLeftIcon size={11} /></button>}
+      {rail.right && <button type="button" className="scroll-right" aria-label="Next counts" onClick={rail.scroll(1)}><ChevronRightIcon size={11} /></button>}
+    </div>
+  );
+}
+
+function LegionSummary({ item }: { item: DashboardLegionListItem }) {
+  const waiting = item.waiting_for_human_count ?? item.counts.waitingForHuman ?? 0;
+  return (
+    <>
+      <span className="commander-progress mono xs">
+        <span><span style={{ width: `${item.progress_pct}%` }} /></span>{item.progress_pct}%
+      </span>
+      <span className="commander-summary">
+        {item.status === "active" && waiting > 0 ? <span className="chip warn">{waiting} waiting for human</span>
+          : <span className={item.status === "active" ? "chip ok" : "chip subtle"}>{item.status}</span>}
+        {item.kind === "wargame" && <span>{item.counts.total} {item.counts.total === 1 ? "candidate" : "candidates"}</span>}
+      </span>
+    </>
+  );
+}
+
+interface LaneProps {
+  lane: typeof lanes[number];
   ids: string[];
-  active: number;
   details: ReadonlyMap<string, DashboardLegionListItem | DashboardTaskItem>;
+  nowMs: number;
   onJump: (id: string) => void;
 }
 
-function WorkList({ title, ids, active, details, onJump }: WorkListProps) {
-  const [expanded, setExpanded] = useState(false);
-  const preview = 5;
+function Lane({ lane: { title, icon: Icon }, ids, details, nowMs, onJump }: LaneProps) {
+  const rail = useScrollEdges(ids.length);
   return (
-    <section className="commander-work" aria-label={title}>
-      <h3>
-        <span>{title} <span className="mono muted">({ids.length})</span></span>{" "}
-        <span className={active ? "chip xs ok" : "xs muted"}>{active} active</span>
-      </h3>
-      {(expanded ? ids : ids.slice(0, preview)).map(id => {
-        const item = details.get(id);
-        return (
-          <button type="button" className="commander-jump" key={id} title={id} onClick={() => onJump(id)}>
-            <span className={item ? "" : "mono xs"}>{item?.title || id}</span>
-            {item && "progress_pct" in item && <span className="mono muted xs">{item.progress_pct}%</span>}
-            <ChevronRightIcon size={12} />
-          </button>
-        );
-      })}
-      {ids.length > preview && (
-        <button type="button" className="btn ghost xs" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
-          {expanded ? "Show less" : `Show all ${ids.length}`}
-        </button>
-      )}
+    <section className="commander-lane" aria-label={title}>
+      <header>
+        <h3><Icon size={15} />{title}<span className="chip-count">{ids.length}</span></h3>
+        <div className="commander-pager">
+          <button type="button" className="icon-btn ghost xs" aria-label={`Previous ${title}`} disabled={!rail.left}
+            onClick={rail.scroll(-1)}><ChevronLeftIcon size={14} /></button>
+          <button type="button" className="icon-btn ghost xs" aria-label={`Next ${title}`} disabled={!rail.right}
+            onClick={rail.scroll(1)}><ChevronRightIcon size={14} /></button>
+        </div>
+      </header>
+      <div className={rail.className}>
+        <div className="commander-track" {...rail.trackProps}>
+          {!ids.length && <span className="muted xs">No {title.toLowerCase()}</span>}
+          {ids.map(id => {
+            const item = details.get(id);
+            return (
+              <button type="button" className="commander-jump" key={id} title={id} onClick={() => onJump(id)}>
+                <span className="commander-jump-title"><Icon size={16} /><span>{item?.title || id}</span></span>
+                {item && ("progress_pct" in item ? <LegionSummary item={item} /> : (
+                  <span className="commander-summary">
+                    <span className="truncate">{item.executor}</span>
+                    <span className="mono">{formatDurationMs(getTaskElapsedMs(item, nowMs))}</span>
+                    <span className={`chip status-${item.status}`}>{statusLabel(item.status)}</span>
+                  </span>
+                ))}
+              </button>
+            );
+          })}
+        </div>
+      </div>
     </section>
   );
 }
@@ -95,52 +235,58 @@ interface CommandersViewProps {
   data: CommanderData | null;
   error: string | null;
   tasks: DashboardTaskItem[];
-  onLegion: (id: string) => void;
-  onTask: (id: string) => void;
+  nowMs: number;
+  selectedKey: string | null;
+  onSelect: (key: string | null) => void;
+  onLegion: (id: string, commanderKey: string) => void;
+  onTask: (id: string, commanderKey: string) => void;
 }
 
 export const CommandersView = React.memo(function CommandersView({
-  data, error, tasks, onLegion, onTask,
+  data, error, tasks, nowMs, selectedKey, onSelect, onLegion, onTask,
 }: CommandersViewProps) {
-  const standalone = new Map(tasks.filter(task => !task.legion_id).map(task => [task.task_id, task]));
+  const selected = data?.groups.find(group => commanderKey(group) === selectedKey);
+  const standalone = React.useMemo(() =>
+    new Map(tasks.filter(task => !task.legion_id).map(task => [task.task_id, task])), [tasks]);
   return (
     <main className="commanders-scroll" aria-label="Commanders">
       <div className="commanders-list">
         {error && <div role="alert" className="callout err">Could not refresh Commanders. {error}</div>}
         {!data && !error && <div role="status" className="muted">Loading Commanders…</div>}
         {data?.groups.length === 0 && <div role="status" className="muted">No Legions or standalone tasks yet.</div>}
-        {data?.groups.map(group => {
-          const current = group.id !== null && group.is_current;
-          const label = group.id === null ? "Legacy / Unassigned" : group.label || group.client_name || group.host || group.id;
-          return (
-            <article key={group.id === null ? "legacy" : `session:${group.id}`}
-              className={`commander-card${current ? " is-current" : ""}`}>
-              <header>
-                <div className="commander-identity">
-                  <h2><UsersIcon size={15} />{label}</h2>
-                  {current && <span className="chip xs accent-soft">Current session</span>}
-                  {group.id && label !== group.id && <span className="mono muted xs">{group.id}</span>}
-                </div>
-                <div className="commander-alerts">
-                  <span className={group.waiting_for_human_count ? "chip xs warn" : "xs muted"}>
-                    {group.waiting_for_human_count} waiting for human
-                  </span>
-                  <span className={group.stalls_count ? "chip xs err" : "xs muted"}>
-                    {group.stalls_count} {group.stalls_count === 1 ? "stall" : "stalls"}
-                  </span>
-                </div>
-              </header>
-              <div className="commander-columns">
-                <WorkList title="Missions" ids={group.mission_ids} active={group.active_missions}
-                  details={data.legions} onJump={onLegion} />
-                <WorkList title="Wargames" ids={group.wargame_ids} active={group.active_wargames}
-                  details={data.legions} onJump={onLegion} />
-                <WorkList title="Standalone Tasks" ids={group.standalone_task_ids} active={group.active_standalone_tasks}
-                  details={standalone} onJump={onTask} />
+        {selected && selectedKey && data ? (
+          <div className="commander-detail" key={selectedKey}>
+            <header className="commander-hero">
+              <div className="commander-back-row">
+                <button type="button" className="btn xs ghost" onClick={() => onSelect(null)}>← Commanders</button>
+                <span className="mono xs muted">{selected.pid ? `PID ${selected.pid}` : "Historical"}</span>
               </div>
-            </article>
-          );
-        })}
+              <div className="commander-hero-row">
+                <Identity group={selected} />
+                <LiveStatus group={selected} />
+              </div>
+            </header>
+            {lanes.map(lane => {
+              const taskLane = lane.ids === "standalone_task_ids";
+              return <Lane key={lane.ids} lane={lane} ids={selected[lane.ids]} nowMs={nowMs}
+                details={taskLane ? standalone : data.legions}
+                onJump={id => (taskLane ? onTask : onLegion)(id, selectedKey)} />;
+            })}
+          </div>
+        ) : (
+          <div className="commander-lobby">
+            {data?.groups.map(group => (
+              <article key={commanderKey(group)} className={`commander-card${group.id && group.is_current ? " is-current" : ""}`}
+                onClick={() => onSelect(commanderKey(group))}>
+                <Identity group={group} lobby />
+                <div className="commander-bottom">
+                  <Metrics group={group} />
+                  <LiveStatus group={group} />
+                </div>
+              </article>
+            ))}
+          </div>
+        )}
       </div>
     </main>
   );

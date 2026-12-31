@@ -266,6 +266,32 @@ describe("Legion task navigation", () => {
   });
 });
 
+it("replaces both Task header pagers with the Commander capsule only for a drilled task", async () => {
+  const item = task("selected");
+  const props = {
+    client: dashboard([item]), taskSummary: item, nowMs: Date.now(), isNarrow: false,
+    onPrev: vi.fn(), onNext: vi.fn(), onBack: vi.fn(), onSelectTask: vi.fn(), onTaskChanged: vi.fn(), onToast: vi.fn(),
+  };
+  const onReturn = vi.fn();
+  const returnToCommander = { commander: { key: "session:b", label: "Release", isCurrent: false, host: "Codex" }, onReturn };
+  await act(async () => root.render(createElement(TaskDetail, { ...props, returnToCommander })));
+  expect(container.querySelectorAll('.detail-header [title$="task (k)"], .detail-header [title$="task (j)"]')).toHaveLength(0);
+  const capsule = container.querySelector<HTMLButtonElement>(".detail-nav-row .commander-return-capsule")!;
+  expect(capsule.getAttribute("aria-label")).toContain("Release (Codex)");
+  expect(capsule.querySelector(".capsule-label-wrap > .capsule-label-clip > .capsule-label")?.textContent).toBe("Release");
+  await act(async () => capsule.click());
+  expect(onReturn).toHaveBeenCalledOnce();
+  expect(props.onPrev).not.toHaveBeenCalled();
+  expect(props.onNext).not.toHaveBeenCalled();
+  await act(async () => root.render(createElement(TaskDetail, props)));
+  expect(container.querySelector(".commander-return-capsule")).toBeNull();
+  const buttons = container.querySelectorAll<HTMLButtonElement>(".detail-nav-right button");
+  expect([...buttons].map(button => button.title)).toEqual(["Previous task (k)", "Next task (j)"]);
+  await act(async () => buttons.forEach(button => button.click()));
+  expect(props.onPrev).toHaveBeenCalledOnce();
+  expect(props.onNext).toHaveBeenCalledOnce();
+});
+
 describe("TaskDetail log windows", () => {
   async function mountLiveLog(initial: string) {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "marshai-drain-"));

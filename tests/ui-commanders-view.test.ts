@@ -90,44 +90,173 @@ async function mount(client: ReturnType<typeof fixture>["client"], width = 1024)
   expect(client.listCommanders).not.toHaveBeenCalled();
 }
 
-it.each([1024, 320])("renders persisted sessions and live attention, then jumps to work at %ipx", async width => {
+it.each([1024, 390, 320])("renders persisted sessions and live attention, then jumps to work at %ipx", async width => {
   const { client, task } = fixture();
   await mount(client, width);
   await tab();
-  const cards = container.querySelectorAll(".commander-card");
+  const cards = container.querySelectorAll<HTMLElement>(".commander-card");
   expect(cards).toHaveLength(3);
   expect(cards[0].matches(".is-current")).toBe(true);
   expect(cards[0].textContent).toContain("Current session");
+  expect(cards[0].textContent).not.toContain("codex");
   expect(cards[0].textContent).toContain(current.id);
+  expect(cards[0].textContent).toContain("PID 123");
   expect(cards[1].textContent).toContain(other.id);
   expect(cards[1].textContent).not.toContain("Current session");
-  expect(cards[1].textContent).toContain("South");
   expect(cards[2].querySelector("h2")?.textContent).toBe("Legacy / Unassigned");
-  expect(cards[2].textContent).toContain("historical");
-  expect(cards[2].textContent).toContain("Archive");
-  expect(getComputedStyle(find(".commander-columns")).gridTemplateColumns)
-    .toBe(width < 780 ? "minmax(0, 1fr)" : "repeat(3, minmax(0, 1fr))");
-  expect([...cards[0].querySelectorAll("h3")].map(el => el.textContent))
-    .toEqual(["Missions (1) 1 active", "Wargames (1) 1 active", "Standalone Tasks (1) 1 active"]);
-  expect(cards[0].textContent).toContain("1 waiting for human");
-  expect(cards[0].textContent).toContain("1 stall");
-  expect(cards[0].textContent).not.toContain("child");
+  expect(cards[2].querySelector(".chip")?.textContent).toBe("Legacy");
+  expect(find(".commander-jump")).toBeNull();
+  expect(getComputedStyle(find(".commander-lobby")).gridTemplateColumns).toBe("minmax(0, 1fr)");
+  expect(getComputedStyle(find(".commander-bottom")).flexWrap).toBe("nowrap");
+  expect(getComputedStyle(find(".commander-emblem")).height).toBe("40px");
+  expect(find(".commander-emblem .pulse")).toBeTruthy();
+  expect([...cards[0].querySelectorAll(".commander-metrics .chip")].map(el => el.getAttribute("title")))
+    .toEqual(["Missions: 1", "Wargames: 1", "Tasks: 1"]);
+  expect(getComputedStyle(find(".commander-metric-name")).display === "none").toBe(width < 780);
+  expect([...cards[0].querySelectorAll(".commander-status .chip")].map(el => el.textContent))
+    .toEqual(["3 active", "1 waiting for human", "1 stall"]);
+  await click(cards[0]);
+  expect(find(".commander-card")).toBeNull();
+  expect(find(".commander-hero").textContent).toContain("PID 123");
+  expect(find(".commander-hero .chip.ok").textContent).toBe("3 active");
+  expect(find(".commander-hero .warn").textContent).toBe("1 waiting for human");
+  expect(find(".commander-hero .err").textContent).toBe("1 stall");
+  expect(getComputedStyle(find(".commander-detail")).gridTemplateColumns).toBe("minmax(0, 1fr)");
+  expect([...container.querySelectorAll(".commander-lane")].map(el => el.getAttribute("aria-label")))
+    .toEqual(["Missions", "Wargames", "Standalone Tasks"]);
+  expect([...container.querySelectorAll(".commander-lane h3 .chip-count")].map(el => el.textContent))
+    .toEqual(["1", "1", "1"]);
+  expect(container.querySelectorAll(".commander-pager button:disabled")).toHaveLength(6);
+  expect(find(".commander-detail").textContent).not.toContain("child");
   expect(find('[title="north"]').textContent).toMatch(/North\d+%/);
-  expect(find('[title="solo"]').textContent).toBe("Solo run");
+  expect(find('[title="north"] .warn').textContent).toBe("1 waiting for human");
+  expect(find('[title="game"]').textContent).toContain("candidates");
+  expect(find('[title="solo"] .commander-jump-title').textContent).toBe("Solo run");
+  expect(find('[title="solo"] .commander-summary').textContent).toMatch(/codex.+Running/);
   saveMembers("north", [], home);
   saveTask({ ...task, taskId: "solo", commander: current }, home);
   await advance(4000);
-  expect(cards[0].textContent).toContain("0 waiting for human");
-  expect(cards[0].textContent).toContain("0 stalls");
-  expect(cards[0].querySelector('[aria-label="Standalone Tasks"] h3')?.textContent).toContain("0 active");
+  expect(find(".commander-hero .warn")).toBeNull();
+  expect(find(".commander-hero .err")).toBeNull();
+  expect(find(".commander-hero .chip.ok").textContent).toBe("2 active");
+  expect(find('[title="solo"] .commander-summary .chip').textContent).toBe("Done");
   await click(find('[title="game"]'));
   expect(find(".legion-title").textContent).toBe("Match");
-  await tab();
+  expect(find(".legion-compact-row .capsule-label").textContent).toBe("Desk");
+  const capsule = getComputedStyle(find(".commander-return-capsule"));
+  expect(capsule.position).toBe("absolute");
+  expect(capsule.right).toBe("0px");
+  expect(capsule.width).toBe("max-content");
+  expect(getComputedStyle(find(".capsule-label")).maxWidth).toBe("170px");
+  expect(getComputedStyle(find(".capsule-label-wrap")).gridTemplateColumns).toBe("0fr");
+  await click(find(".commander-return-capsule"));
+  expect(find(".commander-hero").textContent).toContain(current.id);
   await click(find('[title="solo"]'));
   expect(client.getTaskDetail).toHaveBeenCalledWith("solo");
   expect(find(".detail-title").textContent).toBe("solo");
+  expect(find(".detail-header .commander-return-capsule")).toBeTruthy();
+  expect(find(".detail-nav-right")).toBeNull();
   await advance(4000);
   expect(client.listCommanders).toHaveBeenCalledTimes(3);
+  await click(find(".commander-return-capsule"));
+  expect(find(".commander-hero").textContent).toContain(current.id);
+  await click(find(".commander-back-row button"));
+  await click(find(".commander-card:last-child"));
+  expect(find(".commander-detail").textContent).toContain("historical");
+  expect(find(".commander-detail").textContent).toContain("Archive");
+  expect(find(".commander-detail").textContent).toContain("No wargames");
+});
+
+it.each([
+  ["antigravity-client", "Antigravity", "887d99da"],
+  ["Antigravity", "antigravity-client", "Review"],
+  ["Codex Desktop", "codex", "Release"],
+])("deduplicates %s when the host badge is visible and preserves idle alerts", async (prefix, host, name) => {
+  const { client, service } = fixture();
+  const rollup = service.listCommanders();
+  const group = rollup.commanders.find(item => item.id === other.id)!;
+  Object.assign(group, { host, label: `${prefix} · ${name}`, active_missions: 0, stalls_count: 2 });
+  client.listCommanders.mockResolvedValue(rollup);
+  await mount(client);
+  await tab();
+  const card = find(".commander-card:nth-child(2)");
+  expect(card.querySelector("h2")?.textContent).toBe(name);
+  expect(card.querySelector(".commander-name .chip")?.textContent).toBe(host);
+  expect(card.querySelector(".commander-emblem .pulse")).toBeNull();
+  expect(card.querySelector(".commander-status")?.textContent).toBe("Idle2 stalls");
+  await click(card);
+  expect(find(".commander-hero h2").textContent).toBe(name);
+  expect(find(".commander-back-row").textContent).toContain("Historical");
+  expect(find(".commander-jump").textContent).toContain("South");
+});
+
+it("measures both scroll boundaries and keeps metric arrows from opening the session", async () => {
+  const { client } = fixture();
+  await mount(client);
+  await tab();
+  const simulateScroll = async (track: HTMLElement, left: number, width = 600) => {
+    Object.defineProperties(track, {
+      clientWidth: { configurable: true, value: 200 },
+      scrollWidth: { configurable: true, value: width },
+      scrollLeft: { configurable: true, value: left },
+    });
+    await act(async () => track.dispatchEvent(new Event("scroll")));
+  };
+  const counts = find(".commander-metrics .commander-track");
+  const scroll = vi.spyOn(counts, "scrollBy").mockImplementation(() => {});
+  expect(find(".commander-metrics button")).toBeNull();
+  await simulateScroll(counts, 0);
+  expect(find('[aria-label="Previous counts"]')).toBeNull();
+  await click(find('[aria-label="Next counts"]'));
+  expect(scroll).toHaveBeenCalledWith({ left: 172 });
+  expect(find(".commander-detail")).toBeNull();
+  await simulateScroll(counts, 400);
+  expect(find('[aria-label="Next counts"]')).toBeNull();
+  await click(find('[aria-label="Previous counts"]'));
+  expect(scroll).toHaveBeenCalledWith({ left: -172 });
+  await click(find(".commander-card h2 button"));
+  const track = find(".commander-lane .commander-track");
+  const page = vi.spyOn(track, "scrollBy").mockImplementation(() => {});
+  const previous = find('[aria-label="Previous Missions"]') as HTMLButtonElement;
+  const next = find('[aria-label="Next Missions"]') as HTMLButtonElement;
+  expect(getComputedStyle(track).overflowX).toBe("auto");
+  await simulateScroll(track, 0);
+  expect([previous.disabled, next.disabled]).toEqual([true, false]);
+  await click(next);
+  expect(page).toHaveBeenCalledWith({ left: 172 });
+  await simulateScroll(track, 100);
+  expect(track.parentElement?.matches(".has-left.has-right")).toBe(true);
+  expect([previous.disabled, next.disabled]).toEqual([false, false]);
+  await simulateScroll(track, 400);
+  expect([previous.disabled, next.disabled]).toEqual([false, true]);
+  await simulateScroll(track, 0, 200);
+  expect([previous.disabled, next.disabled]).toEqual([true, true]);
+  expect(track.parentElement?.matches(".has-left, .has-right")).toBe(false);
+});
+
+it("clears the return path on sidebar, task list and top-level navigation", async () => {
+  const { client } = fixture();
+  await mount(client);
+  await tab();
+  await click(find(".commander-card:nth-child(2)"));
+  await click(find('[title="south"]'));
+  expect(find(".legion-title").textContent).toBe("South");
+  await click(find(".commander-return-capsule"));
+  expect(find(".commander-hero").textContent).toContain(other.id);
+  await click(find('[title="south"]'));
+  await click(find(".legion-card:not(.selected)"));
+  expect(find(".commander-return-capsule")).toBeNull();
+  await click([...container.querySelectorAll<HTMLElement>(".legion-card")].find(card => card.textContent?.includes("South"))!);
+  expect(find(".commander-return-capsule")).toBeNull();
+  for (const selector of [".task-card:not(.selected)", ".topbar-tabs .active"]) {
+    await tab();
+    await click(find(".commander-card.is-current"));
+    await click(find('[title="solo"]'));
+    expect(find(".commander-return-capsule")).toBeTruthy();
+    await click(find(selector));
+    expect(find(".commander-return-capsule")).toBeNull();
+    expect(container.querySelectorAll(".detail-nav-right button")).toHaveLength(2);
+  }
 });
 
 it("filters and groups real Legion attribution by session even with duplicate labels", async () => {
@@ -159,15 +288,19 @@ it("preserves direct jumps outside bounded lists and never guesses a local sessi
   await mount(client, 320);
   await tab();
   expect(find(".is-current")).toBeNull();
+  await click([...container.querySelectorAll<HTMLElement>(".commander-card")].find(card => card.textContent?.includes(current.id))!);
   await click(find('[title="north"]'));
   expect(find(".legion-title").textContent).toBe("North");
   await tab();
   const legacy = service.listCommanders().commanders.find(c => c.id === null)!;
   const last = legacy.standalone_task_ids.at(-1)!;
-  expect(find(`[title="${last}"]`)).toBeNull();
-  await click(find(".commander-work .btn"));
+  await click(find(".commander-card:last-child"));
+  expect(container.querySelectorAll('[aria-label="Standalone Tasks"] .commander-jump')).toHaveLength(7);
+  expect(find(`[title="${last}"]`).textContent).toBe(last);
   await click(find(`[title="${last}"]`));
   expect(find(".detail-title").textContent).toBe(last);
+  await click(find(".commander-return-capsule"));
+  expect(find(".commander-hero h2").textContent).toBe("Legacy / Unassigned");
 });
 
 it("keeps the last snapshot on failure and retries with the global refresh", async () => {
