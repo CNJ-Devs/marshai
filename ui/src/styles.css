@@ -6586,6 +6586,35 @@ body,
   display: block;
 }
 
+.decision-modal-live {
+  flex: none;
+}
+
+.decision-modal-notice {
+  padding: 6px 14px;
+  font-size: 11px;
+  line-height: 1.4;
+  border-top: 1px solid var(--marsh-border);
+  background: var(--marsh-surface-2);
+  color: var(--marsh-text-primary);
+  overflow-wrap: anywhere;
+}
+
+.decision-modal-notice.tone-success {
+  color: var(--marsh-ok);
+  background: color-mix(in srgb, var(--marsh-ok) 8%, var(--marsh-surface-2));
+}
+
+.decision-modal-notice.tone-error {
+  color: var(--marsh-err);
+  background: color-mix(in srgb, var(--marsh-err) 10%, var(--marsh-surface-2));
+}
+
+.decision-modal-notice.tone-info {
+  color: var(--marsh-warn);
+  background: color-mix(in srgb, var(--marsh-warn) 8%, var(--marsh-surface-2));
+}
+
 .decision-modal-dock {
   height: 82px;
   flex-direction: column;

@@ -297,6 +297,106 @@ describe("Human decisions", () => {
     expect(modal.contains(document.activeElement)).toBe(true);
   });
 
+  it("remounts action buttons when polling advances to a different hold or enables continuation", async () => {
+    const overview = mission([reply, auth]);
+    const { render, client } = harness(overview);
+    await render();
+    await click(trigger("Which branch?"));
+    const modal = find("dialog[open]");
+    const oldRelease = button("Release");
+    oldRelease.focus();
+    overview.humanInterventions = [auth];
+    await poll();
+    expect(find(".decision-modal-head").textContent).toContain("@qa");
+    expect(oldRelease.isConnected).toBe(false);
+    expect(button("Release")).not.toBe(oldRelease);
+    expect(modal.contains(document.activeElement)).toBe(true);
+    expect(document.activeElement).not.toBe(button("Release"));
+    await act(async () => { oldRelease.click(); });
+    expect(client.runLegionAction).not.toHaveBeenCalled();
+
+    overview.humanInterventions = [reply, { ...deep, member: reply.member }];
+    await poll();
+    const releaseOnly = button("Release");
+    overview.humanInterventions = [reply];
+    await poll();
+    expect(button("Reply & Resume")).not.toBe(releaseOnly);
+  });
+
+  it("returns focus to a surviving trigger or panel control when the opener is removed", async () => {
+    const overview = mission([reply, auth]);
+    const { render } = harness(overview);
+    await render(0, false);
+    await click(find(".deck-horizon-btn"));
+    const firstCard = find(".decision-rail-card");
+    firstCard.focus();
+    await click(firstCard);
+    overview.humanInterventions = [auth];
+    await poll();
+    expect(firstCard.isConnected).toBe(false);
+    await click(close());
+    expect(find(".decision-modal")).toBeNull();
+    expect(document.activeElement).toBe(find(".decision-rail-card"));
+    expect(document.activeElement?.textContent).toContain("@qa");
+
+    const secondCard = find(".decision-rail-card");
+    secondCard.focus();
+    await click(secondCard);
+    overview.humanInterventions = [];
+    await poll();
+    expect(find(".decision-modal")).toBeNull();
+    expect(document.activeElement).toBe(find(".deck-horizon-btn"));
+
+    const taskOverview = mission([reply]);
+    const taskCtx = taskHarness(taskOverview);
+    await taskCtx.render();
+    await click("Git Diff");
+    const bannerBtn = trigger("Which branch?");
+    bannerBtn.focus();
+    await click(bannerBtn);
+    taskCtx.client.runLegionAction.mockImplementationOnce(async () => {
+      delete taskCtx.task.human_intervention;
+      return { ok: true };
+    });
+    await type(find(".decision-modal input"), "main");
+    await click("Reply & Resume");
+    expect(find(".decision-modal")).toBeNull();
+    expect(document.activeElement).toBe(find(".detail-tabs .active"));
+  });
+
+  it("announces copy, stale-hold and failed-action feedback inside the modal live regions", async () => {
+    const copy = vi.spyOn(utils, "copyText").mockResolvedValue(true);
+    const overview = mission([reply, auth, deep]);
+    const { render, client, onToast } = harness(overview);
+    await render();
+    await click(trigger("Which branch?"));
+    const modal = () => find(".decision-modal");
+    const statusRegion = () => modal().querySelector('[role="status"]');
+    const alertRegion = () => modal().querySelector('[role="alert"]');
+
+    await click(next());
+    await click("Copy command");
+    expect(copy).toHaveBeenCalledWith("codex login");
+    expect(onToast).toHaveBeenCalledWith("Copied command", "success");
+    expect(statusRegion()?.textContent).toContain("Copied command");
+
+    await click(next());
+    client.runLegionAction.mockRejectedValueOnce(new Error("Handoff failed"));
+    await click("Resume");
+    expect(alertRegion()?.textContent).toContain("Handoff failed");
+
+    await click(previous());
+    await click(previous());
+    await type(find(".decision-modal input"), "main");
+    overview.humanInterventions = [{ ...reply, updatedAt: "2026-12-29T11:20:00Z" }, auth, deep];
+    await click("Reply & Resume");
+    expect(statusRegion()?.textContent).toContain("task changed");
+
+    await act(async () => { vi.advanceTimersByTime(4000); });
+    expect(statusRegion()?.textContent?.trim()).toBe("");
+    expect(alertRegion()?.textContent?.trim()).toBe("");
+  });
+
   it.each(["mission", "task"])("rejects a %s continuation when the mission finishes during preflight", async (screen) => {
     const overview = mission([reply]);
     const { render, client, onToast } = screen === "task" ? taskHarness(overview) : harness(overview);

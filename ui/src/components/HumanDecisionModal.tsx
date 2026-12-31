@@ -74,6 +74,27 @@ interface DecisionProps extends LegionActionProps {
   onSelect: (taskId: string | null) => void;
 }
 
+type ModalNotice = { id: number; message: string; tone: "info" | "success" | "error" };
+
+const RETURN_FOCUS_SELECTORS = [
+  ".decision-rail-card",
+  ".intervention-trigger",
+  ".deck-horizon-btn",
+  ".sw-utab.active",
+  ".detail-tabs .active",
+  ".detail-tabs button",
+];
+
+function findFallbackFocus(scope: HTMLElement | null): HTMLElement | null {
+  if (scope && !scope.isConnected) return null;
+  const root: ParentNode = scope ?? document;
+  for (const selector of RETURN_FOCUS_SELECTORS) {
+    const match = root.querySelector<HTMLElement>(selector);
+    if (match && !match.hasAttribute("disabled")) return match;
+  }
+  return null;
+}
+
 function holdKey(item: Intervention) {
   return JSON.stringify([item.taskId, item.updatedAt, item.member, item.tier, item.activeTakeover]);
 }
@@ -81,10 +102,21 @@ function holdKey(item: Intervention) {
 export function HumanDecisionModal(props: DecisionProps) {
   const { canMutate, client, items, onSelect, onToast } = props;
   const open = props.taskId !== null;
+  const openRef = useRef(open);
+  openRef.current = open;
   const dialog = useRef<HTMLDialogElement>(null);
   const close = useRef<HTMLButtonElement>(null);
   const body = useRef<HTMLDivElement>(null);
   const [previousIndex, setPreviousIndex] = useState(0);
+  const [notice, setNotice] = useState<ModalNotice | null>(null);
+  const noticeId = useRef(0);
+  function notify(message: string, tone: "info" | "success" | "error" = "info") {
+    if (openRef.current) {
+      noticeId.current += 1;
+      setNotice({ id: noticeId.current, message, tone });
+    }
+    onToast(message, tone);
+  }
   const selected = items.findIndex((entry) => entry.taskId === props.taskId);
   const index = selected < 0 ? Math.min(previousIndex, items.length - 1) : selected;
   const preview = items[index];
@@ -95,13 +127,39 @@ export function HumanDecisionModal(props: DecisionProps) {
     if (!open) return;
     const element = dialog.current!;
     const trigger = document.activeElement;
+    const scope = element.closest<HTMLElement>(".detail-pane, main");
     element.showModal();
     close.current?.focus({ preventScroll: true });
+    const restoreFocus = () => {
+      const target =
+        trigger instanceof HTMLElement && trigger.isConnected && !trigger.hasAttribute("disabled")
+          ? trigger
+          : findFallbackFocus(scope);
+      target?.focus({ preventScroll: true });
+    };
     return () => {
       element.close();
-      if (trigger instanceof HTMLElement && trigger.isConnected) trigger.focus({ preventScroll: true });
+      restoreFocus();
+      // Sibling triggers later in the same commit can detach after this cleanup runs.
+      queueMicrotask(() => {
+        if (document.activeElement === document.body || document.activeElement === null) {
+          restoreFocus();
+        }
+      });
     };
   }, [open]);
+
+  useEffect(() => {
+    if (!open) {
+      setNotice(null);
+      return;
+    }
+    if (!notice) return;
+    const timer = window.setTimeout(() => {
+      setNotice((current) => current?.id === notice.id ? null : current);
+    }, 4000);
+    return () => window.clearTimeout(timer);
+  }, [open, notice]);
 
   // Polls may reorder pending items. Only fall back to the old slot when the selected task disappears.
   useLayoutEffect(() => {
@@ -112,7 +170,7 @@ export function HumanDecisionModal(props: DecisionProps) {
 
   const [lookup, setLookup] = useState<MissionHold | null | "checking" | "failed">("checking");
   const [attempt, setAttempt] = useState(0);
-  const { run, busy } = useLegionAction(props);
+  const { run, busy } = useLegionAction({ ...props, onToast: notify });
   const resolveOwner = open && !!props.task && canMutate && preview.activeTakeover;
   useEffect(() => {
     if (!resolveOwner) {
@@ -181,7 +239,7 @@ export function HumanDecisionModal(props: DecisionProps) {
 
   async function copy(value: string, what: string) {
     const ok = await copyText(value);
-    onToast(ok ? `Copied ${what}` : "Copy failed", ok ? "success" : "error");
+    notify(ok ? `Copied ${what}` : "Copy failed", ok ? "success" : "error");
   }
 
   async function openCheckout() {
@@ -282,33 +340,47 @@ export function HumanDecisionModal(props: DecisionProps) {
           <span className="muted" role="status">Checking mission membership…</span>
         )}
       </div>
+      <div className="decision-modal-live" role="status" aria-live="polite" aria-atomic="true">
+        {notice && notice.tone !== "error" && (
+          <div key={notice.id} className={`decision-modal-notice tone-${notice.tone}`}>
+            {notice.message}
+          </div>
+        )}
+      </div>
+      <div className="decision-modal-live" role="alert" aria-live="assertive" aria-atomic="true">
+        {notice && notice.tone === "error" && (
+          <div key={notice.id} className="decision-modal-notice tone-error">
+            {notice.message}
+          </div>
+        )}
+      </div>
       <footer className="modal-foot decision-modal-dock">
         {!checking && (
           <>
             {((inline && !multiple && (!mutable || canContinue)) || (deep && canContinue)) && (
               <input
-                key={key} className="input xs" type="text" value={text} disabled={busy}
+                key={`input:${key}`} className="input xs" type="text" value={text} disabled={busy}
                 placeholder={inline ? "Your reply" : "Handoff note (optional)"}
                 aria-label={`${inline ? "Reply" : "Handoff note"} for ${label}`}
                 onChange={(event) => updateDraft(event.target.value)}
               />
             )}
-            <div className="decision-modal-actions">
+            <div key={`actions:${key}`} className="decision-modal-actions">
               {canContinue && (
-                <button type="button" className="btn xs primary" disabled={busy || (inline && !text.trim())} onClick={() => void resume(false)}>
+                <button key="continue" type="button" className="btn xs primary" disabled={busy || (inline && !text.trim())} onClick={() => void resume(false)}>
                   {inline ? "Reply & Resume" : auth ? "Retry after sign-in/trust" : "Resume"}
                 </button>
               )}
               {mutable ? (
-                <button type="button" className="btn xs ghost" disabled={busy} onClick={() => void resume(true)}>
+                <button key="release" type="button" className="btn xs ghost" disabled={busy} onClick={() => void resume(true)}>
                   {deep ? "Release lease" : "Release"}
                 </button>
               ) : inline && !multiple ? (
-                <button type="button" className="btn xs ghost" onClick={() => void copy(replyCommand(), "reply command")}>
+                <button key="copy-reply" type="button" className="btn xs ghost" onClick={() => void copy(replyCommand(), "reply command")}>
                   <CopyIcon size={11} /> Copy reply command
                 </button>
               ) : deep && remediation.command && !multiple ? (
-                <button type="button" className="btn xs ghost" onClick={() => void copy(remediation.command!, "resume command")}>
+                <button key="copy-resume" type="button" className="btn xs ghost" onClick={() => void copy(remediation.command!, "resume command")}>
                   <CopyIcon size={11} /> Copy resume command
                 </button>
               ) : null}
